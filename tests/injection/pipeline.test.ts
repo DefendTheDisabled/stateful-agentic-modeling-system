@@ -238,6 +238,20 @@ describe('resolveSessionBoundary', () => {
     // Should get ses_test's last_activity_at (the only other session)
     expect(boundary).not.toBeNull();
   });
+
+  test('picks the latest activity across ISO-T and space forms, returned in space form (state-model:1968)', () => {
+    // A raw MAX ranks a same-UTC-date 'T' value above a later space-form one. Discriminates from 03:00 UTC.
+    db.exec(`DELETE FROM sessions WHERE id != 'ses_test'`);
+    const isoEarlier = new Date(Date.now() - 3 * 3_600_000).toISOString().slice(0, 19);
+    db.query(
+      `INSERT INTO sessions (id, started_at, last_activity_at, session_index)
+       VALUES ('ses_iso', datetime('now', '-4 hours'), ?, 30),
+              ('ses_space', datetime('now', '-2 hours'), datetime('now', '-1 hour'), 31)`
+    ).run(isoEarlier);
+    db.query(`UPDATE sessions SET last_activity_at = datetime('now', '-6 hours') WHERE id = 'ses_test'`).run();
+    const expected = db.query<{ v: string }, []>(`SELECT last_activity_at AS v FROM sessions WHERE id = 'ses_space'`).get()!.v;
+    expect(resolveSessionBoundary(db, 'ses_totally_missing')).toBe(expected);
+  });
 });
 
 describe('getContext — basic pipeline', () => {
@@ -389,7 +403,8 @@ describe('getContext — with embeddings', () => {
     expect(result.metadata.match_list_enabled).toBe(true);
     expect(result.snapshot!.index.find(e => e.entry_id === 'test-entry-003')!.heads.match).toBe(1);
     expect(formatStateBlock(result)).toContain('- test-entry-003 · Opposing counsel tends to delay depositions · observation ·');
-    expect(formatStateBlock(result)).toMatch(/test-entry-003 [^\n]* \(match, revised \d+d ago\)/);
+    // CP-stm-117 C3: the reason is the match head's own ordinal.
+    expect(formatStateBlock(result)).toMatch(/test-entry-003 [^\n]* \(opening #1, revised \d+d ago\)/);
     // Similarity selects no full body and fills no Tier 2: the held model is unchanged.
     expect(result.tier_2_content).toEqual([]);
     expect(result.tier_1_content.map(e => e.entry_id)).toEqual(without.tier_1_content.map(e => e.entry_id));
@@ -497,7 +512,7 @@ describe('getContext — recent changes (B7 replaces the boundary delta)', () =>
     expect(events[0].entry_id).toBe('test-entry-008');   // created 2026-03-06T11:42
     expect(events.at(-1)!.entry_id).toBe('test-entry-004'); // created 2026-02-13T10:00
     expect(result.snapshot!.changed_last_seven_days).toBe(0);
-    expect(formatStateBlock(result)).toContain('(These are the 13 most recently changed entries, back to 2026-02-13; 0 entries changed in the last 7 days.)');
+    expect(formatStateBlock(result)).toContain('(These 13 lines show the most recently changed entries, each entry once with any replaced versions counted, back to 2026-02-13; 0 entries changed in the last 7 days.)');
   });
 
   test('no session_id: no boundary, no delivery rows, snapshot still composed', async () => {

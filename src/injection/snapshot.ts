@@ -8,23 +8,30 @@ import type { ConfiguredRoster, CrossProjectNotification, EmbeddingProvider, Inj
   SessionStartSnapshot, SnapshotRepresentation, SnapshotProfile, InjectionMetadata } from '../types.js';
 import { readSnapshotData, isCurrentStartRow, isSessionPerformance, isProfile, newestCreated,
   latestEventOrder, navigation, fullEntry, recentEvents, checkedCitationCues, readRatings, readCarriedRatings, suspendDisputed,
-  readActiveDays, readAgentActivity, limitOrigin, type SnapshotRow } from './snapshot-data.js';
+  readActiveDays, readAgentActivity, limitOrigin, limitReach, triggerPhrases, type SnapshotRow } from './snapshot-data.js';
 import { ratingCarryEnabled } from '../constants.js';
 import { validQueryVector, readStartIndexEvidence, rankStartIndex, fitStartIndex, startIndexCapacity, curatedPrefix,
-  selectTaskBlock, type TaskBlock } from './start-index.js';
+  selectTaskBlock, namedOpeningEntries, readHopEvidence, hopCandidates, appendHop, type TaskBlock, type HopEvidence,
+  type FittedStartIndex } from './start-index.js';
+import { samsDebug } from '../core/debug.js';
 import { measureStateBlock, heldSectionLength, heldCitations, citedNumbers, HELD_SECTIONS } from './formatting.js';
 import { findReplacement, findReplacements } from '../core/replacement.js';
+import { hasTriggerMatch } from '../read/search.js';
 import { ownProjectForms, resolveOwnNumbers } from '../core/citations.js';
 import type { CitedCurrency, SnapshotCurrency } from '../types.js';
 import { queryVector, type QueryVectorResult } from '../embedding/query.js';
 import { startEmbeddingNotice, semanticUnavailableFor } from '../embedding/visibility.js';
 import { recordQueryEmbeddingMiss } from '../core/embedding-operational-log.js';
 import type { VectorSpace } from '../embedding/vector-space.js';
+import { requestSpaceId } from '../embedding/space-readers.js';
+import { activeReadSpace, defaultReaderSpaceResolver, type ReaderSpaceResolver } from '../embedding/space-readers.js';
 
 export interface SnapshotSelectionInput {
   projectId: string; projectName: string; selectedAt: string; sessionBoundary: string | null;
   modelBudget: number; indexBudget: number; notifications: CrossProjectNotification[];
   roster: ConfiguredRoster; prompt?: string; provider?: EmbeddingProvider;
+  /** CP-stm-108: test seam for the active space's query provider (production: providerForSpace on `provider`). */
+  spaceResolver?: ReaderSpaceResolver;
 }
 
 /**
@@ -187,6 +194,19 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   let uuid: string | null = null;
   try { uuid = db.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key = 'project_uuid'").get()?.value ?? null; }
   catch { uuid = null; }
+  // CP-stm-118 §2.2: a scoped limit with trigger phrases is represented by a pointer line unless the opening message
+  // names it. Pointers stay reserved (out of the index pool and endorsement) but are not held: no body, no delivery row.
+  const scopedLimits = limits.filter(row => row.epistemic_status !== 'hypothesis' && limitReach(row.tags) === 'scoped' &&
+    triggerPhrases(row.triggers).length > 0);
+  const named = scopedLimits.length ? namedOpeningEntries(db, data, input.prompt, input.projectName, uuid) : new Set<string>();
+  // ... or one of its triggers, by search's own case-insensitive matcher (shared, not duplicated).
+  const promoted = new Set(scopedLimits.filter(row => named.has(row.entry_id) ||
+    (!!input.prompt && hasTriggerMatch(row.triggers, input.prompt))).map(row => row.entry_id));
+  const pointerLimits = new Set(scopedLimits.filter(row => !promoted.has(row.entry_id)).map(row => row.entry_id));
+  const fullLimits = limits.filter(row => !pointerLimits.has(row.entry_id));
+  // Full limits oldest first (promoted ones included), then the pointer lines oldest first, then open questions.
+  const limitOrder = [...fullLimits.filter(row => row.epistemic_status !== 'hypothesis'),
+    ...limits.filter(row => pointerLimits.has(row.entry_id)), ...fullLimits.filter(row => row.epistemic_status === 'hypothesis')];
   const heldCandidates = [...project, ...limits, ...backbone, ...pins, ...[...profileGroups.values()].map(group => group[0])];
   const currency = resolveHeldCurrency(db, data, [
     ...heldCandidates.flatMap(row => [row.title, row.content, row.compact_summary]),
@@ -197,10 +217,19 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   let query: Float32Array | null = null;
   let querySpace: VectorSpace | null = null;
   let queryAttempt: QueryVectorResult | null = null;
+  // CP-stm-108 B2: own project only, so the request space is the state consumer's active space. The 8B embeds the
+  // opening through its own realm (stream A's foreground patience); a miss or outage leaves no match lane, disclosed as
+  // today's (CP 2.7); there is no nomic retry at start. Nomic: today's call exactly.
+  const startSpace = activeReadSpace(db, 'state');
   if (input.indexBudget > 0 && universe.length && input.prompt?.trim() && input.provider) {
     const known = semanticUnavailableFor(input.provider), started = Date.now();
     try {
-      queryAttempt = await queryVector(input.provider, input.prompt, 'start');
+      const id = requestSpaceId(startSpace);
+      if (id) {
+        const served = (input.spaceResolver ?? defaultReaderSpaceResolver(input.provider))(id);
+        queryAttempt = served.provider ? await queryVector(served.provider, input.prompt, 'start')
+          : { vector: null, space: null, meaning_skipped: { reason: served.reason } };
+      } else queryAttempt = await queryVector(input.provider, input.prompt, 'start');
       query = validQueryVector(queryAttempt.vector); querySpace = queryAttempt.space;
     }
     catch {
@@ -217,7 +246,8 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
     ? suspendDisputed(input.indexBudget > 0 && ratingCarryEnabled() ? readCarriedRatings(db, data, days, carryOut)
       : readRatings(db, data.selectedMs), data.rows) : new Map();
   const owners = [...project, ...limits, ...backbone, ...pins];
-  const indexEvidence = readStartIndexEvidence(db, data, universe, owners, input.projectName, query, ratings, days, querySpace);
+  const indexEvidence = readStartIndexEvidence(db, data, universe, owners, input.projectName, query, ratings, days, querySpace,
+    startSpace === 'nomic' ? undefined : startSpace);
   const startFailure = queryAttempt?.meaning_skipped ?? queryAttempt?.semantic_unavailable ?? indexEvidence.meaning_skipped;
   const coverage = indexEvidence.meaningCoverage;
   const partialCoverage = coverage && coverage.total > 0 && (coverage.total - coverage.covered) / coverage.total >= 0.1;
@@ -276,6 +306,20 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   // The planner assembles many candidates; a full entry's hashes are computed once per selection.
   const fullEntries = new Map<number, ReturnType<typeof fullEntry>>();
   const cachedFull = (row: SnapshotRow) => { let entry = fullEntries.get(row.id); if (!entry) { entry = fullEntry(row, data); fullEntries.set(row.id, entry); } return entry; };
+  // CP-stm-117 C1: the hop's citations and their currency are read once per selection, when a named block first has
+  // current endpoints; every representation then filters them (null: the read failed, and no start gets a hop).
+  let hopEvidence: HopEvidence | null | undefined;
+  const hopFor = (endpoints: string[]): HopEvidence | null => {
+    if (hopEvidence === undefined) {
+      try { hopEvidence = readHopEvidence(db, data, input.projectName, uuid, endpoints); }
+      catch (error) {
+        hopEvidence = null;
+        samsDebug.warn('injection', 'Cited-entry hop skipped; the named block is kept', {
+          error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    return hopEvidence;
+  };
 
   /** One candidate representation; with `withIndex` false the index is left empty (the planner measures sections only). */
   const assemble = (choice: Choice, withIndex: boolean, accounts?: InjectionMetadata['held_sections'], overShare = 0): InjectionState => {
@@ -283,27 +327,44 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
     const { pool, represented: base, ranked } = withIndex ? indexFor(choice.recent)
       : { pool: [] as SnapshotRow[], represented: new Set<string>(), ranked: { entries: [], matchEnabled: false } };
     const represented = new Set(base);
-    const fullRows = [...project, ...limits, ...backbone.filter(row => !choice.backbone.has(row.entry_id)),
+    const fullRows = [...project, ...fullLimits, ...backbone.filter(row => !choice.backbone.has(row.entry_id)),
       ...profileNames.filter(name => !choice.profiles.has(name)).map(name => profileGroups.get(name)![0]),
       ...pins.filter(row => !choice.pins.has(row.entry_id))];
     const held = [...new Map(fullRows.map(row => [row.entry_id, row])).values()].map(row => cachedFull(row));
     // CP-stm-100 §4.2: curated prefix first (unchanged), then the task block, then the fused fill of what is left.
-    let task: TaskBlock = { state: 'none', lines: [], chars: 0, rendered: [], named: 0 };
+    let task: TaskBlock = { state: 'none', lines: [], chars: 0, rendered: [], named: 0, endpoints: [] };
+    const poolIds = new Set(pool.map(row => row.entry_id));
+    const taken = (block: TaskBlock) => block.state === 'rendered'
+      ? { chars: block.chars, ids: new Set(block.rendered.filter(id => poolIds.has(id))) } : undefined;
+    // CP-stm-117 C1: the fill a start without the hop would get (TN), when the hop needed it and added no line.
+    let unhopped: FittedStartIndex | null = null;
     if (withIndex) {
       const capacity = startIndexCapacity(pool.length, input.indexBudget);
       const prefix = input.indexBudget === 0 ? [] : curatedPrefix(ranked.entries, capacity, input.projectName, input.selectedAt).entries;
       const summaryShown = new Set([...backbone.filter(row => choice.backbone.has(row.entry_id)),
         ...profileNames.filter(name => choice.profiles.has(name)).map(name => profileGroups.get(name)![0]),
-        ...pins.filter(row => choice.pins.has(row.entry_id))].map(row => row.entry_id));
+        ...pins.filter(row => choice.pins.has(row.entry_id))].map(row => row.entry_id).concat([...pointerLimits]));
       const recentShown = new Set(shownRecent.flatMap(event => [event.entry_id, ...(event.current_replacement ? [event.current_replacement.entry_id] : [])]));
+      const heldFull = new Set(held.map(entry => entry.entry_id));
+      const curated = new Set(prefix.map(entry => entry.entry_id));
       task = selectTaskBlock({ db, data, project: input.projectName, uuid, opening: input.prompt, budget: input.indexBudget, capacity,
-        poolIds: new Set(pool.map(row => row.entry_id)), heldFull: new Set(held.map(entry => entry.entry_id)), summaryShown, recentShown,
-        curated: new Set(prefix.map(entry => entry.entry_id)) });
+        poolIds, heldFull, summaryShown, recentShown, curated });
+      // CP-stm-117 C1: after the unchanged named block, entries cited by named entries this representation does not show
+      // in full, excluding everything the start without the hop (TN) already shows, its ambient index included.
+      const evidence = task.state === 'rendered' && task.endpoints.length ? hopFor(task.endpoints) : null;
+      if (evidence) {
+        const shown = new Set([...summaryShown, ...recentShown, ...curated, ...task.rendered]);
+        const candidates = hopCandidates(evidence, heldFull, poolIds, shown);
+        if (candidates.length) {
+          unhopped = fitStartIndex(ranked.entries, pool.length, input.indexBudget, input.projectName, input.selectedAt, taken(task));
+          const listed = new Set(unhopped.entries.map(entry => entry.entry_id));
+          const hopped = appendHop(task, candidates.filter(candidate => !listed.has(candidate.target)), data, input.projectName, capacity);
+          if (hopped !== task) { task = hopped; unhopped = null; }
+        }
+      }
     }
-    const poolIds = new Set(pool.map(row => row.entry_id));
-    const blockPool = new Set(task.rendered.filter(id => poolIds.has(id)));
-    const fitted = withIndex ? fitStartIndex(ranked.entries, pool.length, input.indexBudget, input.projectName, input.selectedAt,
-      task.state === 'rendered' ? { chars: task.chars, ids: blockPool } : undefined) : noIndex;
+    const fitted = withIndex ? unhopped ?? fitStartIndex(ranked.entries, pool.length, input.indexBudget, input.projectName,
+      input.selectedAt, taken(task)) : noIndex;
     const profiles: SnapshotProfile[] = profileNames.map(name => {
       const group = profileGroups.get(name)!;
       return { name, models: rosterModels.get(name) ?? [], representation: choice.profiles.has(name) ? summary(group[0]) : full(group[0]),
@@ -313,8 +374,11 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
       ...(task.state === 'rendered' ? { task: { lines: task.lines } } : {}),
       currency,
       project: project.map(row => row.entry_id),
-      limits: limits.map(row => ({ entry_id: row.entry_id, open_question: row.epistemic_status === 'hypothesis',
-        source_checks: cues.get(row.entry_id) ?? [], origin: limitOrigin(row.tags) })),
+      limits: limitOrder.map(row => pointerLimits.has(row.entry_id)
+        ? { entry_id: row.entry_id, open_question: false, source_checks: [], origin: limitOrigin(row.tags),
+          pointer: { title: row.title, triggers: triggerPhrases(row.triggers), confidence: row.confidence, epistemic_status: row.epistemic_status } }
+        : { entry_id: row.entry_id, open_question: row.epistemic_status === 'hypothesis',
+          source_checks: cues.get(row.entry_id) ?? [], origin: limitOrigin(row.tags), ...(promoted.has(row.entry_id) ? { promoted: true as const } : {}) }),
       backbone: backbone.map(row => choice.backbone.has(row.entry_id) ? summary(row) : full(row)),
       roster_status: input.roster.status, profiles, without_profiles: withoutProfiles,
       session_performance_count: evidenceCount,
@@ -330,7 +394,7 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
       tokens_used: 0, tokens_remaining: input.modelBudget,
       tier_1_entries: held.length, tier_2_entries: 0, entries_available: fitted.omitted,
       session_boundary: input.sessionBoundary,
-      cold_start: held.length === 0 && backbone.length === 0 && pins.length === 0 && profiles.length === 0 &&
+      cold_start: held.length === 0 && limits.length === 0 && backbone.length === 0 && pins.length === 0 && profiles.length === 0 &&
         withoutProfiles.length === 0 && evidenceCount === 0 && shownRecent.length === 0 && fitted.entries.length === 0 &&
         input.notifications.length === 0 && task.state !== 'rendered',
       scoring_mode: indexEvidence.queryEvaluated ? 'query_aware' : 'base', cold_start_scenario: null,
@@ -343,6 +407,8 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
         ...(choice.backbone.size ? ['backbone working models'] : []),
       ],
       held_sections: accounts, standing_decisions_over_share: overShare,
+      ...(pointerLimits.size ? { limit_pointer_count: pointerLimits.size } : {}),
+      ...(promoted.size ? { limit_promoted_count: promoted.size } : {}),
       missing_model_sections: missing, current_entries_by_type: typeCounts,
       represented_entry_ids: [...represented], held_entry_ids: held.map(entry => entry.entry_id),
       index_pool_count: pool.length, index_candidate_count: ranked.entries.length,

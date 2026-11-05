@@ -492,6 +492,10 @@ export type SpawnSupervisorFn = (params: {
  * configuration it has no opinion about.
  */
 export interface SupervisorSpawnConfig {
+  readonly gpuTimingRoot?: string;
+  readonly llamaSelection?: import('./llama-selection.js').LlamaLaunchSelection;
+  readonly llamaUnitItems?: 1 | 2 | 4 | 8;
+  readonly artifactReceiptPath?: string;
   /** Absolute path of `supervisor-main.ts`, the process entry (§7.2a composition (a)). */
   readonly supervisorEntry: string;
   /** Absolute path of `worker.ts`, which the supervisor's `WorkerHost` will spawn. */
@@ -554,7 +558,8 @@ export function createSupervisorSpawn(
   if (!interpreterProofMatches(config.interpreterProof, config.interpreterPath ?? process.execPath,
     undefined, config.buildIdentity)) throw new Error('supervisor interpreter proof required before election');
   return async ({ endpoint, runtimeDirectory, executionProvider, supervisorGeneration }): Promise<void> => {
-    if (custody.platform === 'linux' && executionProvider !== 'cpu') throw new Error('linux_provider_unqualified');
+    if (custody.platform === 'linux' && (process.arch !== 'x64'
+      || executionProvider !== (custody.kind === 'llama' ? 'llamacpp-cuda' : 'cpu'))) throw new Error('linux_provider_unqualified');
     // §4.8 step 4's fixed safe working directory. Created here rather than assumed: the
     // election lock holder is the last actor before a process exists, and nothing earlier in
     // the chain owns `R/run` (see `ensureSafeWorkingDirectory`).
@@ -573,6 +578,10 @@ export function createSupervisorSpawn(
         buildIdentity: config.buildIdentity,
         executionProvider,
         idleShutdownMs: config.idleShutdownMs,
+        ...(config.llamaUnitItems === undefined ? {} : { llamaUnitItems: config.llamaUnitItems }),
+        ...(config.llamaSelection === undefined ? {} : { llamaSelection: config.llamaSelection }),
+        ...(config.gpuTimingRoot === undefined ? {} : { gpuTimingRoot: config.gpuTimingRoot }),
+        ...(config.artifactReceiptPath === undefined ? {} : { artifactReceiptPath: config.artifactReceiptPath }),
       }),
       workingDirectory: workingDirectory.path,
       cacheRoot: config.cacheRoot,

@@ -42,7 +42,7 @@ const clients: BrokerClient[] = [];
 afterAll(async () => { for (const c of clients) await c.close(); resetEmbeddingHealthForTests(); });
 let ordinal = 0;
 function rig() {
-  const dir = join(root, String(++ordinal)); mkdirSync(dir, { recursive: true });
+  const dir = join(root, String(++ordinal)); mkdirSync(dir, { recursive: true, mode: 0o700 });
   const token = generateToken(); writeToken(dir, token); writeEndpoint(dir, freshEndpointName(dir));
   const seam = new AvailabilitySeam(), events: string[] = [];
   seam.subscribe(event => events.push(event.reason));

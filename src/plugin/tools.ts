@@ -70,14 +70,16 @@ import type {
   SessionSearchParams,
   SessionInfoParams,
   FileSearchParams,
+  FileSearchOutput,
 } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
 import { parseMigrationSource } from '../write/migration-source.js';
-import { hybridSearch, searchOffset, type DeliveredEntryState, type EntryPresentationFacts, type SearchCallObservation } from '../read/search.js';
-import { presentSearchPage, type SearchPage } from './search-page.js';
+import { hybridSearch, searchOffset, type DeliveredEntryState, type EntryPresentationFacts, type OwlSinkOut, type SearchCallObservation, type StateSearchPage } from '../read/search.js';
+import { owlRenderingOf, presentSearchPage, type SearchPage } from './search-page.js';
 import {
   READ_FROM_CONTINUE_WITH, READ_HINT_CONTINUE_WITH, READ_HINT_NEXT_OFFSET,
   SUMMARY_USE_SITES,
+  FILE_SEARCH_DESCRIPTION, FILE_SEARCH_PATH_PATTERN_DESCRIPTION, FILE_SEARCH_SECTION_HEADING_DESCRIPTION,
 } from './read-output-text.js';
 import {
   READ_HOW_ENTRIES, READ_HOW_MESSAGES, clipTitle, describeItems, fitToolOutput, itemRanges, overlapOf, readFullTextThreshold, readOutputBudget,
@@ -86,8 +88,11 @@ import { formatLinedArray, formatLinedOutput } from './search-output.js';
 import { presentSessionSearch } from './session-search-page.js';
 import { presentFileSearchPage } from './file-search-page.js';
 import {
-  recordSearchObservation, recordFetchObservation, readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite, type ObservationHost,
+  recordSearchObservation, recordFetchObservation, recordFileSearchObservation, fileSearchObservationProcessCounters,
+  readObservationWatermark, observationErrorCode, observeNonfatally, owlDeliveryOf, searchTiming, type ObservationSite, type ObservationHost,
 } from './search-observations.js';
+import { fileSearchRegime } from './file-search-regime.js';
+import { FILE_SEARCH_MAX_RESULTS } from '../constants.js';
 import { getState, executeSamsSQL, executeMaintenanceSQL, resolveActiveStateEndpoint, serializeSqlParamsForAudit } from '../read/tools.js';
 import { citedCurrencyNoteClauses } from '../read/cited-currency.js';
 import { computeContentHash } from '../injection/anti-feedback.js';
@@ -97,6 +102,7 @@ import { rateRetrieval } from '../read/feedback.js';
 import type { StatusHostView } from '../types.js';
 import { admitDatabaseFrom, admitRemoteDatabase } from '../core/remote-admission.js';
 import { executeFinding, type FindingArgs } from '../repair/findings.js';
+import { CITERS_ARGS, CITERS_DESCRIPTION, CITERS_MAX_PHRASES, CITERS_MAX_TARGETS, CITERS_MIN_PHRASE_CHARS, findCiters, type CitersInput } from '../read/citers.js';
 import { FINDING_ARGS, FINDING_DESCRIPTION, STATUS_CONSOLE_DAYS, STATUS_CONSOLE_SENTENCE } from './finding-text.js';
 import { getStatus, getConsole } from '../read/status.js';
 import { listOwnershipSource, type FederationRuntime } from './federation-selection.js';
@@ -110,7 +116,7 @@ import {
   SqlExecutionError,
   ContentEditError,
 } from '../errors.js';
-import { executeFileSearchAsync } from '../files/search.js';
+import { executeFileSearchAsync, type FileRequestSpace } from '../files/search.js';
 import {
   resolveOpenCodeProjectId,
   resolveProjectFilter,
@@ -229,9 +235,16 @@ function readProjectMeta(db: Database): { projectId: string; projectUuid: string
 /**
  * CP-stm-087 Appendix A: the model-visible ranking span follows the compiled family (B2c wording only when B2c ships;
  * L1/R0 keep the RRF wording), and the A1 label sentence is always appended to both search descriptions.
+ *
+ * CP-stm-114: the B2c wording states the OWL regime's ranking, which has no preference term (wP = 0), and the two
+ * behaviors that exist only there — holder-lane rows (the presenter's `lane`-keyed rows, outside the ranked list) and the
+ * whole-query literal route (search-owl.ts `owlExactNeedle`: one hyphenated CP identifier or one double-quoted phrase; no match
+ * falls through to the ordinary path). The earlier ranking (`b2c-nomic`, `b2c-words`: whole-entry weighted coverage,
+ * lead-vector similarity and the type / confidence / status preference product) is stated as the conditional
+ * alternative in the original sentence's own words; each claim is scoped to the regime that implements it.
  */
 export const SEARCH_RANKING_DESCRIPTION = SEARCH_RANKING_FAMILY === 'b2c'
-  ? 'word, meaning and declared-trigger matches, ranked by meaning similarity, weighted query-term coverage and entry type, confidence and status.'
+  ? 'word, meaning and declared-trigger matches, ranked by query words found together in one passage and by meaning similarity of the entry\'s opening. With the current embedding model, a long entry that matched in a later passage can follow the ranked rows as an unranked `lane` row, and a query that is only one hyphenated CP identifier or one double-quoted phrase returns only the entries containing it, else is ranked as above. Otherwise the earlier ranking can apply: meaning similarity, weighted query-term coverage and entry type, confidence and status.'
   : 'hybrid FTS5+vector search with RRF fusion ranking.';
 export const SEARCH_LABEL_DESCRIPTION = ' class is current, record (ARCHIVE priority), ruled_out or retired; overlays lists disputed and/or status_inconsistent when superseded status and invalid_at disagree. Labels describe the entry, not its relevance or rank.';
 
@@ -727,8 +740,10 @@ export const SKIP_AUDN_DESCRIPTION = 'Create the entry without any duplicate che
 export const SQL_PROJECT_DESCRIPTION = "Read mode only, with target:'project': a registered project's name or UUID; omit for this project. SAMS opens that database read-only with the vector extension loaded. Writes and maintenance cannot use project.";
 export const UPDATE_VALID_AT_DESCRIPTION = 'When this entry\'s state became true (ISO 8601; no offset means UTC); replaces the stored value. Omit to leave it unchanged.';
 export const SUCCESSOR_VALID_AT_DESCRIPTION = 'When the successor\'s state became true (ISO 8601; no offset means UTC). Omit to record no start time: an unset valid_at has no lower bound in point-in-time queries; it does not mean "now". The old entry\'s valid_at is not copied.';
-export const SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION = "Set true only when the successor answers a different topic or question than the entry it replaces: it keeps no more than a minor part of what that entry was about, or it is a closure or retirement record that ends it. The old entry's ratings then stop counting for the successor. The subject is the continuing topic or question, not the claim made about it and not subject_id: omit this for corrections, refutations, narrowing, broadening and consolidation, for the summary successor of a decomposition, and whenever you are unsure. Written once; it cannot be changed afterwards.";
-export const MERGE_DIFFERENT_SUBJECT_DESCRIPTION = "Set true only when the merged entry answers a different topic or question than the entries it merges; a merge is for entries about one subject, so this is rare. The sources' ratings then stop counting for the merged entry. The subject is the continuing topic or question, not the claim made about it and not subject_id; omit this whenever you are unsure. Written once; it cannot be changed afterwards.";
+export const SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION = "Set true when the successor answers a different question than the entry it replaces, so that an agent that found that entry useful would not find the successor useful for the same question or work. The old entry's ratings then stop counting for the successor. The subject is the question an entry answers, not the claim made about it and not subject_id: omit this for corrections, refutations, narrowing, broadening and consolidation that continue the old entry's question, for a closure or retirement record about the same subject, for the summary successor of a decomposition, and whenever you are unsure. Written once; it cannot be changed afterwards.";
+export const MERGE_DIFFERENT_SUBJECT_DESCRIPTION = "Set true when the merged entry answers a different question than the entries it merges, so that an agent that found them useful would not find it useful for the same question or work. The sources' ratings then stop counting for the merged entry. The subject is the question an entry answers, not the claim made about it and not subject_id; omit this whenever you are unsure. Written once; it cannot be changed afterwards.";
+// CP-stm-109 C2: what a rating does, single-homed here (it was /sams-schema Rating Effects); the bridge publishes it too.
+export const RATE_DESCRIPTION = "Record how useful an entry was in one use (state-manager only). Every rating is stored as a `retrieval_feedback` row. A score of 0.4 or above also counts, for the rated entry itself, for the session-start rated-useful list (fewer than 30 active project days), endorsement renewal and pin order, and pairs the entry for co-activation with entries rated useful in the same session within 60 seconds (version-keyed); a lower score is the row only. An entry that replaced others through `sams_supersede` or `sams_merge` also counts the ratings of 0.4 or above of every entry it replaced, directly or through earlier replacements, at their original times; a write that declared `different_subject: true` (stored as `metadata.subject_continuity = 'different'`) stops this carry at that write. These carried ratings count only for the rated-useful list, not endorsement renewal or pin order, and each only while it is fewer than 30 active project days old and fewer than 15 have passed since the later of the rating's time and the entry's latest renewal: a rating of 0.4 or above on the entry itself, a later-created entry citing it, or an indexed session-text mention after the entry was written. A fetch is not a renewal. While an entry is `disputed`, none of its ratings, own or carried, count at session start; the rows remain. This build updates no `state_entries` column when a rating is recorded; older builds still do.";
 export const GET_STATE_CORE_DESCRIPTION = "Get full entries by ID (project-name:number or project-uuid:number; other projects' entries are read through federation). Each requested ID returns the entry or an error saying why not. For an entry that is no longer current, superseded_by names its immediate replacement when available, and superseded_via says whether by supersession or merge. current_successor names a current entry only if following replacements reaches one. A null pointer means that lookup did not establish its target; it does not prove that no replacement was recorded or that the original entry still holds. Retrieve a named entry and inspect its validity before treating it as current. SAMS-generated times are UTC; times you supplied are returned as supplied.";
 // CP-stm-096 §5.6: content_edits on sams_update and sams_supersede. The bridge (mcp-bridge.ts) publishes the same strings.
 export const CONTENT_DESCRIPTION = "The entry's complete new text. To change only part of it, give content_edits instead.";
@@ -1077,7 +1092,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.sams_rate_retrieval = {
-    description: 'Rate the usefulness of a retrieved state entry (state-manager only)',
+    description: RATE_DESCRIPTION,
     args: {
       entry_id: z.string().describe('Entry ID to rate'),
       useful_score: z.number().describe('Usefulness score (0.0-1.0)'),
@@ -1148,6 +1163,35 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     },
   };
 
+  // CP-stm-109 C2: state-manager's citer lookup for Cascade review; read-only, state-manager's alone through SAMS_WRITE_TOOLS.
+  tools.sams_citers = {
+    description: CITERS_DESCRIPTION,
+    args: {
+      entry_ids: z.array(z.string()).min(1).max(CITERS_MAX_TARGETS).describe(CITERS_ARGS.entry_ids),
+      phrases: z.array(z.string().min(CITERS_MIN_PHRASE_CHARS)).max(CITERS_MAX_PHRASES).optional().describe(CITERS_ARGS.phrases),
+      output_cursor: z.string().optional().describe(READ_FROM_CONTINUE_WITH),
+    },
+    execute: async args => {
+      try {
+        const { output_cursor: outputCursor, ...callArgs } = args;
+        const result = findCiters(deps.db, callArgs as unknown as CitersInput);
+        // CP-stm-099 Part 0: one entry per line, delivered in parts when over the read budget.
+        const lined = formatLinedOutput(result, ['entries']);
+        const ranges = itemRanges(lined, 1);
+        const fit = fitToolOutput(lined, {
+          budget: readOutputBudget(deps.resolvedConfig), args: callArgs, outputCursor, how: READ_HOW_ENTRIES,
+          describe: ranges.length === result.entries.length
+            ? describeItems(ranges, i => ({ entry_id: result.entries[i].entry_id, refers: result.entries[i].refers }), 'entries')
+            : undefined,
+        });
+        return fit.text;
+      } catch (e: unknown) {
+        if (isBusinessError(e)) return JSON.stringify(serializeBusinessError(e));
+        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+      }
+    },
+  };
+
   // ─── Read Tools (all non-excluded agents) ──────────────────
   tools.sams_status = {
     description: "Inspect SAMS's recorded integrity and progress for this project or named registered projects: entries by embedding status and how many marked complete lack a stored vector, how many carry a session number ahead of the project's session count, the last recorded maintenance run and what it skipped, session-index cursors, status counts and the last run's outcome and write/claim failures, and cross-project notification counts. For this project only, it also reports the selected federation, this project's registration or their failure, this process's recorded embedding-service condition and session-pipeline status, not other running instances'. Read-only; lists anomalies found. An unreadable vector table gives an unknown count, not zero. A missing or unreadable session-index run record is unknown, not evidence of health. For cleanup-only runs or an embedding drain that did not run, indexing health is not established and undrained fields say 'not run'. These checks do not certify search completeness, index freshness or notification delivery. Also reports observed word-match-index mode (ready, degraded, needs-build, disabled, not-used-by-this-release or unknown), pending-row counts, retained search/fetch size against its 1 GB review point and degraded reads/record-write losses known to this process. Unavailable figures are unknown, not zero. It also lists curation candidates per project (entries awaiting a summary, oversized entries, groups identical after ignoring dates and whitespace, fragment clusters, entries merged three or more times, entries whose rated-useful evidence comes only from earlier versions' ratings, not renewed since written), up to ten each with counts; candidates are for review, not defects. Long entries in exact sections project-identity, project-status and standing-decisions are counted separately as long_by_design, not listed as oversized candidates. Each project's curation report also gives its sampled session-start fit (start_fit): whether recent starts showed model entries as summary lines for lack of room, the latest sample and its condition tag, and the current start-fit assessments and whether one covers it. Samples are compositions on observed start days, not every start; 'no record' means nothing has been sampled, not that the start fits. " + STATUS_CONSOLE_SENTENCE,
@@ -1163,7 +1207,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.sams_search = {
-    description: 'Search and filter state entries. With query: ' + SEARCH_RANKING_DESCRIPTION + ' A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\'s UUID). A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Every project searched is searched the same way as this one and ranked as it ranks its own entries, and results are merged by score; an entry-ID query for this project still returns that entry. Searches that ask for other projects return sources: each project searched and how, and any that could not be searched or were searched only in part; a successful entry-ID lookup returns without sources. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant entries beyond the top results. Without query: structured metadata filter returning entries by modified_at DESC. Each result carries epistemic_status; an invalidated result also carries invalid_at and, when its current replacement can be determined, superseded_by: the ID of that replacement (absent means none was determined).' + SEARCH_LABEL_DESCRIPTION,
+    description: 'Search and filter state entries. With query: ' + SEARCH_RANKING_DESCRIPTION + ' A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\'s UUID). A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Query ranking is selected for the whole request, and results are merged by score; an entry-ID query for this project still returns that entry. Searches that ask for other projects return sources: each project searched and how, and any that could not be searched or were searched only in part; a successful entry-ID lookup returns without sources. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant entries beyond the top results. Without query: structured metadata filter returning entries by modified_at DESC. Each result carries epistemic_status; an invalidated result also carries invalid_at and, when its current replacement can be determined, superseded_by: the ID of that replacement (absent means none was determined).' + SEARCH_LABEL_DESCRIPTION,
     args: {
       query: z.string().optional().describe('Search query (natural language or keywords)'),
       type: z.string().optional().describe('Filter by entry type'),
@@ -1192,8 +1236,15 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       const observation: SearchCallObservation = { family: SEARCH_RANKING_FAMILY, route: null, targets: [] };
       let observed: Awaited<ReturnType<typeof hybridSearch>> | null = null;
       let page: SearchPage | null = null;
+      // CP-stm-114: the ranker's delivery container (selected regime, OWL window spans, holder lane) — rendered by the
+      // presenter, recorded by A2; `owlSink` is its OWL part when it describes the rows this call returned.
+      const stateSearchPage: StateSearchPage = {};
+      let owlSink: OwlSinkOut | undefined;
       let text: string;
       let errorCode: string | null = null;
+      // CP-stm-120 M2: the search's and the page's own time (performance clock); null until measured.
+      let searchMs: number | null = null;
+      let presentMs = 0;
       try {
         const sessionContext = resolveSessionContext(deps, ctx);
         const { projectId, projectUuid, currentPhase } = readProjectMeta(deps.db);
@@ -1207,6 +1258,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         // its content, so the carrier row's revision describes what this call returned.
         const delivery = new Map<string, DeliveredEntryState>();
         const presentationFacts = new Map<string, EntryPresentationFacts>();  // CP-stm-099: summaries of the returned rows
+        const searchStarted = performance.now();
         const result = await hybridSearch(
           deps.db,
           args as unknown as SearchInput,
@@ -1219,17 +1271,26 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           undefined,
           observation,
           presentationFacts,
+          stateSearchPage,
         );
+        searchMs = performance.now() - searchStarted;
         observed = result;
+        owlSink = stateSearchPage.owl;
         // CP-stm-099 §4.4: the presented page (every row, within the output budget). Mode 3 logs the raw rows it shows.
-        const annotated = withSemanticUnavailable(result, deps.embeddingProvider);
+        // CP-stm-114: `facts` is the whole presentation map (cited currency included); the OWL rendering adds window spans and lane rows.
+        // An OWL call's query result already describes the selected 8B provider. The tool-layer
+        // provider is nomic and must not overwrite a healthy 8B result with nomic's realm outage.
+        const annotated = stateSearchPage.regime?.startsWith('owl') ? result : withSemanticUnavailable(result, deps.embeddingProvider);
+        const presentStarted = performance.now();
         page = presentSearchPage(annotated as typeof result & Record<string, unknown>, {
           query: typeof (args as { query?: unknown }).query === 'string' ? (args as { query: string }).query : '',
           route: observation.route, offset: searchOffset(args as unknown as SearchInput), facts: presentationFacts,
           budget: readOutputBudget(deps.resolvedConfig), fullMax: readFullTextThreshold(deps.resolvedConfig),
           searchRef: `${projectUuid}/${observationId}`,
           noteClauses: rows => ({ ...citedCurrencyNoteClauses(rows), meaning_cue: meaningCue(annotated) }),
+          owl: owlRenderingOf(owlSink, stateSearchPage.laneParents),
         });
+        presentMs = performance.now() - presentStarted;
         // The map holds local reads only, keyed by entry ID: apply it only to results read from
         // this project (local results carry the search context's project_id; remote ones their
         // federation ID), so a remote result sharing an ID string never takes local status.
@@ -1242,8 +1303,15 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
             ...(local ? delivery.get(r.entry_id) ?? {} : {}),
           };
         });
+        for (const parent of page.returnedLaneParents ?? []) {
+          const r = parent.row, local = r.project_id === searchContext.project_id;
+          returned.push({ entry_id: r.entry_id, content: r.content, home: local ? 'local' : 'remote',
+            ...(local ? parent.state : {}) });
+        }
         logMode3Retrievals(deps.db, returned, ctx.sessionID, deps.federationDb, undefined, ctx.messageID);  // CP-029.07; CP-stm-078 carrier
+        const formatStarted = performance.now();
         text = formatSearchOutputText(page.value);
+        presentMs += performance.now() - formatStarted;
       } catch (e: unknown) {
         samsDebug.warn('tools', 'sams_search failed', { error: e instanceof Error ? e.message : String(e) });
         errorCode = observationErrorCode(e);
@@ -1256,6 +1324,11 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         totalMatches: observed?.total_matches ?? null, text, errorCode, startedAtMs,
         effectiveOffset: page?.effectiveOffset ?? (observation.route === 'exact_id' ? 0 : searchOffset(args as unknown as SearchInput)),
         presentation: errorCode === null ? page?.facts ?? null : null, observationId,
+        regime: observation.regime ?? null,
+        regimeReason: observation.regime_reason,
+        spaceMetadataUnavailable: observed?.space_metadata_unavailable,
+        owl: page && errorCode === null ? owlDeliveryOf(owlSink, Array.isArray(page.value.results) ? page.value.results : []) : null,
+        timing: searchMs === null ? null : searchTiming(searchMs, observation.query_vector_ms, page && errorCode === null ? presentMs : null),
       }));
       return text;
     },
@@ -1335,18 +1408,24 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.file_search = {
-    description: 'Search project file contents (FTS5 keyword + optional vec0 semantic). Returns matching file chunks with file path, section heading, line range, and write authority. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Every project is searched the same way and results are merged by score. Searches that ask for other projects return sources: each project searched, how, and its root directory when known (file paths are relative to it), and any that could not be searched or were searched only in part. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant files beyond the top results.',
+    description: FILE_SEARCH_DESCRIPTION,
     args: {
       query: z.string().describe('Search query (natural language or keywords)'),
       file_category: z.string().optional().describe('Filter by file category'),
-      file_path_pattern: z.string().optional().describe('Glob pattern for file path filter'),
-      section_heading: z.string().optional().describe('Filter by section heading (substring match)'),
+      file_path_pattern: z.string().optional().describe(FILE_SEARCH_PATH_PATTERN_DESCRIPTION),
+      section_heading: z.string().optional().describe(FILE_SEARCH_SECTION_HEADING_DESCRIPTION),
       cross_project: z.boolean().optional().describe('Search every active federated project, this one included, unless project_ids or project_group selects projects.'),
       project_ids: z.array(z.string()).optional().describe('Search exactly these projects (names or UUIDs); this project only if named. An empty list searches this project only; ignored when cross_project is false.'),
       project_group: z.string().optional().describe('Search this group\'s member projects; this project only if a member. Used only when project_ids is not given.'),
       max_results: z.number().optional().describe('Maximum results (default from sams.json file_search_max_results; 8 if unset)'),
     },
-    execute: async (args) => {
+    execute: async (args, ctx) => {
+      const startedAtMs = Date.now();
+      let observed: FileSearchOutput | null = null;
+      let requestSpace: FileRequestSpace | undefined; // CP-stm-108: the call's query space, for the regime
+      let presentation: Parameters<typeof recordFileSearchObservation>[1]['presentation'] = null;
+      let errorCode: string | null = null;
+      let text: string;
       try {
         const { projectId, projectUuid } = readProjectMeta(deps.db);
         const result = await executeFileSearchAsync(
@@ -1356,14 +1435,28 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           { project_id: projectId, project_uuid: projectUuid, root: deps.projectPath },
           deps.federationDb,
           deps.resolvedConfig,  // CP-050 (1e): file_search_max_results authority
+          undefined, request => { requestSpace = request; },
         );
         // CP-stm-099 Part E (§8): an oversized chunk is shown by its location, so it cannot hide the rows below it.
         const annotated = withSemanticUnavailable(result, deps.embeddingProvider) as typeof result & Record<string, unknown>;
-        return formatSearchOutputText(presentFileSearchPage(annotated, { budget: readOutputBudget(deps.resolvedConfig) }).value);
+        observed = annotated;
+        const budget = readOutputBudget(deps.resolvedConfig);
+        const page = presentFileSearchPage(annotated, { budget });
+        presentation = { locations: page.locations, residual: page.residual, budget };
+        text = formatSearchOutputText(page.value);
       } catch (e: unknown) {
         samsDebug.warn('tools', 'file_search failed', { error: e instanceof Error ? e.message : String(e) });
-        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+        errorCode = observationErrorCode(e);
+        text = JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
       }
+      observeNonfatally(() => {
+        const site = observationSite(deps, ctx, 'native');
+        return recordFileSearchObservation(site, { args,
+          effectiveMaxResults: (args as unknown as FileSearchParams).max_results ?? deps.resolvedConfig.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS,
+          result: observed, presentation, text, errorCode, startedAtMs,
+          regime: fileSearchRegime(deps.db, deps.federationDb, site.ownerProjectUuid, observed, requestSpace) });
+      }, fileSearchObservationProcessCounters);
+      return text;
     },
   };
 

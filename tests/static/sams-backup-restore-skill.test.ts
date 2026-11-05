@@ -53,7 +53,8 @@ describe('CP-061 canonical backup and restore guidance', () => {
   });
   test('CP-stm-087: observations count toward backup, word coverage is regenerable and rebuilt only by the authorized external procedure', () => {
     const content = readFileSync(SKILL, 'utf8');
-    expect(content).toContain('backup-relevant changes, including search/fetch observations without a state edit, have not reached a recorded backup. Normal due/rotation rules still apply, not one backup per search.');
+    // CP-stm-113: the counter also rises on recorded file_search calls (appendFileSearchObservation) and file-search retention rollups (retainBatch).
+    expect(content).toContain('backup-relevant changes, including search/fetch observations, `file_search` call records and file-search retention rollups, even without a state edit, have not reached a recorded backup. Normal due/rotation rules still apply, not one backup per search.');
     expect(content).toContain('| `search_observations` + `search_observation_meta`; `search_cov_state` disable intent and the word-match hooks |');
     expect(content).toContain('`--build-search-coverage`, then `--verify-search-coverage` (READY)');
     expect(content).toContain('data-only permission does not cover reinstall');

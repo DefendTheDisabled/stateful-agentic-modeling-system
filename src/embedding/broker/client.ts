@@ -72,6 +72,7 @@
  */
 
 import type { AvailabilityReason, AvailabilitySeam } from './availability.js';
+import { bindingCostKey } from '../binding-cost.js';
 import {
   BACKGROUND_CLIENT_WAIT_MS,
   HANDSHAKE_DEADLINE_MS,
@@ -83,7 +84,7 @@ import {
 } from './constants.js';
 import { discover, type DiscoveryResult, type ProbeOutcome } from './discovery.js';
 import {
-  PROFILE_BINDINGS,
+  ALL_PROFILE_BINDINGS,
   formatProfileBinding,
   profileFollowVerdict,
   type BindingId,
@@ -378,6 +379,8 @@ type ElectionOutcomeLike =
  * command line an elector renders.
  */
 type SupervisorSpawnConfigLike = {
+  readonly gpuTimingRoot?: string;
+  readonly llamaSelection?: import('./llama-selection.js').LlamaLaunchSelection;
   readonly supervisorEntry: string;
   readonly workerEntry: string;
   readonly cacheRoot: string;
@@ -385,6 +388,8 @@ type SupervisorSpawnConfigLike = {
   readonly idleShutdownMs: number;
   readonly interpreterPath?: string;
   readonly interpreterProof: import('./launch.js').InterpreterProof;
+  readonly llamaUnitItems?: 1 | 2 | 4 | 8;
+  readonly artifactReceiptPath?: string;
 };
 
 /**
@@ -404,6 +409,10 @@ function supervisorSpawnConfig(config: AutoStartConfig, proof: import('./launch.
     idleShutdownMs: config.idleShutdownMs ?? SUPERVISOR_IDLE_SHUTDOWN_MS,
     interpreterPath: proof.path,
     interpreterProof: proof,
+    ...(config.llamaUnitItems === undefined ? {} : { llamaUnitItems: config.llamaUnitItems }),
+    ...(config.llamaSelection === undefined ? {} : { llamaSelection: config.llamaSelection }),
+    ...(config.gpuTimingRoot === undefined ? {} : { gpuTimingRoot: config.gpuTimingRoot }),
+    ...(config.artifactReceiptPath === undefined ? {} : { artifactReceiptPath: config.artifactReceiptPath }),
   };
 }
 
@@ -431,6 +440,11 @@ export function mapElectionOutcome(outcome: ElectionOutcomeLike): AutoStartOutco
  * (`monitor.ts`'s repair path elects under its own lock, and must not race this one).
  */
 export interface AutoStartConfig {
+  readonly gpuTimingRoot?: string;
+  readonly llamaSelection?: import('./llama-selection.js').LlamaLaunchSelection;
+  /** CP108 engine shape and explicit receipt seam; absent on the unchanged ONNX launch. */
+  readonly llamaUnitItems?: 1 | 2 | 4 | 8;
+  readonly artifactReceiptPath?: string;
   /** Absolute path of `supervisor-main.ts` (§7.2a composition (a)). */
   readonly supervisorEntry: string;
   /** Absolute path of `worker.ts`, which the supervisor's `WorkerHost` spawns. */
@@ -504,6 +518,8 @@ export const CLIENT_REPAIR_DEATH_VERIFICATION_MS = 5_000;
 export const DEFAULT_START_POLL_MS = 50;
 
 export interface BrokerClientDependencies {
+  /** Model-free host supply check before any discovery/election. Included in establishment patience. */
+  readonly beforeEstablish?: () => Promise<boolean>;
   /** Injected so the handshake is provable without a live pipe, and so §9.1 item 9(d) can
    *  point the client at a fake squatting server. */
   readonly connect: (endpoint: string) => Promise<Socketish>;
@@ -560,6 +576,8 @@ export interface EmbedRequest {
   readonly kind: RequestKind;
   readonly texts: readonly string[];
   readonly serviceClass: ServiceClass;
+  /** CP-stm-108: this foreground call's establishment patience (per query kind); absent = the configured value. */
+  readonly foregroundPatienceMs?: number;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -627,6 +645,8 @@ export interface CallAttribution {
   binding: BindingId | null;
   attribution: EmbeddingAttribution | null;
   miss?: QueryEmbeddingMiss;
+  /** CP-stm-111 v0.5.1: the §4.6 reason of a written request that failed; unset if none was answered. */
+  failure?: FailureReason | 'unreachable';
 }
 
 export function newCallAttribution(): CallAttribution { return { binding: null, attribution: null }; }
@@ -757,7 +777,7 @@ interface LiveConnection {
  * here, in the one module that already holds both.
  */
 export function unmeasuredTabledBindings(
-  bindings: ReadonlyArray<ProfileBinding> = PROFILE_BINDINGS,
+  bindings: ReadonlyArray<ProfileBinding> = ALL_PROFILE_BINDINGS,
   measured: ReadonlyMap<string, unknown> = PROFILE_BATCH_COST,
 ): BindingId[] {
   return bindings
@@ -1033,7 +1053,7 @@ export class BrokerClient {
       return allNull();
     }
 
-    const connection = await this.ensureConnected(call, request.serviceClass, attribution);
+    const connection = await this.ensureConnected(call, request.serviceClass, attribution, request.foregroundPatienceMs);
     if (connection === null) {
       if (attribution && !attribution.miss) attribution.miss = 'refused';
       return allNull();
@@ -1050,7 +1070,8 @@ export class BrokerClient {
     // 300 — an 8× error in the direction that expires live work), and the vector contract
     // would validate against a profile that did not produce the vectors.
     const served = connection.servedProfile;
-    const servedBinding = formatProfileBinding(served);
+    const servedBinding = served.executionProvider === 'llamacpp-cuda' && (served.os as string) === 'linux'
+      ? 'llamacpp-cuda-linux/q8_0' : formatProfileBinding(served);
 
     // §4.5: truncate to 2,048 UTF-16 code units with the incumbent's `substring` rule, THEN
     // sanitize to code-point boundaries. The order matters: truncating can split a surrogate
@@ -1064,7 +1085,7 @@ export class BrokerClient {
     if (requestId === null) { this.emitOnce(call, 'invalid_request'); return allNull(); }
 
     const { wireBudgetMs, localWaitMs } = this.timeoutFor(
-      request.kind, texts.length, request.serviceClass, servedBinding,
+      request.kind, texts.length, request.serviceClass, bindingCostKey(servedBinding, served.modelArtifactManifest),
     );
 
     let json: string;
@@ -1170,9 +1191,12 @@ export class BrokerClient {
       return this.embedAttempt(request, call, attribution, false);
     }
 
-    this.emitOnce(call, arrival.kind === 'error' ? arrival.reason : 'unreachable');
+    // Input refusal is a call-local property, never evidence of an unavailable realm.
+    const failure = arrival.kind === 'error' ? arrival.reason : 'unreachable';
+    if (failure !== 'input_refused') this.emitOnce(call, failure);
     if (attribution) attribution.miss = arrival.kind === 'error' && arrival.reason === 'timeout' ? 'timeout'
       : arrival.kind === 'error' && arrival.reason === 'queue_full' ? 'queue_full' : 'refused';
+    if (attribution) attribution.failure = arrival.kind === 'error' ? arrival.reason : 'unreachable';
     return allNull();
   }
 
@@ -1198,12 +1222,14 @@ export class BrokerClient {
     call: CallEvents,
     serviceClass: ServiceClass,
     attribution?: CallAttribution,
+    patienceMs?: number,
   ): Promise<LiveConnection | null> {
     // The foreground deadline begins at method entry, before even the ready
     // connection check. We install no timer when that check succeeds, but any
     // synchronous setup cost before the wait is still charged to this caller.
+    // CP-stm-108: a per-call patience (an additional space's query kind) replaces the configured one.
     const foregroundDeadline = serviceClass === 'foreground'
-      ? this.deps.nowMs() + (this.config.foregroundEstablishmentPatienceMs ?? FOREGROUND_ESTABLISHMENT_PATIENCE_MS)
+      ? this.deps.nowMs() + (patienceMs ?? this.config.foregroundEstablishmentPatienceMs ?? FOREGROUND_ESTABLISHMENT_PATIENCE_MS)
       : null;
 
     for (;;) {
@@ -1384,7 +1410,8 @@ export class BrokerClient {
             // A fresh borrower may only wait for an already-starting peer; it
             // still needs the failure-time read, not full channel construction.
             const linux = require('./adapter-linux.js') as typeof import('./adapter-linux.js');
-            const custody = new linux.LinuxCustody(this.config.runtimeDirectory);
+            const custody = new linux.LinuxCustody(this.config.runtimeDirectory,
+              this.config.expectedProfile.executionProvider === 'llamacpp-cuda' ? 'llama' : 'cpu');
             this.startupObserver = () => custody.readStartupDetail();
           }
           this.startupDetail = this.startupObserver() ?? null;
@@ -1392,6 +1419,8 @@ export class BrokerClient {
       }
       return { status: 'refused', reason: attempt.reason ?? fallback };
     };
+
+    if (this.deps.beforeEstablish && !await this.deps.beforeEstablish()) return refused('unavailable');
 
     let result = await this.discoverOnce(attempt);
 
@@ -1620,7 +1649,8 @@ export class BrokerClient {
     try { linux = await import('./adapter-linux.js'); }
     catch (error) { this.startupDetail = linuxStartupDetail('linux_kernel_capability_unavailable', true); throw error; }
     try {
-      const custody = new linux.LinuxCustody(this.config.runtimeDirectory);
+      const custody = new linux.LinuxCustody(this.config.runtimeDirectory,
+        this.config.expectedProfile.executionProvider === 'llamacpp-cuda' ? 'llama' : 'cpu');
       const channel = new linux.LinuxChannel(custody);
       this.startupObserver = () => custody.readStartupDetail();
       return { platform: 'linux', custody, channel };
@@ -2415,7 +2445,7 @@ export class BrokerClient {
   /* ----------------------------------------------------------------------- */
 
   private onResponse(connection: LiveConnection, json: string, payload?: Uint8Array): void {
-    const parsed = parseResponseHeader(json);
+    const parsed = parseResponseHeader(json, connection.servedProfile.dimensions, connection.servedProfile.profileVersion);
     if (!parsed.ok) { this.drop(connection, 'lost'); return; }
     const header = parsed.value;
 
@@ -2585,7 +2615,7 @@ export class BrokerClient {
     kind: RequestKind,
     itemCount: number,
     serviceClass: ServiceClass,
-    binding: BindingId,
+    binding: string,
   ): { readonly wireBudgetMs: number; readonly localWaitMs: number } {
     if (serviceClass === 'foreground') {
       // One number for both jobs: the caller's wait and the supervisor's `expiresAt` must

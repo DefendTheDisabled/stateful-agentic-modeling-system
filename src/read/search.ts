@@ -16,6 +16,7 @@
 
 import { Database } from 'bun:sqlite';
 import { admitDatabaseFrom } from '../core/remote-admission.js';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type {
   SearchInput, SearchOutput, SearchResult,
@@ -48,7 +49,7 @@ import { buildSearchReplay, SEARCH_PROJECTED_FIELDS } from './search-replay.js';
 import type { SearchReplay, SearchReconstructionTrace } from './search-replay.js';
 import {
   resolveSearchScope, searchScopeMode, searchSources, openSearchProject,
-  searchProjectFailure, searchMeaningVerdict,
+  searchProjectFailure, searchMeaningVerdict, SearchLeaseDatabase,
 } from '../core/search-scope.js';
 import type { SearchListOutcomes } from '../core/search-scope.js';
 // CP-stm-087: compiled ranking family, B2c kernels, word-coverage store and A1 labels.
@@ -58,15 +59,29 @@ import {
   B2C_PROFILE, gatherCompleteEvidence, evidenceRanks, evidenceTie, scoreExperiment, withSearchReadSnapshot, documentTokens,
 } from './search-experiment.js';
 import type { SearchGatheringTrace } from './search-experiment.js';
+import { scoreFusionCall, selectLane, type FusionCallScore, type FusionProfile, type FusionRowInput, type FusionTestVectors, type LaneConfig } from './search-fusion.js';
+import {
+  owlEntryModel, owlExactGroup, owlExactNeedle, owlEntryIdOrder, owlIdf, owlLaneSize, owlLaneSpan, owlNulls, owlQueryTerms, owlScoreCall,
+  owlWindowSpan, OwlWindowCache, validateOwlParams, type OwlCallResult, type OwlEntryModel, type OwlEntryText, type OwlParams, type OwlRowInput,
+} from './search-owl.js';
+import {
+  OWL_CORPUS, OwlCorpusCall, owlCorpusEnsure, owlCorpusSettle, owlCorpusUsable, owlPageMemoToken, type OwlCorpusCallTelemetry, type OwlCorpusRow, type OwlCorpusUncached,
+} from './search-owl-corpus.js';
+import { callNulls, type CallNulls, type NullRow } from './search-meaning.js';
 import { coverage as coverageOf, queryTerms } from './search-coverage.js';
 import type { Idf } from './search-coverage.js';
 import { indexedCoverage, uncachedCoverage } from './search-coverage-postings.js';
 import type { CoverageResult } from './search-coverage-postings.js';
 import { coverageStoreCondition } from '../core/search-coverage-schema.js';
 import { withResultLabels } from './search-labels.js';
-import { citedCurrencyFields, type CitedNotCurrentItem } from './cited-currency.js';
+import { citedCurrencyFields, type CitedMemo, type CitedNotCurrentItem } from './cited-currency.js';
+import { pageMemoFor, type PageMemo } from './search-page-memo.js';
+import type { SuccessorReads } from './search-successor.js';
+import { OwlCosineReuse, owlMeaningVerdict, prepareStateSearch, productionOwlCosines, requireOwlParamsForSpace, stateSearchRegimeReason,
+  type OwlProductionInput, type StateSearchPlan, type StateSearchRegime, type StateSearchRegimeReason } from './search-owl-production.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
 import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
+import { readStateVectors } from '../embedding/state-vectors.js';
 
 
 /** Row shape from FTS5 BM25 query */
@@ -186,6 +201,61 @@ export interface SearchTuning {
   family?: SearchRankingFamily;
   /** CP-stm-087 private gate seam: B2c computes coverage by exact tokenization even when the store is usable. */
   forceCoverageUncached?: boolean;
+  /**
+   * CP-stm-105 round 2 private test seam (never a tool, bridge, config or index export): rank this b2c call by the
+   * fused rule (search-fusion.ts). `vectors` injects test-space unit vectors in place of the home's lead vectors, with
+   * pieces; absent, the call's own lead cosines are used and no pieces are read. Absent `fusion`: unchanged B2c.
+   * Cross-project requests (CP-105 r2 3.6): `vectorsFor` supplies each project's vectors by its result id; the
+   * dispatcher pools the meaning nulls over every project's eligible rows (phase 1) and scores each project against
+   * that record (`pooledNulls`, phase 2). A project without vectors makes the whole request uniform B2c.
+   */
+  fusion?: { profile: FusionProfile; vectors?: FusionTestVectors; vectorsFor?: (projectResultId: string) => FusionTestVectors | undefined; pooledNulls?: CallNulls;
+    /**
+     * CP-stm-114 test seam: the late-passage lane (search-fusion.ts selectLane), reported in the trace only. Single-project
+     * selection; a cross-project request pools the lane's HP nulls (`lanePooledNulls`) and each project reports its own
+     * lane candidates. The merged cross-project lane is not built here.
+     */
+    lane?: LaneConfig; lanePooledNulls?: CallNulls };
+  /**
+   * CP-stm-114 OWL test seam (never a tool, bridge, config or index export; search-owl.ts): rank this b2c call by OWL.
+   * `vectors` injects test-space unit vectors (leads and current pieces); absent, the call's own lead cosines and no
+   * pieces. `meaning: false` scores without meaning (3.7). Cross-project requests use `vectorsFor`: the dispatcher pools
+   * the nulls, N and the exact-route decision over every project (phase 1), scores each project against them (`pooled`)
+   * and selects the lane from the merged candidates not on the merged page. `sink` receives the call's OWL outputs
+   * (page windows, lane rows); the page itself is the ordinary output.
+   */
+  owl?: OwlTuning;
+}
+
+/** CP-stm-114 OWL: one call's outputs beside its page (test seam). */
+export interface OwlLaneRowOut {
+  entry_id: string; project_id: string; title: string | null; summary: string | null; modified_at: string;
+  start: number; end: number; text: string; lambda: number; z_tilde: number; z_r: number; z_l: number | null; cos_eff: number; best_piece: number; pieces: number;
+}
+export interface OwlSinkOut {
+  exact: 'exact' | 'fallthrough' | 'none';
+  /** The ranked list's rows to depth offset + max_results whose winning window is not the head, with the span they deliver. */
+  page_windows: { entry_id: string; project_id: string; kind: string; piece: number; start: number; end: number }[];
+  /** Single project: the lane (at most s rows). Cross-project phase 2: every holder candidate, for the dispatcher's merge. */
+  lane: OwlLaneRowOut[];
+  lane_size: number;
+  N: number;
+  nulls: CallNulls;
+  counts: Record<string, unknown>;
+}
+export interface OwlTuning {
+  params: OwlParams;
+  /** Production uses CP-108's SHA-checked raw-vector reader, never FusionTestVectors. */
+  production?: OwlProductionInput;
+  /** Explicit per-invocation numerical reuse for the production dispatcher's two snapshots; never retained across calls. */
+  cosineReuse?: OwlCosineReuse;
+  vectors?: FusionTestVectors;
+  vectorsFor?: (projectResultId: string) => FusionTestVectors | undefined;
+  meaning?: boolean;
+  pooled?: { nulls: CallNulls; N: number; exactMode?: 'exact' | 'ordinary' };
+  sink?: (out: OwlSinkOut) => void;
+  /** Corpus retention class only (never scoring): 'remote' for a cross-project lease, released after an idle interval. */
+  retention?: 'home' | 'remote';
 }
 /**
  * CP-stm-087 test-only seam: the pre-existing R0-pipeline contract suites (CP-080/081/082/083) pin 'r0f' as the default
@@ -197,6 +267,17 @@ export function __testOnlySetDefaultSearchFamily(family: SearchRankingFamily | n
 
 /** CP-stm-087: the family a call runs (see SearchTuning.family). */
 export function resolveSearchFamily(tuning: Partial<SearchTuning> | undefined): SearchRankingFamily {
+  const family = resolveSearchFamilyInner(tuning);
+  // CP-stm-105 round 2: the fused test seam exists only on b2c; never silently ignore it on another family.
+  if (tuning?.fusion !== undefined && family !== 'b2c') throw new Error('CP105r2: the fused test seam runs only on the b2c family');
+  if (tuning?.owl !== undefined) {
+    if (family !== 'b2c') throw new Error('CP114: the OWL test seam runs only on the b2c family');
+    if (tuning.fusion !== undefined) throw new Error('CP114: the OWL and fused test seams are exclusive');
+    validateOwlParams(tuning.owl.params);
+  }
+  return family;
+}
+function resolveSearchFamilyInner(tuning: Partial<SearchTuning> | undefined): SearchRankingFamily {
   if (tuning?.family !== undefined) {
     if (tuning.family !== 'b2c' && tuning.family !== 'l1' && tuning.family !== 'r0f') throw new Error(`CP087: unknown family ${String(tuning.family)}`);
     if (tuning.family !== 'r0f' && (tuning.cc !== undefined || tuning.importanceCredit === true || tuning.candidateSource === 'importance')) {
@@ -215,18 +296,24 @@ export function resolveSearchFamily(tuning: Partial<SearchTuning> | undefined): 
  * without include_scoring. Observed values only; nothing is inferred for rows outside the final page.
  */
 export interface SearchTargetObservation {
-  family: SearchRankingFamily;
+  family: SearchRankingFamily | 'owl';
+  regime?: StateSearchRegime;
+  regime_reason?: StateSearchRegimeReason;
   /** 'indexed' | 'uncached' (B2c current coverage), 'replay' (B2c asOf), 'lists' (L1/R0 bounded lists). */
-  path: 'indexed' | 'uncached' | 'replay' | 'lists';
+  path: 'indexed' | 'uncached' | 'replay' | 'lists' | 'owl-corpus';
   fallback: string | null;
   coverage_store: string | null;
   tokenized_rows: number | null;
   pending_rows: number | null;
   tokenize_ms: number | null;
   total_matches: number;
+  owl?: { exact: 'exact' | 'fallthrough' | 'none'; space: string; meaning: boolean; span_refused: number };
+  /** CP-stm-120 M2 (payload v4): an OWL pass's retained-corpus use ({ state: 'uncached' } when it ranked without the corpus); absent for other families and fallbacks. */
+  owl_corpus?: OwlCorpusCallTelemetry | OwlCorpusUncached;
   page: Array<{
     entry_id: string; rank: number; final_score: number; cosine: number | null; coverage: number | null;
     word_rank: number | null; meaning_rank: number | null; physical_word: boolean | null; physical_vector: boolean | null; trigger: boolean;
+    owl_window?: { kind: string; piece: number };
   }>;
 }
 export interface SearchTraceCandidate {
@@ -278,6 +365,11 @@ export interface SearchTraceCandidate {
     match_score: number;
     preference_product: number;
   };
+  /** CP-stm-105 round 2 fused test seam only: the row's fused inputs (absent without the seam). */
+  fusion?: { z: number | null; cos_eff: number | null; source: string; piece_index: number | null; piece_count: number; word: number; content_changed: boolean };
+  /** CP-stm-114 OWL test seam only: the row's OWL components (absent without the seam). */
+  owl?: { W: number; cov: number; window: string; piece: number; z_raw: number | null; z0: number; lnpi: number | null; P: number; S: number;
+    via: string[]; exact_group: number | null };
 }
 
 export interface SearchTrace {
@@ -295,6 +387,15 @@ export interface SearchTrace {
   candidates: SearchTraceCandidate[];
   /** CP087 B2c / its L1 fallback only; absent from R0. */
   gathering?: SearchGatheringTrace;
+  /** CP-stm-105 round 2 fused test seam only: the call's profile, injected space and nulls. */
+  fusion?: { profile: string; rule: string; space: string | null; nulls: CallNulls; fallback: boolean; pieces_lead_only_content_changed: number };
+  /** CP-stm-114 lane test seam only: rows after the page that matched in a later passage (never page positions). */
+  lane?: { profile: string; s: number; theta: number | null; shown: boolean; max_coverage: number; nulls: CallNulls | null;
+    rows: { entry_id: string; lane_rank: number; final: number; z: number | null; cos_eff: number | null; piece_index: number | null; piece_count: number }[] };
+  /** CP-stm-114 OWL test seam only: the call's OWL record. */
+  owl?: { params: OwlParams; space: string | null; meaning: boolean; nulls: CallNulls; mu_l: number; sigma_l: number; N: number; z_star: number;
+    terms: string[]; idf_population: number; exact: string; pooled: boolean; lane: OwlLaneRowOut[]; counts: Record<string, unknown>;
+    cache: { hits: number; misses: number } };
 }
 
 /** Row shape for entry lookup */
@@ -345,8 +446,13 @@ type StateList = 'keyword' | 'meaning' | 'importance' | 'trigger';
 type StateContext = { session_index: number; current_phase: string | null; project_id: string; project_uuid?: string };
 
 /** Both scope paths share one query producer; only their existing readiness/order gates differ. */
-function embedStateQuery(embeddingProvider: EmbeddingProvider, query: string): Promise<QueryVectorResult> {
-  return queryVector(embeddingProvider, query, 'sams_search');
+function embedStateQuery(embeddingProvider: EmbeddingProvider, query: string, onElapsed?: (ms: number) => void): Promise<QueryVectorResult> {
+  return queryVector(embeddingProvider, query, 'sams_search', onElapsed ? { onElapsed } : {});
+}
+
+/** CP-stm-120 M2: adds a query-vector wait to the call's observation. */
+function vectorWaitInto(observation: SearchCallObservation | undefined): ((ms: number) => void) | undefined {
+  return observation ? (ms) => { observation.query_vector_ms = (observation.query_vector_ms ?? 0) + ms; } : undefined;
 }
 
 /**
@@ -354,9 +460,13 @@ function embedStateQuery(embeddingProvider: EmbeddingProvider, query: string): P
  * ranking. `route` is the branch actually taken; `targets` lists each executed project's own observation.
  */
 export interface SearchCallObservation {
-  family: SearchRankingFamily;
+  family: SearchRankingFamily | 'owl';
+  regime?: StateSearchRegime;
+  regime_reason?: StateSearchRegimeReason;
   route: 'inactive_type' | 'exact_id' | 'metadata' | 'no_word_query' | 'ranked' | null;
   targets: Array<{ project_id: string; observation: SearchTargetObservation | null }>;
+  /** CP-stm-120 M2: milliseconds this call waited for query vectors (summed when planning tried more than one space); absent: none requested. */
+  query_vector_ms?: number;
 }
 
 /**
@@ -405,15 +515,16 @@ function readPresentationFacts(db: Database, entryIds: readonly string[], facts:
 /**
  * CP-stm-100 C-R2: add each returned row's cited-currency fields to its presentation facts, resolved in the row's home
  * database (`db` is the pipeline's own). Not under an as-of replay: currency there would be today's, not the replayed
- * moment's. Rows with nothing to show get no `cited` member.
+ * moment's. Rows with nothing to show get no `cited` member. `memo` (CP-114 I1; OWL page phase only) serves state_entries
+ * facts the connection's token shows unchanged; absent, every read is live as before.
  */
 function addCitedCurrencyFacts(
   db: Database, rows: Iterable<{ entry_id: string; content: string | null | undefined }>,
-  facts: Map<string, EntryPresentationFacts> | undefined, replay: SearchReplay | undefined,
+  facts: Map<string, EntryPresentationFacts> | undefined, replay: SearchReplay | undefined, memo?: CitedMemo | null,
 ): void {
   if (!facts || replay) return;
   for (const row of rows) {
-    const cited = citedCurrencyFields(db, row.entry_id, row.content);
+    const cited = citedCurrencyFields(db, row.entry_id, row.content, memo);
     if (!cited.cited_not_current && !cited.cited_currency_unverified) continue;
     facts.set(row.entry_id, { ...(facts.get(row.entry_id) ?? { compact_summary: null, summary_source: null }), cited });
   }
@@ -426,10 +537,14 @@ export async function hybridSearch(
   config?: SamsConfig, delivery?: Map<string, DeliveredEntryState>, tuning?: Partial<SearchTuning>,
   observation?: SearchCallObservation,
   presentation?: Map<string, EntryPresentationFacts>, // CP-stm-099: trailing; filled for returned rows only when supplied
+  page?: StateSearchPage,
 ): Promise<SearchOutput> {
   const cc = resolveCcProfile(tuning); // The existing hook rejects invalid profiles before I/O.
   const family = resolveSearchFamily(tuning);
-  if (observation) { observation.family = family; observation.route = null; observation.targets = []; }
+  if (observation) { observation.family = family; observation.route = null; observation.targets = []; delete observation.regime; delete observation.regime_reason; delete observation.query_vector_ms; }
+  // These are per-call output containers, not cursors. A reused holder must not
+  // carry an earlier OWL lane/regime into an address, metadata or legacy call.
+  if (page) { delete page.owl; delete page.regime; delete page.laneParents; }
   if (input.cross_project !== false && (input.project_ids?.length || input.project_group)) input = { ...input, cross_project: true };
   if (input.tags?.length) input = { ...input, tags: [...new Set(input.tags)] };
   if (input.since) input = { ...input, since: toSqliteUtcBound(input.since, 'lower', 'since') };
@@ -459,14 +574,22 @@ export async function hybridSearch(
     }
   }
   const observe = observation
-    ? (project: string) => (o: SearchTargetObservation | null) => { observation.targets.push({ project_id: project, observation: o }); }
+    ? (project: string) => (o: SearchTargetObservation | null) => {
+      observation.targets.push({ project_id: project, observation: o });
+      // Local dispatch has no preselected plan; federated dispatch keeps its call-wide selection.
+      if (o?.regime && observation.regime === undefined) { observation.regime = o.regime; observation.family = o.family; }
+      if (o?.regime_reason && observation.regime_reason === undefined) observation.regime_reason = o.regime_reason;
+    }
     : undefined;
   if (observation) observation.route = queryMode ? 'ranked' : 'metadata';
   // The plain local request preserves the home pipeline's embedding order and failure behavior.
   if (!decision.report) {
+    const vectorWait = vectorWaitInto(observation);
     const out = await searchStateProject(db, input, embeddingProvider, sessionContext,
-      vecAvailable, federationDb, config, delivery, tuning, observe || presentation
-        ? { ...(observe ? { observe: observe(projectId) } : {}), ...(presentation ? { presentation } : {}) } : undefined);
+      vecAvailable, federationDb, config, delivery, tuning, observe || presentation || page
+        ? { ...(observe ? { observe: observe(projectId) } : {}), ...(presentation ? { presentation } : {}), ...(page ? { page } : {}),
+          ...(vectorWait ? { vectorWait } : {}) } : undefined);
+    if (observation && page?.regime) { observation.regime = page.regime; if (page.regime.startsWith('owl')) observation.family = 'owl'; }
     if (observation && queryMode && observation.targets.length === 0) observation.route = 'no_word_query';
     return out;
   }
@@ -482,27 +605,133 @@ export async function hybridSearch(
   if (isNaN(maxResults) || maxResults < 1) maxResults = 10;
   // CP-stm-099 §3.5: each home returns its prefix to depth offset + page at offset 0; the merged order is sliced.
   const offset = searchOffset(input);
-  // Query inference is call-level, outside every project's failure catch. Home readiness never disables a target.
-  const queryResult = queryMode && embeddingProvider
+  const held = new Map<string, { db: Database; usable: boolean }>();
+  const planOpenFailures = new Map<string, 'unavailable' | 'error'>();
+  let owlDeferred = false; // CP-stm-120 M3: an OWL phase 1 ran, so this call settles the corpus budgets it deferred
+  try {
+  // All remote handles opened for regime selection/phase 1 are held through phase 2 and
+  // closed by the same lease's finalizer, including a query or phase-1 exception.
+  let plan: StateSearchPlan | undefined;
+  if (queryMode && family === 'b2c' && tuning?.family === undefined && !tuning?.owl && !tuning?.fusion && testOnlyDefaultFamily === null) {
+    const homes = scope.projects.map(project => {
+      if (project.home) return { db, projectId: project.result_id, meaning: vecAvailable !== false };
+      let lease: ReturnType<typeof openSearchProject> = null;
+      try { lease = openSearchProject(project, db); }
+      catch (error) {
+        planOpenFailures.set(project.id, 'error');
+        samsDebug.warn('search', 'Project search failed', { projectId: project.id, error: error instanceof Error ? error.message : String(error) });
+      }
+      if (!lease) {
+        if (!planOpenFailures.has(project.id)) planOpenFailures.set(project.id, 'unavailable');
+        // An unreadable home's metadata still participates in the request-wide regime decision.
+        return { db, projectId: project.result_id, meaning: false, unavailable: true };
+      }
+      held.set(project.id, { db: lease.db, usable: lease.vecLoaded });
+      return { db: lease.db, projectId: project.result_id, meaning: lease.vecLoaded };
+    });
+    plan = await prepareStateSearch(homes, embeddingProvider, input.query!, vectorWaitInto(observation));
+    if (page) page.regime = plan.regime;
+    if (observation) { observation.regime = plan.regime; if (plan.regimeReason) observation.regime_reason = plan.regimeReason; if (plan.owl) observation.family = 'owl'; }
+  }
+  // Query inference is call-level, outside every project's failure catch.
+  const queryResult = plan?.query ?? (queryMode && embeddingProvider
     && scope.projects.some(project => !project.home || vecAvailable !== false)
-    ? await embedStateQuery(embeddingProvider, input.query!) : { vector: null, space: null };
+    ? await embedStateQuery(embeddingProvider, input.query!, vectorWaitInto(observation)) : { vector: null, space: null });
   const candidates: Array<{ row: SearchResult; position: number; order: number; modified: string }> = [];
   const projectTraces: Record<string, SearchTrace> = {};
   const homeDelivery = delivery ? new Map<string, DeliveredEntryState>() : undefined;
   let totalMatches = 0;
+  // CP-stm-105 round 2 test seam (§3.6): a cross-project fused request pools the meaning nulls over every project's
+  // eligible rows (phase 1, remote leases held for phase 2), then scores each project against that one record. A
+  // project without test vectors makes the whole request uniform B2c (no mixed scales in the merge).
+  const fusionX = queryMode && tuning?.fusion?.vectorsFor ? tuning.fusion : undefined;
+  let tuningFor: (project: (typeof scope.projects)[number]) => Partial<SearchTuning> | undefined = () => tuning;
+  let xt = OWL_PROFILE.on ? performance.now() : 0;
+  if (fusionX) {
+    const union: NullRow[] = [];
+    let uniform = false;
+    for (const project of scope.projects) {
+      const vectors = fusionX.vectorsFor!(project.result_id);
+      if (!vectors) { uniform = true; break; }
+      let target = db;
+      if (!project.home) {
+        const lease = openSearchProject(project, db);
+        if (!lease) continue; // phase 2 records it as not searched
+        held.set(project.id, { db: lease.db, usable: lease.vecLoaded });
+        target = lease.db;
+      }
+      try { for (const row of collectFusionNullInputs(target, { ...input, max_results: offset + maxResults, offset: 0 }, tuning, federationDb, vectors)) union.push(row); }
+      catch { /* phase 2's own search classifies the project's failure */ }
+    }
+    if (uniform) tuningFor = () => ({ ...tuning, fusion: undefined });
+    else {
+      const pooled = callNulls(union, fusionX.profile.aggregation, fusionX.profile.referenceNull);
+      const lanePooled = fusionX.lane ? callNulls(union, 'hp', fusionX.lane.profile.referenceNull) : undefined;
+      tuningFor = project => ({ ...tuning, fusion: { ...fusionX, vectors: fusionX.vectorsFor!(project.result_id), pooledNulls: pooled,
+        ...(lanePooled ? { lanePooledNulls: lanePooled } : {}) } });
+    }
+  }
+  // CP-stm-114 OWL test seam (3.8): phase 1 pools the nulls, N and the exact-route decision over every project; phase 2
+  // scores each project against them; the lane is chosen from the merged candidates not on the merged page. A project
+  // without test vectors makes the whole request score without meaning (the uniform fallback).
+  const owlX: OwlTuning | undefined = plan?.owl ? { params: requireOwlParamsForSpace(plan.owl.spaceId), production: plan.owl,
+    meaning: plan.regime === 'owl', ...(plan.owl.query ? { cosineReuse: new OwlCosineReuse() } : {}) }
+    : queryMode && tuning?.owl?.vectorsFor ? tuning.owl : undefined;
+  const owlParts = new Map<string, OwlSinkOut>();
+  const laneParents = new Map<string, ReadonlyMap<string, OwlLaneParent>>();
+  let owlExactMode: 'exact' | 'ordinary' | undefined;
+  if (OWL_PROFILE.on) xt = owlLap('x.fusion_p1', xt);
+  if (owlX) {
+    owlDeferred = true;
+    const union: NullRow[] = [];
+    let n = 0, matches = 0;
+    const uniform = !owlX.production && scope.projects.some(project => !owlX.vectorsFor!(project.result_id));
+    for (const project of scope.projects) {
+      let target = db;
+      if (!project.home) {
+        const kept = held.get(project.id);
+        const lease = kept ? { db: kept.db, vecLoaded: kept.usable } : openSearchProject(project, db);
+        if (!lease) continue; // phase 2 records it as not searched
+        if (!kept) held.set(project.id, { db: lease.db, usable: lease.vecLoaded });
+        target = lease.db;
+      }
+      try {
+        const p1 = collectOwlPhase1(target, { ...input, max_results: offset + maxResults, offset: 0 },
+          owlX.production ? { ...tuning, owl: { ...owlX, retention: project.home ? 'home' : 'remote' } } : tuning, federationDb,
+          uniform || owlX.production ? undefined : owlX.vectorsFor!(project.result_id));
+        for (const row of p1.rows) union.push(row);
+        n += p1.n; matches += p1.exactMatches;
+      } catch { /* phase 2's own search classifies the project's failure */ }
+    }
+    const needle = owlX.params.switches.exactRoute ? owlExactNeedle(input.query!) : null;
+    owlExactMode = needle ? (matches > 0 ? 'exact' : 'ordinary') : undefined;
+    const pooled = { nulls: owlNulls(union, owlX.params.reference), N: n, ...(owlExactMode ? { exactMode: owlExactMode } : {}) };
+    tuningFor = project => ({ ...tuning, owl: { ...owlX, vectorsFor: undefined, vectors: uniform || owlX.production ? undefined : owlX.vectorsFor!(project.result_id),
+      meaning: uniform ? false : owlX.meaning, pooled, sink: (out: OwlSinkOut) => { owlParts.set(project.result_id, out); },
+      retention: project.home ? 'home' : 'remote' } });
+  }
+  if (OWL_PROFILE.on) xt = owlLap('x.owl_p1', xt);
   for (const [position, project] of scope.projects.entries()) {
+    const openFailure = planOpenFailures.get(project.id);
+    if (openFailure) {
+      (sources.not_searched ??= []).push(searchProjectFailure(project, openFailure));
+      continue; // Do not retry a failed plan-time open, even if the failure was transient.
+    }
     let remote: Database | undefined;
+    const projectTuning = tuningFor(project);
     try {
       let target = db;
       let usable = vecAvailable !== false;
       let context = sessionContext;
       if (!project.home) {
-        const lease = openSearchProject(project, db);
+        const kept = held.get(project.id);
+        const lease = kept ? { db: kept.db, vecLoaded: kept.usable } : openSearchProject(project, db);
         if (!lease) {
           (sources.not_searched ??= []).push(searchProjectFailure(project, 'unavailable'));
           continue;
         }
-        remote = target = lease.db;
+        target = lease.db;
+        if (!kept) remote = lease.db;
         usable = lease.vecLoaded;
         const meta = target.query<{ key: string; value: string }, []>(
           "SELECT key, value FROM project_meta WHERE key IN ('session_counter', 'current_phase')",
@@ -513,12 +742,16 @@ export async function hybridSearch(
       }
       const outcomes: SearchListOutcomes<StateList> = new Map();
       const sortKeys = new Map<string, string>();
+      const projectPage: StateSearchPage | undefined = page ? {} : undefined;
       const output = await searchStateProject(target, { ...input, max_results: offset + maxResults, offset: 0 }, null, context,
         usable, federationDb, project.home ? config : undefined, project.home ? homeDelivery : undefined,
-        tuning ? { ...tuning, trace: tuning.trace ? trace => { projectTraces[project.result_id] = trace; } : undefined } : undefined,
-        { queryResult, outcomes, metadataSortKeys: sortKeys,
-          ...(observe ? { observe: observe(project.result_id) } : {}), ...(presentation ? { presentation } : {}) });
+        projectTuning ? { ...projectTuning, trace: projectTuning.trace ? trace => { projectTraces[project.result_id] = trace; } : undefined } : undefined,
+        { queryResult, outcomes, metadataSortKeys: sortKeys, ...(plan ? { plan } : {}),
+          ...(observe ? { observe: observe(project.result_id) } : {}), ...(presentation ? { presentation } : {}),
+          ...(projectPage ? { page: projectPage } : {}) });
+      if (projectPage?.laneParents?.has(project.result_id)) laneParents.set(project.result_id, projectPage.laneParents.get(project.result_id)!);
       if (queryMode && ![...outcomes.values()].some(success => success)) {
+        owlParts.delete(project.result_id); laneParents.delete(project.result_id);
         (sources.not_searched ??= []).push(searchProjectFailure(project, 'error'));
         continue;
       }
@@ -531,16 +764,46 @@ export async function hybridSearch(
       totalMatches += output.total_matches;
       output.results.forEach((row, order) => candidates.push({ row, position, order, modified: sortKeys.get(row.entry_id) ?? '' }));
     } catch (error) {
+      owlParts.delete(project.result_id); laneParents.delete(project.result_id);
       (sources.not_searched ??= []).push(searchProjectFailure(project, 'error'));
       samsDebug.warn('search', 'Project search failed', { projectId: project.id, error: error instanceof Error ? error.message : String(error) });
     } finally { remote?.close(); }
   }
-  if (scope.mode !== 'local') candidates.sort((a, b) => queryMode
+  if (OWL_PROFILE.on) xt = owlLap('x.p2', xt);
+  if (owlX && owlExactMode === 'exact') candidates.sort((a, b) => (b.row.score! - a.row.score!) || owlEntryIdOrder(a.row.entry_id, b.row.entry_id));
+  else if (scope.mode !== 'local') candidates.sort((a, b) => queryMode
     ? (b.row.score! - a.row.score!) || (a.position - b.position) || (a.order - b.order)
     : (b.modified > a.modified ? 1 : b.modified < a.modified ? -1 : 0)
       || (a.row.project_id < b.row.project_id ? -1 : a.row.project_id > b.row.project_id ? 1 : 0)
       || (a.row.entry_id < b.row.entry_id ? -1 : a.row.entry_id > b.row.entry_id ? 1 : 0));
   const results = candidates.slice(offset, offset + maxResults).map(candidate => candidate.row);
+  if (owlX && owlParts.size) {
+    // CP-stm-114 3.8: the lane from the merged candidates not on the merged page (this or an earlier one), in Lambda order.
+    const onPage = new Set(candidates.slice(0, offset + maxResults).map(c => `${c.row.project_id}|${c.row.entry_id}`));
+    const pool: OwlLaneRowOut[] = [];
+    for (const part of owlParts.values()) for (const l of part.lane) if (!onPage.has(`${l.project_id}|${l.entry_id}`)) pool.push(l);
+    pool.sort((a, b) => b.lambda - a.lambda || evidenceTie(a, b));
+    const windows = new Map<string, OwlSinkOut['page_windows'][number]>();
+    for (const part of owlParts.values()) for (const w of part.page_windows) windows.set(`${w.project_id}|${w.entry_id}`, w);
+    const first = [...owlParts.values()][0]!, s = owlLaneSize(maxResults);
+    const mergedOwl: OwlSinkOut = { exact: owlExactMode === 'exact' ? 'exact' : owlExactMode === 'ordinary' ? 'fallthrough' : 'none',
+      page_windows: candidates.slice(0, offset + maxResults).flatMap(c => { const w = windows.get(`${c.row.project_id}|${c.row.entry_id}`); return w ? [w] : []; }),
+      lane: pool.slice(0, s), lane_size: s, N: first.N, nulls: first.nulls,
+      counts: { projects: Object.fromEntries([...owlParts].map(([id, part]) => [id, part.counts])), lane_pool: pool.length } };
+    if (page) {
+      page.owl = mergedOwl;
+      const selected = new Map<string, Map<string, OwlLaneParent>>();
+      for (const row of mergedOwl.lane) {
+        const parent = laneParents.get(row.project_id)?.get(row.entry_id);
+        if (!parent) throw new Error(`CP114 lane parent missing: ${row.project_id}/${row.entry_id}`);
+        let home = selected.get(row.project_id); if (!home) { home = new Map(); selected.set(row.project_id, home); }
+        home.set(row.entry_id, parent);
+      }
+      page.laneParents = selected;
+    }
+    owlX.sink?.(mergedOwl);
+  }
+  if (OWL_PROFILE.on) owlLap('x.merge', xt);
   if (delivery && homeDelivery) for (const row of results) {
     const state = homeDelivery.get(row.entry_id);
     if (state) delivery.set(row.entry_id, state);
@@ -556,10 +819,15 @@ export async function hybridSearch(
     tuning.trace({ ...aggregate, project_traces: projectTraces,
       ...(Object.keys(remoteDiagnostics).length ? { remote_reconstruction: remoteDiagnostics } : {}) });
   }
-  return { sources, results, total_matches: totalMatches, ...queryLossFields(queryResult) };
+  return { sources, results, total_matches: totalMatches, ...queryLossFields(queryResult),
+    ...(plan?.metadataUnavailable ? { space_metadata_unavailable: plan.metadataUnavailable } : {}) };
+  } finally { for (const kept of held.values()) kept.db.close(); if (owlDeferred) owlCorpusSettle(); }
 }
 
 export interface StateProjectSearchOptions {
+  /** Settled once for a federated request, or by another in-process state consumer. */
+  plan?: StateSearchPlan;
+  page?: StateSearchPage;
   queryResult?: QueryVectorResult;
   /** Required with a supplied queryEmbedding. An unattributed vector is never compared. */
   querySpace?: VectorSpace | null;
@@ -571,7 +839,19 @@ export interface StateProjectSearchOptions {
   observe?: (observation: SearchTargetObservation | null) => void;
   /** CP-stm-099: filled with the returned rows' presentation facts when supplied. */
   presentation?: Map<string, EntryPresentationFacts>;
+  /** CP-stm-120 M2: told each query-vector wait this project's pass makes itself (the call's timing); never read by ranking. */
+  vectorWait?: (ms: number) => void;
 }
+
+/** Production delivery alongside ranked results, not a tool/config tuning surface. */
+export interface OwlLaneParent {
+  /** Full stored content and lifecycle from the same home read snapshot, never just the matched passage. */
+  row: SearchResult;
+  facts: EntryPresentationFacts;
+  state: DeliveredEntryState;
+}
+export type OwlLaneParents = ReadonlyMap<string, ReadonlyMap<string, OwlLaneParent>>;
+export interface StateSearchPage { owl?: OwlSinkOut; regime?: StateSearchRegime; laneParents?: OwlLaneParents }
 
 /** One supplied database/context, no address lookup and no federation dispatch. Acceptance seam. */
 export async function searchStateProject(
@@ -586,6 +866,7 @@ export async function searchStateProject(
   tuning?: Partial<SearchTuning>, // CP-stm-080: call-local, internal only
   options?: StateProjectSearchOptions,
 ): Promise<SearchOutput> {
+  if (options?.page) { delete options.page.owl; delete options.page.regime; delete options.page.laneParents; }
   // CP-stm-081 Stage 2: a CC profile is validated before any I/O, embedding, trace or delivery; a malformed or contradictory one throws here.
   const cc = resolveCcProfile(tuning);
   // CP-stm-087: the family runs per target. L1 is R0's pipeline without the importance list or its credit.
@@ -672,7 +953,7 @@ export async function searchStateProject(
   async function embedCurrentQuery(): Promise<Float32Array | null> {
     if (options && ('queryEmbedding' in options || 'queryResult' in options)) return queryResult.vector;
     if (!embeddingProvider || vecAvailable === false) return null;
-    queryResult = await embedStateQuery(embeddingProvider, query);
+    queryResult = await embedStateQuery(embeddingProvider, query, options?.vectorWait);
     return queryResult.vector;
   }
 
@@ -1062,7 +1343,7 @@ export async function searchStateProject(
  */
 const B2_NARROW_COLUMNS = `se.id, se.entry_id, se.type, se.section, se.tags, se.triggers, se.confidence, se.epistemic_status,
   se.foundational, se.modified_at, se.subject_type, se.subject_id, se.actor_type, se.actor_id, se.invalid_at,
-  se.estimated_tokens, se.injection_priority`;
+  se.estimated_tokens, se.injection_priority, se.version`;
 
 /** asOf replay only: the frozen exact tokenization over projected full rows (no store, no cache). */
 function projectedRowsCoverage(query: string, population: readonly EntryRow[], rows: readonly EntryRow[]): CoverageResult {
@@ -1084,6 +1365,139 @@ function projectedRowsCoverage(query: string, population: readonly EntryRow[], r
  * A coverage-store read failure falls back to exact uncached coverage; only a genuine source/FTS/vector acquisition
  * failure takes the frozen L1 fallback, with the SAME vector and no partial outcome.
  */
+/**
+ * CP-stm-105 round 2 test seam, cross-project phase 1: this project's null inputs for the request. They are the lead and
+ * current-piece cosines of exactly the rows b2Search would score: the same eligibility, filters and replay, and the same
+ * replay rule (a row whose content changed after the bound reads its lead alone). Nothing is scored or hydrated.
+ */
+export function collectFusionNullInputs(db: Database, input: SearchInput, tuning: Partial<SearchTuning> | undefined,
+  federationDb: Database | null | undefined, vectors: FusionTestVectors): NullRow[] {
+  return withSearchReadSnapshot(db, () => {
+    const replay = createSearchReplay(db, tuning, federationDb);
+    const filter = entryFilterSql(input, replay);
+    const stored = replay
+      ? db.query<EntryRow, (string | number)[]>(`SELECT se.* FROM state_entries se WHERE ${filter.predicates}`).all(...filter.params).filter(row => passesFilters(row, input, replay))
+      : db.query<EntryRow, (string | number)[]>(`SELECT ${B2_NARROW_COLUMNS} FROM state_entries se WHERE ${filter.predicates}`).all(...filter.params).filter(row => passesFilters(row, input));
+    const leads = vectors.leadCosines(stored), pieces = vectors.pieceCosines(stored);
+    return stored.map(row => ({ leadCosine: leads.get(row.id) ?? null,
+      pieceCosines: replay?.contentChanged.has(row.entry_id) ? null : (pieces.get(row.id) ?? null) }));
+  });
+}
+
+// ---------- CP-stm-114 OWL test seam helpers ----------
+/**
+ * CP-114 build-stage component profiler (test seam only; off unless a harness sets `on`): milliseconds accumulated per
+ * named component across calls. It never changes a computation; when off, each mark is one boolean test.
+ */
+export const OWL_PROFILE: { on: boolean; ms: Record<string, number> } = { on: false, ms: {} };
+function owlLap(name: string, since: number): number {
+  const t = performance.now();
+  OWL_PROFILE.ms[name] = (OWL_PROFILE.ms[name] ?? 0) + (t - since);
+  return t;
+}
+/** Legacy verification counters only. Production retains models exclusively in the compact corpus. */
+export const OWL_CACHE = new OwlWindowCache();
+const owlDbKeys = new WeakMap<Database, string>();
+let owlDbCounter = 0;
+/** Database identity: the database file (every handle on one file shares its windows); an unnamed database, its handle. */
+function owlDbKey(db: Database): string {
+  let k = owlDbKeys.get(db);
+  if (!k) { k = db.filename && db.filename !== ':memory:' ? `file:${db.filename}` : `handle:${++owlDbCounter}`; owlDbKeys.set(db, k); }
+  return k;
+}
+/** Resolve both logical identity and the own-ID token name on every route/call. */
+function owlProject(db: Database, fallback: string): { id: string; name: string } {
+  try {
+    const rows = db.query<{ key: string; value: string }, []>("SELECT key, value FROM project_meta WHERE key IN ('project_uuid', 'project_id', 'project_name')").all();
+    const name = rows.find(r => r.key === 'project_id')?.value ?? rows.find(r => r.key === 'project_name')?.value ?? fallback;
+    return { id: rows.find(r => r.key === 'project_uuid')?.value ?? name, name };
+  } catch { return { id: fallback, name: fallback }; }
+}
+function owlTextOf(row: { entry_id: string }, header: Pick<EntryRow, 'subject_id' | 'section' | 'tags' | 'triggers'>, title: string | null, summary: string | null, content: string): OwlEntryText {
+  return { entry_id: row.entry_id, title, summary, subject: header.subject_id, section: header.section, tags: header.tags, triggers: header.triggers, content: content ?? '' };
+}
+function owlModel(_dbKey: string, project: string, text: OwlEntryText, _version: number): OwlEntryModel {
+  // Retention belongs to the compact, byte-budgeted corpus, not a second Set-based cache.
+  // Uncached/replay calls always model their actual content and project identity.
+  return owlEntryModel(text, project);
+}
+/** Texts of the call's rows: current title, summary and content; header fields from the (replay-projected) applied row. */
+function owlTextsFor(db: Database, stored: readonly EntryRow[], applied: readonly EntryRow[]): { text: OwlEntryText; version: number }[] {
+  const body = new Map<number, { version: number; title: string | null; compact_summary: string | null; content: string }>();
+  for (const r of db.query<{ id: number; version: number; title: string | null; compact_summary: string | null; content: string }, [string]>(
+    'SELECT id, version, title, compact_summary, content FROM state_entries WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))',
+  ).all(JSON.stringify(stored.map(r => r.id)))) body.set(r.id, r);
+  return stored.map((row, i) => {
+    const b = body.get(row.id);
+    if (!b) throw new Error(`CP114 OWL: row ${row.id} unreadable`);
+    return { text: owlTextOf(row, applied[i]!, b.title, b.compact_summary, b.content), version: b.version };
+  });
+}
+/** R2b: current raw content by row id (the cache keeps none), in the call's snapshot; content is as owlTextOf stores it. */
+function owlContents(db: Database, ids: readonly number[]): Map<number, string> {
+  const out = new Map<number, string>();
+  if (!ids.length) return out;
+  for (const r of db.query<{ id: number; content: string }, [string]>('SELECT id, content FROM state_entries WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))')
+    .all(JSON.stringify(ids))) out.set(r.id, r.content ?? '');
+  return out;
+}
+function owlTextsById(db: Database, ids: readonly number[]): { id: number; text: OwlEntryText; version: number }[] {
+  if (!ids.length) return [];
+  return db.query<EntryRow & { version: number }, [string]>(
+    `SELECT id, entry_id, version, title, compact_summary, subject_id, section, tags, triggers, content FROM state_entries
+     WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))`,
+  ).all(JSON.stringify(ids)).map(r => ({ id: r.id, text: owlTextOf(r, r, r.title, r.compact_summary ?? null, r.content), version: r.version }));
+}
+
+/**
+ * CP-stm-114 OWL cross-project phase 1: this project's null inputs (as collectFusionNullInputs), its eligible count for
+ * the pooled N, and its exact-route match count when the query is covered (eligibility, filters and replay as phase 2).
+ */
+export function collectOwlPhase1(db: Database, input: SearchInput, tuning: Partial<SearchTuning> | undefined,
+  federationDb: Database | null | undefined, vectors: FusionTestVectors | undefined): { rows: NullRow[]; n: number; exactMatches: number } {
+  const production = tuning?.owl?.production;
+  const cacheOk = !!production && !db.inTransaction && OWL_CORPUS.mode !== 'off';
+  if (cacheOk) owlCorpusEnsure(db);
+  const active: { corpus?: OwlCorpusCall } = {};
+  try { return withSearchReadSnapshot(db, () => {
+    let pt = OWL_PROFILE.on ? performance.now() : 0;
+    const replay = createSearchReplay(db, tuning, federationDb);
+    const filter = entryFilterSql(input, replay);
+    const stored = replay
+      ? db.query<EntryRow, (string | number)[]>(`SELECT se.* FROM state_entries se WHERE ${filter.predicates}`).all(...filter.params).filter(row => passesFilters(row, input, replay))
+      : db.query<EntryRow, (string | number)[]>(`SELECT ${B2_NARROW_COLUMNS} FROM state_entries se WHERE ${filter.predicates}`).all(...filter.params).filter(row => passesFilters(row, input));
+    if (OWL_PROFILE.on) pt = owlLap('p1.select', pt);
+    let leads = vectors?.leadCosines(stored), pieces = vectors?.pieceCosines(stored);
+    if (production?.query) {
+      const vectorsRead = readStateVectors(db, production.spaceId, stored.map(row => ({ id: row.id })));
+      const witnesses = vectorsRead.ok && vectorsRead.spaceId === production.spaceId && vectorsRead.dims === production.query.length ? vectorsRead : undefined;
+      const applied = stored.map(row => projectedEntry(row, replay));
+      const identity = owlProject(db, 'local'), project = identity.name, key = owlDbKey(db);
+      const corpus = cacheOk && !replay && owlCorpusUsable(db)
+        ? new OwlCorpusCall(db, key, project, (text, version) => owlModel(key, project, text, version), identity.id, tuning?.owl?.retention ?? 'home') : null;
+      active.corpus = corpus ?? undefined;
+      const read = corpus ? corpus.rows(stored, witnesses) : owlTextsFor(db, stored, applied).map(t => ({ ...t,
+        contentSha256: createHash('sha256').update(t.text.content, 'utf8').digest('hex'), model: owlModel(key, project, t.text, t.version) }));
+      const produced = productionOwlCosines(db, production, stored.map((row, i) => ({ id: row.id,
+        contentSha256: read[i]!.contentSha256, model: read[i]!.model })), vectorsRead, tuning?.owl?.cosineReuse);
+      if (produced.reason) throw new Error(`CP114_VECTOR_READ:${produced.reason}`);
+      leads = produced.leads; pieces = produced.pieces;
+    }
+    const rows = stored.map(row => ({ leadCosine: leads?.get(row.id) ?? null,
+      pieceCosines: replay?.contentChanged.has(row.entry_id) ? null : (pieces?.get(row.id) ?? null) }));
+    if (OWL_PROFILE.on) pt = owlLap('p1.vec', pt);
+    const needle = tuning?.owl?.params.switches.exactRoute && input.query ? owlExactNeedle(input.query) : null;
+    let exactMatches = 0;
+    if (needle) {
+      // texts read as at 94b39ce3 (audit M3: phase 1 builds no window model and resolves no project name)
+      const applied = stored.map(row => projectedEntry(row, replay));
+      for (const t of owlTextsFor(db, stored, applied)) if (owlExactGroup(needle.re, t.text, needle.quick) > 0) exactMatches++;
+    }
+    if (OWL_PROFILE.on) owlLap('p1.exact', pt);
+    return { rows, n: stored.length, exactMatches };
+  }); } finally { active.corpus?.finish(false); } // CP-stm-120 M3: budgets apply after phase 2 (its pass, or the dispatcher's settle)
+}
+
 async function b2Search(
   db: Database, input: SearchInput, maxResults: number, offset: number, projectId: string,
   embeddingProvider: EmbeddingProvider | null | undefined, sessionContext: StateContext | undefined,
@@ -1095,50 +1509,83 @@ async function b2Search(
   const progress: SearchGatheringTrace = { requested: 'exhaustive', applied: 'exhaustive', complete: false,
     block_size: profile.vectorBlockSize, blocks_attempted: 0, blocks_completed: 0, eligible_entries: null,
     eligible_vectors: null, idf_population: null, word: 'not_run', meaning: 'not_run', degraded_reason: null };
-  const supplied = !!options && ('queryEmbedding' in options || 'queryResult' in options);
+  const suppliedInitially = !!options && ('queryEmbedding' in options || 'queryResult' in options);
+  const query = input.query!, sanitized = sanitizeFTS5Query(query);
+  let plan = options?.plan;
+  let supplied = suppliedInitially || !!plan;
   let queryResult: QueryVectorResult = options?.queryResult ? { ...options.queryResult } : { vector: options?.queryEmbedding ?? null, space: options?.querySpace ?? null };
   let queryEmbedding: Float32Array | null = null;
   let attempted = false;
-  const query = input.query!, sanitized = sanitizeFTS5Query(query);
 
   async function l1(reason: string): Promise<SearchOutput> {
     // Frozen fallback: CP-081 L1 (no importance list or credit), never CC or R0's importance source. No partial
     // exhaustive evidence or outcome survives. Once embedding was attempted, its settled value (null after a throw)
     // is passed on and the original provider is not called again.
     options?.outcomes?.clear();
+    const trace = tuning?.trace;
     const legacy: Partial<SearchTuning> = { asOf: tuning?.asOf, expectedEntryIds: tuning?.expectedEntryIds, family: 'l1',
-      ...(tuning?.trace ? { trace: (value: SearchTrace) => tuning.trace!({ ...value, gathering: { ...progress,
+      ...(trace ? { trace: (value: SearchTrace) => trace({ ...value, gathering: { ...progress,
         applied: 'l1_fallback', complete: false, word: 'bounded', meaning: 'bounded', degraded_reason: reason } }) } : {}) };
     const observe = options?.observe;
-    return searchStateProject(db, input, embeddingProvider, sessionContext, vecAvailable, federationDb, config, delivery, legacy, {
+    const legacyRegime: StateSearchRegime = queryEmbedding && queryResult.space?.label.startsWith('nomic-embed-text-v1.5/')
+      ? 'b2c-nomic' : 'b2c-words';
+    if (options?.page) { delete options.page.owl; delete options.page.laneParents; }
+    const out = await searchStateProject(db, input, embeddingProvider, sessionContext, vecAvailable, federationDb, config, delivery, legacy, {
       ...options, ...(supplied || attempted ? { queryResult: { ...queryResult, vector: queryEmbedding } } : {}),
-      ...(observe ? { observe: (o: SearchTargetObservation | null) => observe(o ? { ...o, fallback: reason } : o) } : {}),
+      ...(observe ? { observe: (o: SearchTargetObservation | null) => observe(o ? { ...o, ...(plan ? { regime: legacyRegime,
+        ...(plan.regimeReason ? { regime_reason: plan.regimeReason } : {}) } : {}), fallback: reason } : o) } : {}),
     });
+    if (options?.page) options.page.regime = legacyRegime;
+    return plan?.metadataUnavailable ? { ...out, space_metadata_unavailable: plan.metadataUnavailable } : out;
   }
 
-  if (vecAvailable === false) progress.meaning = 'disabled';
-  else if (!embeddingProvider && !supplied) progress.meaning = 'no_provider';
-  else {
-    attempted = true;
-    try {
-      if (!supplied) queryResult = await embedStateQuery(embeddingProvider!, query); // before the read snapshot
+  try {
+    if (!plan && !suppliedInitially && tuning?.family === undefined && tuning?.owl === undefined
+      && tuning?.fusion === undefined && testOnlyDefaultFamily === null) {
+      // Planning may call either provider. Keep raw local throws in the existing L1 boundary,
+      // with an attempted null query so fallback never retries the failed provider.
+      attempted = true;
+      plan = await prepareStateSearch([{ db, projectId, meaning: vecAvailable !== false }], embeddingProvider, query, options?.vectorWait);
+    }
+    if (plan) {
+      options = { ...options, queryResult: plan.query };
+      if (options.page) options.page.regime = plan.regime;
+      if (plan.owl && !tuning?.owl) tuning = { ...tuning, owl: { params: requireOwlParamsForSpace(plan.owl.spaceId), production: plan.owl,
+        meaning: plan.regime === 'owl' } };
+    }
+    supplied = suppliedInitially || !!plan;
+    queryResult = options?.queryResult ? { ...options.queryResult } : { vector: options?.queryEmbedding ?? null, space: options?.querySpace ?? null };
+    if (vecAvailable === false && !tuning?.owl?.production) progress.meaning = 'disabled';
+    else if (!embeddingProvider && !supplied) progress.meaning = 'no_provider';
+    else {
+      attempted = true;
+      if (!supplied) queryResult = await embedStateQuery(embeddingProvider!, query, options?.vectorWait); // before the read snapshot
       queryEmbedding = queryResult.vector;
       progress.meaning = queryEmbedding === null ? 'embedding_unavailable' : 'not_run';
-    } catch (error) {
-      const reason = `embedding: ${error instanceof Error ? error.message : String(error)}`;
-      samsDebug.warn('search', 'CP087 exhaustive gather failed; using L1', { reason });
-      return l1(reason);
     }
+  } catch (error) {
+    const reason = `embedding: ${error instanceof Error ? error.message : String(error)}`;
+    samsDebug.warn('search', 'CP087 exhaustive gather failed; using L1', { reason });
+    return l1(reason);
   }
 
-  type Evaluated = { output: SearchOutput; trace?: SearchTrace; delivery: Map<string, DeliveredEntryState>; observation: SearchTargetObservation };
+  type Evaluated = { output: SearchOutput; trace?: SearchTrace; delivery: Map<string, DeliveredEntryState>; observation: SearchTargetObservation;
+    owl?: OwlSinkOut; laneParents?: ReadonlyMap<string, OwlLaneParent> };
   let evaluated: Evaluated;
+  // CP-114 R2b: the corpus cache serves only calls outside a caller's open transaction (audit M1: state seen inside a transaction
+  // could be rolled back after the cache recorded it); its TEMP objects are created before the read snapshot.
+  const owlCorpusOk = OWL_CORPUS.mode !== 'off' && !db.inTransaction;
+  if (owlCorpusOk) owlCorpusEnsure(db);
+  const activeCorpus: { value?: OwlCorpusCall } = {};
   try {
     evaluated = withSearchReadSnapshot(db, (): Evaluated => {
+      let pt = OWL_PROFILE.on ? performance.now() : 0;
+      let owlMeaningUsable = true;
       if (queryEmbedding) {
-        const verdict = searchMeaningVerdict(db, 'vec_state_entries', queryResult.space, queryEmbedding.length, vecAvailable);
+        const verdict = tuning?.owl?.production ? owlMeaningVerdict(db, queryResult.space)
+          : searchMeaningVerdict(db, 'vec_state_entries', queryResult.space, queryEmbedding.length, vecAvailable);
         if (verdict.meaning_skipped) queryResult.meaning_skipped = verdict.meaning_skipped;
-        if (!verdict.usable) queryEmbedding = null;
+        if (!verdict.usable) { queryEmbedding = null; owlMeaningUsable = false; }
       }
       // Replay construction, both populations, FTS, every native block, coverage and page hydration share THIS snapshot.
       const replay = createSearchReplay(db, tuning, federationDb);
@@ -1146,6 +1593,7 @@ async function b2Search(
       const filter = entryFilterSql(input, replay);
       let stored: EntryRow[], applied: EntryRow[];
       let coverageFor: () => { result: CoverageResult; store: string | null };
+      let owlPopRows: EntryRow[] | null = null, owlPopIds: number[] | null = null; // CP-stm-114 OWL: the IDF population P
       if (replay) {
         stored = db.query<EntryRow, (string | number)[]>(`SELECT se.* FROM state_entries se WHERE ${filter.predicates}`)
           .all(...filter.params).filter(row => passesFilters(row, input, replay));
@@ -1154,6 +1602,7 @@ async function b2Search(
         const projectFilter = entryFilterSql({}, replay);
         const population = db.query<EntryRow, (string | number)[]>(`SELECT se.* FROM state_entries se WHERE ${projectFilter.predicates}`)
           .all(...projectFilter.params).filter(row => passesFilters(row, {}, replay)).map(row => projectedEntry(row, replay));
+        owlPopRows = population;
         coverageFor = () => ({ result: projectedRowsCoverage(query, population, applied), store: null });
       } else {
         stored = db.query<EntryRow, (string | number)[]>(`SELECT ${B2_NARROW_COLUMNS} FROM state_entries se WHERE ${filter.predicates}`)
@@ -1171,6 +1620,7 @@ async function b2Search(
           population = db.query<{ id: number; type: string }, (string | number)[]>(`SELECT se.id, se.type FROM state_entries se WHERE ${projectFilter.predicates}`)
             .all(...projectFilter.params).filter(row => isActiveEntryType(row.type)).map(row => row.id);
         }
+        owlPopIds = population;
         coverageFor = () => {
           if (tuning?.forceCoverageUncached) return { result: uncachedCoverage(db, query, population, rowIds), store: 'forced_uncached' };
           const condition = coverageStoreCondition(db);
@@ -1185,8 +1635,15 @@ async function b2Search(
           }
         };
       }
-      const evidence = gatherCompleteEvidence(db, applied, filter, sanitized, queryEmbedding, profile, progress, queryResult.space);
-      const { result: covered, store } = coverageFor();
+      if (OWL_PROFILE.on) pt = owlLap('b2c.select', pt);
+      const productionOwl = tuning?.owl?.production;
+      const evidence = gatherCompleteEvidence(db, applied, filter, sanitized, productionOwl ? null : queryEmbedding, profile, progress, queryResult.space);
+      if (OWL_PROFILE.on) pt = owlLap('b2c.evidence', pt);
+      const { result: covered, store } = productionOwl
+        ? { result: { coverage: new Map<number, number>(), idfPopulation: owlPopRows?.length ?? owlPopIds?.length ?? 0,
+          path: 'uncached' as const, tokenizedRows: 0, pendingRows: null, tokenizeMs: 0 }, store: null }
+        : coverageFor();
+      if (OWL_PROFILE.on) pt = owlLap('b2c.coverage', pt);
       progress.idf_population = covered.idfPopulation;
       // Principal's v0.5.2 ruling: coverage is its OWN signal, including non-FTS rows and rows
       // subsequently rejected by admission. Coverage NEVER supplies an admission leg.
@@ -1196,26 +1653,183 @@ async function b2Search(
       const coverageRanks = traced || profile.ordering === 'rrf'
         ? evidenceRanks(applied, new Map([...covered.coverage].filter(([, value]) => value > 0)), true, profile.ordering === 'rrf')
         : null;
+      // CP-stm-105 round 2 fused test seam: one fused pass over the call's whole eligible population (the nulls' population).
+      // A replayed row whose content changed after the bound reads its lead alone (CP-101 3.6's replay rule).
+      const fusion = tuning?.fusion;
+      let fusedInputs: FusionRowInput[] | null = null, fused: FusionCallScore | null = null, contentChangedLeadOnly = 0;
+      if (fusion) {
+        const leads = fusion.vectors ? fusion.vectors.leadCosines(stored) : null;
+        const pieces = fusion.vectors ? fusion.vectors.pieceCosines(stored) : null;
+        fusedInputs = stored.map((row, index) => {
+          const entry = applied[index]!;
+          let pieceCosines = pieces?.get(row.id) ?? null;
+          if (pieceCosines && replay?.contentChanged.has(row.entry_id)) { pieceCosines = null; contentChangedLeadOnly++; }
+          return { coverage: covered.coverage.get(row.id) ?? null,
+            leadCosine: leads ? (leads.get(row.id) ?? null) : (evidence.cosines.get(row.id) ?? null), pieceCosines,
+            product: (TYPE_BOOSTS[entry.type as keyof typeof TYPE_BOOSTS] ?? 1) * effectiveConfidence(entry.confidence)
+              * statusMultiplier(entry.epistemic_status as EpistemicStatus),
+            keyword: evidence.physicalWord.has(row.id), trigger: hasTriggerMatch(entry.triggers, query) };
+        });
+        fused = scoreFusionCall(fusion.profile, fusedInputs, fusion.pooledNulls);
+        if (fusion.vectors) progress.meaning = stored.length ? 'complete' : 'empty_population';
+      }
+      if (OWL_PROFILE.on) pt = owlLap('b2c.fusion', pt);
+      // CP-stm-114 OWL test seam: windows, page score, exact route and holder lane over the call's eligible population.
+      const owl = tuning?.owl;
+      let owlRes: OwlCallResult | null = null, owlInputs: OwlRowInput[] | null = null, owlMeaning = false, owlPopN = 0, owlTerms: string[] = [], owlSpanRefused = 0;
+      let owlLaneContent = false; // R2b: the rows' texts carry no content; lane text is read fresh for the lane rows
+      let owlCorpusRows: OwlCorpusRow[] | null = null; // R2b: the corpus rows, for the scorer's term presence
+      let pageMemo: PageMemo | null = owlCorpusOk && !replay ? pageMemoFor(db, owlPageMemoToken(db)) : null;
+      const owlAdmitted = owl ? new Uint8Array(stored.length) : null;
+      if (owl) {
+        owlMeaning = owlMeaningUsable && (owl.meaning ?? (owl.vectors ? true : queryEmbedding !== null));
+        const vectorsRead = owlMeaning && owl.production?.query
+          ? readStateVectors(db, owl.production.spaceId, stored.map(row => ({ id: row.id }))) : undefined;
+        const witnesses = vectorsRead?.ok && vectorsRead.spaceId === owl.production!.spaceId && vectorsRead.dims === owl.production!.query!.length ? vectorsRead : undefined;
+        const identity = owlProject(db, projectId), project = identity.name, dbKey = owlDbKey(db);
+        // CP-114 R2b: outside replay the corpus cache supplies texts, models and the population's frequencies (computation only)
+        const corpus = owlCorpusOk && !replay && owlCorpusUsable(db)
+          ? new OwlCorpusCall(db, dbKey, project, (text, version) => owlModel(dbKey, project, text, version), identity.id, owl.retention ?? 'home') : null;
+        activeCorpus.value = corpus ?? undefined;
+        // The page memo was opened once above, with the same token and for every ranker.
+        let texts: { text: OwlEntryText; contentSha256?: string }[], models: OwlEntryModel[];
+        if (corpus) {
+          // The cache keeps no raw content: an exact-route query reads every row's content now, as 94b39ce3 did; lane text is read below.
+          const got = corpus.rows(stored, witnesses); models = got.map(r => r.model); owlCorpusRows = got;
+          if (owl.params.switches.exactRoute && owlExactNeedle(query)) {
+            const body = owlContents(db, stored.map(r => r.id));
+            texts = got.map((r, i) => ({ text: { ...r.text, content: body.get(stored[i]!.id) ?? '' }, contentSha256: r.contentSha256 }));
+          } else { texts = got; owlLaneContent = true; }
+        }
+        else { const read = owlTextsFor(db, stored, applied); texts = read; models = read.map(t => owlModel(dbKey, project, t.text, t.version)); }
+        if (OWL_PROFILE.on) pt = owlLap('owl.texts', pt);
+        owlTerms = owlQueryTerms(query, owl.params.switches.idTokens);
+        let idf: Idf;
+        if ((owl.params.idfScope ?? 'population') === 'eligible') { idf = owlIdf(owlTerms, models); owlPopN = models.length; }
+        else if (corpus) { idf = corpus.idf(owlTerms, owlPopIds!); owlPopN = owlPopIds!.length; }
+        else {
+          let popModels: OwlEntryModel[];
+          if (owlPopRows) popModels = owlPopRows.map(r => owlModel(dbKey, project, owlTextOf(r, r, r.title, r.compact_summary ?? null, r.content), (r as unknown as { version: number }).version));
+          else {
+            const byId = new Map<number, OwlEntryModel>(stored.map((r, i) => [r.id, models[i]!]));
+            for (const t of owlTextsById(db, owlPopIds!.filter(id => !byId.has(id)))) byId.set(t.id, owlModel(dbKey, project, t.text, t.version));
+            popModels = owlPopIds!.map(id => { const m = byId.get(id); if (!m) throw new Error(`CP114 OWL: population row ${id} unreadable`); return m; });
+          }
+          idf = owlIdf(owlTerms, popModels); owlPopN = popModels.length;
+        }
+        if (OWL_PROFILE.on) pt = owlLap('owl.idf', pt);
+        const produced = owlMeaning && owl.production ? productionOwlCosines(db, owl.production, stored.map((r, i) => ({ id: r.id,
+          contentSha256: texts[i]!.contentSha256 ?? createHash('sha256').update(texts[i]!.text.content, 'utf8').digest('hex'), model: models[i]! })), vectorsRead, owl.cosineReuse) : null;
+        if (produced?.reason) { queryResult.meaning_skipped = { reason: produced.reason }; owlMeaning = false; }
+        owlSpanRefused = produced?.spanRefused ?? 0;
+        const leads = owlMeaning ? produced?.leads ?? (owl.vectors ? owl.vectors.leadCosines(stored) : evidence.cosines) : null;
+        if (OWL_PROFILE.on) pt = owlLap('owl.vec_lead', pt);
+        const pieces = owlMeaning ? produced?.pieces ?? (owl.vectors ? owl.vectors.pieceCosines(stored) : null) : null;
+        if (produced) {
+          evidence.cosines = produced.leads;
+          evidence.physicalVectors = new Set(produced.leads.keys());
+          evidence.vecRanks = evidenceRanks(applied, produced.leads, true);
+          progress.meaning = produced.reason ? 'embedding_unavailable' : stored.length ? produced.leads.size ? 'complete' : 'no_vectors' : 'empty_population';
+        }
+        if (OWL_PROFILE.on) pt = owlLap('owl.vec_pieces', pt);
+        owlInputs = stored.map((row, index) => {
+          const entry = applied[index]!;
+          let pc = pieces?.get(row.id) ?? null;
+          if (pc && replay?.contentChanged.has(row.entry_id)) { pc = null; contentChangedLeadOnly++; }
+          return { text: texts[index]!.text, model: models[index]!, modifiedAt: row.modified_at, lead: leads?.get(row.id) ?? null, pieces: pc,
+            product: (TYPE_BOOSTS[entry.type as keyof typeof TYPE_BOOSTS] ?? 1) * effectiveConfidence(entry.confidence) * statusMultiplier(entry.epistemic_status as EpistemicStatus),
+            keyword: evidence.physicalWord.has(row.id), trigger: hasTriggerMatch(entry.triggers, query) };
+        });
+        const cross = !!owl.pooled;
+        if (OWL_PROFILE.on) pt = owlLap('owl.inputs', pt);
+        const presence = corpus && owlCorpusRows ? corpus.presence(owlCorpusRows, owlTerms) : undefined;
+        if (OWL_PROFILE.on) pt = owlLap('owl.presence', pt);
+        owlRes = owlScoreCall({ params: owl.params, query, rows: owlInputs, idf, nulls: owl.pooled?.nulls, N: owl.pooled?.N, meaning: owlMeaning,
+          exactMode: owl.pooled?.exactMode, pageEnd: cross ? 0 : offset + maxResults, laneSize: cross ? 0 : owlLaneSize(maxResults), tie: evidenceTie,
+          ...(presence ? { presence } : {}),
+          ...(OWL_PROFILE.on ? { lap: (name: string) => { pt = owlLap(`owl.${name}`, pt); } } : {}) });
+        for (const i of owlRes.order) owlAdmitted![i] = 1;
+        if (owl.vectors) progress.meaning = stored.length ? 'complete' : 'empty_population';
+        if (OWL_PROFILE.on) pt = owlLap('owl.score.tail', pt);
+      }
       type Candidate = ReturnType<typeof candidate>;
       const all: Candidate[] = [];
       for (let index = 0; index < stored.length; index++) {
-        const row = stored[index]!, entry = applied[index]!, cosine = evidence.cosines.get(row.id) ?? null;
+        const row = stored[index]!, entry = applied[index]!;
+        const cosine = fusedInputs ? fusedInputs[index]!.leadCosine : evidence.cosines.get(row.id) ?? null;
         const keyword = evidence.physicalWord.has(row.id), trigger = hasTriggerMatch(entry.triggers, query);
-        const admitted = (cosine !== null && cosine >= RELEVANCE_GATEKEEPER_THRESHOLD) || keyword || trigger;
-        if (admitted || traced) all.push(candidate(row, entry, cosine, keyword, trigger, admitted));
+        const admitted = owlAdmitted ? owlAdmitted[index] === 1
+          : fused ? fused.rows[index]!.admitted : (cosine !== null && cosine >= RELEVANCE_GATEKEEPER_THRESHOLD) || keyword || trigger;
+        if (admitted || traced) all.push(candidate(row, entry, cosine, keyword, trigger, admitted, index));
       }
-      function candidate(row: EntryRow, entry: EntryRow, cosine: number | null, keyword: boolean, trigger: boolean, admitted: boolean) {
+      if (OWL_PROFILE.on) pt = owlLap('b2c.candidates', pt);
+      function candidate(row: EntryRow, entry: EntryRow, cosine: number | null, keyword: boolean, trigger: boolean, admitted: boolean, index: number) {
         const ftsRank = evidence.ftsRanks.get(row.id) ?? null, vecRank = evidence.vecRanks.get(row.id) ?? null;
-        const coveredValue = covered.coverage.get(row.id) ?? null;
+        const coveredValue = productionOwl && owlRes ? owlRes.scores[index]!.covMax : covered.coverage.get(row.id) ?? null;
         const wordRank = profile.wordSignal === 'coverage' ? coverageRanks?.get(row.id) ?? null : ftsRank;
         const effConf = effectiveConfidence(entry.confidence), statusMult = statusMultiplier(entry.epistemic_status as EpistemicStatus);
         const typeBoost = TYPE_BOOSTS[entry.type as keyof typeof TYPE_BOOSTS] ?? 1;
-        const score = scoreExperiment(profile, { wordRank, vecRank, rawBm25: evidence.bm25.get(row.id) ?? null, cosine, coverage: coveredValue },
+        const base = scoreExperiment(profile, { wordRank, vecRank, rawBm25: evidence.bm25.get(row.id) ?? null, cosine, coverage: coveredValue },
           { typeBoost, effectiveConfidence: effConf, statusMultiplier: statusMult });
-        return { row, entry, cosine, keyword, trigger, ftsRank, vecRank, wordRank, covered: coveredValue, score, effConf, statusMult, typeBoost, admitted };
+        const f = fused?.rows[index];
+        const score = owlRes ? { ...base, final: owlRes.shown[index]!, cc: undefined } : f ? { ...base, final: f.final, cc: undefined } : base;
+        return { row, entry, cosine, keyword, trigger, ftsRank, vecRank, wordRank, covered: coveredValue, score, effConf, statusMult, typeBoost, admitted, index };
       }
-      const scored = all.filter(value => value.admitted).sort((a, b) => b.score.final - a.score.final || evidenceTie(a.row, b.row));
+      // CP-stm-114 OWL: the order is OWL's own (S then evidenceTie; the exact route's group, W, entry ID).
+      const byIndex = owlRes ? new Map(all.map(value => [value.index, value])) : null;
+      const scored = owlRes ? owlRes.order.map(i => byIndex!.get(i)!)
+        : all.filter(value => value.admitted).sort((a, b) => b.score.final - a.score.final || evidenceTie(a.row, b.row));
       const top = scored.slice(offset, offset + maxResults); // CP-stm-099: the page; only it is hydrated
+      // CP-stm-114 lane test seam: after this page; never a page row and never a row of an earlier page.
+      const lane = fusion?.lane && fusedInputs && fused
+        ? selectLane(fusion.lane, fusedInputs, fused.rows.map(r => r.admitted), new Set(scored.slice(0, offset + maxResults).map(v => v.index)),
+          (a, b) => evidenceTie(stored[a]!, stored[b]!), fusion.lanePooledNulls)
+        : null;
+      if (OWL_PROFILE.on) pt = owlLap('b2c.order', pt);
+      // CP-stm-114 OWL outputs: page windows (3.6) and lane rows (single project: the lane; cross-project: all holders).
+      let owlOut: OwlSinkOut | null = null;
+      let parentRows: Map<string, OwlLaneParent> | undefined;
+      if (owl && owlRes && owlInputs) {
+        const R = owlRes, I = owlInputs;
+        const laneSource = owl.pooled ? R.laneCandidates : R.lane;
+        const laneBody = owlLaneContent ? owlContents(db, laneSource.map(c => stored[c.index]!.id)) : null;
+        const laneRows = laneSource.map(c => {
+          const t = I[c.index]!.text, span = owlLaneSpan(I[c.index]!.model, c);
+          const content = laneBody ? laneBody.get(stored[c.index]!.id) ?? '' : t.content;
+          return { entry_id: t.entry_id, project_id: projectId, title: t.title, summary: t.summary, modified_at: I[c.index]!.modifiedAt,
+            start: span.start, end: span.end, text: content.slice(span.start, span.end), lambda: c.Lambda, z_tilde: c.zTilde, z_r: c.zR, z_l: c.zL,
+            cos_eff: c.cosEff, best_piece: c.best, pieces: c.n };
+        });
+        const pageWindows = R.order.slice(0, offset + maxResults).flatMap(i => {
+          const s = R.scores[i]!, span = owlWindowSpan(I[i]!.model, { cov: s.covMax, kind: s.kind, piece: s.piece });
+          return span ? [{ entry_id: I[i]!.text.entry_id, project_id: projectId, kind: s.kind, piece: s.piece, start: span.start, end: span.end }] : [];
+        });
+        owlOut = { exact: R.exact, page_windows: pageWindows, lane: laneRows, lane_size: owl.pooled ? 0 : owlLaneSize(maxResults), N: R.state.N, nulls: R.state.nulls,
+          counts: { ...R.counts, replay_lead_only: contentChangedLeadOnly, idf_population: owlPopN,
+            ...(productionOwl ? { span_refused: owlSpanRefused } : {}) } };
+        if (options?.page && laneSource.length) {
+          // A federated winner is among this home's first depth+s holders: at most depth
+          // can be excluded by the merged ranked prefix. Keep no other full parent bodies/facts.
+          // The dispatcher asks each home for depth=offset+page at offset 0; using ceil(depth/5)
+          // is an upper bound on the final lane width, including later pages.
+          const capture = laneSource.slice(0, owl.pooled ? offset + maxResults + owlLaneSize(maxResults) : laneSource.length);
+          const facts = new Map<string, EntryPresentationFacts>();
+          if (replay) for (const c of capture) { const row = stored[c.index]!; facts.set(row.entry_id, presentationFactsOf(row.compact_summary, row.metadata)); }
+          else readPresentationFacts(db, capture.map(c => stored[c.index]!.entry_id), facts);
+          const bodyOf = (c: (typeof capture)[number]) => laneBody ? laneBody.get(stored[c.index]!.id) ?? '' : I[c.index]!.text.content;
+          addCitedCurrencyFacts(db, capture.map(c => ({ entry_id: stored[c.index]!.entry_id, content: bodyOf(c) })), facts, replay, pageMemo);
+          parentRows = new Map(capture.map(c => {
+            const row = stored[c.index]!, text = I[c.index]!.text;
+            const parent = withResultLabels({ entry_id: row.entry_id, type: row.type as EntryType, section: row.section,
+              title: text.title, content: bodyOf(c), score: c.Lambda, project_id: projectId, confidence: row.confidence,
+              ...resultLifecycle(db, row.entry_id, row.epistemic_status, row.invalid_at, row.id, pageMemo?.successor),
+              staleness_days: computeStaleness(row.modified_at) }, row.epistemic_status, row.invalid_at, row.injection_priority);
+            return [row.entry_id, { row: parent, facts: facts.get(row.entry_id) ?? presentationFactsOf(null, null),
+              state: { epistemic_status: row.epistemic_status, invalid_at: row.invalid_at } }];
+          }));
+        }
+      }
+      if (OWL_PROFILE.on) pt = owlLap('owl.out', pt);
       // Page hydration by physical id, emitted in ranked order (narrow rows carry no body).
       const bodies = new Map<number, { title: string | null; content: string }>();
       if (replay) for (const { row } of top) bodies.set(row.id, { title: row.title, content: row.content });
@@ -1232,7 +1846,7 @@ async function b2Search(
         if (replay) for (const { row } of top) options.presentation.set(row.entry_id, presentationFactsOf(row.compact_summary, row.metadata));
         else readPresentationFacts(db, top.map(({ row }) => row.entry_id), options.presentation);
         addCitedCurrencyFacts(db, top.map(({ row }) => ({ entry_id: row.entry_id, content: bodies.get(row.id)?.content })),
-          options.presentation, replay); // CP-stm-100 C-R2
+          options.presentation, replay, pageMemo); // CP-stm-100 C-R2
       }
       const resultDelivery = new Map<string, DeliveredEntryState>();
       const results: SearchResult[] = top.map(({ row, cosine, keyword, trigger, score, effConf, statusMult, typeBoost }) => {
@@ -1241,7 +1855,7 @@ async function b2Search(
         resultDelivery.set(row.entry_id, { epistemic_status: row.epistemic_status, invalid_at: row.invalid_at });
         const result: SearchResult = { entry_id: row.entry_id, type: row.type as EntryType, section: row.section, title: body.title,
           content: body.content, score: score.final, highlight: generateHighlight(body.content, query), project_id: projectId,
-          confidence: row.confidence, ...resultLifecycle(db, row.entry_id, row.epistemic_status, row.invalid_at, row.id),
+          confidence: row.confidence, ...resultLifecycle(db, row.entry_id, row.epistemic_status, row.invalid_at, row.id, pageMemo?.successor),
           staleness_days: computeStaleness(row.modified_at) };
         if (input.include_scoring) result.scoring_breakdown = {
           semantic_similarity: cosine, keyword_match: keyword, trigger_match: trigger,
@@ -1256,25 +1870,49 @@ async function b2Search(
         // A1: the stored row's labels, appended after every other key.
         return withResultLabels(result, row.epistemic_status, row.invalid_at, row.injection_priority);
       });
+      if (OWL_PROFILE.on) pt = owlLap('b2c.page', pt);
       progress.complete = progress.meaning === 'complete' || progress.meaning === 'empty_population' || progress.meaning === 'no_vectors';
       if (!progress.complete) progress.degraded_reason = `meaning: ${progress.meaning}`;
-      const output: SearchOutput = { results, total_matches: scored.length, ...queryLossFields(queryResult) };
+      const output: SearchOutput = { results, total_matches: scored.length, ...queryLossFields(queryResult),
+        ...(plan?.metadataUnavailable ? { space_metadata_unavailable: plan.metadataUnavailable } : {}) };
+      const appliedRegime = plan ? productionOwl && !owlMeaning ? 'owl-words' as const : plan.regime : undefined;
+      if (options?.page && appliedRegime) options.page.regime = appliedRegime;
       const observation: SearchTargetObservation = {
-        family: 'b2c', path: replay ? 'replay' : covered.path, fallback: null, coverage_store: store,
-        tokenized_rows: covered.tokenizedRows, pending_rows: covered.pendingRows, tokenize_ms: covered.tokenizeMs,
+        family: productionOwl ? 'owl' : 'b2c', ...(appliedRegime ? { regime: appliedRegime } : {}),
+        ...((plan?.regimeReason ?? stateSearchRegimeReason(queryResult)) ? {
+          regime_reason: plan?.regimeReason ?? stateSearchRegimeReason(queryResult) } : {}),
+        path: replay ? 'replay' : productionOwl && activeCorpus.value ? 'owl-corpus' : covered.path,
+        fallback: null, coverage_store: productionOwl ? activeCorpus.value ? 'owl-corpus' : 'owl-uncached' : store,
+        // The retired B2c coverage work did not run; do not report its placeholder zeroes as measurements.
+        tokenized_rows: productionOwl ? null : covered.tokenizedRows, pending_rows: productionOwl ? null : covered.pendingRows,
+        tokenize_ms: productionOwl ? null : covered.tokenizeMs,
         total_matches: scored.length,
+        ...(productionOwl && owlRes ? { owl: { exact: owlRes.exact, space: productionOwl.spaceId, meaning: owlMeaning, span_refused: owlSpanRefused } } : {}),
         page: top.map((value, index) => ({ entry_id: value.row.entry_id, rank: offset + index + 1, final_score: value.score.final,
-          cosine: value.cosine, coverage: value.covered, word_rank: value.ftsRank, meaning_rank: value.vecRank,
+          cosine: value.cosine, coverage: value.covered, word_rank: productionOwl ? null : value.ftsRank, meaning_rank: value.vecRank,
           physical_word: value.keyword, physical_vector: evidence.physicalVectors ? evidence.physicalVectors.has(value.row.id) : null,
-          trigger: value.trigger })),
+          trigger: value.trigger, ...(productionOwl && owlRes ? { owl_window: { kind: owlRes.scores[value.index]!.kind, piece: owlRes.scores[value.index]!.piece } } : {}) })),
       };
-      if (!tuning?.trace) return { output, delivery: resultDelivery, observation };
+      if (!tuning?.trace) return { output, delivery: resultDelivery, observation,
+        ...(owlOut ? { owl: owlOut, laneParents: parentRows } : {}) };
       const order = new Map(scored.map((value, index) => [value.row.id, index + 1]));
       countReplayContentChanges(replay, stored.map(row => row.entry_id));
       const trace: SearchTrace = { max_results: maxResults, list_depth: 0, as_of: replay?.requestedAsOf ?? null,
         reconstruction: replay?.trace ?? null, semantic_arm_operational: queryEmbedding !== null && evidence.cosines.size > 0,
-        excluded_invalid_vector_count: input.include_archived ? 0 : null, gathering: { ...progress }, candidates: all.map(value => {
-          const { row, entry, cosine, keyword, trigger, ftsRank, vecRank, wordRank, covered: coveredValue, score, effConf, statusMult, typeBoost, admitted } = value;
+        excluded_invalid_vector_count: input.include_archived ? 0 : null, gathering: { ...progress },
+        ...(fused && fusion ? { fusion: { profile: fusion.profile.id, rule: fusion.profile.rule ?? 'fused', space: fusion.vectors?.space ?? null,
+          nulls: fused.nulls, fallback: fused.fallback, pieces_lead_only_content_changed: contentChangedLeadOnly } } : {}),
+        ...(lane && fusion?.lane ? { lane: { profile: fusion.lane.profile.id, s: fusion.lane.s, theta: fusion.lane.theta, shown: lane.shown,
+          max_coverage: lane.maxCoverage, nulls: lane.scores?.nulls ?? null,
+          rows: lane.rows.map((i, k) => { const r = lane.scores!.rows[i]!;
+            return { entry_id: stored[i]!.entry_id, lane_rank: k + 1, final: r.final, z: r.meaningZ, cos_eff: r.cosEff,
+              piece_index: r.meaning.pieceIndex, piece_count: r.meaning.pieceCount }; }) } } : {}),
+        ...(owlRes && owlOut && owl ? { owl: { params: owl.params, space: owl.production?.spaceId ?? owl.vectors?.space ?? null, meaning: owlMeaning, nulls: owlRes.state.nulls,
+          mu_l: owlRes.state.muL, sigma_l: owlRes.state.sigmaL, N: owlRes.state.N, z_star: owlRes.state.zStarN, terms: owlTerms, idf_population: owlPopN,
+          exact: owlRes.exact, pooled: !!owl.pooled, lane: owlOut.lane, counts: owlOut.counts, cache: { hits: OWL_CACHE.hits, misses: OWL_CACHE.misses } } } : {}),
+        candidates: all.map(value => {
+          const { row, entry, cosine, keyword, trigger, ftsRank, vecRank, wordRank, covered: coveredValue, score, effConf, statusMult, typeBoost, admitted, index } = value;
+          const f = fused?.rows[index];
           return { entry_id: row.entry_id, raw_bm25: evidence.bm25.get(row.id) ?? null,
             importance_score: null, estimated_tokens: row.estimated_tokens, type: entry.type as EntryType,
             epistemic_status: entry.epistemic_status as EpistemicStatus, confidence: entry.confidence,
@@ -1291,28 +1929,49 @@ async function b2Search(
               word_signal: profile.wordSignal, word_rank: wordRank, coverage: coveredValue, coverage_rank: coverageRanks?.get(row.id) ?? null,
               word_credit: score.word_credit, meaning_credit: score.meaning_credit, match_score: score.match_score, preference_product: score.preference_product },
             ...(score.cc ? { cc: admitted ? score.cc : null } : {}),
+            ...(f ? { fusion: { z: f.meaningZ, cos_eff: f.cosEff, source: f.meaning.source, piece_index: f.meaning.pieceIndex,
+              piece_count: f.meaning.pieceCount, word: f.word, content_changed: !!replay?.contentChanged.has(row.entry_id) } } : {}),
+            ...(owlRes ? (() => { const o = owlRes!.scores[index]!;
+              return { owl: { W: o.W, cov: o.covMax, window: o.kind, piece: o.piece, z_raw: o.zRaw, z0: o.z0, lnpi: o.lnpi, P: o.P, S: o.S,
+                via: [...(o.viaLead ? ['lead'] : []), ...(o.viaKeyword ? ['keyword'] : []), ...(o.viaTrigger ? ['trigger'] : []), ...(o.viaHeader ? ['header'] : [])],
+                exact_group: owlRes!.groups ? owlRes!.groups[index]! : null } }; })() : {}),
           };
         }) };
-      return { output, trace, delivery: resultDelivery, observation };
+      return { output, trace, delivery: resultDelivery, observation,
+        ...(owlOut ? { owl: owlOut, laneParents: parentRows } : {}) };
     });
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     samsDebug.warn('search', 'CP087 exhaustive gather failed; using L1', { reason });
     return l1(reason);
+  } finally {
+    activeCorpus.value?.finish();
   }
+  // CP-stm-120 M2: the pass's corpus use, read after finish() (an L1 fallback reports none: it ranked without the corpus).
+  if (activeCorpus.value && evaluated.observation.path === 'owl-corpus') evaluated.observation.owl_corpus = activeCorpus.value.telemetry();
+  else if (evaluated.observation.coverage_store === 'owl-uncached') evaluated.observation.owl_corpus = { state: 'uncached' };
   if (evaluated.trace) tuning?.trace?.(evaluated.trace);
   if (delivery) for (const [id, state] of evaluated.delivery) delivery.set(id, state);
-  // CP-083 reported mode: what this project's B2c actually executed (healthy-empty is success, not failure).
+  // CP-083 reported mode: what this project's evaluated pass actually executed (healthy-empty is success, not failure).
   if (sanitized) options?.outcomes?.set('keyword', true);
-  if (queryEmbedding !== null) options?.outcomes?.set('meaning', true);
+  if (evaluated.observation.owl?.meaning ?? (queryEmbedding !== null)) options?.outcomes?.set('meaning', true);
   options?.outcomes?.set('trigger', true);
   options?.observe?.(evaluated.observation);
+  // Publish no OWL part from a failed pass. In particular a per-home L1 fallback
+  // cannot leave candidates beside healthy homes' OWL parts in the federation merge.
+  if (evaluated.owl) {
+    if (options?.page) {
+      options.page.owl = evaluated.owl;
+      options.page.laneParents = new Map([[projectId, evaluated.laneParents ?? new Map()]]);
+    }
+    tuning?.owl?.sink?.(evaluated.owl);
+  }
   return evaluated.output;
 }
 
-/** C5's fields describe the stored row, not the hook's call-time scoring projection. */
+/** C5's fields describe the stored row, not the hook's call-time scoring projection. `reads` (CP-114 I1): see SuccessorReads. */
 function resultLifecycle(
-  db: Database, entryId: string, status: string, invalidAt: string | null, rowid?: number,
+  db: Database, entryId: string, status: string, invalidAt: string | null, rowid?: number, reads?: SuccessorReads,
 ): Pick<SearchResult, 'epistemic_status' | 'invalid_at' | 'superseded_by'> {
   const fields: Pick<SearchResult, 'epistemic_status' | 'invalid_at' | 'superseded_by'> = {
     epistemic_status: status as EpistemicStatus,
@@ -1323,7 +1982,7 @@ function resultLifecycle(
   // locked database) costs this one field, never the row, its status or its invalid_at.
   try {
     const id = rowid ?? db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ?').get(entryId)?.id;
-    const successor = id === undefined ? null : findLatestSearchSuccessor(db, id);
+    const successor = id === undefined ? null : findLatestSearchSuccessor(db, id, reads);
     if (successor !== null) fields.superseded_by = successor;
   } catch {
     // superseded_by stays absent for this row.
@@ -1351,7 +2010,7 @@ function exactIdSearch(
       if (!project) return null;
       const path = join(project.path, project.db_relative);
       admitDatabaseFrom(federationDb, path);
-      remoteDb = new Database(path, { readonly: true });
+      remoteDb = new SearchLeaseDatabase(path, { readonly: true });
       remoteDb.exec('PRAGMA busy_timeout = 2000');
       home = remoteDb;
       homeId = project.id;
@@ -1950,7 +2609,7 @@ function passesFilters(entry: EntryRow, input: SearchInput, replay?: SearchRepla
  * trigger_match is a binary presence flag.
  * The triggers column is a JSON array of strings in state_entries.
  */
-function hasTriggerMatch(triggersJson: string | null, query: string): boolean {
+export function hasTriggerMatch(triggersJson: string | null, query: string): boolean {
   if (!triggersJson) return false;
   try {
     const triggers: string[] = JSON.parse(triggersJson);

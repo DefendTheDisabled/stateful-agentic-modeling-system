@@ -185,19 +185,20 @@ the base directory itself refuses. A new boot or PID namespace gets a
 new realm without opening/signalling old PID coordinates; prior small directories remain.
 
 Operational directories are owned by the current UID and private `0700`; files are `0600`.
-The initial qualified local filesystem classes are ext4 and tmpfs. **btrfs and xfs currently
-refuse too**: this affects default Fedora/openSUSE desktops and RHEL-family servers, not
-only remote mounts. Publication must either qualify them or explicitly exclude them and
-provide a SAMS-only records-base override that leaves OpenCode's state directory unchanged.
-Neither qualification nor that override is implemented by this audit follow-up. NFS/SMB, drvfs/9p, FUSE
-and unknown backing refuse rather than pretending flock proves locality. A socket uses a
+The qualified local filesystem classes are ext4, tmpfs, xfs and btrfs. xfs and btrfs, the
+defaults on RHEL-family servers and Fedora/openSUSE desktops, were added by the CP-stm-093 B
+publication follow-up after the Linux broker suites passed on each. NFS/SMB, drvfs/9p, FUSE,
+overlay and unknown backing refuse rather than pretending flock proves locality. No SAMS-only
+records-base override exists; one is deferred until there is evidence that users need SAMS
+records on such storage. A socket uses a
 qualified private runtime directory, an eligible local fallback, or a short private temporary
 directory when pathname length requires it. Durable ownership/counters stay in the state
 directory even if the socket directory is logout-cleared. SAMS does not chmod or claim
 another owner's paths. Select a private local `XDG_STATE_HOME` before launching when needed;
 this changes broker operational records, not where project state lives, **but also relocates
 the OpenCode host's own state**. It is not a SAMS-only remedy; do not make that change without
-accounting for the host relocation. The publication gate above remains open.
+accounting for the host relocation. A user whose state directory is on refused storage has
+word search only until such a location is chosen; that limit is disclosed, not hidden.
 
 The lease inode, accounting and epoch records are retained across ordinary idle/restarts.
 No automatic epoch purge or operator-safe "clear the counters and retry" command is provided.

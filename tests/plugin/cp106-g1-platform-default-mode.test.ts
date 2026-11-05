@@ -35,7 +35,7 @@ test('G1 option 3: a platform without a GPU binding defaults to the explicit CPU
   for (const platform of ['linux', 'darwin']) {
     const config = resolveConfig(r.project, r.env, platform);
     expect({ platform, mode: config.embedding_mode, source: config.embedding_mode_source, provider: config.embedding_broker_execution_provider })
-      .toEqual({ platform, mode: 'cpu_only', source: 'default', provider: 'cpu' });
+      .toEqual({ platform, mode: 'cpu_only', source: platform === 'linux' ? 'detected' : 'default', provider: 'cpu' });
   }
 });
 
@@ -55,11 +55,12 @@ test('G1 option 3: one table drives the capability, the default mode, the provid
 
 test('G1 option 3: the capability is static source, not a runtime probe, and composition reads the same table', () => {
   const mode = readFileSync(join(import.meta.dir, '..', '..', 'src', 'embedding', 'mode.ts'), 'utf8');
-  // Only type imports: no device, broker, model or environment access can enter the decision.
-  expect(mode.match(/^import .*$/gmu)?.every(line => line.startsWith('import type '))).toBe(true);
+  // CP-121: one pure default-selection edge, never the Linux measurer, in this resolution path.
+  expect(mode).toContain("from './default-selection.js'");
+  expect(mode).not.toContain('gpu-detection-linux');
   expect(/process\.env|navigator|spawn|requestAdapter/u.test(mode)).toBe(false);
   const production = readFileSync(join(import.meta.dir, '..', '..', 'src', 'embedding', 'broker', 'production.ts'), 'utf8');
-  expect(production).toContain("mode === 'gpu' && !buildHasGpuEmbedding(process.platform)");
+  expect(production).toContain("mode === 'gpu' && !buildHasNomicGpu(process.platform)");
   expect(production).not.toMatch(/process\.platform === 'linux' && mode === 'gpu'/u);
 });
 
@@ -153,7 +154,7 @@ describe('CP-stm-106 G1 M2 - a project chooses its transport, never the mode', (
       const refused = createEmbeddingProvider({ embedding_broker_enabled: false, embedding_device: 'webgpu', embedding_mode: 'gpu',
         embedding_mode_source: 'global' } as Parameters<typeof createEmbeddingProvider>[0]);
       expect(refused.foreground.startRefusal?.cause).toBe('gpu_unsupported_platform');
-      expect((refused.foreground as { setup_action?: string }).setup_action).toContain('no qualified GPU embedding binding');
+      expect((refused.foreground as { setup_action?: string }).setup_action).toContain('Nomic has no GPU build on this platform');
       expect(refused.foreground.embeddingMode).toBe('gpu');
       const honoured = createEmbeddingProvider({ embedding_broker_enabled: false, embedding_device: 'cpu', embedding_mode: 'cpu_only',
         embedding_mode_source: 'default' } as Parameters<typeof createEmbeddingProvider>[0]);

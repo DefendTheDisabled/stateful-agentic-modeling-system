@@ -9,13 +9,18 @@
  * counted. Observations record what was produced or requested — never use, cause or a semantic role.
  */
 import type { Database } from 'bun:sqlite';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { samsDebug } from '../core/debug.js';
+import type { OwlSinkOut } from '../read/search.js';
+import type { SearchOutput } from '../types.js';
 import { tryBeginImmediate } from '../core/short-busy.js';
 import { SEARCH_OBSERVATION_PAYLOAD_VERSION } from '../core/search-observation-schema.js';
+import { FILE_SEARCH_OBSERVATION_PAYLOAD_VERSION } from '../core/file-search-observation-schema.js';
+import type { FileSearchOutput } from '../types.js';
 
 /** Process-local, content-free counters known to THIS process only (sams_status reports them as such). */
 export const searchObservationProcessCounters = { appended: 0, lost: 0, last_loss_code: null as string | null, degraded_reads: 0 };
+export const fileSearchObservationProcessCounters = { appended: 0, lost: 0, last_loss_code: null as string | null };
 
 export interface RootEvidence {
   method: 'host_parent_walk' | 'host_capability';
@@ -176,7 +181,9 @@ interface TargetObservationLike {
     family: string; path: string; fallback: string | null; coverage_store: string | null; tokenized_rows: number | null;
     pending_rows: number | null; tokenize_ms: number | null; total_matches: number;
     page: Array<{ entry_id: string; rank: number; final_score: number; cosine: number | null; coverage: number | null; word_rank: number | null;
-      meaning_rank: number | null; physical_word: boolean | null; physical_vector: boolean | null; trigger: boolean }>;
+      meaning_rank: number | null; physical_word: boolean | null; physical_vector: boolean | null; trigger: boolean;
+      /** CP-stm-114: the window that supplied the row's word score (OWL regimes only). */
+      owl_window?: { kind: string; piece: number } }>;
   };
 }
 
@@ -185,13 +192,88 @@ interface TargetObservationLike {
  * page's delivered rows by position (deferred rows are absent).
  */
 export interface SearchPresentationFacts {
-  rows: ReadonlyArray<{ shown: 'full' | 'passages' | 'summary'; content_bytes: number; displayed_bytes: number }>;
+  /** CP-stm-120 M1 (payload v4): `displaced_for_lane` marks a row stepped down to make room for lane rows. */
+  rows: ReadonlyArray<{ shown: 'full' | 'passages' | 'summary'; content_bytes: number; displayed_bytes: number; displaced_for_lane?: true }>;
   next_offset: number | null;
   read_output_max_bytes: number;
   read_full_text_max_bytes: number;
   shortened_to_passages: number;
   reduced_to_summary: number;
   deferred_to_next_page: number;
+  /**
+   * CP-stm-120 M1 (payload v4): ranked rows stepped down to make room for OWL lane rows (outside the OWL regimes absent).
+   * `rows[].shown` gives each row's final form; the three counts above are the ranked fit's own steps.
+   */
+  displaced_for_lane?: number;
+}
+
+/**
+ * CP-stm-114 (payload v3): what the OWL regime delivered beside the ranked rows, read from the rendered output rather
+ * than from what the ranker selected. Holder-lane rows are recorded only here, with their own lane positions and spans,
+ * never in `page`: `search_fetch_routes` reads `page` alone, so a holder is not indexed as a ranked position and a later
+ * fetch of it implies no rank. (The view cannot carry a lane without DDL; `$.owl.lane.rows` holds the exposure.)
+ */
+export interface SearchOwlDelivery {
+  /** The ranker's exact-route outcome for the call; 'none' = the query is not a covered literal, so the ordinary path ran. */
+  exact: 'exact' | 'fallthrough' | 'none';
+  lane: {
+    /** Rows the lane may hold, the rows the ranker selected, and how many of those the rendered output holds. */
+    size: number; selected: number; delivered: number; omitted: number;
+    /** In the ranker's lane order; `lane_rank` is that position (1-based), `span` the matched piece's UTF-16 range. */
+    rows: Array<{ lane: true; canonical_id: string; target: string; lane_rank: number; span: [number, number]; delivered: boolean;
+      /** CP-stm-120 M1 (payload v4), delivered rows only: 'span' shows the whole span, 'excerpt' its opening (passage_partial). */
+      form?: 'span' | 'excerpt';
+      score: number; cos_eff: number; piece: number; pieces: number }>;
+  };
+  /** Per delivered ranked row, by position: the passage the page showed from an OWL window, else null. */
+  pagePassages: ReadonlyArray<{ span: [number, number]; partial: boolean } | null>;
+}
+
+/**
+ * CP-stm-120 M2 (payload v4): where one search call's time went, in milliseconds (two decimals). `query_vector_ms` is the
+ * wait for query vectors (null: none requested); `rank_ms` the rest of the search (reads, scoring, every project's pass);
+ * `present_ms` laying out the page and its text (null when no page was presented). The observation's own start-to-record
+ * time also holds what none of these counts (session lookups, Mode 3 logging, the record itself).
+ */
+export interface SearchTiming { query_vector_ms: number | null; rank_ms: number; present_ms: number | null }
+const ms2 = (value: number): number => Math.round(Math.max(0, value) * 100) / 100;
+export function searchTiming(searchMs: number, queryVectorMs: number | undefined, presentMs: number | null): SearchTiming {
+  return { query_vector_ms: queryVectorMs === undefined ? null : ms2(queryVectorMs), rank_ms: ms2(searchMs - (queryVectorMs ?? 0)),
+    present_ms: presentMs === null ? null : ms2(presentMs) };
+}
+
+const isSpan = (value: unknown): value is [number, number] =>
+  Array.isArray(value) && value.length === 2 && typeof value[0] === 'number' && typeof value[1] === 'number';
+
+/**
+ * The OWL delivery facts of one call, from successful homes' sink and the presented rows (`page.value.results`):
+ * lane rows are the rendered rows carrying `lane`, matched to the selected rows by project, entry ID and the whole span
+ * (CP-stm-114 3.6's counting rule); every other rendered row is a ranked row, in page order. Null without a sink.
+ */
+export function owlDeliveryOf(sink: OwlSinkOut | null | undefined, rendered: readonly unknown[]): SearchOwlDelivery | null {
+  if (!sink) return null;
+  const shownLane = new Map<string, { span: [number, number]; partial: boolean }>();
+  const pagePassages: Array<{ span: [number, number]; partial: boolean } | null> = [];
+  for (const item of rendered) {
+    if (item === null || typeof item !== 'object') continue;
+    const row = item as Record<string, unknown>;
+    if (typeof row.lane === 'string') {
+      if (typeof row.entry_id === 'string' && isSpan(row.span)) {
+        shownLane.set(`${typeof row.project_id === 'string' ? row.project_id : ''}|${row.entry_id}`, { span: row.span, partial: row.passage_partial === true });
+      }
+      continue;
+    }
+    pagePassages.push(isSpan(row.passage_span) ? { span: [row.passage_span[0], row.passage_span[1]], partial: row.passage_partial === true } : null);
+  }
+  const rows = sink.lane.map((l, index) => {
+    const seen = shownLane.get(`${l.project_id}|${l.entry_id}`);
+    const delivered = seen !== undefined && seen.span[0] === l.start && seen.span[1] === l.end;
+    return { lane: true as const, canonical_id: l.entry_id, target: l.project_id, lane_rank: index + 1, span: [l.start, l.end] as [number, number],
+      delivered, ...(delivered ? { form: seen!.partial ? 'excerpt' as const : 'span' as const } : {}),
+      score: l.lambda, cos_eff: l.cos_eff, piece: l.best_piece, pieces: l.pieces };
+  });
+  const delivered = rows.filter(row => row.delivered).length;
+  return { exact: sink.exact, lane: { size: sink.lane_size, selected: rows.length, delivered, omitted: rows.length - delivered, rows }, pagePassages };
 }
 
 /** Record one accepted logical sams_search (any route, including zero, exact, metadata, fallback and error). */
@@ -205,20 +287,40 @@ export function recordSearchObservation(site: ObservationSite, input: {
   presentation?: SearchPresentationFacts | null;
   /** CP-stm-099: the observation ID already returned to the caller as `search_ref`. */
   observationId?: string;
+  /**
+   * CP-stm-114 (payload v3): the regime the search selected for the call (a target that fell back to L1 says so in its own
+   * record). Absent or null when the search never reached the ranker: the metadata, entry-ID and inactive-type routes.
+   */
+  regime?: string | null;
+  /** Classified reason for the selected fallback; no query text, worker error text or timing is recorded. */
+  regimeReason?: { readonly reason: string; readonly detail?: string };
+  /** An unreadable home's role/qualification metadata caused the disclosed non-8B default. */
+  spaceMetadataUnavailable?: SearchOutput['space_metadata_unavailable'];
+  /** CP-stm-114 (payload v3): the OWL delivery facts (`owlDeliveryOf`); absent on error responses and outside the OWL regimes. */
+  owl?: SearchOwlDelivery | null;
+  /** CP-stm-120 M2 (payload v4): where the call's time went (`searchTiming`); absent when the caller did not measure it. */
+  timing?: SearchTiming | null;
 }): boolean {
   return observeNonfatally(() => {
   const text = typeof input.text === 'function' ? input.text() : input.text;
   const offset = input.effectiveOffset ?? 0;
   const presented = input.errorCode === null ? input.presentation ?? null : null;
+  const owl = input.errorCode === null ? input.owl ?? null : null;
+  // Passage facts are positional: they apply only when they cover exactly the ranked rows recorded below.
+  const passages = owl && owl.pagePassages.length === (input.results ?? []).length ? owl.pagePassages : null;
   const page = (input.results ?? []).map((row, index) => {
     const target = input.targets.find(t => t.project_id === row.project_id)?.observation ?? null;
     const own = target?.page.find(p => p.entry_id === row.entry_id) ?? null;
     const shown = presented?.rows[index];
+    const passage = passages?.[index] ?? null;
     return { canonical_id: row.entry_id, target: row.project_id, rank: offset + index + 1,
       target_rank: own?.rank ?? null, final_score: own?.final_score ?? null, cosine: own?.cosine ?? null, coverage: own?.coverage ?? null,
       word_rank: own?.word_rank ?? null, meaning_rank: own?.meaning_rank ?? null, physical_word: own?.physical_word ?? null,
       physical_vector: own?.physical_vector ?? null, trigger: own?.trigger ?? null, class: row.class ?? null, overlays: row.overlays ?? null,
-      ...(shown ? { shown: shown.shown, content_bytes: shown.content_bytes, displayed_bytes: shown.displayed_bytes } : {}) };
+      ...(shown ? { shown: shown.shown, content_bytes: shown.content_bytes, displayed_bytes: shown.displayed_bytes,
+        ...(shown.displaced_for_lane ? { displaced_for_lane: true } : {}) } : {}),
+      ...(own?.owl_window ? { owl_window: own.owl_window } : {}),
+      ...(passage ? { passage_span: passage.span, ...(passage.partial ? { passage_partial: true } : {}) } : {}) };
   });
   // Degraded read: a B2c target that could not use the word-match index (or fell back to L1).
   for (const t of input.targets) {
@@ -232,17 +334,25 @@ export function recordSearchObservation(site: ObservationSite, input: {
     request: originalRequest(input.args),
     effective: { max_results: input.effectiveMaxResults, offset },
     family: input.family, route: input.route,
+    ...(input.regime ? { regime: input.regime } : {}),
+    ...(input.regimeReason ? { regime_reason: input.regimeReason } : {}),
+    ...(input.spaceMetadataUnavailable?.length ? { space_metadata_unavailable: input.spaceMetadataUnavailable } : {}),
     targets: input.targets.map(t => ({ project_id: t.project_id, ...(t.observation ? { ...t.observation, page: undefined } : { observation: null }) })),
     // An error response listed nothing to the caller: its computed page is kept as undelivered evidence, outside `page`,
     // so search_fetch_routes never joins a fetch to a listing the caller did not receive (gate (g) M1-a, same rule).
+    // The same rule keeps holder-lane rows out of `page` and in `owl.lane.rows` (CP-stm-114; SearchOwlDelivery).
     page: input.errorCode === null ? page : [], ...(input.errorCode === null ? {} : { undelivered_page: page }),
     total_matches: input.totalMatches,
     ...(presented ? {
       next_offset: presented.next_offset,
       presentation: { read_output_max_bytes: presented.read_output_max_bytes, read_full_text_max_bytes: presented.read_full_text_max_bytes,
         shortened_to_passages: presented.shortened_to_passages, reduced_to_summary: presented.reduced_to_summary,
-        deferred_to_next_page: presented.deferred_to_next_page },
+        deferred_to_next_page: presented.deferred_to_next_page,
+        ...(presented.displaced_for_lane !== undefined ? { displaced_for_lane: presented.displaced_for_lane } : {}) },
     } : {}),
+    ...(owl ? { owl: { exact: owl.exact, lane: owl.lane } } : {}),
+    // Null is recorded (ranking threw); absence means the caller did not measure.
+    ...(input.timing !== undefined ? { timing: input.timing } : {}),
     produced: producedTextFacts(text, site.surface, site.outputLimits),
     error_code: input.errorCode,
   };
@@ -337,15 +447,78 @@ export function recordFetchObservation(site: ObservationSite, input: {
  * serialization, payload, append) runs inside this boundary. A failure anywhere is a counted, content-free loss
  * (`prepare:<code>`); nothing is thrown back to the tool and no partial or fabricated event is written.
  */
-export function observeNonfatally(record: () => boolean): boolean {
+export function observeNonfatally(record: () => boolean,
+  counters: { lost: number; last_loss_code: string | null } = searchObservationProcessCounters): boolean {
   try { return record(); }
   catch (error) {
-    searchObservationProcessCounters.lost++;
+    counters.lost++;
     let code = 'unknown';
     try { code = observationErrorCode(error); } catch { /* code stays unknown */ }
-    searchObservationProcessCounters.last_loss_code = `prepare:${code}`;
+    counters.last_loss_code = `prepare:${code}`;
     return false;
   }
+}
+
+/** CP-stm-113: same caller-connection/zero-wait transaction as A2, with strictly separate counters and population. */
+export function appendFileSearchObservation(db: Database, sessionDb: Database | null, record: Omit<ObservationRecord, 'kind'>): boolean {
+  let inTransaction = false;
+  try {
+    const { root, evidence } = resolveRootSession(sessionDb, record.executorSessionId);
+    const payload = JSON.stringify(record.payload), bytes = Buffer.byteLength(payload, 'utf8');
+    if (db.inTransaction) throw Object.assign(new Error(), { code: 'in_transaction' });
+    if (!tryBeginImmediate(db, 0)) throw Object.assign(new Error(), { code: 'SQLITE_BUSY' });
+    inTransaction = true;
+    db.query(`INSERT INTO file_search_observations(observation_id,owner_project_uuid,executor_session_id,
+      executor_message_id,observed_agent_id,host_call_id,root_session_id,root_evidence_json,started_at_ms,
+      produced_at_ms,payload_version,payload_json,stored_payload_bytes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      record.observationId ?? randomUUID(), record.ownerProjectUuid, record.executorSessionId, record.executorMessageId,
+      record.observedAgentId, record.hostCallId ?? null, root, JSON.stringify(evidence), record.startedAtMs,
+      record.producedAtMs, FILE_SEARCH_OBSERVATION_PAYLOAD_VERSION, payload, bytes);
+    if (db.query(`UPDATE file_search_observation_meta SET events=events+1,payload_bytes=payload_bytes+? WHERE id=1`).run(bytes).changes !== 1) {
+      throw Object.assign(new Error(), { code: 'meta_missing' });
+    }
+    db.exec("UPDATE project_meta SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT),modified_at=datetime('now') WHERE key='backup_change_counter'");
+    db.exec('COMMIT'); inTransaction = false;
+    fileSearchObservationProcessCounters.appended++;
+    return true;
+  } catch (error) {
+    if (inTransaction) { try { db.exec('ROLLBACK'); } catch { /* counted below */ } }
+    fileSearchObservationProcessCounters.lost++;
+    fileSearchObservationProcessCounters.last_loss_code = observationErrorCode(error);
+    return false;
+  }
+}
+
+/** Hash original chunks, not the presenter's smaller location rows. Hashes use UTF-8; lengths are UTF-16 units. */
+export function recordFileSearchObservation(site: ObservationSite, input: {
+  args: unknown; effectiveMaxResults: number; result: FileSearchOutput | null;
+  presentation: { locations: number[]; residual: boolean; budget: number } | null;
+  regime: Record<string, unknown>; text: string | (() => string); errorCode: string | null; startedAtMs: number;
+}): boolean {
+  return observeNonfatally(() => {
+    const result = input.result;
+    const hash = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
+    const page = input.errorCode === null ? (result?.results ?? []).map((row, index) => ({
+      rank: index + 1, project_id: row.project_id, file_path: row.file_path, line_start: row.line_start, line_end: row.line_end,
+      source_start_utf16: row.source_start_utf16 ?? null, source_end_utf16: row.source_end_utf16 ?? null,
+      section_heading_sha256: row.section_heading === null ? null : hash(row.section_heading),
+      section_heading_units: row.section_heading?.length ?? 0,
+      chunk_sha256: hash(row.chunk_content), chunk_units: row.chunk_content.length, score: row.score, match_type: row.match_type,
+      shown: input.presentation?.locations.includes(index) ? 'location' : 'whole',
+    })) : [];
+    const payload = { surface: site.surface, request: originalRequest(input.args), effective: { max_results: input.effectiveMaxResults },
+      sources: result?.sources ?? { mode: 'local' }, meaning_skipped: result?.meaning_skipped ?? null,
+      semantic_unavailable: result?.semantic_unavailable ?? null, file_index: result?.file_index ?? null, page,
+      total_matches: result?.total_matches ?? null, truncated: result?.truncated ?? null,
+      presentation: input.errorCode === null ? input.presentation : null, regime: input.regime,
+      produced: producedTextFacts(typeof input.text === 'function' ? input.text() : input.text, site.surface), error_code: input.errorCode };
+    if (!site.db) {
+      fileSearchObservationProcessCounters.lost++; fileSearchObservationProcessCounters.last_loss_code = 'no_connection'; return false;
+    }
+    return appendFileSearchObservation(site.db, site.sessionDb, { ownerProjectUuid: site.ownerProjectUuid,
+      executorSessionId: site.executorSessionId, executorMessageId: site.executorMessageId, observedAgentId: site.observedAgentId,
+      hostCallId: site.hostCallId, startedAtMs: input.startedAtMs, producedAtMs: Date.now(), payload });
+  }, fileSearchObservationProcessCounters);
 }
 
 /** A stable, content-free error code for an observation (never a message or stack). */

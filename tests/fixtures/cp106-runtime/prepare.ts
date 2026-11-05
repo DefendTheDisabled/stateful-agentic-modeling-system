@@ -86,7 +86,8 @@ try {
     WHERE kind = 'search' ORDER BY event_seq`).all() as Array<{ observation_id: string; payload_version: number; payload_json: string }>;
   const queries: Array<{ id: string; text: string; payloadVersion: number }> = [], seen = new Set<string>();
   for (const row of observations) {
-    assert([1, 2].includes(row.payload_version) && typeof row.payload_json === 'string');
+    // Payload versions 1-3 all carry request.values.query; version 3 (CP-stm-114) only adds JSON keys, no schema stamp.
+    assert([1, 2, 3, 4].includes(row.payload_version) && typeof row.payload_json === 'string');
     const value = JSON.parse(row.payload_json)?.request?.values?.query;
     if (typeof value === 'string' && value.trim() && !seen.has(value)) {
       seen.add(value); if (queries.length < 50) queries.push({ id: row.observation_id, text: value, payloadVersion: row.payload_version });

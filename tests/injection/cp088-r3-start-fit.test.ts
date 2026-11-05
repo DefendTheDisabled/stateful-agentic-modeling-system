@@ -270,7 +270,8 @@ describe('CP-stm-088 r3 A1/A2 - samples and the pattern', () => {
 
 describe('CP-stm-088 r3 B1/D1 - the condition and what quiets it', () => {
   test('the tag names allowance and per-section shortened counts and parses back', () => {
-    const condition = { allowance: 25000, shortened: { backbone: 4, collaborators: 11, pins: 12 } };
+    // CP-stm-117 C4: a tag without a size parses with held null and renders as written.
+    const condition = { allowance: 25000, shortened: { backbone: 4, collaborators: 11, pins: 12 }, held: null };
     expect(conditionTag(condition)).toBe('startfit-a25000-b4-c11-p12');
     expect(parseConditionTag('startfit-a25000-b4-c11-p12')).toEqual(condition);
     for (const bad of ['startfit-25000-4-11-12', 'startfit-a25000-b4-c11', 'origin-user', 7, `startfit-a25000-b${'9'.repeat(310)}-c0-p0`])
@@ -278,11 +279,12 @@ describe('CP-stm-088 r3 B1/D1 - the condition and what quiets it', () => {
   });
 
   test('covers: same allowance and no section shortened more; more in any section or another allowance re-arms', () => {
-    const assessed = { allowance: 25000, shortened: { backbone: 4, collaborators: 11, pins: 12 } };
-    expect(covers(assessed, assessed)).toBe(true);
-    expect(covers(assessed, { allowance: 25000, shortened: { backbone: 2, collaborators: 11, pins: 0 } })).toBe(true);
-    expect(covers(assessed, { allowance: 25000, shortened: { backbone: 5, collaborators: 11, pins: 12 } })).toBe(false);
-    expect(covers(assessed, { allowance: 30000, shortened: { backbone: 0, collaborators: 0, pins: 0 } })).toBe(false);
+    // CP-stm-117 C4: current conditions carry their held size; this legacy tag covers it up to 1.2x the allowance.
+    const assessed = { allowance: 25000, shortened: { backbone: 4, collaborators: 11, pins: 12 }, held: null };
+    expect(covers(assessed, { ...assessed, held: 24800 })).toBe(true);
+    expect(covers(assessed, { allowance: 25000, shortened: { backbone: 2, collaborators: 11, pins: 0 }, held: 24800 })).toBe(true);
+    expect(covers(assessed, { allowance: 25000, shortened: { backbone: 5, collaborators: 11, pins: 12 }, held: 24800 })).toBe(false);
+    expect(covers(assessed, { allowance: 30000, shortened: { backbone: 0, collaborators: 0, pins: 0 }, held: 24800 })).toBe(false);
   });
 
   test('accepted residual: a different set of shortened entries at the same counts stays covered', () => {
@@ -319,7 +321,7 @@ describe("CP-stm-088 r3 B1 - the Start fit notice in state-manager's instruction
   const NOTICE = '## Start fit\n\nSession starts sampled in this project showed model entries as summary lines for lack of room on 2 of the last 2 observed start days, '
     + 'at an advisory held allowance of 25,000 rendered tokens. Latest sample (2026-10-14T09:00Z): collaborator profiles 11 of 13, kept in view 12 of 12 '
     + 'shown as summaries; standing decisions 5,292 rendered tokens over their share; everything except the index took 24,849 rendered tokens and would take '
-    + 'about 41,211 with nothing shortened. This condition is `startfit-a25000-b0-c11-p12`. Assess it within this request as Session-start model curation, item 11, Start fit, describes.';
+    + 'about 41,211 with nothing shortened. This condition is `startfit-a25000-b0-c11-p12-h24849`. Assess it within this request as Session-start model curation, item 11, Start fit, describes.';
 
   test('shown to state-manager while the pattern holds and nothing covers it; never to other agents or outside adoption', () => {
     pattern();
@@ -342,7 +344,7 @@ describe("CP-stm-088 r3 B1 - the Start fit notice in state-manager's instruction
     expect(handler.getInstructions('state-manager', true, 'sm2')).not.toContain('## Start fit');
     const grown = chain(sample('2026-10-13', { collaborators: 11, pins: 12 }), sample('2026-10-15', { backbone: 1, collaborators: 11, pins: 12 }));
     db.prepare('UPDATE project_meta SET value = ? WHERE key = ?').run(JSON.stringify(grown), START_FIT_KEY);
-    expect(handler.getInstructions('state-manager', true, 'sm3')).toContain('`startfit-a25000-b1-c11-p12`');
+    expect(handler.getInstructions('state-manager', true, 'sm3')).toContain('`startfit-a25000-b1-c11-p12-h24800`');
   });
 
   test('no record, a pattern that does not hold, or an unreadable record shows nothing', () => {
@@ -361,7 +363,7 @@ describe('CP-stm-088 r3 D1 - sams_status start_fit', () => {
     expect(startFitStatus(db, '{"version":2,"days":[]}')).toEqual({ unreadable: 'record format 2 is newer than this build reads' });
     const record = chain(sample('2026-10-13', { backbone: 4 }), sample('2026-10-14', { backbone: 4 }, { ids: ['p:2', 'p:3', 'p:4', 'p:5'], ids_total: 4 }))!;
     expect(startFitStatus(db, JSON.stringify(record))).toMatchObject({ pattern_holds: true, notice_due: true, misfit_days: 2,
-      observed_days: 2, condition: 'startfit-a25000-b4-c0-p0', latest: { day: '2026-10-14', ids: ['p:2', 'p:3', 'p:4', 'p:5'], ids_total: 4 },
+      observed_days: 2, condition: 'startfit-a25000-b4-c0-p0-h24800', latest: { day: '2026-10-14', ids: ['p:2', 'p:3', 'p:4', 'p:5'], ids_total: 4 },
       days: [{ day: '2026-10-14' }, { day: '2026-10-13' }], assessments: [], assessments_clipped: false, covered_by: null });
     seed(61, { subject: START_FIT_ASSESSMENT.subject_id, tags: ['startfit-a25000-b4-c0-p0'] });
     expect(startFitStatus(db, JSON.stringify(record))).toMatchObject({ notice_due: false, covered_by: 'p:61',

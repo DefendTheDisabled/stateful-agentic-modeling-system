@@ -135,9 +135,11 @@ export type FailureReason =
   | 'queue_full'
   | 'timeout'
   | 'worker_failed'
-  | 'model_unavailable';
+  | 'model_unavailable'
+  | 'input_refused';
 
-export const FAILURE_REASONS: readonly FailureReason[] = [
+/** Incumbent v2 reasons. input_refused is admitted separately, only in profile v3. */
+export const FAILURE_REASONS: readonly Exclude<FailureReason, 'input_refused'>[] = [
   'unavailable', 'profile_mismatch', 'invalid_request', 'queue_full', 'timeout',
   'worker_failed', 'model_unavailable',
 ] as const;
@@ -499,7 +501,9 @@ export function isWorkerGeneration(value: unknown): value is string | null {
   return value === null || (typeof value === 'string' && /^[0-9a-f]{32}$/.test(value));
 }
 
-export function parseResponseHeader(json: string): ParseResult<ResponseHeader> {
+export function parseResponseHeader(json: string, dimensionsExpected = VECTOR_DIMENSIONS,
+  profileVersion: ComparedCore['profileVersion'] = '2'): ParseResult<ResponseHeader> {
+  if (dimensionsExpected !== (profileVersion === '3' ? 1024 : VECTOR_DIMENSIONS)) return reject('profile dimensions');
   const obj = parseStrictObject(json);
   if (!obj.ok) return obj;
   const o = obj.value;
@@ -515,24 +519,26 @@ export function parseResponseHeader(json: string): ParseResult<ResponseHeader> {
     if (typeof itemCount !== 'number' || !Number.isInteger(itemCount) || itemCount < 0 || itemCount > MAX_ITEM_COUNT) {
       return reject('itemCount');
     }
-    if (dimensions !== VECTOR_DIMENSIONS) return reject('dimensions');
+    if (typeof dimensions !== 'number' || dimensions !== dimensionsExpected) return reject('dimensions');
     return { ok: true, value: { protocolVersion: PROTOCOL_VERSION, requestId: o.requestId, workerGeneration: o.workerGeneration, status: 'ok', itemCount, dimensions } };
   }
 
   if (o.status === 'error') {
     const keyError = exactKeys(o, FAILURE_HEADER_KEYS);
     if (keyError !== null) return reject(keyError);
-    if (typeof o.reason !== 'string' || !FAILURE_REASONS.includes(o.reason as FailureReason)) return reject('reason');
+    if (typeof o.reason !== 'string' || !(FAILURE_REASONS.some(reason => reason === o.reason)
+      || profileVersion === '3' && o.reason === 'input_refused')) return reject('reason');
     return { ok: true, value: { protocolVersion: PROTOCOL_VERSION, requestId: o.requestId, workerGeneration: o.workerGeneration, status: 'error', reason: o.reason as FailureReason } };
   }
 
   return reject('status');
 }
 
-export function encodeSuccessHeader(requestId: string, workerGeneration: string | null, itemCount: number): string {
+export function encodeSuccessHeader(requestId: string, workerGeneration: string | null, itemCount: number,
+  dimensions = VECTOR_DIMENSIONS): string {
   const header: SuccessHeader = {
     protocolVersion: PROTOCOL_VERSION, requestId, workerGeneration, status: 'ok',
-    itemCount, dimensions: VECTOR_DIMENSIONS,
+    itemCount, dimensions,
   };
   return JSON.stringify(header);
 }
@@ -992,6 +998,80 @@ export function parseWorkerRelease(json: string): ParseResult<WorkerReleaseFrame
 /* Vector payload — bitwise, and alignment-safe                               */
 /* ------------------------------------------------------------------------- */
 
+/** CP-stm-121 PRIVATE Linux llama startup frames. Pure codecs: never import the
+ * Linux native/bootstrap modules into this client-visible protocol closure.
+ * A3 must accept guarded only for the current unreaped, unstopped, starting
+ * Linux llama generation; independently re-read kernel guards/parent/scope,
+ * prove any prior server dead, publish before GO, and revalidate after awaits. */
+export const LINUX_SERVER_RELEASE_SCHEMA = 'sams.broker.linux-server-release/1' as const;
+export const LINUX_SERVER_GUARDED_SCHEMA = 'sams.broker.linux-server-guarded/1' as const;
+interface LinuxServerEnvelope {
+  readonly workerGeneration: string;
+  readonly bootId: string;
+  readonly uid: number;
+  readonly pidNamespace: { readonly device: string; readonly inode: string };
+  readonly server: { readonly pid: number; readonly startTicks: string };
+  /** Expected creating parent, not merely the PPID number. */
+  readonly worker: { readonly pid: number; readonly startTicks: string };
+}
+export interface LinuxServerGoFrame extends LinuxServerEnvelope {
+  readonly schema: typeof LINUX_SERVER_RELEASE_SCHEMA;
+  readonly type: 'server_go';
+}
+export interface LinuxServerGuardedFrame extends LinuxServerEnvelope {
+  readonly schema: typeof LINUX_SERVER_GUARDED_SCHEMA;
+  readonly type: 'server_guarded';
+  readonly guardPolicy: 'linux-x64-llama-server/1';
+  readonly guards: { readonly parentDeathSignal: 9; readonly noNewPrivileges: true;
+    readonly coreLimit: 1; readonly seccompFilters: number };
+}
+const SERVER_ENVELOPE_KEYS = ['schema', 'type', 'workerGeneration', 'bootId', 'uid', 'pidNamespace', 'server', 'worker'];
+const serverObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const serverU64 = (v: unknown, zero = false): v is string => typeof v === 'string' && /^(0|[1-9]\d{0,19})$/.test(v)
+  && (zero || v !== '0') && BigInt(v) <= 0xffffffffffffffffn;
+function serverIdentity(v: unknown): boolean {
+  return serverObject(v) && exactKeys(v, ['pid', 'startTicks']) === null && Number.isSafeInteger(v.pid)
+    && (v.pid as number) > 0 && (v.pid as number) <= 0x7fffffff && serverU64(v.startTicks);
+}
+function parseServerFrame(text: string, guarded: boolean): LinuxServerGoFrame | LinuxServerGuardedFrame | null {
+  if (Buffer.byteLength(text) > 2048) return null;
+  const obj = parseStrictObject(text); if (!obj.ok) return null;
+  const o = obj.value;
+  if (exactKeys(o, [...SERVER_ENVELOPE_KEYS, ...(guarded ? ['guardPolicy', 'guards'] : [])]) !== null
+    || o.schema !== (guarded ? LINUX_SERVER_GUARDED_SCHEMA : LINUX_SERVER_RELEASE_SCHEMA)
+    || o.type !== (guarded ? 'server_guarded' : 'server_go')
+    || typeof o.workerGeneration !== 'string' || !isWorkerGeneration(o.workerGeneration)
+    || typeof o.bootId !== 'string' || !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(o.bootId)
+    || !Number.isSafeInteger(o.uid) || (o.uid as number) < 0 || (o.uid as number) > 0xffffffff
+    || !serverObject(o.pidNamespace) || exactKeys(o.pidNamespace, ['device', 'inode']) !== null
+    || !serverU64(o.pidNamespace.device, true) || !serverU64(o.pidNamespace.inode)
+    || !serverIdentity(o.server) || !serverIdentity(o.worker)) return null;
+  if (guarded && (o.guardPolicy !== 'linux-x64-llama-server/1' || !serverObject(o.guards)
+    || exactKeys(o.guards, ['parentDeathSignal', 'noNewPrivileges', 'coreLimit', 'seccompFilters']) !== null
+    || o.guards.parentDeathSignal !== 9 || o.guards.noNewPrivileges !== true || o.guards.coreLimit !== 1
+    || !Number.isSafeInteger(o.guards.seccompFilters) || (o.guards.seccompFilters as number) < 2)) return null;
+  return o as unknown as LinuxServerGoFrame | LinuxServerGuardedFrame;
+}
+export function parseServerGuarded(text: string): LinuxServerGuardedFrame | null {
+  return parseServerFrame(text, true) as LinuxServerGuardedFrame | null;
+}
+export function parseServerGo(text: string): LinuxServerGoFrame | null {
+  return parseServerFrame(text, false) as LinuxServerGoFrame | null;
+}
+export function encodeServerGuarded(frame: LinuxServerGuardedFrame): string {
+  const text = JSON.stringify(frame); if (!parseServerGuarded(text)) throw new Error('linux_server_guarded_invalid'); return text;
+}
+export function encodeServerGo(frame: LinuxServerGoFrame): string {
+  const text = JSON.stringify(frame); if (!parseServerGo(text)) throw new Error('linux_server_go_invalid'); return text;
+}
+/** A go is permission for THIS attempt, not any valid identity/generation. */
+export function serverGoMatches(go: LinuxServerGoFrame, expected: LinuxServerEnvelope): boolean {
+  return go.workerGeneration === expected.workerGeneration && go.bootId === expected.bootId && go.uid === expected.uid
+    && go.pidNamespace.device === expected.pidNamespace.device && go.pidNamespace.inode === expected.pidNamespace.inode
+    && go.server.pid === expected.server.pid && go.server.startTicks === expected.server.startTicks
+    && go.worker.pid === expected.worker.pid && go.worker.startTicks === expected.worker.startTicks;
+}
+
 /** §4.6 fixes little-endian Float32 in both directions, so a big-endian host is a protocol
  *  violation rather than a different profile (§3.5.1, "Deliberate omissions"). */
 export const HOST_IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
@@ -1005,12 +1085,12 @@ export const HOST_IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)
  * is also byte-for-byte the convention the step-1 oracle used to produce its base64
  * (`Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength)`), so A1 compares like with like.
  */
-export function encodeVectorPayload(vectors: readonly Float32Array[]): Uint8Array {
+export function encodeVectorPayload(vectors: readonly Float32Array[], dimensions = VECTOR_DIMENSIONS): Uint8Array {
   if (!HOST_IS_LITTLE_ENDIAN) throw new Error('big-endian host: §4.6 fixes little-endian Float32');
-  const out = new Uint8Array(vectors.length * VECTOR_DIMENSIONS * FLOAT32_BYTES);
+  const out = new Uint8Array(vectors.length * dimensions * FLOAT32_BYTES);
   let offset = 0;
   for (const v of vectors) {
-    if (v.length !== VECTOR_DIMENSIONS) throw new Error(`vector length ${v.length} != ${VECTOR_DIMENSIONS}`);
+    if (v.length !== dimensions) throw new Error(`vector length ${v.length} != ${dimensions}`);
     out.set(new Uint8Array(v.buffer, v.byteOffset, v.byteLength), offset);
     offset += v.byteLength;
   }
@@ -1029,7 +1109,7 @@ export function encodeVectorPayload(vectors: readonly Float32Array[]): Uint8Arra
 export function decodeVectorPayload(bytes: Uint8Array, itemCount: number, dimensions: number): ParseResult<Float32Array[]> {
   if (!HOST_IS_LITTLE_ENDIAN) return reject('big-endian host');
   if (!Number.isInteger(itemCount) || itemCount < 0 || itemCount > MAX_ITEM_COUNT) return reject('itemCount');
-  if (dimensions !== VECTOR_DIMENSIONS) return reject('dimensions');
+  if (dimensions !== VECTOR_DIMENSIONS && dimensions !== 1024) return reject('dimensions');
 
   const expected = itemCount * dimensions * FLOAT32_BYTES;
   if (bytes.byteLength !== expected) return reject(`payload ${bytes.byteLength} != expected ${expected}`);
@@ -1091,12 +1171,14 @@ export const L2_NORM_TOLERANCE = 1e-3;
  */
 export function vectorContractViolation(
   vectors: readonly Float32Array[],
-  profile: { readonly normalize: boolean },
+  profile: { readonly normalize: boolean; readonly dimensions?: number },
 ): string | null {
+  // CP-stm-108 C9: the width is the producing profile's stored dimension (nomic 768, the 8B 1,024).
+  const width = profile.dimensions ?? VECTOR_DIMENSIONS;
   for (let i = 0; i < vectors.length; i += 1) {
     const vector = vectors[i]!;
-    if (vector.length !== VECTOR_DIMENSIONS) {
-      return `vector ${i}: ${vector.length} components, expected ${VECTOR_DIMENSIONS}`;
+    if (vector.length !== width) {
+      return `vector ${i}: ${vector.length} components, expected ${width}`;
     }
 
     let sumOfSquares = 0;

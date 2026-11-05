@@ -23,17 +23,24 @@ import type {
 // CP-070 B-02: published JSON Schema does NOT validate a direct handler call, so the four
 // state-write handlers validate explicit `type` values at runtime before casting into core.
 import { assertActiveEntryType } from '../types.js';
+// CP-stm-111 §8.1: the file_category enum is the DDL's five categories, taken from the one typed list.
+import { FILE_CATEGORIES } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
 import { randomUUID } from 'node:crypto';
-import { hybridSearch, searchOffset, type EntryPresentationFacts, type SearchCallObservation } from '../read/search.js';
-import { presentSearchPage, type SearchPage } from './search-page.js';
+import { hybridSearch, searchOffset, type EntryPresentationFacts, type OwlSinkOut, type SearchCallObservation, type StateSearchPage } from '../read/search.js';
+import { owlRenderingOf, presentSearchPage, type SearchPage } from './search-page.js';
 import { presentFileSearchPage } from './file-search-page.js';
+import { FILE_SEARCH_DESCRIPTION, FILE_SEARCH_PATH_PATTERN_DESCRIPTION, FILE_SEARCH_SECTION_HEADING_DESCRIPTION } from './read-output-text.js';
 import { readFullTextThreshold, readOutputBudget } from './read-output.js';
 import { presentSessionSearch } from './session-search-page.js';
 import { SEARCH_RANKING_FAMILY, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
 import {
-  recordSearchObservation, recordFetchObservation, readObservationWatermark, observationErrorCode, observeNonfatally, type ObservationSite,
+  recordSearchObservation, recordFetchObservation, recordFileSearchObservation, fileSearchObservationProcessCounters,
+  readObservationWatermark, observationErrorCode, observeNonfatally, owlDeliveryOf, searchTiming, type ObservationSite,
 } from './search-observations.js';
+import { fileSearchRegime } from './file-search-regime.js';
+import { FILE_SEARCH_MAX_RESULTS } from '../constants.js';
+import type { FileSearchOutput, FileSearchParams } from '../types.js';
 import { getState, executeSamsSQL } from '../read/tools.js';
 import { citedCurrencyNoteClauses } from '../read/cited-currency.js';
 import { withSemanticUnavailable, meaningCue } from '../embedding/visibility.js';
@@ -45,9 +52,9 @@ import { logMode3Retrievals, CREATION_SUMMARY_DESCRIPTION, UPDATE_SUMMARY_DESCRI
   CONTENT_DESCRIPTION, NEW_CONTENT_DESCRIPTION, UPDATE_CONTENT_EDITS_DESCRIPTION, SUPERSEDE_CONTENT_EDITS_DESCRIPTION,
   SUPERSEDE_VERSION_DESCRIPTION, EDIT_OP_DESCRIPTION, EDIT_OLD_TEXT_DESCRIPTION, EDIT_NEW_TEXT_DESCRIPTION,
   EDIT_ANCHOR_DESCRIPTION, EDIT_TEXT_DESCRIPTION, SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION,
-  MERGE_DIFFERENT_SUBJECT_DESCRIPTION } from './tools.js';
+  MERGE_DIFFERENT_SUBJECT_DESCRIPTION, RATE_DESCRIPTION } from './tools.js';
 import { getContext } from '../injection/pipeline.js';
-import { executeFileSearchAsync } from '../files/search.js';
+import { executeFileSearchAsync, type FileRequestSpace } from '../files/search.js';
 import {
   resolveProjectFilter,
   buildSessionListScope,
@@ -308,7 +315,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'sams_search',
-      description: 'Search and filter state entries. When query is provided: ' + SEARCH_RANKING_DESCRIPTION + ' A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\'s UUID). A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Every project searched is searched the same way as this one and ranked as it ranks its own entries, and results are merged by score; an entry-ID query for this project still returns that entry. Searches that ask for other projects return sources: each project searched and how, and any that could not be searched or were searched only in part; a successful entry-ID lookup returns without sources. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant entries beyond the top results. When query is omitted: structured metadata filter returning entries by modified_at DESC. Supports all metadata filters in both modes. Each result carries epistemic_status; an invalidated result also carries invalid_at and, when its current replacement can be determined, superseded_by: the ID of that replacement (absent means none was determined).' + SEARCH_LABEL_DESCRIPTION,
+      description: 'Search and filter state entries. When query is provided: ' + SEARCH_RANKING_DESCRIPTION + ' A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\'s UUID). A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Query ranking is selected for the whole request, and results are merged by score; an entry-ID query for this project still returns that entry. Searches that ask for other projects return sources: each project searched and how, and any that could not be searched or were searched only in part; a successful entry-ID lookup returns without sources. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant entries beyond the top results. When query is omitted: structured metadata filter returning entries by modified_at DESC. Supports all metadata filters in both modes. Each result carries epistemic_status; an invalidated result also carries invalid_at and, when its current replacement can be determined, superseded_by: the ID of that replacement (absent means none was determined).' + SEARCH_LABEL_DESCRIPTION,
       inputSchema: {
         type: 'object',
         properties: {
@@ -358,26 +365,40 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         const observation: SearchCallObservation = { family: SEARCH_RANKING_FAMILY, route: null, targets: [] };
         let result: Awaited<ReturnType<typeof hybridSearch>> | null = null;
         let page: SearchPage | null = null;
+        // CP-stm-114: the same delivery container the native tool supplies, so both surfaces present and record one page.
+        const stateSearchPage: StateSearchPage = {};
+        let owlSink: OwlSinkOut | undefined;
+        // CP-stm-120 M2: the search's and the page's own time (performance clock); null until measured.
+        let searchMs: number | null = null, presentMs: number | null = null;
         try {
           const facts = new Map<string, EntryPresentationFacts>();
+          const searchStarted = performance.now();
           result = await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext, vecAvailable, federationDb,
-            resolvedConfig, undefined, undefined, observation, facts);
+            resolvedConfig, undefined, undefined, observation, facts, stateSearchPage);
+          searchMs = performance.now() - searchStarted;
+          owlSink = stateSearchPage.owl;
           // CP-stm-099 §4.4: presentation is inside the search-error path; the same threshold as native calls.
-          const annotated = withSemanticUnavailable(result, embeddingProvider);
+          // OWL captures the selected 8B provider's call loss; the base provider describes nomic.
+          const annotated = stateSearchPage.regime?.startsWith('owl') ? result : withSemanticUnavailable(result, embeddingProvider);
+          const presentStarted = performance.now();
           page = presentSearchPage(annotated as typeof result & Record<string, unknown>, {
             query: typeof params.query === 'string' ? params.query : '', route: observation.route,
             offset: searchOffset(params as unknown as SearchInput), facts,
             budget: readOutputBudget(resolvedConfig), fullMax: readFullTextThreshold(resolvedConfig),
             searchRef: `${uuidRow?.value ?? projectRow?.value ?? 'local'}/${observationId}`,
             noteClauses: rows => ({ ...citedCurrencyNoteClauses(rows), meaning_cue: meaningCue(annotated) }),
+            owl: owlRenderingOf(owlSink, stateSearchPage.laneParents),
           });
+          // The bridge returns the page object (the host serializes it); its layout time is the presenter's.
+          presentMs = performance.now() - presentStarted;
         } catch (error) {
           recordBridgeSearch(error);
           throw error;
         }
         // CP-030.03: Testing Effect for MCP bridge — log Mode 3 retrievals (the rows the page shows)
-        if (page.returnedRows.length && sessionContext?.session_id) {
-          logMode3Retrievals(db, page.returnedRows, sessionContext.session_id, federationDb);
+        if ((page.returnedRows.length || page.returnedLaneParents?.length) && sessionContext?.session_id) {
+          logMode3Retrievals(db, [...page.returnedRows, ...(page.returnedLaneParents ?? []).map(parent => ({ ...parent.row, ...parent.state,
+            home: parent.row.project_id === searchContext.project_id ? 'local' as const : 'remote' as const }))], sessionContext.session_id, federationDb);
         }
         recordBridgeSearch(null);
         return page.value;
@@ -390,6 +411,11 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
             text: () => (error === null && page ? JSON.stringify(page.value) : ''), errorCode: error === null ? null : observationErrorCode(error), startedAtMs,
             effectiveOffset: page?.effectiveOffset ?? (observation.route === 'exact_id' ? 0 : searchOffset(params as unknown as SearchInput)),
             presentation: error === null ? page?.facts ?? null : null, observationId,
+            regime: observation.regime ?? null,
+            regimeReason: observation.regime_reason,
+            spaceMetadataUnavailable: result?.space_metadata_unavailable,
+            owl: error === null && page ? owlDeliveryOf(owlSink, Array.isArray(page.value.results) ? page.value.results : []) : null,
+            timing: searchMs === null ? null : searchTiming(searchMs, observation.query_vector_ms, error === null ? presentMs : null),
           }));
         }
       },
@@ -475,7 +501,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'sams_rate_retrieval',
-      description: 'Rate the usefulness of a retrieved state entry (state-manager only)',
+      description: RATE_DESCRIPTION,
       inputSchema: {
         type: 'object',
         properties: {
@@ -495,14 +521,14 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'file_search',
-      description: 'Search project file contents (FTS5 keyword + optional vec0 semantic). Returns matching file chunks with file path, section heading, line range, and write authority. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Every project is searched the same way and results are merged by score. Searches that ask for other projects return sources: each project searched, how, and its root directory when known (file paths are relative to it), and any that could not be searched or were searched only in part. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant files beyond the top results.',
+      description: FILE_SEARCH_DESCRIPTION,
       inputSchema: {
         type: 'object',
         properties: {
           query: { type: 'string', description: 'Search query (natural language or keywords).' },
-          file_category: { type: 'string', enum: ['project_file', 'config', 'todo_registry', 'roadmap', 'sams_export'], description: 'Filter by file category.' },
-          file_path_pattern: { type: 'string', description: 'Glob pattern to filter by file path.' },
-          section_heading: { type: 'string', description: 'Filter by section heading (substring match).' },
+          file_category: { type: 'string', enum: [...FILE_CATEGORIES], description: 'Filter by file category.' },
+          file_path_pattern: { type: 'string', description: FILE_SEARCH_PATH_PATTERN_DESCRIPTION },
+          section_heading: { type: 'string', description: FILE_SEARCH_SECTION_HEADING_DESCRIPTION },
           cross_project: { type: 'boolean', description: 'Search every active federated project, this one included, unless project_ids or project_group selects projects.' },
           project_ids: { type: 'array', items: { type: 'string' }, description: 'Search exactly these projects (names or UUIDs); this project only if named. An empty list searches this project only; ignored when cross_project is false.' },
           project_group: { type: 'string', description: 'Search this group\'s member projects; this project only if a member. Used only when project_ids is not given.' },
@@ -511,15 +537,38 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         required: ['query'],
       },
       handler: async (params) => {
+        const startedAtMs = Date.now();
+        let observed: FileSearchOutput | null = null;
+        let requestSpace: FileRequestSpace | undefined; // CP-stm-108: the call's query space, for the regime
+        let presentation: Parameters<typeof recordFileSearchObservation>[1]['presentation'] = null;
+        const record = (text: string | (() => string), errorCode: string | null) => observeNonfatally(() => {
+          const site = bridgeObservationSite();
+          return recordFileSearchObservation(site, { args: params,
+            effectiveMaxResults: (params as unknown as FileSearchParams).max_results ?? resolvedConfig?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS,
+            result: observed, presentation, text, errorCode, startedAtMs,
+            regime: fileSearchRegime(db, federationDb, site.ownerProjectUuid, observed, requestSpace) });
+        }, fileSearchObservationProcessCounters);
+        try {
         const projectRow = db.query<{ value: string }, [string]>(
           'SELECT value FROM project_meta WHERE key = ?'
         ).get('project_id');
         const pid = projectRow?.value ?? projectId ?? 'local';
         const uuidRow = db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get('project_uuid');
         const result = await executeFileSearchAsync(db, params as any, embeddingProvider,
-          { project_id: pid, project_uuid: uuidRow?.value, ...(projectPath === undefined ? {} : { root: projectPath }) }, federationDb, resolvedConfig);
+          { project_id: pid, project_uuid: uuidRow?.value, ...(projectPath === undefined ? {} : { root: projectPath }) }, federationDb, resolvedConfig,
+          undefined, request => { requestSpace = request; });
         // CP-stm-099 Part E (§8): the same row forms as the native tool.
-        return presentFileSearchPage(withSemanticUnavailable(result, embeddingProvider) as typeof result & Record<string, unknown>, { budget: readOutputBudget(resolvedConfig) }).value;
+        const annotated = withSemanticUnavailable(result, embeddingProvider) as typeof result & Record<string, unknown>;
+        observed = annotated;
+        const budget = readOutputBudget(resolvedConfig);
+        const page = presentFileSearchPage(annotated, { budget });
+        presentation = { locations: page.locations, residual: page.residual, budget };
+        record(() => JSON.stringify(page.value), null);
+        return page.value;
+        } catch (error) {
+          record('', observationErrorCode(error));
+          throw error;
+        }
       },
     },
 

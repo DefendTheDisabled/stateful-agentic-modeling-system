@@ -14,6 +14,7 @@ import type { PluginInput, Hooks } from '@opencode-ai/plugin';
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, readFileSync, appendFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
+import { shouldReadGpuFacts } from '../embedding/mode.js';
 import { samsDebug } from '../core/debug.js';
 import {
   openDatabase,
@@ -59,6 +60,7 @@ import {
 } from '../core/embedding-health.js';
 import type { FileWatcher } from '../files/watcher.js';
 import { runFileIndexStartup } from '../files/startup.js';
+import { retainFileSearchObservations } from './file-search-retention.js';
 import type { ConfiguredRoster, EmbeddingProvider, SessionContext } from '../types.js';
 import type { LocalBrokerNotice } from '../embedding/broker/provider.js';
 import { ENTRY_TYPES } from '../types.js';
@@ -81,6 +83,7 @@ import { bindSessionSource, SessionOwnership } from '../session/session-director
 import type { SessionIndexRunner } from '../session/index.js';
 import { createOwnerToken, releaseSingleFlightOwner } from '../core/single-flight-registry.js';
 import { createEmbeddingRecoveryRuntime, prepareVectorRecoveryStartup } from '../lifecycle/embedding-recovery-runtime.js';
+import { canServeHere } from '../lifecycle/space-switch.js';
 import { getEmbeddingRecovery } from '../lifecycle/embedding-recovery.js';
 import { flushQueryEmbeddingMisses } from '../core/embedding-operational-log.js';
 import { createLivenessState, probeSessionPipeline } from './liveness.js';
@@ -164,6 +167,8 @@ export interface SAMSPluginState {
   fileWatcher: FileWatcher | null;
   /** Resolved SAMS configuration (§2.4) */
   resolvedConfig: SamsConfig;
+  /** Runtime coordinate shared by installer and config projection; never re-resolve after initialization. */
+  openCodeConfigDir?: string;
   /** S3: V1/V2 session-pipeline liveness tripwire signal (plugin/liveness.ts) */
   sessionPipeline: SessionPipelineState;
   /** Plugin initialized flag */
@@ -248,6 +253,7 @@ export interface InitializePluginOptions {
 export function initializePlugin(options?: InitializePluginOptions): SAMSPluginState {
   const projectPath = options?.projectPath ?? process.cwd();
   const environment = options?.environment ?? process.env;
+  const openCodeConfigDir = resolveOpenCodeConfigDir(environment);
 
   // ─── Configuration Resolution (§2.4) — BEFORE database init and logging ─
   // Hoisted so debug config is available before the first log call.
@@ -787,7 +793,10 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // Runs on every plugin load: compare-and-sync (missing → install, different → update, identical → skip).
   try {
     if (host?.installTemplates) host.installTemplates();
-    else logInstallResults(installTemplates(resolveOpenCodeConfigDir(environment)));
+    else {
+      const installResults = installTemplates(openCodeConfigDir, undefined, resolvedConfig.state_manager_definition);
+      logInstallResults(installResults);
+    }
   } catch (err) {
     samsDebug.warn('plugin', 'Template installation failed (non-fatal)', {
       error: err instanceof Error ? err.message : String(err),
@@ -898,6 +907,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
         // File config resolved from sams.json (§2.4)
         file_include_patterns: resolvedConfig.file_include_patterns,
         file_exclude_patterns: resolvedConfig.file_exclude_patterns,
+        file_scope_exclude_patterns: resolvedConfig.file_scope_exclude_patterns,
+        file_scope_allow_patterns: resolvedConfig.file_scope_allow_patterns,
         file_category_suffixes: resolvedConfig.file_category_suffixes,
         file_authority_patterns: resolvedConfig.file_authority_patterns,
         file_index_code_extensions: resolvedConfig.file_index_code_extensions,
@@ -912,10 +923,13 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       onPendingEmbeddings: () => getEmbeddingRecovery(db)?.resume('startup'),
       // Set on state asynchronously (mutable reference — CP-022.13)
       setWatcher: (watcher) => { state.fileWatcher = watcher; },
-    }).then(outcome => {
+    }).then(async outcome => {
       if (!backgroundAbort.signal.aborted && outcome === 'completed') {
         void getEmbeddingRecovery(db)?.resume('startup');
       }
+      // CP-stm-113: after file startup, off the plugin-init path; yield before bounded retention writes.
+      await new Promise(resolve => setTimeout(resolve, 0));
+      await retainFileSearchObservations(db, resolvedConfig, backgroundAbort.signal);
     });
   }, host?.claimLease ? [host.claimLease(dbPath, 'project_files')] : []);
   // ─── Assemble state ────────────────────────────
@@ -945,6 +959,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     fileWatcher,
     resolvedConfig,
     sessionPipeline,
+    openCodeConfigDir,
     initialized: true,
     owner: instanceOwner,
     backgroundAbort,
@@ -963,6 +978,11 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
         runOwned(kind, work, host.claimLease ? [host.claimLease(dbPath, 'state_entries')] : []),
       claim: host.claim,
     } : {}),
+    // CP-stm-108: the computer's space selection; servability is stream A's (S6), nomic-only until it is composed.
+    spaceSwitch: { selection: { gpuSpace: resolvedConfig.embedding_gpu_space, retiredSpaces: resolvedConfig.embedding_retired_spaces },
+      mode: resolvedConfig.embedding_mode ?? 'gpu', canServe: canServeHere(backgroundEmbeddingProvider), vecLoaded: dbVecLoaded,
+      backstopFederation: federationSelection.kind === 'selected' || federationSelection.kind === 'unavailable'
+        ? { kind: 'configured', root: federationSelection.root } : { kind: 'none' } },
   });
   embeddingRecovery.start();
   samsDebug.info('plugin', 'Init complete', {
@@ -977,9 +997,21 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     // the realm can suppress or falsify this line.
     healthCarrier,
   });
+  // CP-stm-122: no startup probe. Windows GPU/default modes measure; Linux explicit modes still suppress it.
+  // The existing background abort is first at shutdown; a pending import also observes it before doing work.
+  if (shouldReadGpuFacts(process.platform, { mode: resolvedConfig.embedding_mode ?? 'gpu', source: resolvedConfig.embedding_mode_source ?? 'default' })) {
+    void Promise.resolve().then(async () => {
+      if (backgroundAbort.signal.aborted) return;
+      const { measureCudaGpu, measureVulkanGpu } = await import('../embedding/gpu-detection.js');
+      if (backgroundAbort.signal.aborted) return;
+      await measureCudaGpu({ environment, signal: backgroundAbort.signal });
+      if (backgroundAbort.signal.aborted) return;
+      if (process.platform === 'win32') await measureVulkanGpu({ environment, signal: backgroundAbort.signal });
+    }).catch(() => { /* selection remains immutable; a later plugin start retries */ });
+  }
   return state;
   } catch (error) {
-    // v1 keeps Build N's startup failure behavior. Owned v2 setup alone unwinds here.
+    // v1 keeps Build N+2.1's startup failure behavior. Owned v2 setup alone unwinds here.
     if (host) {
       backgroundAbort.abort();
       try { releaseSingleFlightOwner(instanceOwner); } catch { /* still unwind handles */ }
@@ -1614,12 +1646,21 @@ export async function samsPlugin(input: PluginInput): Promise<Hooks> {
     sessionPipeline: state.sessionPipeline,  // S3: liveness annotation on session_* tools
   });
 
+  const stateManagerConfigHook = createWriteToolConfigHook({
+    definitionMode: state.resolvedConfig.state_manager_definition,
+    configDir: state.openCodeConfigDir,
+    onFailure: message => (input.client as any).tui?.showToast?.({ body: {
+      title: 'SAMS state-manager unavailable', message, variant: 'error', duration: 10000,
+    } }),
+  });
   return {
     tool: tools,
 
-    config: createWriteToolConfigHook(),
+    config: stateManagerConfigHook,
 
     'experimental.chat.system.transform': async (input: any, output: any) => {
+      // A real current blocker remains visible even with behavioral hooks switched off.
+      if (stateManagerConfigHook.failure) output.system.push(stateManagerConfigHook.failure);
       samsDebug.debug('plugin', 'system.transform hook fired', { sessionID: input?.sessionID });
       if (handleSystemTransform(state, input, output)) {
         samsDebug.info('plugin', 'System instructions pushed', {

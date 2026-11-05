@@ -108,6 +108,16 @@ describe('T-B13 sams_merge', () => {
   });
 });
 
+describe('the no-write snapshot ignores only the activity heartbeat (T-B13 second-boundary flake)', () => {
+  test('a heartbeat change is not a write; a session counter change still is', () => {
+    const before = snapshot(db);
+    db.run("UPDATE sessions SET last_activity_at = '2099-01-01 00:00:00' WHERE id = 'cp084-session'");
+    expect(snapshot(db)).toBe(before);
+    db.run("UPDATE sessions SET entries_modified = entries_modified + 1 WHERE id = 'cp084-session'");
+    expect(snapshot(db)).not.toBe(before);
+  });
+});
+
 describe('older writers keep a declared cut on its original edge (audit S4; T-W11 declaration half)', () => {
   // A build before U2-C has no different_subject field. Its sams_update, sams_supersede and sams_merge execute the same
   // statements as this build's with the field omitted: 06dbba6 -> U2-C adds to src/write/tools.ts only the boolean

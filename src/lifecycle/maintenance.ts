@@ -21,8 +21,10 @@ import {
   STATE_ENTRY_MISSING_VECTOR_SQL,
 } from './state-entry-backfill.js';
 import { pruneInactiveProjects } from '../core/federation.js';
-import { readSnapshotData, readActiveDays, readCarriedRatings, readCarryUse, carriedRatingWithinLife, subsequentActiveDays, isCurrentStartRow, newestCreated } from '../injection/snapshot-data.js';
+import { readSnapshotData, readActiveDays, readCarriedRatings, readCarryUse, carriedRatingWithinLife, subsequentActiveDays, isCurrentStartRow, newestCreated,
+  limitReach, limitReachTag, triggerPhrases, type SnapshotRow } from '../injection/snapshot-data.js';
 import { ratingCarryEnabled } from '../constants.js';
+import { maintenanceStatus } from './maintenance-notice.js';
 import {
   MAINTENANCE_INTERVAL,
   MAINTENANCE_BUDGET_MS,
@@ -31,12 +33,14 @@ import {
   FRAGMENT_AVG_TOKEN_THRESHOLD,
   OVERSIZED_ENTRY_TOKENS,
   LONG_BY_DESIGN_SECTIONS,
+  LONG_LIMIT_TOKENS,
 } from '../constants.js';
 import type { SamsConfig } from '../plugin/config.js';
 import type { SessionPipelineStatus } from '../plugin/liveness.js';
 import { auditVectorCurrency } from './vector-currency.js';
-import { vectorFamilies, vectorFamily, vectorFamilySourcesPresent } from '../embedding/vector-family.js';
+import { familiesInDatabase, vectorFamily, vectorFamilySourcesPresent } from '../embedding/vector-family.js';
 import { vectorProvenanceAvailable } from '../embedding/vector-space.js';
+import { presentSpaceFamilyLeads, spaceFamilyOrphans } from '../embedding/space-families.js';
 import { missingProvenanceTriggers, vectorProvenanceSlotConflict, VECTOR_PROVENANCE_MIGRATION_NAME,
   VECTOR_PROVENANCE_MIGRATION_VERSION } from '../core/schema.js';
 import { localOffsetTime } from '../embedding/visibility.js';
@@ -148,6 +152,7 @@ export function shouldRunMaintenance(sessionIndex: number): boolean {
  * 6a. Stale session closure (CP-044)
  * 6b. File embedding backfill
  * 6c. File embedding orphan cleanup
+ * 6d. Physical session-family orphan cleanup (CP-108 F3; not a session-index run scan)
  * 9. Federation project pruning — deactivate projects inactive >30 days (CP-028.06)
  * Tasks 7 (spacing recalculation) and 8 (passive TWU/TWEM decay) were removed by CP-stm-090 B-L1;
  * task 9 keeps its number so run records stay comparable.
@@ -410,6 +415,22 @@ export async function runProgrammaticMaintenance(
     tasksSkipped.push('file_embedding_orphan_cleanup');
   }
 
+  // ─── Task 6d: CP-108 F3 physical session-family orphans ───
+  // Source-less vectors (including deletes deferred without sqlite-vec) are not the session/store absence cleanup.
+  // Run only at ordinary maintenance, with vec0 and budget left; never on each CP-086 session-index run.
+  if (options?.vecAvailable && presentSpaceFamilyLeads(db, 'sessions').length) {
+    if (!checkBudget()) {
+      try {
+        const result = cleanupSessionFamilyOrphans(db);
+        tasksRun.push(`session_family_orphan_cleanup:${result.removed}:remaining=${result.remaining}`);
+      }
+      catch { tasksRun.push('session_family_orphan_cleanup:error'); }
+    } else {
+      budgetExceeded = true;
+      tasksSkipped.push('session_family_orphan_cleanup');
+    }
+  }
+
   // CP-stm-090 B-L1: former Task 7 (spacing recalculation, gated on a flag no code sets) and Task 8 (passive
   // TWU/TWEM decay) were removed; nothing that selects or orders what agents see reads those columns.
 
@@ -493,10 +514,38 @@ export async function runProgrammaticMaintenance(
   };
 }
 
+const SESSION_FAMILY_ORPHAN_DELETE_LIMIT = 32;
+/** Only vectors with no metadata source row: an existing but withheld/unadmitted source is not an orphan. Read and
+ * delete under one write lock, so another process cannot restore a source/vector between the census and its deletion.
+ * Keep the full census, but delete at most 32 across all families; later maintenance runs take the remainder.
+ * Physical vector, provenance and work deletion commit together. Caller requires sqlite-vec and maintenance budget. */
+export function cleanupSessionFamilyOrphans(db: Database): { removed: number; remaining: number } {
+  return db.transaction(() => {
+    const orphans = spaceFamilyOrphans(db, 'sessions', 'SELECT id FROM session_message_embeddings');
+    let total = 0;
+    for (const ids of orphans.values()) total += ids.length;
+    let removed = 0;
+    for (const [lead, ids] of orphans) {
+      for (const id of ids) {
+        if (removed === SESSION_FAMILY_ORPHAN_DELETE_LIMIT) break;
+        db.query(`DELETE FROM ${lead} WHERE rowid=?`).run(id);
+        removed++; // one censused physical row; sqlite-vec's changes also includes its shadow-table work
+        db.query('DELETE FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').run(lead, id);
+        db.query('DELETE FROM vector_family_work WHERE vec_table=? AND vec_rowid=?').run(lead, id);
+      }
+      if (removed === SESSION_FAMILY_ORPHAN_DELETE_LIMIT) break;
+    }
+    return { removed, remaining: total - removed };
+  }).immediate();
+}
+
 // ─── getMaintenanceCandidates ───────────────────────────────
 
-/** Read-only structural candidates; counts are uncapped, items/member previews are bounded. */
-export async function getMaintenanceCandidates(db: Database): Promise<CurationReport> {
+/**
+ * Read-only structural candidates; counts are uncapped, items/member previews are bounded. CP-stm-119 C3: `maintenance`
+ * reports the Maintenance notice's items; pass the resolved `maintenance_notice` switch where it is known.
+ */
+export async function getMaintenanceCandidates(db: Database, options: { maintenanceNotice?: boolean | 'unknown' } = {}): Promise<CurationReport> {
   const current = `invalid_at IS NULL AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`;
   function report<T>(query: string, order: string, params: any[] = [], shape?: (row: any) => T): CandidateClassReport<T> {
     try {
@@ -541,6 +590,26 @@ export async function getMaintenanceCandidates(db: Database): Promise<CurationRe
         ...(out.mentionsUnobserved ? { mentions_unobserved: true as const } : {}) };
     }
   } catch (error) { carriedUnrenewed = { error: error instanceof Error ? error.message : String(error) }; }
+  // CP-stm-118 §2.3: standing limits by the session start's own current-limit predicate and reach parser.
+  let longLimits: CurationReport['long_limits'];
+  let untaggedLimits: CurationReport['untagged_limits'];
+  let scopedWithoutTriggers: CurationReport['scoped_without_triggers'];
+  try {
+    const statement = db.prepare<{ entry_id: string; title: string | null; estimated_tokens: number | null; tags: string | null;
+      triggers: string | null; invalid_at: string | null; injection_priority: string; epistemic_status: SnapshotRow['epistemic_status'] }, []>(
+      `SELECT entry_id, title, estimated_tokens, tags, triggers, invalid_at, injection_priority, epistemic_status FROM state_entries
+       WHERE type = 'constraint' AND section = 'standing-decisions'`);
+    let rows;
+    try { rows = statement.all().filter(isCurrentStartRow); } finally { statement.finalize(); }
+    const long = rows.filter(row => limitReach(row.tags) === 'full' && (row.estimated_tokens ?? 0) > LONG_LIMIT_TOKENS)
+      .sort((a, b) => (b.estimated_tokens ?? 0) - (a.estimated_tokens ?? 0) || (a.entry_id < b.entry_id ? -1 : a.entry_id > b.entry_id ? 1 : 0));
+    longLimits = { count: long.length, items: long.slice(0, 10).map(row => ({ entry_id: row.entry_id, title: row.title, estimated_tokens: row.estimated_tokens })) };
+    untaggedLimits = rows.filter(row => limitReachTag(row.tags) === null).length;
+    scopedWithoutTriggers = rows.filter(row => limitReach(row.tags) === 'scoped' && triggerPhrases(row.triggers).length === 0).length;
+  } catch (error) {
+    const failed = { error: error instanceof Error ? error.message : String(error) };
+    longLimits = failed; untaggedLimits = failed; scopedWithoutTriggers = failed;
+  }
   return {
     awaiting_summary: report(`SELECT entry_id, title, estimated_tokens FROM state_entries WHERE ${PENDING_SUMMARY_WHERE}`,
       'estimated_tokens DESC, entry_id ASC', [...ENTRY_TYPES]),
@@ -565,6 +634,10 @@ export async function getMaintenanceCandidates(db: Database): Promise<CurationRe
           .all(row.subject_type, row.subject_id).map(member => member.entry_id),
       })),
     carried_unrenewed: carriedUnrenewed,
+    long_limits: longLimits,
+    untagged_limits: untaggedLimits,
+    scoped_without_triggers: scopedWithoutTriggers,
+    maintenance: maintenanceStatus(db, options.maintenanceNotice ?? 'unknown'),
   };
 }
 
@@ -584,7 +657,8 @@ export async function auditProjectVectorCurrency(db: Database, options: {
   if (!stamp || stamp.name !== VECTOR_PROVENANCE_MIGRATION_NAME || conflict || !vectorProvenanceAvailable(db)) {
     throw new Error(`Vector audit refused: ${conflict ?? 'not_migrated; open this project with the compatible SAMS build first'}`);
   }
-  const families = [...new Set(options.tables ?? vectorFamilies().map(family => family.id))];
+  // CP-stm-108: per-space families are audited only where they exist (an unswitched project's audit is unchanged).
+  const families = [...new Set(options.tables ?? familiesInDatabase(db).map(family => family.id))];
   for (const id of families) if (!vectorFamily(id)) throw new Error(`Vector audit refused: unregistered family ${id}`);
   const missing = missingProvenanceTriggers(db).filter(trigger => families.includes(trigger.table));
   if (repair && missing.length) throw new Error('Vector audit repair refused: provenance triggers are missing or changed; open the project with the compatible SAMS build to reinstall them before repair');

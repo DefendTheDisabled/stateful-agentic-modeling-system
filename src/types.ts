@@ -339,7 +339,13 @@ export interface EmbeddingAttribution {
   readonly modelArtifactManifest: string;
   readonly tokenizerArtifactManifest: string;
 }
-export type QueryEmbeddingMiss = 'service_starting' | 'timeout' | 'queue_full' | 'refused';
+export type QueryEmbeddingMiss = 'service_starting' | 'timeout' | 'queue_full' | 'refused' | 'input_too_long';
+/** CP-stm-108: per-call options of a query embedding (only an additional space's provider honours them). */
+export interface QueryCallOptions {
+  /** Foreground establishment patience for this call, replacing the client's configured value. */
+  readonly foregroundPatienceMs?: number;
+}
+
 
 /**
  * Pluggable embedding interface separating document from query embedding.
@@ -349,6 +355,9 @@ export type QueryEmbeddingMiss = 'service_starting' | 'timeout' | 'queue_full' |
 export interface EmbeddingProvider {
   readonly embeddingMode?: EmbeddingMode;
   readonly embeddingModeSource?: string;
+  readonly embeddingDefaultSelection?: import('./embedding/default-selection.js').DefaultSelectionSnapshot;
+  /** Local platform fact, not a failed service or a global outage. */
+  readonly platformUnavailable?: 'nomic has no GPU build on this platform';
   readonly embeddingModeAnomaly?: string;
   readonly embeddingModeConflict?: boolean;
   /** Metadata of a real successful result, or unknown; a read never starts work. */
@@ -375,7 +384,8 @@ export interface EmbeddingProvider {
   embedDocument(text: string): Promise<Float32Array | null>;
   /** Embed query text for retrieval (prefix: search_query:) */
   embedQuery(text: string): Promise<Float32Array | null>;
-  embedQueryAttributed?(text: string): Promise<ReportedEmbedding & { readonly miss?: QueryEmbeddingMiss }>;
+  /** `options` (CP-stm-108): an additional space's per-kind foreground patience; nomic calls never pass it. */
+  embedQueryAttributed?(text: string, options?: QueryCallOptions): Promise<ReportedEmbedding & { readonly miss?: QueryEmbeddingMiss }>;
   /** Output vector dimensions (768 for nomic-embed-text-v1.5) */
   readonly dimensions: number;
   /** Model identifier for project_meta */
@@ -415,21 +425,18 @@ export interface EmbeddingProvider {
 /**
  * The (execution provider, dtype) binding a durable vector was produced under.
  *
- * **Deliberately the TABLED subset**, not the four-way `${ExecutionProvider}/${Dtype}` product
- * that `embedding/broker/execution-profile.ts` can express. `PROFILE_BINDINGS` enumerates the
- * two bindings SAMS accepts and characterizes; a value outside it is a binding whose corpus
- * semantics were never measured, so recording it would assert provenance the project cannot
- * support. `tests/contracts/schema.test.ts` pins this union, `PROFILE_BINDINGS`, and the
- * `vector_attribution` CHECK to one another, so a third binding cannot be tabled in code
- * without failing the build.
+ * Closed producing vocabulary, not the provider/dtype Cartesian product. A known label records
+ * provenance; numerical admission remains separate. CP-121's Linux label gained its VECTOR_BINDINGS
+ * and BINDING_ADMISSIONS rows together, with G1 evidence. Historical vector_attribution CHECKs stay ONNX-only;
+ * current vectors use vector_provenance, with no database binding CHECK to migrate.
  *
  * This module is host-pure by contract (`tests/static/embedding-host-purity.test.ts`), which
  * is why the vocabulary is repeated here rather than imported from the broker package.
  */
-export type ExecutionBinding = 'cpu/q8' | 'webgpu/fp16';
+export type ExecutionBinding = 'cpu/q8' | 'webgpu/fp16' | 'llamacpp-cuda/q8_0' | 'llamacpp-cuda-linux/q8_0' | 'llamacpp-vulkan/q8_0';
 
 /** Runtime form of {@link ExecutionBinding}, for validation and for the schema pin. */
-export const EXECUTION_BINDINGS: readonly ExecutionBinding[] = Object.freeze(['cpu/q8', 'webgpu/fp16']);
+export const EXECUTION_BINDINGS: readonly ExecutionBinding[] = Object.freeze(['cpu/q8', 'webgpu/fp16', 'llamacpp-cuda/q8_0', 'llamacpp-cuda-linux/q8_0', 'llamacpp-vulkan/q8_0']);
 
 /**
  * Which inference path produced a durable vector.
@@ -459,28 +466,38 @@ export function isExecutionBinding(value: unknown): value is ExecutionBinding {
  */
 export interface ReportedEmbedding {
   readonly miss?: QueryEmbeddingMiss;
+  readonly failureClass?: EmbeddingFailureClass;
   readonly vector: Float32Array | null;
   readonly binding: string | null;
   readonly attribution?: EmbeddingAttribution | null;
 }
+
+/**
+ * CP-stm-111 v0.5.1: why a call produced no vector, when the provider can tell. `model`: a live, ready model
+ * produced none (broker `model_unavailable`), which one input can cause. `service`: the service was absent,
+ * starting, full, timed out, failed or refused the request: CP-106's recovery owns it. Absent: not classified.
+ */
+export type EmbeddingFailureClass = 'model' | 'service' | 'input_too_long';
 
 /** A batch as the provider reports it — `bindings` is expected to match `vectors` in length. */
 export interface ReportedEmbeddings {
   readonly vectors: readonly (Float32Array | null)[];
   readonly bindings: readonly (string | null)[];
   readonly attributions?: readonly (EmbeddingAttribution | null)[];
+  /** Set only when every vector is null. */
+  readonly failureClass?: EmbeddingFailureClass;
 }
 
 /**
  * A vector and the tabled binding that produced it — what a DURABLE WRITER consumes.
  *
  * `binding` is `null` when the binding is not known to the writer: the vector itself is null,
- * or the provider does not report bindings, or it reported one outside
- * {@link EXECUTION_BINDINGS}. All three mean the same thing downstream — **record nothing**, so
- * the vector reads as `unknown` rather than as a claim the project cannot support.
+ * or the provider does not report bindings. A provider reporting a non-null binding outside
+ * {@link EXECUTION_BINDINGS} has its vector discarded and the defect counted by the narrowing boundary.
  */
 export interface AttributedEmbedding {
   readonly miss?: QueryEmbeddingMiss;
+  readonly failureClass?: EmbeddingFailureClass;
   readonly vector: Float32Array | null;
   readonly binding: ExecutionBinding | null;
   readonly attribution?: EmbeddingAttribution | null;
@@ -491,6 +508,8 @@ export interface AttributedEmbeddings {
   readonly vectors: readonly (Float32Array | null)[];
   readonly bindings: readonly (ExecutionBinding | null)[];
   readonly attributions?: readonly (EmbeddingAttribution | null)[];
+  /** See {@link ReportedEmbeddings.failureClass}. */
+  readonly failureClass?: EmbeddingFailureClass;
 }
 
 // ─── Scoring Interfaces (§6.2, §7.4) ─────────────────────────
@@ -708,8 +727,14 @@ export type RecordedEventKind = 'created' | 'revised' | 'status changed' | 'supe
 
 export interface SnapshotEvent extends ListedInjectionEntry {
   event_at: string;
-  event_kind: RecordedEventKind;
+  /**
+   * CP-stm-117 C2: `'changed'` is snapshot-only — a line describing a current endpoint together with the entries it
+   * replaced. Recorded events (the producer's kinds) are unchanged.
+   */
+  event_kind: RecordedEventKind | 'changed';
   event_count: number;
+  /** CP-stm-117 C2: on a `'changed'` line only, how many replaced source entries it counts (K >= 1); not events. */
+  replaced_entries?: number;
   /** Current projection, not the destination's historical text at the event's time. */
   current_replacement: ListedInjectionEntry | null;
   has_replacement_route: boolean;
@@ -787,7 +812,14 @@ export interface SessionStartSnapshot {
   /** CP-stm-100 A-start: present on every new composition; absent on plans built before CP-100. */
   currency?: SnapshotCurrency;
   project: string[];
-  limits: Array<{ entry_id: string; open_question: boolean; source_checks: string[]; origin: LimitOrigin | null }>;
+  /**
+   * In render order: full limits (oldest first, promoted ones included), then pointer limits, then open questions.
+   * CP-stm-118: `pointer` marks a limit represented by its pointer line (not held; its body is not shown); `promoted`
+   * marks a scoped limit shown in full because the opening message names it.
+   */
+  limits: Array<{ entry_id: string; open_question: boolean; source_checks: string[]; origin: LimitOrigin | null;
+    pointer?: { title: string | null; triggers: string[]; confidence: number; epistemic_status: EpistemicStatus };
+    promoted?: true }>;
   backbone: SnapshotRepresentation[];
   roster_status: ConfiguredRoster['status'];
   profiles: SnapshotProfile[];
@@ -872,8 +904,14 @@ export interface InjectionMetadata {
   held_model_token_budget?: number;
   held_model_tokens?: number;
   held_model_overage?: number;
-  /** CP-stm-088 r3: about what everything except the index would take with nothing shortened (rendered tokens). */
+  /**
+   * CP-stm-088 r3: about what everything except the index would take with nothing shortened (rendered tokens).
+   * CP-stm-118: each entry in its declared form — a pointer limit counts as its line, never its body.
+   */
   held_model_full_tokens?: number;
+  /** CP-stm-118: limits shown as pointer lines, and scoped limits shown in full because the opening names them; present when non-zero. */
+  limit_pointer_count?: number;
+  limit_promoted_count?: number;
   index_token_budget?: number;
   index_tokens?: number;
   /** Sections with at least one entry shortened to its summary line (legacy names kept for diagnostics). */
@@ -1277,8 +1315,14 @@ export interface SearchSources<K extends string, L extends string> {
 export type StateSearchSources = SearchSources<'hybrid' | 'keyword' | 'metadata', 'keyword' | 'meaning' | 'importance' | 'trigger'>;
 export type FileSearchSources = SearchSources<'hybrid' | 'keyword', 'keyword' | 'meaning'>;
 
+export interface SpaceMetadataUnavailable {
+  project_id: string;
+  reason: MeaningSkipReason | 'unavailable' | 'error';
+}
 /** sams_search output; every project's query-mode rows support scoring breakdowns. */
 export interface SearchOutput {
+  /** The request used the legacy regime because this home's role/qualification could not be read. */
+  space_metadata_unavailable?: readonly SpaceMetadataUnavailable[];
   meaning_skipped?: MeaningSkipped;
   sources?: StateSearchSources;
   results: SearchResult[];
@@ -1704,7 +1748,10 @@ export type SessionScopeStatus =
 
 export interface ProjectStatusReport {
   identity: { name: string; uuid: string | null; path: string; registry_match: unknown };
-  state_entries: { by_embedding_status: Record<string, number>; complete_without_vector: number | 'unknown'; vector_error?: string;
+  state_entries: { by_embedding_status: Record<string, number>;
+    /** CP-stm-108: 'not_applicable' once nomic's state family is purged; `embedding_status_of` names the family these
+     * nomic statuses describe when it is not the active one. */
+    complete_without_vector: number | 'unknown' | 'not_applicable'; embedding_status_of?: string; vector_error?: string;
     session_numbers_ahead: number | 'unknown'; session_numbers_error?: string };
   maintenance: Record<string, unknown> | 'no record';
   session_index: {
@@ -1744,6 +1791,10 @@ export interface ProjectStatusReport {
     /** CP-stm-106: computer policy and observed service are different facts. */
     mode?: EmbeddingMode; mode_source?: string; mode_anomaly?: string; mode_conflict?: true;
     gpu?: Record<string, unknown>;
+    /** CP-stm-108 C17: one line per embedding model in play, once a second model is (2.14). */
+    models?: string[];
+    /** CP-stm-121: immutable running default, latest check and next-start qualification (Linux only). */
+    default_selection?: string;
   };
   /** CP-stm-106: project data, compared with this process's actually observed space, if any. */
   vector_provenance?: Record<string, unknown>;
@@ -1773,7 +1824,25 @@ export interface CurationReport {
   carried_unrenewed?: ({ count: number; items: Array<{ entry_id: string; title: string | null; carried_rating_at: string }>; mentions_unobserved?: true }) | { error: string };
   /** CP-stm-088 r3 D1: session-start fit, from the project's start_fit record and its latest assessment entry. */
   start_fit?: StartFitStatusReport;
+  /**
+   * CP-stm-118 §2.3: current all-reach or untagged standing limits above LONG_LIMIT_TOKENS (tidy candidates, not
+   * decomposition candidates; LONG_BY_DESIGN still counts those above 2,000), the count of limits with no single reach
+   * tag, and the count tagged scoped with no trigger phrase (shown in full).
+   */
+  long_limits: CandidateClassReport<CurationEntry>;
+  untagged_limits: number | { error: string };
+  scoped_without_triggers: number | { error: string };
+  /** CP-stm-119 C3: the items the state-manager Maintenance notice lists, and its switch. */
+  maintenance: MaintenanceCurationReport;
 }
+
+/** CP-stm-119 C3: one notice kind — every eligible item counted, the first ten IDs in stable order (display form). */
+export type MaintenanceKindReport = { count: number; ids: string[] } | { error: string };
+/**
+ * CP-stm-119 C3: open to-dos unchanged for 30 days or more; standing limits without a reach tag or scoped without
+ * triggers; `notice` is the resolved `maintenance_notice` switch for the own project, 'unknown' for a foreign one.
+ */
+export interface MaintenanceCurationReport { todos: MaintenanceKindReport; limits: MaintenanceKindReport; notice: boolean | 'unknown' }
 
 /**
  * CP-stm-088 r3 D1: a project's sampled session-start fit and the assessments of it. Sizes are rendered tokens.
@@ -1787,7 +1856,7 @@ export type StartFitStatusReport = 'no record' | { unreadable: string } | { erro
   /** Misfit days among the kept days at the latest day's allowance. */
   misfit_days: number;
   observed_days: number;
-  /** The latest sample's condition tag, e.g. `startfit-a25000-b4-c11-p12`. */
+  /** The latest sample's condition tag, e.g. `startfit-a25000-b4-c11-p12-h25990` (held size last, CP-stm-117 C4). */
   condition: string | null;
   latest: {
     day: string; at: string; session: string; notice_key: string | null;
@@ -2039,11 +2108,17 @@ export interface FileManifestEntry {
 
 /** A parsed section before chunking — output from parseSections() */
 export interface FileSection {
-  sectionKey: string;        // Stable identifier (heading text, declaration name, '__paragraph_N')
-  sectionHeading: string;    // Human-readable heading
-  content: string;           // Raw section content
+  sectionKey: string;        // Tagged key kind:SHA-256(full label):occurrence (CP-stm-111 3.1); hand-built legacy fixtures may hold a literal
+  sectionHeading: string;    // Bounded label: at most 512 UTF-16 units, surrogate-safe
+  content: string;           // Exact slice [sourceStartUtf16, sourceEndUtf16) of the decoded source text
   lineStart: number;
   lineEnd: number;
+  /** Half-open interval into the decoded text, in UTF-16 units. Parser output always carries it; hand-built legacy fixtures may omit it. */
+  sourceStartUtf16?: number;
+  sourceEndUtf16?: number;
+  /** Length in UTF-16 units of the full label before bounding, and whether sectionHeading is a truncation of it. */
+  labelFullLength?: number;
+  labelTruncated?: boolean;
 }
 
 /** A file chunk — one row in project_files (§3.22) */
@@ -2061,6 +2136,16 @@ export interface FileChunk {
   last_indexed_at: string;
 }
 
+/**
+ * CP-stm-111 §6.1: why a returned file_search row may differ from the file as it is now. A row carries `index_state`
+ * only when one applies; the file-search read path decides which, this type only names the closed set.
+ */
+export type FileSearchIndexState = 'source_changed' | 'source_error' | 'source_unverified';
+
+export const FILE_SEARCH_INDEX_STATES: readonly FileSearchIndexState[] = [
+  'source_changed', 'source_error', 'source_unverified',
+] as const;
+
 /** file_search result item (§5.9) */
 export interface FileSearchResult {
   project_id: string;
@@ -2068,17 +2153,55 @@ export interface FileSearchResult {
   section_heading: string | null;
   line_start: number | null;
   line_end: number | null;
+  /**
+   * CP-stm-111 §3.3: the half-open interval [start, end) of chunk_content in the decoded source text, in UTF-16 units.
+   * Both set on a rebuilt-layout row, both null on a legacy row; optional so constructions that predate them stay valid.
+   * Several chunks on one long line share a line range and differ here.
+   */
+  source_start_utf16?: number | null;
+  source_end_utf16?: number | null;
   chunk_content: string;
   file_category: FileCategory;
   write_authority: WriteAuthority;
   score: number;
   match_type: 'keyword' | 'semantic' | 'hybrid';
+  /** CP-stm-111 §6.1: present only when the partition this row came from may no longer match the file on disk. */
+  index_state?: FileSearchIndexState;
+  /** CP-stm-111 §3.1: present (true) only when the file's bytes were not valid UTF-8 and were indexed with replacement characters. */
+  decode_lossy?: true;
+  /** CP-stm-111 §6.1: present (true) only on a row from the legacy layout: scope rules not applied, line range approximate, meaning may cover only a long chunk's first 2,048 units. */
+  legacy_layout?: true;
+}
+
+/** CP-stm-111 §5.2/§6.1: the phase of the file index a file_search ran against; `legacy_layout` is an index not yet rebuilt. */
+export type FileIndexPhase = 'pending' | 'reconciling' | 'ready' | 'error' | 'legacy_layout';
+
+/**
+ * CP-stm-111 §6.1: the `file_index` member of a file_search output, how complete the file index was when the search
+ * ran. The file-search read path fills it and owns its shape, so it may add members; the presenters relay it unchanged.
+ */
+export interface FileIndexQualification {
+  phase: FileIndexPhase;
+  /** True when the index is on the legacy layout; its rows carry `legacy_layout` too. */
+  legacy_layout?: true;
+  /** True when selected files are not all covered yet. */
+  incomplete_source?: true;
+  /** Selected files with a recorded source exception; null when not known. */
+  exception_files: number | null;
+  /** Folders that could not be enumerated: files under them are neither indexed nor known to be absent. */
+  unresolved_scopes: number;
+  /** The producer's own text about this qualification. */
+  note?: string;
+  /** Members the producer adds later. */
+  [member: string]: unknown;
 }
 
 /** file_search output (§5.9) */
 export interface FileSearchOutput {
   meaning_skipped?: MeaningSkipped;
   sources?: FileSearchSources;
+  /** CP-stm-111 §6.1: how complete the file index was for this search (legacy layout, rebuild phase, uncovered files). */
+  file_index?: FileIndexQualification;
   results: FileSearchResult[];
   total_matches: number;
   truncated: boolean;
@@ -2113,13 +2236,16 @@ export interface DirtyFileEntry {
 /** FileChunker interface — implemented per parser type */
 export interface FileChunker {
   parserType: ParserType;
-  /** Parse file content into stable sections */
-  parseSections(content: string): FileSection[];
-  /** Chunk a section into embedding-sized pieces */
-  chunkSection(section: FileSection, targetTokens?: number): Array<{
+  /** Parse decoded file text into exact, adjacent source sections; filename (optional) supplies the basename label fallback */
+  parseSections(content: string, filename?: string): FileSection[];
+  /** Split a section into exact, adjacent pieces of at most 2,048 UTF-16 units (the embedding input bound) */
+  chunkSection(section: FileSection): Array<{
     chunkContent: string;
     lineStart: number;
     lineEnd: number;
     chunkIndex: number;
+    /** Absolute half-open interval into the decoded text; present when the section carries sourceStartUtf16. */
+    sourceStartUtf16?: number;
+    sourceEndUtf16?: number;
   }>;
 }

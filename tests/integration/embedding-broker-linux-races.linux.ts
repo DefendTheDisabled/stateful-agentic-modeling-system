@@ -23,7 +23,7 @@ import { FrameReader } from '../../src/embedding/broker/framing.js';
 import { parseLinuxGuard, parseLinuxWorkerRelease } from '../../src/embedding/broker/linux-bootstrap.js';
 import { EXIT_WORKER_PROTOCOL } from '../../src/embedding/broker/constants.js';
 import { buildComparedCore } from '../../src/embedding/broker/execution-profile.js';
-import { getCurrentIsolationLayout } from '../isolation/harness.js';
+import { buildIsolatedProcessEnvironment, createIsolationLayout, getCurrentIsolationLayout, getCurrentIsolationRoot } from '../isolation/harness.js';
 import { locatePublicTestModelCache } from '../fixtures/public-model-cache.js';
 
 const modelsRoot = locatePublicTestModelCache(), ordinary = process.getuid?.() !== 0;
@@ -162,9 +162,10 @@ async function vectorFrom(providers: ReturnType<typeof createBrokerProviders>, t
   }
   throw new Error('actual lifecycle vector deadline');
 }
-function actor(directory: string, name: string, options: { base?: string; holdUntil?: string; waitMs?: number } = {}) {
+function actor(directory: string, name: string, options: { base?: string; holdUntil?: string; waitMs?: number } = {},
+  env: Record<string, string | undefined> = { ...process.env }) {
   const child = Bun.spawn([process.execPath, '--no-env-file', join(import.meta.dir, '../fixtures/embedding-broker/linux-client-actor.ts'),
-    JSON.stringify({ directory, name, ...options })], { env: { ...process.env }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+    JSON.stringify({ directory, name, ...options })], { env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
   const stdout = new Response(child.stdout).text(), stderr = new Response(child.stderr).text();
   return { child, async result() {
     expect(await child.exited).toBe(0);
@@ -471,7 +472,15 @@ for (const boundary of ['retired', 'retired-alive'] as const) test.skipIf(!model
           expect(readToken(dir).status).toBe('ok');
           expect(readEndpoint(dir).status).toBe('absent');
           expect(readSupervisorExit(dir).status).toBe('absent');
-          expect(readGenerations(dir)).toEqual(countsBefore); // no new write-ahead/owner/C
+          // CP-stm-106 elections make the prior generation's reconciliation durable
+          // before consuming its marker, so a crash cannot recount it. At the token
+          // boundary the cleanly retired generation is therefore closed; there is
+          // still no new write-ahead (opened), owner record or C.
+          expect(countsBefore.status).toBe('ok');
+          if (countsBefore.status === 'ok') {
+            expect(readGenerations(dir)).toEqual({ ...countsBefore, record: {
+              ...countsBefore.record, generationsClosed: countsBefore.record.generationsOpened } });
+          }
           expect(snapshot(dir)).toEqual(retired);
           expect(modelMappings(atToken.elector)).toEqual([]);
           const owner = capture(atToken.elector);
@@ -487,7 +496,11 @@ for (const boundary of ['retired', 'retired-alive'] as const) test.skipIf(!model
       const successor = snapshot(dir), counts = readGenerations(dir);
       expect(successor.supervisorGeneration).toBe(prior.supervisorGeneration + 1);
       expect(counts.status).toBe('ok');
-      if (counts.status === 'ok') expect(counts.record).toMatchObject({ generationsOpened: 2, generationsClosed: 1, failureCount: 1 });
+      // 'retired' dies before its exit marker: unclean, charged once. 'retired-alive'
+      // completed a clean idle exit whose reconciliation the crashed elector already
+      // made durable (CP-stm-106), so the elector crash is never charged as a failure.
+      if (counts.status === 'ok') expect(counts.record).toMatchObject({ generationsOpened: 2, generationsClosed: 1,
+        failureCount: boundary === 'retired' ? 1 : 0 });
       await vectorFrom(providers);
       expect(readGenerations(dir)).toEqual(counts); // reconciliation is not charged twice
       let late: unknown = null;
@@ -828,44 +841,40 @@ test.skipIf(!modelsRoot || !ordinary)('pre-filter helper receives copied real GO
 
 test.skipIf(!modelsRoot || !ordinary)('explicit preload positive and ambient global-config/private-launch negatives retain the pre-import boundary', async () => {
   const root = mkdtempSync(join(getCurrentIsolationLayout().temp, 'global-preload-'));
-  const fakeHome = join(root, 'home'), config = join(root, 'config'), sentinel = join(root, 'preload-seen');
-  mkdirSync(fakeHome, { mode: 0o700 }); mkdirSync(config, { mode: 0o700 });
+  const sentinel = join(root, 'preload-seen');
+  // CP-061 T-30: the ambient HOME/XDG_CONFIG_HOME come from an injected child
+  // isolation layout, never from mutating this process's protected environment.
+  const ambient = createIsolationLayout(join(getCurrentIsolationRoot(), `cp093-ambient-preload-${process.pid}`));
+  const ambientEnv = buildIsolatedProcessEnvironment(ambient);
   const preload = join(root, 'preload.ts');
   writeFileSync(preload, `import { appendFileSync } from 'node:fs'; appendFileSync(${JSON.stringify(sentinel)}, 'seen\\n');\n`, { mode: 0o600 });
-  writeFileSync(join(fakeHome, '.bunfig.toml'), `preload = [${JSON.stringify(preload)}]\n`, { mode: 0o600 });
-  writeFileSync(join(config, '.bunfig.toml'), `preload = [${JSON.stringify(preload)}]\n`, { mode: 0o600 });
+  writeFileSync(join(ambient.home, '.bunfig.toml'), `preload = [${JSON.stringify(preload)}]\n`, { mode: 0o600 });
+  writeFileSync(join(ambient.xdgConfigHome, '.bunfig.toml'), `preload = [${JSON.stringify(preload)}]\n`, { mode: 0o600 });
   const controlScript = join(root, 'control.ts'); writeFileSync(controlScript, 'process.exit(0);\n', { mode: 0o600 });
-  const oldHome = process.env.HOME, oldConfig = process.env.XDG_CONFIG_HOME;
-  const base = composeProductionBroker({ executionProvider: 'cpu', embeddingMode: 'cpu_only', idleShutdownMs: 15000, modelsRoot: modelsRoot! });
-  if (!base.ok) throw new Error('preload base refused');
-  const original = base.composition.client as unknown as { config: BrokerClientConfig; deps: BrokerClientDependencies };
   const dir = qualifyLinuxRuntime(join(root, 'records')).runtimeDirectory;
-  const availability = new AvailabilitySeam();
-  const client = new BrokerClient({ ...original.config, runtimeDirectory: dir }, { ...original.deps, availability });
-  await base.composition.client.close();
   try {
-    process.env.HOME = fakeHome; process.env.XDG_CONFIG_HOME = config;
     const control = Bun.spawn([process.execPath, '--conditions=browser', '--no-env-file', '--preload', preload, controlScript],
-      { env: { ...process.env }, cwd: root, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+      { env: ambientEnv, cwd: root, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
     const error = new Response(control.stderr).text();
     expect(await control.exited).toBe(0);
     expect(await error).toBe('');
     expect(existsSync(sentinel)).toBe(true); // the harmless marker itself really executes
     const before = readFileSync(sentinel, 'utf8');
     const globalOnly = Bun.spawn([process.execPath, '--conditions=browser', '--no-env-file', controlScript],
-      { env: { ...process.env }, cwd: root, stdin: 'ignore', stdout: 'ignore', stderr: 'pipe' });
+      { env: ambientEnv, cwd: root, stdin: 'ignore', stdout: 'ignore', stderr: 'pipe' });
     const globalError = new Response(globalOnly.stderr).text();
     expect(await globalOnly.exited).toBe(0); expect(await globalError).toBe('');
     // Pinned Bun's runtime does not read the package-manager global bunfig as a
     // preload source. Do not manufacture a global-config positive it lacks.
     expect(readFileSync(sentinel, 'utf8')).toBe(before);
-    expect(await vectorFrom(createBrokerProviders(client, availability))).not.toBeNull();
+    // The product arm runs the ordinary production client in a process whose ambient
+    // HOME/XDG_CONFIG_HOME carry the preload: its private launch must not execute it.
+    const product = actor(dir, 'ambient', {}, ambientEnv);
+    expect((await product.result()).vector.length).toBeGreaterThan(0);
     expect(readFileSync(sentinel, 'utf8')).toBe(before);
     console.log('CP093 preload controls', JSON.stringify({ explicitControl: before, globalOnly: before,
       product: readFileSync(sentinel, 'utf8'), scope: 'global runtime preload premise does not apply to this pinned launch', owner: snapshot(dir) }));
   } finally {
-    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
-    if (oldConfig === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = oldConfig;
-    await client.close(); await terminate(dir);
+    await terminate(dir);
   }
 }, 60000);

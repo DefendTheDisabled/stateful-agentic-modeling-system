@@ -38,6 +38,16 @@ import { initializeTestPlugin, invokeTestSamsPlugin } from '../fixtures/plugin-t
 
 // ─── Test Helpers ────────────────────────────────────────────
 
+/** The startup scan's manifest row, polled for up to 1 s (the watcher interval it must beat is 5 s). */
+async function startupManifest(state: SAMSPluginState, filePath: string): Promise<{ id: number } | null> {
+  for (let waited = 0; waited <= 1_000; waited += 5) {
+    const row = state.db!.query<{ id: number }, [string]>('SELECT id FROM project_file_manifest WHERE file_path = ?').get(filePath);
+    if (row) return row;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  return null;
+}
+
 function createTempDir(suffix: string): string {
   const dir = join(tmpdir(), `sams-test-${suffix}-${Date.now()}`);
   mkdirSync(dir, { recursive: true });
@@ -405,11 +415,9 @@ describe('initializePlugin', () => {
       embeddingProvider: new MockEmbeddingProvider(),
     });
 
-    await new Promise(resolve => setTimeout(resolve, 25));
-
-    const manifest = state.db!.query<{ id: number }, [string]>(
-      'SELECT id FROM project_file_manifest WHERE file_path = ?'
-    ).get('notes.md');
+    // The startup flush lands ~25 ms after init on this host, so a fixed 25 ms sleep sat on its edge
+    // (CP-108 measured 24-29 ms). Poll to 1 s: still far inside the 5 s watcher interval this test excludes.
+    const manifest = await startupManifest(state, 'notes.md');
     expect(manifest).toBeTruthy();
 
     const chunkCount = state.db!.query<{ c: number }, [number]>(
@@ -427,14 +435,10 @@ describe('initializePlugin', () => {
       embeddingProvider: new MockEmbeddingProvider(),
     });
 
-    await new Promise(resolve => setTimeout(resolve, 25));
-
     // The post-flush unconditional cleanupFileEmbeddingOrphans(db) runs in the same startup
     // setTimeout body; with no sqlite-vec table it returns 0 and must not break init.
+    const manifest = await startupManifest(state, 'doc.md');
     expect(state.initialized).toBe(true);
-    const manifest = state.db!.query<{ id: number }, [string]>(
-      'SELECT id FROM project_file_manifest WHERE file_path = ?'
-    ).get('doc.md');
     expect(manifest).toBeTruthy();
   });
 });
@@ -799,12 +803,12 @@ describe('CP-051 — production-order injection gating', () => {
     const a = build(['primary']);
     const realNameInstr = resolveSystemInstructions(a.state, primary);
     expect(realNameInstr).not.toBeNull();
-    expect(realNameInstr!).toContain('Five Principles'); // state-update layer marker
+    expect(realNameInstr!).toContain('# SAMS State-Update Layer'); // state-update layer marker
 
     // Same config, the literal 'primary' placeholder → no name-heuristic match → base only.
     const placeholderInstr = a.sih.getInstructions('primary', undefined, primary);
     expect(placeholderInstr).not.toBeNull();
-    expect(placeholderInstr!).not.toContain('Five Principles');
+    expect(placeholderInstr!).not.toContain('# SAMS State-Update Layer');
     expect(realNameInstr!.length).toBeGreaterThan(placeholderInstr!.length); // the delta
     cleanupDb(a.samsDb);
 
@@ -812,7 +816,7 @@ describe('CP-051 — production-order injection gating', () => {
     const b = build(['principal-opus']);
     const namedInstr = resolveSystemInstructions(b.state, primary);
     expect(namedInstr).not.toBeNull();
-    expect(namedInstr!).toContain('Five Principles');
+    expect(namedInstr!).toContain('# SAMS State-Update Layer');
     cleanupDb(b.samsDb);
 
     sessionDb.close();

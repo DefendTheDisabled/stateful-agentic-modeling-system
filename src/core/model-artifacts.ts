@@ -1,0 +1,129 @@
+/** Pinned artifact verification. Pure supply records live in model-artifact-data;
+ * re-export them unchanged so existing preparation/native importers keep their API. */
+import { createHash } from 'node:crypto';
+import { createReadStream, type BigIntStats } from 'node:fs';
+import { readFile, stat, writeFile, rename, unlink } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
+import { samsDebug } from './debug.js';
+import { QWEN3_8B_ARTIFACTS, modelArtifactReceiptPath, type ModelArtifact } from './model-artifact-data.js';
+export * from './model-artifact-data.js';
+
+interface ArtifactStamp extends ModelArtifact { readonly mtimeNs: string }
+export interface ModelArtifactReceipt { readonly version: 1; readonly files: readonly ArtifactStamp[] }
+export type ArtifactVerification = {
+  readonly ok: true; readonly receipt: ModelArtifactReceipt; readonly rehashed: number;
+  /** A matching receipt is on disk (newly written or reused). False does not invalidate verified artifact bytes. */
+  readonly receiptPersisted: boolean;
+} | { readonly ok: false; readonly reason: 'artifact_absent' | 'artifact_size' | 'artifact_hash' | 'artifact_changed'; readonly path: string };
+export interface ArtifactVerificationOptions {
+  /** Compiled manifests only. Injection supports small deterministic fixtures without hashing an 8 GB model. */
+  readonly artifacts?: readonly ModelArtifact[];
+  readonly receiptPath?: string;
+}
+/** Diagnostic deduplication only; this never caches artifact validity or avoids a hash. */
+const warnedReceiptWrites = new Set<string>();
+function artifactPath(root: string, relative: string): string {
+  if (isAbsolute(relative) || relative.split(/[\\/]/).some(part => part === '..' || part === '')) {
+    throw new Error('CP108_INVALID_ARTIFACT_PATH');
+  }
+  return join(root, relative);
+}
+async function hashFile(path: string): Promise<string> {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+/** Preparation hashes every pinned byte; subsequent host/worker checks use the exact same verifier.
+ * A receipt is a same-user performance shortcut, not an additional confidentiality/security boundary.
+ */
+export function prepareModelArtifacts(root: string, options: ArtifactVerificationOptions = {}): Promise<ArtifactVerification> {
+  return checkModelArtifacts(root, options, true);
+}
+export function verifyModelArtifacts(root: string, options: ArtifactVerificationOptions = {}): Promise<ArtifactVerification> {
+  return checkModelArtifacts(root, options, false);
+}
+async function checkModelArtifacts(root: string, options: ArtifactVerificationOptions, full: boolean): Promise<ArtifactVerification> {
+  const artifacts = options.artifacts ?? QWEN3_8B_ARTIFACTS;
+  const receiptPath = options.receiptPath ?? modelArtifactReceiptPath(root);
+  let prior: ModelArtifactReceipt | null = null;
+  if (!full) {
+    try {
+      const parsed = JSON.parse(await readFile(receiptPath, 'utf8'));
+      if (parsed?.version === 1 && Array.isArray(parsed.files)) prior = parsed;
+    } catch { /* Absent/malformed receipts require a full hash, not assumed validity. */ }
+  }
+  const files: ArtifactStamp[] = [];
+  let rehashed = 0;
+  for (const artifact of artifacts) {
+    const path = artifactPath(root, artifact.path);
+    let before: BigIntStats;
+    try { before = await stat(path, { bigint: true }); }
+    catch { return { ok: false, reason: 'artifact_absent', path: artifact.path }; }
+    if (!before.isFile() || before.size !== BigInt(artifact.bytes)) return { ok: false, reason: 'artifact_size', path: artifact.path };
+    const cached = prior?.files.find(f => f?.path === artifact.path);
+    if (!cached || cached.bytes !== artifact.bytes || cached.sha256 !== artifact.sha256 || cached.mtimeNs !== before.mtimeNs.toString()) {
+      let digest: string;
+      try { digest = await hashFile(path); }
+      catch { return { ok: false, reason: 'artifact_absent', path: artifact.path }; }
+      rehashed++;
+      if (digest !== artifact.sha256) return { ok: false, reason: 'artifact_hash', path: artifact.path };
+      const after = await stat(path, { bigint: true }).catch(() => null);
+      if (!after || before.size !== after.size || before.mtimeNs !== after.mtimeNs) return { ok: false, reason: 'artifact_changed', path: artifact.path };
+    }
+    files.push({ ...artifact, mtimeNs: before.mtimeNs.toString() });
+  }
+  const receipt: ModelArtifactReceipt = { version: 1, files };
+  if (full || rehashed || prior?.files.length !== files.length) {
+    const temporary = `${receiptPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    try {
+      await writeFile(temporary, JSON.stringify(receipt) + '\n', { flag: 'wx' });
+      await rename(temporary, receiptPath);
+    } catch {
+      await unlink(temporary).catch(() => {});
+      if (!warnedReceiptWrites.has(receiptPath)) {
+        warnedReceiptWrites.add(receiptPath);
+        samsDebug.warn('model-artifacts', 'Verified artifacts have no new receipt; later starts will rehash', { reason: 'receipt_unwritable' });
+      }
+      return { ok: true, receipt, rehashed, receiptPersisted: false };
+    }
+  }
+  return { ok: true, receipt, rehashed, receiptPersisted: true };
+}
+
+/** CP-stm-121: check only the bytes a model-free device probe executes. Never publish a
+ * subset receipt over the full model receipt, and never inspect or hash the GGUF.
+ */
+export async function verifyModelArtifactSubset(root: string, artifacts: readonly ModelArtifact[],
+  options: { readonly receiptPath?: string; readonly receiptPaths?: readonly string[]; readonly signal?: AbortSignal } = {}): Promise<ArtifactVerification> {
+  let prior: ModelArtifactReceipt | null = null;
+  for (const receiptPath of options.receiptPath != null ? [options.receiptPath] : options.receiptPaths ?? [modelArtifactReceiptPath(root)]) {
+    options.signal?.throwIfAborted();
+    try {
+      const parsed = JSON.parse(await readFile(receiptPath, 'utf8'));
+      if (parsed?.version === 1 && Array.isArray(parsed.files) && artifacts.every(a => parsed.files.some((f: ArtifactStamp) =>
+        f?.path === a.path && f.bytes === a.bytes && f.sha256 === a.sha256 && typeof f.mtimeNs === 'string'))) { prior = parsed; break; }
+    } catch { /* Read-only: try the next whole-bundle receipt; never publish a subset receipt. */ }
+  }
+  const files: ArtifactStamp[] = [];
+  let rehashed = 0;
+  for (const artifact of artifacts) {
+    options.signal?.throwIfAborted();
+    const path = artifactPath(root, artifact.path);
+    const before = await stat(path, { bigint: true }).catch(() => null);
+    if (!before) return { ok: false, reason: 'artifact_absent', path: artifact.path };
+    if (!before.isFile() || before.size !== BigInt(artifact.bytes)) return { ok: false, reason: 'artifact_size', path: artifact.path };
+    const cached = prior?.files.find(f => f?.path === artifact.path);
+    if (!cached || cached.bytes !== artifact.bytes || cached.sha256 !== artifact.sha256 || cached.mtimeNs !== before.mtimeNs.toString()) {
+      let digest: string;
+      try { digest = await hashFile(path); } catch { return { ok: false, reason: 'artifact_absent', path: artifact.path }; }
+      rehashed++;
+      if (digest !== artifact.sha256) return { ok: false, reason: 'artifact_hash', path: artifact.path };
+      const after = await stat(path, { bigint: true }).catch(() => null);
+      if (!after || before.size !== after.size || before.mtimeNs !== after.mtimeNs) return { ok: false, reason: 'artifact_changed', path: artifact.path };
+    }
+    files.push({ ...artifact, mtimeNs: before.mtimeNs.toString() });
+  }
+  options.signal?.throwIfAborted();
+  return { ok: true, receipt: { version: 1, files }, rehashed, receiptPersisted: prior !== null && rehashed === 0 };
+}

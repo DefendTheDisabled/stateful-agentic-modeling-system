@@ -652,7 +652,9 @@ describe('CP081 D — the native sams_search tool returns the new text for every
 
     const files = await tools.file_search.execute({ query: 'anything' } as never, ctx as never);
     expect(layoutProblems(files)).toEqual([]); // CP-stm-083 fix A explicitly adopts the shared layout.
-    expect(JSON.parse(files)).toEqual({ results: [], total_matches: 0, truncated: false });
+    // CP-stm-111: this world's file source was never published ready (legacy rows), so the page discloses it.
+    expect(JSON.parse(files)).toEqual({ results: [], total_matches: 0, truncated: false,
+      file_index: expect.objectContaining({ phase: 'pending', legacy_layout: true }) });
   });
 });
 
@@ -727,7 +729,8 @@ describe('CP083 fix A — native file_search: counts/sources first, one row per 
     expect(parsed).toEqual(today(value));
     expect(parsed.results).toHaveLength(1);
     expect(parsed.total_matches).toBe(2); expect(parsed.truncated).toBe(true);
-    expect(text.split('\n')[0]).toBe('{"total_matches":2,"truncated":true,');
+    // CP-stm-111: the file-source disclosure joins the header (this world's legacy rows were never published ready).
+    expect(text.split('\n')[0]).toStartWith('{"total_matches":2,"truncated":true,"file_index":{"phase":"pending","legacy_layout":true,');
     expect(parsed).not.toHaveProperty('sources');
   });
 

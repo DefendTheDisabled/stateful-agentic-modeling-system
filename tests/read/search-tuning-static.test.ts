@@ -7,7 +7,7 @@ import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { buildSearchCTE, buildInjectionCTE } from '../../src/scoring/cte.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
-import { hybridSearch } from '../../src/read/search.js';
+import { hybridSearch, type SearchTuning } from '../../src/read/search.js';
 import type { CTEParams } from '../../src/types.js';
 const source = resolve(import.meta.dir, '../../src');
 const text = (p: string) => readFileSync(resolve(source, p), 'utf8').replace(/\r\n/g, '\n');
@@ -58,31 +58,46 @@ test('CP-stm-083 static: full native/bridge state/file descriptions and input su
     .toEqual(['1d33de17b62372baa7188a1f088a708c63382e0cab45f5e0b55768031f51787d',
       // CP-stm-087 re-pin: the two sams_search descriptions now compose SEARCH_RANKING_DESCRIPTION/SEARCH_LABEL_DESCRIPTION
       // (Appendix A text, pinned verbatim in tests/static/cp087-family-seam.test.ts); file_search and SearchInput unchanged.
-      '4cf38785e6c15b367e5b84f5090eb62c70a997f949cfe56314500a38fee36f22',
-      '6bd19fb99cf9a304034e1969067ee90e488ebb7274d7a70aacea713cbb185e72',
-      '096052cfc70a6ad44622fb98b5390175f6ecd0fe67a43de48650d88e36445f5b',
-      '5377f42aee4c36cdce0a0d1237abd57fbfe1a7c67938a6c304b0d255bb9ada3c']);
+      // CP-stm-114 F4/N1: HEAD241 blocks plus only the reviewed request-wide ranking sentence reproduce these hashes;
+      // descriptor args/schemas, SearchInput/file_search and every other preservation pin are unchanged.
+      '0c9a052bad919990409976a6cee89a8f3c3575899e11040a3dfcd70ff0a001ae',
+      '5deab0a0f35653571e01c81d3b8165d921b40efa07c8e13b3301dbe882ea395b',
+      // CP-stm-111 8.1 re-pin (branch Full, 2026-10-28): both file_search descriptors now take FILE_SEARCH_DESCRIPTION and
+      // the path/heading descriptions from read-output-text.ts (text pinned verbatim in tests/plugin/cp111-adapters.test.ts),
+      // and the bridge enum comes from FILE_CATEGORIES. Previous pins 096052cf.., 5377f42a..
+      '085ed746edcaa6a4747f7ed3d6a11403025c16b14486a3146f470c967ea9874c',
+      '7733c10acb9cc4182630d55d23a7b03520316f322eb6f003cb9a98d5922fbecf']);
   // CP-stm-099: the single home of the read tools' model-visible strings (descriptions' offset/parts text, notes, cues,
   // page and part text, hints). Any wording change there is deliberate and re-pins here.
   // CP-stm-100 C-R4 re-pin: READ_NOTE_CITED_CURRENCY and READ_NOTE_UNVERIFIED_CURRENCY (CP Appendix A.3) added.
-  expect(hash(text('plugin/read-output-text.ts'))).toBe('40e71bcfb960358bb86e330654acd1462c437d5ad43ca52d06d1c31e422fb2ce');
+  // CP-stm-111 8.1 re-pin (branch Full, 2026-10-28): the file_search description, path/heading argument descriptions
+  // and exact-offset cue move here (verbatim in tests/plugin/cp111-adapters.test.ts). Previous pin 40e71bcf..
+  expect(hash(text('plugin/read-output-text.ts'))).toBe('e2a4d7bda3254e6406e870ae6b757e7440ffee2450b69672b94e4a20f09d9353');
   for (const setting of ['idLookup', 'kFts', 'kVector', 'kImportance', 'importanceCredit', 'candidateSource', 'typeBoost', 'minListDepth', 'asOf', 'expectedEntryIds', 'SearchTuning', 'forceCoverageUncached', 'family:']) {
     for (const surface of [input, native, bridge, nativeFile, bridgeFile, text('plugin/config.ts')]) expect(surface.includes(setting)).toBe(false);
   }
 });
 
 test('CP-stm-081 static: no replay queries or predicates run with no hook or an explicitly unset asOf', async () => {
-  const { db } = createTestDb(); seedProjectMeta(db);
-  db.query(`INSERT INTO state_entries(entry_id, type, content, actor_type) VALUES ('local:1', 'observation', 'nebula', 'agent')`).run();
-  const original = db.query.bind(db);
-  const calls: string[] = [];
-  // The query interposer preserves the exact generated strings, rather than normalizing SQL.
-  db.query = ((sql: string) => { calls.push(sql); return original(sql); }) as typeof db.query;
-  try {
-    await hybridSearch(db, { query: 'nebula' });
-    const defaultSql = [...calls]; calls.length = 0;
-    await hybridSearch(db, { query: 'nebula' }, undefined, undefined, undefined, undefined, undefined, undefined, { asOf: undefined });
-    expect(calls).toEqual(defaultSql);
+  async function capture(tuning?: Partial<SearchTuning>) {
+    const { db } = createTestDb(); seedProjectMeta(db);
+    db.query(`INSERT INTO state_entries(entry_id, type, content, actor_type) VALUES ('local:1', 'observation', 'nebula', 'agent')`).run();
+    const original = db.query.bind(db);
+    const calls: string[] = [];
+    // Preserve every exact SQL string, including the legitimate first-use TEMP-helper inventory.
+    db.query = ((sql: string) => { calls.push(sql); return original(sql); }) as typeof db.query;
+    try {
+      const out = await hybridSearch(db, { query: 'nebula' }, undefined, undefined, undefined, undefined, undefined, undefined, tuning);
+      return { calls, out };
+    } finally { db.query = original as typeof db.query; cleanupDb(db); }
+  }
+  // Separate identically seeded handles: both cases exercise cold SQL, not cold versus already-ensured helpers.
+  const omitted = await capture(), unset = await capture({ asOf: undefined });
+  expect(unset.calls).toEqual(omitted.calls);
+  expect(unset.out).toEqual(omitted.out);
+  expect(omitted.out.results.map(row => row.entry_id)).toEqual(['local:1']);
+  expect(omitted.out.total_matches).toBe(1);
+  for (const { calls } of [omitted, unset]) {
     expect(calls.some(sql => sql.includes('$search_as_of') || sql.includes('state_history'))).toBe(false);
-  } finally { db.query = original as typeof db.query; cleanupDb(db); }
+  }
 });

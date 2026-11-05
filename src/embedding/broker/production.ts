@@ -77,7 +77,7 @@
 import { connect as netConnect, Socket } from 'node:net';
 import { join } from 'node:path';
 import { QUERY_PREFIX, DOCUMENT_PREFIX } from '../text-preparation.js';
-import { buildHasGpuEmbedding } from '../mode.js';
+import { buildHasNomicGpu } from '../mode.js';
 
 import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID } from '../../constants.js';
 import { samsDebug } from '../../core/debug.js';
@@ -438,7 +438,7 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
   if ((options.executionProvider === 'cpu') !== (mode === 'cpu_only')) return { ok: false, reason: 'untabled_provider' };
   // An explicit computer-level GPU request on a platform where this build has no GPU binding (the single
   // capability table in embedding/mode.ts; Linux until CP-093 C1). The default there is CPU-only (G1 option 3).
-  if (mode === 'gpu' && !buildHasGpuEmbedding(process.platform)) return { ok: false, reason: 'gpu_unsupported_platform' };
+  if (mode === 'gpu' && !buildHasNomicGpu(process.platform)) return { ok: false, reason: 'gpu_unsupported_platform' };
   if (process.platform === 'linux') {
     // Before ANY slot lookup: a historical generated WebGPU pin is not GPU
     // qualification and must neither borrow nor poison a healthy CPU realm.

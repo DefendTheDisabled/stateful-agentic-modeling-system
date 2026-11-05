@@ -8,10 +8,11 @@
  *
  * Injection is layered (additive):
  *   Base layer: All non-excluded agents get context awareness + read tool descriptions
- *   State-update layer: Configured agents (+ state-manager) get data gathering directives
+ *   State-update layer: Configured caller agents get data gathering directives
  *
  * ⚠ Excluded agents (sams_excluded_agents config) get NO injection and NO tools
- * ⚠ State-manager receives BOTH layers through injection AND its agent config file
+ * ⚠ State-manager receives the Base layer through injection and its own instructions through
+ *   its agent config file; the callers' State-update layer is not sent to it (CP-stm-115 C12)
  * ⚠ Instruction text is placeholder — refined during deployment config phase
  */
 
@@ -28,6 +29,7 @@ import { samsDebug } from '../core/debug.js';
 import { PENDING_SUMMARY_WHERE } from '../core/summary.js';
 import { START_FIT_KEY, parseStartFit, startFitNoticeDue, readStartFitAssessments, formatStartFitNotice } from '../injection/start-fit.js';
 import { offerFor } from '../repair/queue.js';
+import { maintenanceNoticeFor } from '../lifecycle/maintenance-notice.js';
 import { ENTRY_TYPES } from '../types.js';
 import {
   hasAdoptedLifecycleAuthority,
@@ -215,7 +217,8 @@ function isSubagent(agentName: string, sessionIsSubagent?: boolean): boolean {
 
 /**
  * Determine if an agent is a state-update agent per the configuration.
- * State-manager is ALWAYS implicitly a state-update agent.
+ * State-manager never is: the State-update layer tells callers how to task it, and its
+ * own agent file carries everything it needs from that layer (CP-stm-115 C12).
  * sessionIsSubagent is passed through from session.parentID context when available.
  */
 function isStateUpdateAgent(
@@ -223,8 +226,8 @@ function isStateUpdateAgent(
   config: StateUpdateAgentsConfig,
   sessionIsSubagent?: boolean,
 ): boolean {
-  // State-manager is always a state-update agent
-  if (isStateManager(agentName)) return true;
+  // State-manager executes state requests; it does not take the callers' layer, even when named.
+  if (isStateManager(agentName)) return false;
 
   switch (config.kind) {
     case 'all':
@@ -244,7 +247,6 @@ function isStateUpdateAgent(
         return item.toLowerCase() === agentName.toLowerCase();
       });
     case 'unconfigured':
-      // State-manager still returns true (handled above), others return false
       return false;
   }
 }
@@ -254,7 +256,7 @@ function isStateUpdateAgent(
  * Per SPEC §2.6:
  * - Excluded agents (sams_excluded_agents): no injection, no tools
  * - Exact adopted agents: Base layer (context awareness, read tools)
- * - State-update agents (state_update_agents + state-manager): Base + State-update layer
+ * - State-update agents (state_update_agents; never state-manager): Base + State-update layer
  * - Unconfigured + not excluded: Base + setup prompt
  * - Every non-exact lifecycle value: lifecycle-safe setup/onboarding only
  */
@@ -451,12 +453,16 @@ export class SystemInstructionHandler {
   private readonly db: Database;
   /** CP-stm-104: repair offers on (the default) or off (the emergency off), from the resolved config at load. */
   private readonly repairOffers: boolean;
+  /** CP-stm-119: the Maintenance notice on (the default) or off, from the resolved config at load. */
+  private readonly maintenanceNotice: boolean;
+
   /** Text only, never lifecycle authority. Inactivity bookkeeping cannot retire a resumption. */
   private readonly sessionSnapshots = new Map<string, InstructionParts & { agentName: string }>();
 
   constructor(db: Database, config: SamsConfig) {
     this.db = db;
     this.repairOffers = config.repair_offers !== false;
+    this.maintenanceNotice = config.maintenance_notice !== false;
     // Bridge the resolved string arrays through the EXISTING raw-string parsers via
     // JSON.stringify. The default ['state-manager'] stringifies to '["state-manager"]',
     // which parseStateUpdateAgents maps to 'unconfigured', so the setup-prompt gate fires
@@ -563,6 +569,18 @@ export class SystemInstructionHandler {
           if (offer) facts += '\n\n' + offer.notice;
         } catch (err) {
           samsDebug.warn('system-instructions', 'Repair offer skipped (non-fatal)', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      // CP-stm-119 C2: the Maintenance notice, frozen with the same snapshot after the Item to check, while the
+      // maintenance_notice switch is on (the switch controls the notice only).
+      if (this.maintenanceNotice) {
+        try {
+          const notice = maintenanceNoticeFor(this.db, sessionId);
+          if (notice) facts += '\n\n' + notice;
+        } catch (err) {
+          samsDebug.warn('system-instructions', 'Maintenance notice skipped (non-fatal)', {
             error: err instanceof Error ? err.message : String(err),
           });
         }

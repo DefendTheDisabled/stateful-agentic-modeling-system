@@ -21,6 +21,8 @@ import {
   STABILITY_DECAY_RATE,
   DEFAULT_FILE_EXCLUDE_PATTERNS,
   DEFAULT_FILE_INCLUDE_PATTERNS,
+  DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS,
+  DEFAULT_FILE_SCOPE_ALLOW_PATTERNS,
   DEFAULT_EMBEDDING_BROKER_IDLE_SHUTDOWN_MS,
   EMBEDDING_BROKER_IDLE_SHUTDOWN_MAX_MS,
   EMBEDDING_BROKER_IDLE_SHUTDOWN_MIN_MS,
@@ -988,5 +990,177 @@ describe('CP-049 — collection configs keep REPLACE semantics (DD-10)', () => {
     const config = resolveTestConfig(tempDir);
     expect(config.file_authority_patterns).toEqual({ user_authored: ['custom/**'] });
     expect(config.file_authority_patterns.sams_export).toBeUndefined(); // default dropped (REPLACE)
+  });
+});
+
+// ─── CP-stm-111 §2.3: soft file-scope settings ───────────────
+
+describe('CP-stm-111 §2.3 — file_scope_exclude_patterns (UNION) and file_scope_allow_patterns (REPLACE, [] included)', () => {
+  let root: string;
+  afterEach(() => {
+    if (root) removeTempDir(root);
+  });
+
+  /** Resolve through the real layer order; every path is private to `root`, so no real sams.json is read or created. */
+  function resolveLayers(spec: { global?: object; custom?: object; project?: object }): SamsConfig {
+    root = createTempDir('scope-layers');
+    const xdg = join(root, 'xdg');
+    mkdirSync(join(xdg, 'opencode'), { recursive: true });
+    const projectDir = join(root, 'project');
+    mkdirSync(projectDir, { recursive: true });
+    const environment: NodeJS.ProcessEnv = { XDG_CONFIG_HOME: xdg, HOME: join(root, 'home') };
+    if (spec.global) writeFileSync(join(xdg, 'opencode', 'sams.json'), JSON.stringify(spec.global));
+    if (spec.custom) {
+      const customDir = join(root, 'custom');
+      mkdirSync(customDir, { recursive: true });
+      writeFileSync(join(customDir, 'sams.json'), JSON.stringify(spec.custom));
+      environment.OPENCODE_CONFIG_DIR = customDir;
+    }
+    if (spec.project) writeFileSync(join(projectDir, 'sams.json'), JSON.stringify(spec.project));
+    return resolveConfig(projectDir, environment);
+  }
+
+  test('no sams.json value: the 17 compiled soft exclusions and no allows, as copies of the constants', () => {
+    const config = resolveLayers({});
+    expect(DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS).toHaveLength(17);
+    expect(config.file_scope_exclude_patterns).toEqual([...DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS]);
+    expect(config.file_scope_allow_patterns).toEqual([...DEFAULT_FILE_SCOPE_ALLOW_PATTERNS]);
+    expect(config.file_scope_allow_patterns).toEqual([]);
+    expect(config.file_scope_exclude_patterns).not.toBe(DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS);
+    expect(CONFIG_DEFAULTS.file_scope_exclude_patterns).not.toBe(DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS);
+    expect(CONFIG_DEFAULTS.file_scope_allow_patterns).not.toBe(DEFAULT_FILE_SCOPE_ALLOW_PATTERNS);
+  });
+
+  test('soft exclusions are the UNION defaults ∪ global ∪ custom ∪ project: layer order, duplicates dropped, defaults kept', () => {
+    const config = resolveLayers({
+      global: { file_scope_exclude_patterns: ['global/**', 'shared/**'] },
+      custom: { file_scope_exclude_patterns: ['custom/**', '**/raw/**'] }, // '**/raw/**' repeats a default
+      project: { file_scope_exclude_patterns: ['project/**', 'shared/**'] }, // 'shared/**' repeats the global entry
+    });
+    expect(config.file_scope_exclude_patterns).toEqual([
+      ...DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS, 'global/**', 'shared/**', 'custom/**', 'project/**',
+    ]);
+  });
+
+  test('empty or malformed soft-exclusion values leave the accumulated list unchanged', () => {
+    const base = [...DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS, 'global/**'];
+    for (const bad of [[], 'not-an-array', null, 7, { a: 1 }, [1, 2], [null]]) {
+      const config = resolveLayers({ global: { file_scope_exclude_patterns: ['global/**'] }, project: { file_scope_exclude_patterns: bad } });
+      expect(config.file_scope_exclude_patterns).toEqual(base);
+      removeTempDir(root);
+    }
+    // a valid array that also holds a non-string keeps its strings
+    expect(resolveLayers({ project: { file_scope_exclude_patterns: ['kept/**', 5] } }).file_scope_exclude_patterns)
+      .toEqual([...DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS, 'kept/**']);
+  });
+
+  test('allow patterns are REPLACED by each layer that supplies an array: the last layer wins, no union', () => {
+    expect(resolveLayers({ global: { file_scope_allow_patterns: ['g/**'] } }).file_scope_allow_patterns).toEqual(['g/**']);
+    removeTempDir(root);
+    expect(resolveLayers({ global: { file_scope_allow_patterns: ['g/**'] }, custom: { file_scope_allow_patterns: ['c/**'] } })
+      .file_scope_allow_patterns).toEqual(['c/**']);
+    removeTempDir(root);
+    expect(resolveLayers({
+      global: { file_scope_allow_patterns: ['g/**'] }, custom: { file_scope_allow_patterns: ['c/**'] },
+      project: { file_scope_allow_patterns: ['p/a.md', 'p/b.md'] },
+    }).file_scope_allow_patterns).toEqual(['p/a.md', 'p/b.md']);
+    removeTempDir(root);
+    // a layer that does not mention the key inherits the one below it
+    expect(resolveLayers({ global: { file_scope_allow_patterns: ['g/**'] }, project: { debug: false } }).file_scope_allow_patterns)
+      .toEqual(['g/**']);
+  });
+
+  test("an explicit [] REPLACES inherited allows (it clears them); ['**'] is kept as written", () => {
+    expect(resolveLayers({ global: { file_scope_allow_patterns: ['g/**'] }, project: { file_scope_allow_patterns: [] } })
+      .file_scope_allow_patterns).toEqual([]);
+    removeTempDir(root);
+    expect(resolveLayers({ global: { file_scope_allow_patterns: ['g/**'] }, custom: { file_scope_allow_patterns: [] } })
+      .file_scope_allow_patterns).toEqual([]);
+    removeTempDir(root);
+    expect(resolveLayers({ project: { file_scope_allow_patterns: ['**'] } }).file_scope_allow_patterns).toEqual(['**']);
+  });
+
+  test('malformed allow values keep the inherited list; non-string members of an array are dropped', () => {
+    for (const bad of ['p/**', null, 7, { a: 1 }, [1, 2], [null, false]]) {
+      expect(resolveLayers({ global: { file_scope_allow_patterns: ['g/**'] }, project: { file_scope_allow_patterns: bad } })
+        .file_scope_allow_patterns).toEqual(['g/**']);
+      removeTempDir(root);
+    }
+    expect(resolveLayers({ project: { file_scope_allow_patterns: ['a/**', 3, 'b/**'] } }).file_scope_allow_patterns).toEqual(['a/**', 'b/**']);
+  });
+
+  test('the two soft keys are not cross-wired with the hard exclusion set or with each other', () => {
+    const config = resolveLayers({ project: {
+      file_exclude_patterns: ['hard-only/**'], file_scope_exclude_patterns: ['soft-only/**'], file_scope_allow_patterns: ['allow-only/**'],
+    } });
+    expect(config.file_exclude_patterns).toEqual([...DEFAULT_FILE_EXCLUDE_PATTERNS, 'hard-only/**']);
+    expect(config.file_scope_exclude_patterns).toEqual([...DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS, 'soft-only/**']);
+    expect(config.file_scope_allow_patterns).toEqual(['allow-only/**']);
+  });
+
+  test('unchanged by CP-111: hard exclusions still UNION across layers; include patterns and both maps still REPLACE', () => {
+    const config = resolveLayers({
+      global: { file_exclude_patterns: ['g-hard/**'], file_include_patterns: ['**/*.rst'],
+        file_category_suffixes: { spec: '.global-spec' }, file_authority_patterns: { project: ['global/**'] } },
+      custom: { file_exclude_patterns: ['c-hard/**'] },
+      project: { file_exclude_patterns: ['p-hard/**'], file_include_patterns: ['**/*.md'],
+        file_category_suffixes: { roadmap: '.p-roadmap', todo_registry: '.p-registry' },
+        file_authority_patterns: { user_authored: ['p/**'], project: ['q/**'] } },
+    });
+    expect(config.file_exclude_patterns).toEqual([...DEFAULT_FILE_EXCLUDE_PATTERNS, 'g-hard/**', 'c-hard/**', 'p-hard/**']);
+    expect(config.file_include_patterns).toEqual(['**/*.md']);
+    expect(config.file_category_suffixes).toEqual({ roadmap: '.p-roadmap', todo_registry: '.p-registry' });
+    expect(config.file_authority_patterns).toEqual({ user_authored: ['p/**'], project: ['q/**'] });
+  });
+
+  test("the winning layer's map order is kept (first-match-wins maps are ordered); an earlier layer's order does not leak", () => {
+    const config = resolveLayers({
+      global: { file_authority_patterns: { zeta: ['z/**'], alpha: ['a/**'] }, file_category_suffixes: { spec: '.g' } },
+      project: { file_authority_patterns: { sams_export: ['x/**'], user_authored: ['u/**'], project: ['p/**'] },
+        file_category_suffixes: { todo_registry: '.t', roadmap: '.r', config: '.c' } },
+    });
+    expect(Object.keys(config.file_authority_patterns)).toEqual(['sams_export', 'user_authored', 'project']);
+    expect(Object.keys(config.file_category_suffixes)).toEqual(['todo_registry', 'roadmap', 'config']);
+    removeTempDir(root);
+    const inherited = resolveLayers({ global: { file_authority_patterns: { zeta: ['z/**'], alpha: ['a/**'] } } });
+    expect(Object.keys(inherited.file_authority_patterns)).toEqual(['zeta', 'alpha']);
+  });
+
+  test('both keys are carried to effective_config_snapshot as JSON arrays; an explicit [] allow is carried as []', () => {
+    const { db } = createTestDb();
+    try {
+      const config = resolveLayers({ project: { file_scope_exclude_patterns: ['ref/**'], file_scope_allow_patterns: [] } });
+      writeEffectiveConfigSnapshot(db, config);
+      const read = (key: string) => db.query<{ value: string }, [string]>('SELECT value FROM effective_config_snapshot WHERE key = ?').get(key)?.value;
+      expect(JSON.parse(read('file_scope_exclude_patterns')!)).toEqual([...DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS, 'ref/**']);
+      expect(read('file_scope_allow_patterns')).toBe('[]');
+    } finally {
+      cleanupDb(db);
+    }
+  });
+
+  test('neither key joins CONFIG_PROJECT_META_KEYS (frozen at 20) or the written default sams.json; backfill adds neither', () => {
+    expect(CONFIG_PROJECT_META_KEYS).not.toContain('file_scope_exclude_patterns');
+    expect(CONFIG_PROJECT_META_KEYS).not.toContain('file_scope_allow_patterns');
+    expect(CONFIG_PROJECT_META_KEYS.length).toBe(20);
+    // A fresh install writes the default global file; existing global and custom files are backfilled from it.
+    root = createTempDir('scope-default-json');
+    const xdg = join(root, 'xdg');
+    const customDir = join(root, 'custom');
+    mkdirSync(customDir, { recursive: true });
+    writeFileSync(join(customDir, 'sams.json'), JSON.stringify({ debug: false })); // exists, lacks most default keys
+    const fresh = join(root, 'fresh');
+    resolveConfig(join(root, 'project'), { XDG_CONFIG_HOME: fresh, HOME: join(root, 'home') });
+    const written = JSON.parse(readFileSync(join(fresh, 'opencode', 'sams.json'), 'utf-8')) as Record<string, unknown>;
+    expect(Object.keys(written).length).toBeGreaterThan(5); // the default file was written, so the absence below is meaningful
+    expect(Object.keys(written).filter(key => key.startsWith('file_scope_'))).toEqual([]);
+    mkdirSync(join(xdg, 'opencode'), { recursive: true });
+    writeFileSync(join(xdg, 'opencode', 'sams.json'), JSON.stringify({ file_scope_allow_patterns: ['g/**'] }));
+    const config = resolveConfig(join(root, 'project'), { XDG_CONFIG_HOME: xdg, HOME: join(root, 'home'), OPENCODE_CONFIG_DIR: customDir });
+    const backfilled = JSON.parse(readFileSync(join(customDir, 'sams.json'), 'utf-8')) as Record<string, unknown>;
+    expect(Object.keys(backfilled).length).toBeGreaterThan(5); // the custom file really was backfilled
+    expect(Object.keys(backfilled).filter(key => key.startsWith('file_scope_'))).toEqual([]);
+    // so the global allow list survives the backfilled custom layer instead of being replaced by a planted []
+    expect(config.file_scope_allow_patterns).toEqual(['g/**']);
   });
 });

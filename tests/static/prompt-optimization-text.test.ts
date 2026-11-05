@@ -150,10 +150,14 @@ describe('CP-stm-075 retained calls and homes', () => {
     expect(stateUpdate).toContain(
       '**Make sure `/sams-state-update` is loaded** before tasking state-manager; it defines the request contract.',
     );
-    expect(stateUpdate).toContain('provide the complete structured request from `/sams-state-update`');
-    // C04: the boundary the layer now delegates is still stated where it points.
-    expect(stateUpdate).toContain('`/sams-state-update` supplies the boundary.');
-    expect(skill).toContain('### Maintenance Mode Is Not State Evolution');
+    // CP-stm-115 U2: one tasking section states the request and the correction route.
+    expect(stateUpdate).toContain('Task state-manager via the Task tool with one complete structured request');
+    expect(stateUpdate).toContain('When you find a state error, ask state-manager to correct it, with your evidence.');
+    // C04 as revised by CP-stm-115 S1: the caller skill keeps the correction route; the maintenance
+    // boundary itself is state-manager's.
+    expect(skill).toContain('### Corrections');
+    expect(skill).not.toContain('### Maintenance Mode Is Not State Evolution');
+    expect(manager).toContain('### Tool Selection: State Edits vs Maintenance');
     // C03: the relocated contract keeps its attribution keys, director rule and assessments.
     for (const field of ['on_behalf_of_session_id', 'on_behalf_of_actor_type', 'on_behalf_of_actor_id']) {
       expect(skill).toContain(field);
@@ -296,10 +300,10 @@ describe('CP-stm-085 Stage 2: one session-start model curation method, called by
     expect(prose(skill)).not.toMatch(/\bB(?:7|16)\b/u);
     expect(prose(schema)).not.toMatch(/Stage[- ]?[12]\b|CP-084/u);
     expect(prose(text(join(STAGING_ROOT, 'installation.md')))).not.toMatch(/Stage[- ]?[12]\b/u);
-    expect(manager).toContain(
-      'Leave existing profile pins until the session-start selection that finds profiles by convention is deployed; afterwards convention selection needs no pin.',
-    );
-    expect(manager).toContain('Once that selection is deployed, unpin obsolete profiles or apply warranted ordinary retirement;');
+    // CP-stm-109 C1: convention selection ships in every build carrying this text, so item 5 states the deployed case only.
+    expect(manager).toContain('Session-start selection finds profiles by convention, so a profile needs no pin.');
+    expect(manager).toContain('Unpin obsolete profiles or apply warranted ordinary retirement;');
+    expect(manager).not.toContain('Leave existing profile pins until the session-start selection');
     expect(manager).toContain(
       'entry age, recent-change events and the meaningful-change test for critical notices on an entry a session was never told about do not treat it as change.',
     );
@@ -356,6 +360,15 @@ describe('CP-stm-085 Stage 2: one session-start model curation method, called by
       [
         join(SAMS_ROOT, 'src', 'templates', 'skills', 'sams-state-update', 'references', 'working-model-curation.md'),
         join(STAGING_ROOT, 'skills', 'sams-state-update', 'references', 'working-model-curation.md'),
+      ],
+      // CP-stm-119: the directors' skill (T3) and the new maintenance reference (T2) are mirrored byte for byte.
+      [
+        join(SAMS_ROOT, 'src', 'templates', 'skills', 'sams-state-update', 'SKILL.md'),
+        join(STAGING_ROOT, 'skills', 'sams-state-update', 'SKILL.md'),
+      ],
+      [
+        join(SAMS_ROOT, 'src', 'templates', 'skills', 'sams-state-update', 'references', 'maintenance.md'),
+        join(STAGING_ROOT, 'skills', 'sams-state-update', 'references', 'maintenance.md'),
       ],
     ] as const;
     for (const [source, staging] of pairs) {

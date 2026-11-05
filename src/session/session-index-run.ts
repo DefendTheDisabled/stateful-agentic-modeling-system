@@ -53,6 +53,7 @@ import {
   type SessionBatchPage,
 } from './session-embeddings.js';
 import { classifyIndexedSessionsSliced, type ClassificationResult } from './session-classification.js';
+import { resumeEmbeddingDrains } from '../lifecycle/embedding-recovery.js';
 import type { SessionOwnership } from './session-directory.js';
 
 export const SESSION_INDEX_LAST_RUN_KEY = 'session_index_last_run';
@@ -422,6 +423,11 @@ async function runSessionIndex(
     }
   }
   samsDebug.info('session-index-run', 'Background run finished', summary as unknown as Record<string, unknown>);
+  // CP-086 owner C8, F1: an admission makes existing rows part of the per-space session families without any change to
+  // the rows themselves, so no nudge sees it; the recovery runtime counts and sweeps fully instead.
+  if ((classification?.admitted ?? 0) > 0) {
+    try { void resumeEmbeddingDrains(deps.samsDb, 'maintenance')?.catch(() => { /* the runtime logs */ }); } catch { /* none bound */ }
+  }
   return drain?.embedded ?? 0;
 }
 

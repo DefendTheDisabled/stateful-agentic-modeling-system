@@ -347,6 +347,17 @@ describe('CP-061 T-30 nested test-environment boundary', () => {
     ].join('\n'))).toEqual([]);
   });
 
+  test('the whole-tree guard reports every violating file, not only the first', () => {
+    const report = guardViolationReport([
+      ['tests/a-first.ts', 'process.env.XDG_CONFIG_HOME = "C:/forbidden";'],
+      ['tests/b-safe.ts', 'const isolated = { XDG_CONFIG_HOME: "C:/tmp/isolated-config" };'],
+      ['tests/c-second.ts', 'const keep = 1;\nprocess.env = {};\nconst { env } = process; env.XDG_CONFIG_HOME = "C:/forbidden";'],
+    ]);
+    expect(Object.keys(report)).toEqual(['tests/a-first.ts', 'tests/c-second.ts']);
+    expect(report['tests/a-first.ts']).toEqual([1]);
+    expect(report['tests/c-second.ts']).toEqual([2, 3]);
+  });
+
   test('tests use DI rather than mutating protected process.env values or leaking production config to children', () => {
     const files: string[] = [];
     const walk = (directory: string) => {
@@ -357,10 +368,21 @@ describe('CP-061 T-30 nested test-environment boundary', () => {
       }
     };
     walk(resolve(ROOT, 'tests'));
-    for (const file of files) {
-      if (file === resolve(ROOT, 'tests/test-isolation-preload.ts')) continue;
-      const sourceText = readFileSync(file, 'utf8');
-      expect(environmentGuardViolations(file, sourceText)).toEqual([]);
-    }
+    const preload = resolve(ROOT, 'tests/test-isolation-preload.ts');
+    // Report every violating file with its line numbers in one assertion, so one
+    // already-red cause cannot hide later ones.
+    expect(guardViolationReport(files.filter(file => file !== preload)
+      .map(file => [relative(ROOT, file).split(sep).join('/'), readFileSync(file, 'utf8')] as const))).toEqual({});
   });
 });
+
+/** Violations keyed by file, as sorted unique 1-based line numbers; clean files are omitted. */
+function guardViolationReport(entries: ReadonlyArray<readonly [string, string]>): Record<string, number[]> {
+  const report: Record<string, number[]> = {};
+  for (const [file, sourceText] of entries) {
+    const offsets = environmentGuardViolations(file, sourceText);
+    if (offsets.length === 0) continue;
+    report[file] = [...new Set(offsets.map(offset => sourceText.slice(0, offset).split('\n').length))].sort((a, b) => a - b);
+  }
+  return report;
+}

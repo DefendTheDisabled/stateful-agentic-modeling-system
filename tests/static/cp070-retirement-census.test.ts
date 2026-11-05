@@ -286,6 +286,11 @@ const RETIRED_MODEL_ALLOWANCES = [
     'nested:tests/read/cp084-status-sql.test.ts',
   ),
   ...allowance(
+    'CP-stm-109 C2a citer-lookup negative control: a retired-type row is never returned as a citer',
+    /a retired-type citer/u,
+    'nested:tests/read/cp109-citers.test.ts',
+  ),
+  ...allowance(
     'current retirement source probe and synthetic detector control',
     /ALLOWANCES|CENSUS_RULES|positiveByRule|safeLookalikes|pattern:|literalPattern|source probe|synthetic|classification|purpose|anchor|allowance\s*\(|expect\s*\(|not\.toContain/iu,
     SELF_REF,
@@ -579,6 +584,14 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
     classification: 'guarded', purpose: 'active backlog, spacing, decay, and maintenance recommendations',
     anchors: ['ENTRY_TYPES', 'ACTIVE_ENTRY_TYPE_SQL_LIST', 'PENDING_SUMMARY_WHERE'],
   },
+  // CP-stm-119 C1 (audit round 1 S2): a new direct reader. The whole-map equality and its count were already red at the
+  // CP-119 base (other members unlisted); this classifies only the module CP-119 adds.
+  'src/lifecycle/maintenance-notice.ts': {
+    classification: 'guarded',
+    purpose: 'CP-stm-119 Maintenance notice: current SEARCH_AVAILABLE to-dos and current standing limits, by exact type, with the session start\'s currentness predicate',
+    anchors: ["WHERE type = 'todo' AND injection_priority = 'SEARCH_AVAILABLE' AND invalid_at IS NULL",
+      "WHERE type = 'constraint' AND section = 'standing-decisions'", '.filter(isCurrentStartRow)', 'isCurrentStartRow(row) &&'],
+  },
   'src/lifecycle/state-entry-backfill.ts': {
     classification: 'guarded', purpose: 'active-only embedding claim, reset, status, and vector writes',
     anchors: ['isActiveEntryType', 'ACTIVE_ENTRY_TYPE_SQL_LIST'],
@@ -614,6 +627,11 @@ const DIRECT_SOURCE_MAP: Readonly<Record<string, DirectClassification>> = {
   'src/plugin/tools.ts': {
     classification: 'guarded', purpose: 'whole-call Mode-3 preflight and active target revalidation',
     anchors: ['isActiveEntryType'], // CP-stm-090 A-W2: recordTransitionsForGetState retired
+  },
+  'src/read/citers.ts': {
+    classification: 'guarded',
+    purpose: 'CP-stm-109 citer lookup: only current entries of active types are candidate citers; targets resolve through the CP-stm-100 matcher',
+    anchors: ['ENTRY_TYPES', 'WHERE invalid_at IS NULL AND type IN ('],
   },
   'src/read/feedback.ts': {
     classification: 'guarded', purpose: 'local/federated retrieval rating validation before side effects',
@@ -691,7 +709,8 @@ const CP084_ACTIVE_CURRENT_PREDICATES: Readonly<Record<string, readonly SourcePr
     },
     {
       name: 'supersede child must be an active type',
-      pattern: /children\.all\(row\.id\)\.find\(candidate => isActiveEntryType\(candidate\.type\)\)/u,
+      // CP-stm-114 I1 reads the children through ReplacementReads (reads.children); the active-type filter is unchanged.
+      pattern: /reads\.children\(row\.id\)\.find\(candidate => isActiveEntryType\(candidate\.type\)\)/u,
     },
     {
       name: 'merge edge needs an active-type product that witnesses this row',
@@ -717,7 +736,8 @@ const CP084_ACTIVE_CURRENT_PREDICATES: Readonly<Record<string, readonly SourcePr
     },
     {
       name: 'curation is the shared helper report',
-      pattern: /curation: await getMaintenanceCandidates\(db\)/u,
+      // CP-stm-119 C3: the call also passes the resolved maintenance_notice switch.
+      pattern: /curation: await getMaintenanceCandidates\(db[,)]/u,
     },
     {
       name: 'session-number count is current active-type and counts rows across all three coordinates',
@@ -832,7 +852,7 @@ const CP084_PREDICATE_MUTANTS: readonly PredicateMutant[] = [
   {
     path: 'src/read/status.ts',
     target: 'curation is the shared helper report',
-    from: 'curation: await getMaintenanceCandidates(db)',
+    from: 'curation: await getMaintenanceCandidates(db,',
     to: 'curation: {}',
   },
   {
@@ -1595,6 +1615,10 @@ describe('CP-070 B-11 executable retirement census', () => {
     // resolves only the opening's `<this project>:<n>` / `<uuid>:<n>` numbers at their canonical address, in this
     // database, and renders only rows the snapshot holds (active types). The cited lane now takes its pattern from the
     // shared ownCitationPattern (case-insensitive name, state-model:1517); its constructed address is unchanged.
+    // Build N+1 final composition adds two more local-only start-index consumers of the same kind: CP-stm-118's
+    // namedOpeningEntries (the opening's `<this project>:<n>` / `<uuid>:<n>` numbers, to show a scoped limit it names in
+    // full) and CP-stm-117's readHopEvidence (own-project citations in a named endpoint's raw content, kept only when the
+    // resolved row is a current start row or its current successor is).
     expect(productionFilesContaining(/\bresolveEntryIds\s*\(/u)).toEqual([
       'src/injection/snapshot-data.ts',
       'src/injection/start-index.ts',
@@ -1610,7 +1634,7 @@ describe('CP-070 B-11 executable retirement census', () => {
     ]));
     expect(counts).toEqual({
       'src/injection/snapshot-data.ts': 1,
-      'src/injection/start-index.ts': 2,
+      'src/injection/start-index.ts': 4,
       'src/read/tools.ts': 4,
     });
     expect(readText(join(SAMS_ROOT, 'src/injection/snapshot-data.ts')))
@@ -1663,8 +1687,10 @@ describe('CP-070 B-11 executable retirement census', () => {
     expect(root).toContain("export { startMCPBridge } from './plugin/mcp-bridge.js';");
     expect(root).not.toMatch(/export\s*\{[^}]*\bcreateMCPTools\b[^}]*\}/u);
 
+    // Build N+1 final composition: CP-stm-114's search-owl.ts names TYPE_BOOSTS in its preference comment (search-only).
     expect(productionFilesContaining(/\bTYPE_BOOSTS\b/u)).toEqual([
       'src/constants.ts',
+      'src/read/search-owl.ts',
       'src/read/search.ts',
     ]);
     const constants = readText(join(SAMS_ROOT, 'src/constants.ts'));

@@ -122,12 +122,16 @@ function textOfChunks(n: number): string {
   return text;
 }
 
-/** A provider that returns no vector at all (an unavailable embedder), counting its calls. */
+/**
+ * A provider that returns no vector at all (an unavailable embedder), counting its calls. CP-stm-111 v0.5.1:
+ * an unavailable embedder is a `service` failure, as the broker provider reports one; an unclassified
+ * all-null batch is instead retried item by item (tests/embedding/cp111-token-stall.test.ts).
+ */
 class NullProvider extends GatedProvider {
   override async embedDocumentBatchAttributed(texts: string[]): Promise<ReportedEmbeddings> {
     this.calls++;
     this.embeddedTexts.push(...texts);
-    return { vectors: texts.map(() => null), bindings: texts.map(() => null) } as unknown as ReportedEmbeddings;
+    return { vectors: texts.map(() => null), bindings: texts.map(() => null), failureClass: 'service' } as unknown as ReportedEmbeddings;
   }
 }
 

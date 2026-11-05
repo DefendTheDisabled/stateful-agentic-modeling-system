@@ -9,7 +9,8 @@ import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { recoveryContract } from '../fixtures/cp106-recovery-contract.js';
 
 if (recoveryContract()) {
-const { WriterProvider, writerDb, seedState, seedFile, seedSession, status } = await import('../fixtures/cp106-writer-fixture.js');
+const { WriterProvider, writerDb, seedState, seedReadyFile, seedSession, status } = await import('../fixtures/cp106-writer-fixture.js');
+// CP-stm-111: the file drain claims only a READY source's chunks, so the files family seeds one through the real producer.
 
 function guard(db: Database, signal: AbortSignal) {
   let late = 0;
@@ -34,7 +35,7 @@ for (const family of ['state', 'files', 'sessions'] as const) {
   test(`${family}: abort during inference performs ZERO DB access after disposal; live control completes`, async () => {
     for (const disposed of [false, true]) {
       const raw = writerDb(), abort = new AbortController(), checked = guard(raw, abort.signal), p = gateProvider();
-      const id = family === 'state' ? seedState(raw).id : family === 'files' ? seedFile(raw) : seedSession(raw);
+      const id = family === 'state' ? seedState(raw).id : family === 'files' ? seedReadyFile(raw) : seedSession(raw);
       const table = family === 'state' ? 'vec_state_entries' : family === 'files' ? 'vec_project_files' : 'vec_session_messages';
       const run = family === 'state' ? backfillStateEntryEmbeddings(checked.db, p.provider, 16, { signal: abort.signal })
         : family === 'files' ? backfillFileEmbeddings(checked.db, p.provider, 16, { signal: abort.signal })
@@ -73,7 +74,7 @@ test('session result-slice disposal leaves unwritten claims for restart, but ord
   }
 });
 test('watcher.stop aborts the producer itself before a late result can touch a closed DB', async () => {
-  const raw = writerDb(), abort = new AbortController(), checked = guard(raw, abort.signal), p = gateProvider(); seedFile(raw);
+  const raw = writerDb(), abort = new AbortController(), checked = guard(raw, abort.signal), p = gateProvider(); seedReadyFile(raw);
   const watcher = new FileWatcher({ db: checked.db, projectPath: createIsolatedTestDir('cp106-watch-stop-'),
     includePatterns: [], excludePatterns: [], codeExtensions: [], categorySuffixes: {}, authorityPatterns: {},
     embeddingProvider: p.provider, vecAvailable: true, signal: abort.signal });

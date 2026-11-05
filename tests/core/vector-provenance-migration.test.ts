@@ -65,9 +65,21 @@ function sourceSnapshot(db: Database): string {
 }
 
 describe('CP-stm-106 G-MIG and G-TRIG', () => {
+  test('CP-108: pre-CP-106 rows keep the literal Build N legacy IDs, widths and labels under the new binding table', () => {
+    const db = legacy(); seed(db, true); migrate(db);
+    expect(db.query(`SELECT space_id,label,model_id,weights_file,dimensions,text_preparation FROM vector_spaces
+      WHERE kind='legacy-known' ORDER BY space_id`).all()).toEqual([
+      { space_id: 'nomic-embed-text-v1.5/fp16/tp1@legacy', label: 'nomic-embed-text-v1.5/fp16/tp1',
+        model_id: 'nomic-ai/nomic-embed-text-v1.5', weights_file: 'model_fp16.onnx', dimensions: 768, text_preparation: 'tp1' },
+      { space_id: 'nomic-embed-text-v1.5/q8/tp1@legacy', label: 'nomic-embed-text-v1.5/q8/tp1',
+        model_id: 'nomic-ai/nomic-embed-text-v1.5', weights_file: 'model_quantized.onnx', dimensions: 768, text_preparation: 'tp1' },
+    ]);
+    expect(db.query("SELECT 1 FROM vector_spaces WHERE label LIKE 'Qwen%'").all()).toEqual([]);
+  });
   test('whole fresh manifest installs all five tables and nine definition-bound triggers', () => {
     const db = fresh();
-    expect(getMigrationManifest().at(-1)).toEqual({ version: slot, name: 'cp106_vector_provenance' });
+    // CP-111 composes 19 after this slot (ISC 12723); the slot's own identity is what this gate binds.
+    expect(getMigrationManifest().find(m => m.version === slot)).toEqual({ version: slot, name: 'cp106_vector_provenance' });
     expect(tables.every(table => has(db, table))).toBe(true);
     const triggers = db.query<{ name: string; sql: string }, []>("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name LIKE 'vp_%'").all();
     expect(triggers).toHaveLength(9);

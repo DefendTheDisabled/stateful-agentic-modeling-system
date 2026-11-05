@@ -10,7 +10,7 @@
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDatabase, loadExtensions } from '../../src/core/database.js';
@@ -19,12 +19,13 @@ import { applyVecSchema, ensureIndexTables } from '../../src/core/schema.js';
 import { performBackup, getDefaultBackupConfig } from '../../src/lifecycle/backup.js';
 import { indexSessionPart } from '../../src/session/session-embeddings.js';
 import { sessionSearch } from '../../src/session/session-access.js';
-import { processFile, backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../../src/files/indexer.js';
+import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../../src/files/indexer.js';
 import { searchFileProject } from '../../src/files/search.js';
 import { createOpenCodeTestDb, PROJECT_IDS, testOwnership } from '../session/session-test-helpers.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
 import { TEST_VECTOR_ATTRIBUTION, TEST_VECTOR_SPACE, attestTestVectors, gpuAttributedBatch, provenanceCount } from '../fixtures/cp106-vectors.js';
+import { seedReadyFile } from '../fixtures/cp106-writer-fixture.js';
 
 const VEC_AVAILABLE = (() => {
   const probe = new Database(':memory:');
@@ -117,11 +118,8 @@ async function indexNewAndQueryOld(db: Database): Promise<{ sessionHits: number;
     samsDb: db, sessionDb: oc, embeddingProvider: null, vecAvailable: false,
     part: { id: 'prt_new', sessionID: 'ses_new', messageID: 'msg_new', type: 'text', text: NEW_SESSION_TEXT } as Parameters<typeof indexSessionPart>[0]['part'],
   })).toBe(1);
-  const fileDir = join(root, 'files');
-  mkdirSync(fileDir, { recursive: true });
-  writeFileSync(join(fileDir, 'new.txt'), `${NEW_FILE_TEXT}\n`);
-  processFile(db, fileDir, 'new.txt', {}, {}, [], null);
-  const fileId = db.query<{ id: number }, []>('SELECT id FROM project_files').get()!.id;
+  // CP-stm-111: index through the real producer of a READY source; the file drain claims only its chunks.
+  const fileId = seedReadyFile(db, `${NEW_FILE_TEXT}\n`);
   const sessionHits = (await sessionSearch(oc, db, provider, { query: 'qzx_OLD_VECTOR_TOPIC', limit: 1 })).length;
   const fileHits = searchFileProject(db, { query: 'qzx_OLD_VECTOR_TOPIC', max_results: 1 } as Parameters<typeof searchFileProject>[1], 'fixture', E0,
     undefined, { querySpace: TEST_VECTOR_SPACE }).results.length;

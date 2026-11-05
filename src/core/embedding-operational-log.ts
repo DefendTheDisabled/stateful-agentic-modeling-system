@@ -101,8 +101,10 @@ export interface EmbeddingOperationalRecord {
   readonly gen: number | null;
   /** Present only where the reason is `terminal_device_loss`. */
   readonly classification?: EmbeddingClassifierSignalId;
-  /** Present only for a broker-owned host condition on its entered transition. */
+  /** Broker-owned cause: nomic entry, or the additional space's entry and matching recovery. */
   readonly broker_reason?: EmbeddingBrokerReason;
+  /** Additional-space health only; absent on nomic's original line form. */
+  readonly space?: string;
 }
 
 export interface EmbeddingTransitionInput {
@@ -115,6 +117,8 @@ export interface EmbeddingTransitionInput {
   readonly generation?: number | null;
   readonly classification?: EmbeddingClassifierSignalId | null;
   readonly brokerReason?: EmbeddingBrokerReason | null;
+  /** Full opaque space identity, never document or caller content. */
+  readonly spaceId?: string;
 }
 
 /**
@@ -230,7 +234,7 @@ export function flushQueryEmbeddingMisses(kind?: QueryEmbeddingKind): void {
 export function recordQueryEmbeddingMiss(kind: QueryEmbeddingKind, detail: QueryEmbeddingMissDetail, waitedMs: number): void {
   try {
     if (!['sams_search', 'file_search', 'session_search', 'start', 'audn', 'activation'].includes(kind)
-      || !['service_starting', 'timeout', 'queue_full', 'refused'].includes(detail)) return;
+      || !['service_starting', 'timeout', 'queue_full', 'refused', 'input_too_long'].includes(detail)) return;
     const now = seams.now();
     if (queryMisses.has(kind) && now - queryMisses.get(kind)!.started >= 60_000) flushQueryEmbeddingMisses(kind);
     let batch = queryMisses.get(kind);
@@ -284,9 +288,10 @@ function buildRecord(
     ? { ...withFrom, broker_reason: input.brokerReason }
     : withFrom;
 
-  return input.reason === 'terminal_device_loss' && input.classification
+  const classified = input.reason === 'terminal_device_loss' && input.classification
     ? { ...withBrokerReason, classification: input.classification }
     : withBrokerReason;
+  return input.spaceId && SPACE_ID.test(input.spaceId) ? { ...classified, space: input.spaceId } : classified;
 }
 
 /**
@@ -365,4 +370,58 @@ export function recordAvailabilityTransition(
     // throw into containment, the guard, or a caller.
     return null;
   }
+}
+
+// ─── CP-stm-108 §12.5 S3: one line per vector-family change ─────────────────
+
+export type VectorSpaceChangeAction =
+  | 'target_created' | 'target_parked' | 'target_resumed' | 'target_dropped'
+  | 'switched' | 'retained_purged' | 'retained_kept' | 'pinned' | 'followed' | 'rolled_back' | 'families_cleared';
+export type VectorSpaceChangeCause =
+  | 'selection' | 'pin' | 'command' | 'retired' | 'backstop' | 'superseded' | 'rebuild' | 'restore';
+export interface VectorSpaceChange {
+  /** Opaque digest of the project database path (vector_consumers is per project; this log is per computer). */
+  readonly project: string;
+  readonly consumer: 'state' | 'files' | 'sessions';
+  readonly action: VectorSpaceChangeAction;
+  readonly cause: VectorSpaceChangeCause;
+  /** Full space IDs (opaque identifiers) or a space label; null when the role was empty. */
+  readonly from: string | null;
+  readonly to: string | null;
+  /** vector_consumers.generation after the change. */
+  readonly generation: number;
+  /** The command's --reason, or the registered-project/registry cause of a blocked nomic backstop. */
+  readonly reason?: string;
+}
+const SPACE_ID = /^[A-Za-z0-9._\-/]{1,96}(@[0-9a-f]{16}|@legacy)?$/u;
+/** One line per committed change or blocked nomic backstop. A command's `--reason` (pin, follow, rollback) is recorded in its line: S3 (12.5) made
+ * this log the record that 2.14's vector_consumer_events was, and follow keeps the reason nowhere else. Control
+ * characters are flattened and the reason is shortened, marked, to keep the line within the record limit. Total. */
+export function recordVectorSpaceChange(change: VectorSpaceChange): void {
+  try {
+    const opaque = (value: string | null) => value === null || SPACE_ID.test(value) ? value : null;
+    const base = { pid: process.pid, ts: seams.now(), event: 'vector_space_change',
+      project: /^[0-9a-f]{16}$/u.test(change.project) ? change.project : null, consumer: change.consumer,
+      action: change.action, cause: change.cause, from: opaque(change.from), to: opaque(change.to),
+      generation: Number.isSafeInteger(change.generation) ? change.generation : null };
+    let json = JSON.stringify(base);
+    if (change.reason !== undefined) {
+      const full = [...change.reason.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/gu, ' ').trim()];
+      let kept = full.length;
+      json = JSON.stringify({ ...base, reason: full.join('') });
+      while (Buffer.byteLength(json, 'utf8') > EMBEDDING_OPLOG_MAX_RECORD_BYTES && kept > 0) {
+        kept = Math.floor(kept * 0.8);
+        json = JSON.stringify({ ...base, reason: `${full.slice(0, kept).join('')}…`, reason_truncated: true });
+      }
+    }
+    const bytes = Buffer.byteLength(json, 'utf8');
+    if (bytes > EMBEDDING_OPLOG_MAX_RECORD_BYTES) return;
+    const path = getEmbeddingOperationalLogPath();
+    seams.ensureDir(SAMS_LOG_ROOT);
+    if (seams.fileBytes(path) + bytes + 1 > EMBEDDING_OPLOG_MAX_BYTES) {
+      try { seams.discard(rotatedPath()); } catch { /* best effort */ }
+      seams.rotate(path, rotatedPath());
+    }
+    seams.append(path, `${json}\n`);
+  } catch { /* total, like recordAvailabilityTransition */ }
 }

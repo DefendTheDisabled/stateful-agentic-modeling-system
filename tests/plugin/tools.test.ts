@@ -90,6 +90,7 @@ describe('createOpenCodeTools', () => {
 
     expect(toolNames).toEqual([
       'file_search',
+      'sams_citers',
       'sams_finding',
       'sams_get_state',
       'sams_merge',
@@ -687,7 +688,7 @@ describe('samsPlugin', () => {
 
     expect(hooks.tool).toBeDefined();
     const toolMap = hooks.tool as Record<string, unknown>;
-    expect(Object.keys(toolMap).length).toBe(15); // CP-stm-104 adds sams_finding
+    expect(Object.keys(toolMap).length).toBe(16); // CP-stm-104 adds sams_finding; CP-stm-109 C2 adds sams_citers
     expect(toolMap.sams_write).toBeDefined();
     expect(toolMap.sams_search).toBeDefined();
     expect(toolMap.session_list).toBeDefined();
@@ -1867,7 +1868,9 @@ describe('CP-stm-080 Part B: scoped file, session and state searches through the
   toolVectorTest('file_search: a path-filtered call returns its in-scope semantic target in the unchanged output shape', async () => {
     expect(db.query('SELECT vec_version() AS version').get()).toMatchObject({ version: expect.any(String) });
     const parsed = JSON.parse(await healthyTools().file_search.execute({ query: QUERY, file_path_pattern: 'inside/*' } as never, ctx));
-    expect(shapeOf(parsed)).toEqual(['results', 'total_matches', 'truncated']);
+    // CP-stm-111: the fixture's SQL-written file rows were never published ready, so the page discloses the source.
+    expect(shapeOf(parsed)).toEqual(['file_index', 'results', 'total_matches', 'truncated']);
+    expect(parsed.file_index).toMatchObject({ phase: 'pending', legacy_layout: true });
     expect(parsed.results.map((row: any) => row.section_heading)).toEqual(['file-target']);
     expect(parsed.results[0]).toMatchObject({
       project_id: 'test-project', file_path: 'inside/target.md', match_type: 'semantic',

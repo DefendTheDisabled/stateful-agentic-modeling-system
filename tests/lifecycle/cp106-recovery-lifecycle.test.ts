@@ -13,7 +13,7 @@ const { createEmbeddingRecoveryRuntime, prepareVectorRecoveryStartup } = await i
 const { embeddingDrainWork, getEmbeddingRecovery, readParkedEmbeddingWork, resumeEmbeddingDrains } = await import('../../src/lifecycle/embedding-recovery.js');
 const { missingProvenanceTriggers } = await import('../../src/core/schema.js');
 const { meaningUsable, spaceFromAttribution } = await import('../../src/embedding/vector-space.js');
-const { WriterProvider, GPU_ATTR, writerDb, seedState, seedFile, seedSession, plant, status } = await import('../fixtures/cp106-writer-fixture.js');
+const { WriterProvider, GPU_ATTR, writerDb, seedState, seedFile, seedReadyFile, seedSession, plant, status } = await import('../fixtures/cp106-writer-fixture.js');
 const { recoveryRig } = await import('../fixtures/cp106-recovery-fixture.js');
 const { createRetryableBrokerProviders } = await import('../../src/embedding/broker/provider.js');
 const { linuxStartupDetail } = await import('../../src/embedding/broker/custody-backend.js');
@@ -145,7 +145,8 @@ test('existing process registry parks five busy passes instead of launching a co
   await r.value.resume('maintenance'); expect(readParkedEmbeddingWork(db).total).toBe(0);
 });
 test('watcher reset-and-await entry resumes a stopped failure breaker and coalesces the same file drain', async () => {
-  const db = fresh(), provider = new WriterProvider(), id = seedFile(db);
+  // CP-stm-111: the file drain claims only chunks of a READY source (seedReadyFile), not a SQL-seeded row.
+  const db = fresh(), provider = new WriterProvider(), id = seedReadyFile(db);
   const watcher = new FileWatcher({ db, projectPath: createIsolatedTestDir('cp106-watcher-'),
     includePatterns: [], excludePatterns: [], codeExtensions: [], categorySuffixes: {}, authorityPatterns: {},
     embeddingProvider: provider, vecAvailable: true });

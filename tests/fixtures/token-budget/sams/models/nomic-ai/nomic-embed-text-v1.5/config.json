@@ -1,0 +1,4 @@
+{
+  "_comment": "Test fixture for src/embedding/token-budget.ts: nomic's real limit, a 12-word synthetic BERT vocabulary. Each CJK ideograph is one token, as in the real tokenizer.",
+  "max_position_embeddings": 2048
+}

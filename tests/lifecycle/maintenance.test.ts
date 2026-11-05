@@ -535,7 +535,12 @@ describe('getMaintenanceCandidates', () => {
     seedEntryForMaintenance({ entry_id: 'old-low-utility', access_utility_sum: 0.2, created_session_index: 5 });
     const candidates = await getMaintenanceCandidates(db);
     // CP-stm-102 C-7: the seventh key is the carried_unrenewed class; no carried rating exists here, so it is empty.
-    expect(Object.keys(candidates).sort()).toEqual(['awaiting_summary','carried_unrenewed','oversized','long_by_design','identical_content','fragment_cluster','high_merge_generation'].sort());
+    // CP-stm-118 §2.3: the three standing-limit keys follow; no limit exists here.
+    // CP-stm-119 C3: the maintenance key; nothing is eligible here and the switch was not passed.
+    expect(Object.keys(candidates).sort()).toEqual(['awaiting_summary','carried_unrenewed','oversized','long_by_design','identical_content','fragment_cluster','high_merge_generation',
+      'long_limits','untagged_limits','scoped_without_triggers','maintenance'].sort());
+    expect([candidates.long_limits, candidates.untagged_limits, candidates.scoped_without_triggers]).toEqual([{ count: 0, items: [] }, 0, 0]);
+    expect(candidates.maintenance).toEqual({ todos: { count: 0, ids: [] }, limits: { count: 0, ids: [] }, notice: 'unknown' });
     expect(candidates.long_by_design).toBe(0);
     expect(candidates.carried_unrenewed).toEqual({ count: 0, items: [] });
   });

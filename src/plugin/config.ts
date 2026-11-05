@@ -27,6 +27,8 @@ import {
   DEFAULT_CRITICAL_MONITOR_ENABLED,
   DEFAULT_FILE_INCLUDE_PATTERNS,
   DEFAULT_FILE_EXCLUDE_PATTERNS,
+  DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS,
+  DEFAULT_FILE_SCOPE_ALLOW_PATTERNS,
   DEFAULT_FILE_CATEGORY_SUFFIXES,
   DEFAULT_FILE_AUTHORITY_PATTERNS,
   DEFAULT_FILE_INDEX_CODE_EXTENSIONS,
@@ -34,6 +36,8 @@ import {
   SESSION_SEARCH_MAX_RESULTS,
   READ_OUTPUT_MAX_BYTES_DEFAULT,
   READ_FULL_TEXT_MAX_BYTES_DEFAULT,
+  FILE_SEARCH_OBSERVATION_ACTIVE_DAYS,
+  FILE_SEARCH_OBSERVATION_MIN_ROWS,
   DEFAULT_EMBEDDING_DEVICE,
   BACKUP_SESSION_INTERVAL,
   BACKUP_MAX_AGE_DAYS,
@@ -53,7 +57,9 @@ import {
 // a pure function over two string literals — `execution-profile.ts` imports only node
 // builtins, so config resolution acquires no model code, no FFI and no broker runtime.
 import { parseExecutionProvider, type ExecutionProvider } from '../embedding/broker/execution-profile.js';
-import { resolveEmbeddingMode, platformDefaultEmbeddingMode, type EmbeddingModeResolution } from '../embedding/mode.js';
+import { resolveEmbeddingMode, platformDefaultEmbeddingMode, shouldReadGpuFacts, type EmbeddingModeResolution } from '../embedding/mode.js';
+import { resolveEmbeddingSpaceSelectionDetail, DEFAULT_EMBEDDING_GPU_SPACE } from '../embedding/space-selection.js';
+import { defaultEmbeddingSelection, readDefaultSelectionFacts, type DefaultSelectionSnapshot } from '../embedding/default-selection.js';
 
 // ─── SamsConfig Interface ────────────────────────────────────
 
@@ -62,7 +68,11 @@ export interface SamsConfig {
   /** Runtime-only, resolved once from computer layers; not user config keys. */
   readonly embedding_mode?: EmbeddingModeResolution['mode'];
   readonly embedding_mode_source?: EmbeddingModeResolution['source'];
+  /** A valid computer embedding_gpu_space set the space (global or custom layer), so detection cannot move it. */
+  readonly embedding_gpu_space_explicit?: boolean;
   readonly embedding_mode_anomaly?: string;
+  /** Running default, not a configurable key. Never adopted in place after a later measurement. */
+  readonly embedding_default_selection?: DefaultSelectionSnapshot;
   /** CP-stm-106 G1 M3: the computer key that controls the mode here, named by the CPU-only setup action. */
   readonly embedding_mode_key?: EmbeddingModeResolution['key'];
   /** CP-stm-106 G1 M3-L: the computer configuration file whose layer set the mode (custom when it won, else global). */
@@ -73,6 +83,8 @@ export interface SamsConfig {
   debug_verbose: boolean;
   /** Master switch for SAMS hooks (default: true) */
   hook_enabled: boolean;
+  /** CP-stm-112: bundled canonical definition, or explicit user-owned external definition. */
+  state_manager_definition: 'bundled' | 'external';
   /** Activation detection mode (default: 'disabled' — Mode 2 hibernated, CP-047) */
   activation_mode: ActivationMode;
   /** CP-047 Rev 3: critical-entry monitor enable flag (default: true). Orthogonal to
@@ -91,8 +103,22 @@ export interface SamsConfig {
   activation_notification_budget: number;
   /** File include patterns (default: ['**\/*.md', '**\/*.txt']) */
   file_include_patterns: string[];
-  /** File exclude patterns */
+  /** File exclude patterns: hard exclusions. Every layer's list is added to the built-in set, never removed from it. */
   file_exclude_patterns: string[];
+  /**
+   * CP-stm-111 §2.3: soft retrieval-scope exclusions, tested after file_include_patterns and file_index_code_extensions.
+   * Every layer's list is added to the built-in DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS (defaults, then global, custom, project;
+   * duplicates dropped); a layer cannot remove an entry. They do not delete source files and never override the hard
+   * exclusions above; file_scope_allow_patterns opts matching paths back in.
+   */
+  file_scope_exclude_patterns: string[];
+  /**
+   * CP-stm-111 §2.3: exceptions to file_scope_exclude_patterns only. A layer that supplies an array replaces the list it
+   * inherits, an empty array included (that is how a later layer clears allows an earlier layer set). `['**']` disables
+   * every soft exclusion. An allow pattern neither selects a file that file_include_patterns/file_index_code_extensions
+   * do not, nor bypasses file_exclude_patterns or the secret and database name refusals.
+   */
+  file_scope_allow_patterns: string[];
   /** File category suffix mappings */
   file_category_suffixes: Record<string, string>;
   /** File authority patterns */
@@ -107,16 +133,26 @@ export interface SamsConfig {
   sams_search_max_results: number;
   /** Max results for file_search (default: 8) */
   file_search_max_results: number;
+  /** CP-stm-113: keep this many project-active UTC dates of file-call observations (minimum 1). */
+  file_search_observation_active_days: number;
+  /** CP-stm-113: always keep at least this many newest file-call rows (minimum 1). */
+  file_search_observation_min_rows: number;
   /** CP-stm-099: most UTF-8 bytes one native call of a SAMS read tool returns (default 49152; keep below OpenCode's tool_output.max_bytes) */
   read_output_max_bytes: number;
   /** CP-stm-099: sams_search shows entries of at most this many bytes whole, when the page has room (default 16384) */
   read_full_text_max_bytes: number;
   /** CP-stm-104: offer state-manager one "Item to check" after its request (default true). An emergency off for the one CP-104 part that writes what no caller asked for; false removes only the notice. */
   repair_offers: boolean;
+  /** CP-stm-119: add the Maintenance notice to state-manager's instructions at session start (default true). Controls the notice only; it does not stop upkeep, which a hold line in project status stops. */
+  maintenance_notice: boolean;
   /** Max results for session_search (default: 20) */
   session_search_max_results: number;
   /** In-process device preference; CPU-only requires an explicit computer-layer CPU key. */
   embedding_device: EmbeddingDevice;
+  /** CP-108: label nomination or exact full ID, from global/custom layers only. Default remains nomic during rollout. */
+  embedding_gpu_space: string;
+  /** CP-108: Sean-finalised move-off spaces on this computer. Exact full IDs only; labels are never expanded. */
+  embedding_retired_spaces: string[];
   /**
    * CP-063: run embedding compute in the out-of-process broker (default: true).
    *
@@ -184,6 +220,7 @@ const CONFIG_DEFAULTS: SamsConfig = {
   debug: false,
   debug_verbose: false,
   hook_enabled: true,
+  state_manager_definition: 'bundled',
   activation_mode: DEFAULT_ACTIVATION_MODE,
   critical_monitor_enabled: DEFAULT_CRITICAL_MONITOR_ENABLED,
   injection_max_tokens: DEFAULT_MAX_INJECTION_TOKENS,
@@ -193,6 +230,8 @@ const CONFIG_DEFAULTS: SamsConfig = {
   activation_notification_budget: ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
   file_include_patterns: [...DEFAULT_FILE_INCLUDE_PATTERNS],
   file_exclude_patterns: [...DEFAULT_FILE_EXCLUDE_PATTERNS],
+  file_scope_exclude_patterns: [...DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS],
+  file_scope_allow_patterns: [...DEFAULT_FILE_SCOPE_ALLOW_PATTERNS],
   file_category_suffixes: { ...DEFAULT_FILE_CATEGORY_SUFFIXES },
   file_authority_patterns: { ...DEFAULT_FILE_AUTHORITY_PATTERNS },
   file_index_code_extensions: [...DEFAULT_FILE_INDEX_CODE_EXTENSIONS],
@@ -200,11 +239,16 @@ const CONFIG_DEFAULTS: SamsConfig = {
   state_update_agents: ['state-manager'],
   sams_search_max_results: 10,
   file_search_max_results: 8,
+  file_search_observation_active_days: FILE_SEARCH_OBSERVATION_ACTIVE_DAYS,
+  file_search_observation_min_rows: FILE_SEARCH_OBSERVATION_MIN_ROWS,
   read_output_max_bytes: READ_OUTPUT_MAX_BYTES_DEFAULT,
   read_full_text_max_bytes: READ_FULL_TEXT_MAX_BYTES_DEFAULT,
   repair_offers: true,
+  maintenance_notice: true,
   session_search_max_results: SESSION_SEARCH_MAX_RESULTS,
   embedding_device: DEFAULT_EMBEDDING_DEVICE,
+  embedding_gpu_space: DEFAULT_EMBEDDING_GPU_SPACE,
+  embedding_retired_spaces: [],
   embedding_broker_enabled: DEFAULT_EMBEDDING_BROKER_ENABLED,
   embedding_broker_execution_provider: defaultEmbeddingBrokerExecutionProvider(),
   embedding_broker_idle_shutdown_ms: DEFAULT_EMBEDDING_BROKER_IDLE_SHUTDOWN_MS,
@@ -261,6 +305,11 @@ const DEFAULT_SAMS_JSON = {
   // A non-empty array fully REPLACES the default set.
   sams_excluded_agents: [] as string[],
   injection_max_tokens: 25000,
+  // CP-stm-111: file_scope_exclude_patterns and file_scope_allow_patterns are deliberately not listed.
+  // backfillConfigDefaults writes missing keys into the global file and the OPENCODE_CONFIG_DIR file, and an
+  // allow list REPLACES what an earlier layer set (mergeAllowPatterns, `[]` included): a backfilled `[]` in the
+  // later file would clear allows the earlier one holds. A listed copy of the soft defaults could not be retired
+  // by a later code change, because the exclude set is a union.
   // CP-063: embedding broker. Listed here — not only in CONFIG_DEFAULTS — so
   // backfillConfigDefaults surfaces them in EXISTING sams.json files, exactly as
   // CP-027's backup keys were: a knob nobody can see is a knob nobody can turn.
@@ -362,12 +411,14 @@ function mergeStringArray(base: string[], override: unknown): string[] {
 }
 
 /**
- * Additive merge for the exclude safety-set (CP-049, DD-1).
- * Unlike mergeStringArray (REPLACE), this UNIONS the override onto the base so
- * built-in DEFAULT_FILE_EXCLUDE_PATTERNS always apply. Because applyOverrides is
- * called per layer (defaults → global → custom → project) with the accumulated
- * config as base, a union here accumulates exclusions across all layers.
+ * Additive merge for the exclude safety-set (CP-049, DD-1) and, since CP-stm-111 §2.3, the soft
+ * file_scope_exclude_patterns set.
+ * Unlike mergeStringArray (REPLACE), this UNIONS the override onto the base, so the built-in
+ * defaults (DEFAULT_FILE_EXCLUDE_PATTERNS, DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS) stay in the resolved
+ * list. Because applyOverrides is called per layer (defaults → global → custom → project) with the
+ * accumulated config as base, a union here accumulates exclusions across all layers.
  * De-duplicates; preserves order (defaults first, then added patterns).
+ * An empty or non-array override leaves the base unchanged.
  */
 function mergeExcludePatterns(base: string[], override: unknown): string[] {
   if (Array.isArray(override)) {
@@ -375,6 +426,20 @@ function mergeExcludePatterns(base: string[], override: unknown): string[] {
     if (filtered.length > 0) return [...new Set([...base, ...filtered])];
   }
   return base;
+}
+
+/**
+ * REPLACE merge for file_scope_allow_patterns (CP-stm-111 §2.3).
+ * Unlike mergeStringArray, an explicit empty array replaces the base: it is how a later layer clears allow
+ * patterns an earlier layer set. A value that is not an array, or a non-empty array without a single string
+ * member, is malformed and keeps the base, as every other merger here does. Non-string members of an
+ * otherwise valid array are dropped. Order is preserved.
+ */
+function mergeAllowPatterns(base: string[], override: unknown): string[] {
+  if (!Array.isArray(override)) return base;
+  if (override.length === 0) return [];
+  const strings = override.filter((v): v is string => typeof v === 'string');
+  return strings.length > 0 ? strings : base;
 }
 
 /**
@@ -517,6 +582,8 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     debug: mergeBoolean(config.debug, overrides.debug),
     debug_verbose: mergeBoolean(config.debug_verbose, overrides.debug_verbose),
     hook_enabled: mergeBoolean(config.hook_enabled, overrides.hook_enabled),
+    state_manager_definition: overrides.state_manager_definition === 'bundled' || overrides.state_manager_definition === 'external'
+      ? overrides.state_manager_definition : config.state_manager_definition,
     activation_mode: mergeActivationMode(config.activation_mode, overrides.activation_mode),
     critical_monitor_enabled: mergeBoolean(config.critical_monitor_enabled, overrides.critical_monitor_enabled),
     injection_max_tokens: mergeNumber(config.injection_max_tokens, overrides.injection_max_tokens, 1000, 200000),
@@ -526,6 +593,8 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     activation_notification_budget: mergeNumber(config.activation_notification_budget, overrides.activation_notification_budget, 100, 5000),
     file_include_patterns: mergeStringArray(config.file_include_patterns, overrides.file_include_patterns),
     file_exclude_patterns: mergeExcludePatterns(config.file_exclude_patterns, overrides.file_exclude_patterns),
+    file_scope_exclude_patterns: mergeExcludePatterns(config.file_scope_exclude_patterns, overrides.file_scope_exclude_patterns),
+    file_scope_allow_patterns: mergeAllowPatterns(config.file_scope_allow_patterns, overrides.file_scope_allow_patterns),
     file_category_suffixes: mergeStringRecord(config.file_category_suffixes, overrides.file_category_suffixes),
     file_authority_patterns: mergeStringArrayRecord(config.file_authority_patterns, overrides.file_authority_patterns),
     file_index_code_extensions: mergeStringArray(config.file_index_code_extensions, overrides.file_index_code_extensions),
@@ -533,11 +602,19 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     state_update_agents: mergeAgentList(config.state_update_agents, overrides.state_update_agents),
     sams_search_max_results: mergeNumber(config.sams_search_max_results, overrides.sams_search_max_results, 1, 100),
     file_search_max_results: mergeNumber(config.file_search_max_results, overrides.file_search_max_results, 1, 100),
+    file_search_observation_active_days: Math.floor(mergeNumber(config.file_search_observation_active_days,
+      overrides.file_search_observation_active_days, 1, Number.MAX_SAFE_INTEGER)),
+    file_search_observation_min_rows: Math.floor(mergeNumber(config.file_search_observation_min_rows,
+      overrides.file_search_observation_min_rows, 1, Number.MAX_SAFE_INTEGER)),
     read_output_max_bytes: Math.floor(mergeNumber(config.read_output_max_bytes, overrides.read_output_max_bytes, 8192, 1048576)),
     read_full_text_max_bytes: Math.floor(mergeNumber(config.read_full_text_max_bytes, overrides.read_full_text_max_bytes, 0, 1048576)),
     repair_offers: mergeBoolean(config.repair_offers, overrides.repair_offers),
+    maintenance_notice: mergeBoolean(config.maintenance_notice, overrides.maintenance_notice),
     session_search_max_results: mergeNumber(config.session_search_max_results, overrides.session_search_max_results, 1, 100),
     embedding_device: mergeEmbeddingDevice(config.embedding_device, overrides.embedding_device),
+    // Computer-only values are resolved from their original layers below, never merged from a project.
+    embedding_gpu_space: config.embedding_gpu_space,
+    embedding_retired_spaces: config.embedding_retired_spaces,
     // CP-063: broker selection and its binding
     embedding_broker_enabled: mergeBoolean(config.embedding_broker_enabled, overrides.embedding_broker_enabled),
     embedding_broker_execution_provider: mergeExecutionProvider(
@@ -730,11 +807,20 @@ export function resolveConfigDetailed(
   }
   }
 
-  const mode = resolveEmbeddingMode({ global: globalOverrides, custom: customLayer,
-    project: projectOverrides, brokerEnabled: config.embedding_broker_enabled, platform });
+  const modeLayers = { global: globalOverrides, custom: customLayer,
+    project: projectOverrides, brokerEnabled: config.embedding_broker_enabled, platform };
+  const initialMode = resolveEmbeddingMode(modeLayers);
+  const facts = shouldReadGpuFacts(platform, initialMode)
+    ? readDefaultSelectionFacts(platform, { environment }) : undefined;
+  const defaults = defaultEmbeddingSelection(platform, facts);
+  const mode = resolveEmbeddingMode({ ...modeLayers, defaultSelection: defaults });
+  const { selection: spaces, gpuSpaceExplicit } = resolveEmbeddingSpaceSelectionDetail({ global: globalOverrides, custom: customLayer }, platform, defaults);
   // The merged project's CPU key must not leak back into provider selection.
-  config = { ...config, embedding_mode: mode.mode, embedding_mode_source: mode.source,
+  config = { ...config, embedding_gpu_space: spaces.gpuSpace, embedding_retired_spaces: spaces.retiredSpaces,
+    embedding_gpu_space_explicit: gpuSpaceExplicit,
+    embedding_mode: mode.mode, embedding_mode_source: mode.source,
     embedding_mode_anomaly: mode.anomaly, embedding_mode_key: mode.key,
+    ...(facts ? { embedding_default_selection: Object.freeze({ selection: defaults, facts }) } : {}),
     embedding_mode_config_file: mode.source === 'custom' && customPath ? customPath : globalPath,
     embedding_broker_execution_provider: config.embedding_broker_enabled
       ? mode.mode === 'cpu_only' ? 'cpu' : 'webgpu' : config.embedding_broker_execution_provider,

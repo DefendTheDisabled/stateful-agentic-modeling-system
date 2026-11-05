@@ -13,6 +13,9 @@ import { ENTRY_TYPES, assertActiveEntryType, isActiveEntryType } from '../types.
 import { cosineSimilarity } from '../utils/math.js';
 import type { SimilarEntrySuggestion, EntryType, WriteDuplicateCheckNote } from '../types.js';
 import { admittedBindings, getEligibleVectors, spaceFromAttribution, type VectorMode, type VectorSpace } from '../embedding/vector-space.js';
+import { consumerReadTable, readerCalibration } from '../embedding/space-readers.js';
+import { llamaModelForSpace } from '../embedding/llama-models.js';
+import type { RequestSpace } from '../embedding/space-readers.js';
 import {
   AUDN_MERGE_THRESHOLD,
   AUDN_FTS5_MERGE_THRESHOLD,
@@ -128,7 +131,7 @@ export function checkAUDN(
   const space = options?.vectorSpace;
   // Missing attribution is not permission to compare. A direct caller also has to supply
   // a finite, normalized vector in the explicitly admitted device class.
-  if (embedding && space && admittedBindings(options?.mode ?? 'gpu')
+  if (embedding && space && admittedBindings(options?.mode ?? 'gpu', space.modelManifest)
     .some(binding => spaceFromAttribution({ binding, modelArtifactManifest: space.modelManifest,
       tokenizerArtifactManifest: space.tokenizerManifest }, space.dimensions, space.modelId)?.spaceId === space.spaceId)
     && embedding.length === space.dimensions
@@ -162,12 +165,22 @@ function audnEmbeddingSimilarity(
     return createDecision('No existing entries in scope');
   }
 
-  // Try to get embeddings from vec_state_entries for each candidate
+  // CP-stm-108 B2, CP-stm-122: compare in the new entry's own space. A Qwen document vector (the inline route of a home
+  // whose state consumer is active in that Qwen space) reads the home's family for that space at the space's duplicate
+  // threshold; every other vector reads vec_state_entries at today's threshold, exactly as before.
+  const model = options?.vectorSpace ? llamaModelForSpace(options.vectorSpace.spaceId) : null;
+  const requestSpace = model ? model.spaceId as RequestSpace : 'nomic';
+  const family = model ? consumerReadTable(db, 'state', requestSpace) : { table: 'vec_state_entries' };
+  if (!family) return null; // this home keeps no family for that space (switched away meanwhile): words only, as for any unreadable set
+  const calibration = readerCalibration(requestSpace);
+  if (model && !calibration) return null; // Pending setup must not silently use nomic's threshold.
+  const threshold = calibration?.duplicate.value ?? AUDN_MERGE_THRESHOLD;
+
   let bestSimilarity = -1;
   let compared = false;
   const matches: Array<{ row: CandidateRow; similarity: number }> = [];
   let vectors: Map<number, Float32Array>;
-  try { vectors = getEligibleVectors(db, 'vec_state_entries', candidates.map(candidate => candidate.id), options?.vectorSpace, options?.mode ?? 'gpu'); }
+  try { vectors = getEligibleVectors(db, family.table, candidates.map(candidate => candidate.id), options?.vectorSpace, options?.mode ?? 'gpu'); }
   catch { return null; } // Preserve the existing words-only fallback on a vector read failure.
 
   for (const candidate of candidates) {
@@ -179,7 +192,7 @@ function audnEmbeddingSimilarity(
     if (sim > bestSimilarity) {
       bestSimilarity = sim;
     }
-    if (sim >= AUDN_MERGE_THRESHOLD) matches.push({ row: candidate, similarity: sim });
+    if (sim >= threshold) matches.push({ row: candidate, similarity: sim });
   }
 
   if (!compared) {
@@ -187,9 +200,9 @@ function audnEmbeddingSimilarity(
     return null;
   }
 
-  if (matches.length) return suggestion(matches, 'cosine', AUDN_MERGE_THRESHOLD);
+  if (matches.length) return suggestion(matches, 'cosine', threshold);
 
-  return createDecision(`Best cosine similarity ${bestSimilarity.toFixed(4)} < ${AUDN_MERGE_THRESHOLD}`);
+  return createDecision(`Best cosine similarity ${bestSimilarity.toFixed(4)} < ${threshold}`);
 }
 
 /**

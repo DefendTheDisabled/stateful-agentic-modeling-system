@@ -40,6 +40,7 @@ import { samsDebug } from '../core/debug.js';
 // lazy wrapper. It costs the host the broker CLIENT closure (pure by §9.1 item 21: no model
 // package, no FFI at load time, no realm guard), never the model itself.
 import { composeProductionBroker, type ProductionBrokerOptions } from '../embedding/broker/production.js';
+import { registerSpaceContext } from '../embedding/space-query.js';
 import type { ExecutionProvider } from '../embedding/broker/execution-profile.js';
 import { createRetryableBrokerProviders, type LocalBrokerNotice } from '../embedding/broker/provider.js';
 // DD-09's degradation machinery. Reused rather than reimplemented: the episode semantics
@@ -47,7 +48,9 @@ import { createRetryableBrokerProviders, type LocalBrokerNotice } from '../embed
 // parallel implementation would be a second thing to keep correct.
 import { AvailabilitySeam, BrokerRealmMirror, CORE_REALM_HOOKS } from '../embedding/broker/availability.js';
 import { getEmbeddingRealmGuard } from './embedding-process-guard.js';
-import { buildHasGpuEmbedding, cpuOnlySetupAction, type EmbeddingModeKey } from '../embedding/mode.js';
+import { buildHasNomicGpu, cpuOnlySetupAction, platformDefaultEmbeddingMode, type EmbeddingModeKey } from '../embedding/mode.js';
+import type { DefaultSelectionSnapshot } from '../embedding/default-selection.js';
+import { dirname } from 'node:path';
 
 // Re-export the interface from types
 export type { EmbeddingProvider };
@@ -213,7 +216,8 @@ export async function embedDocumentAttributed(
   if (provider.embedDocumentAttributed) {
     const attributed = await provider.embedDocumentAttributed(text);
     return { ...narrowOne(attributed.vector, attributed.binding, attributed.attribution),
-      ...(attributed.miss ? { miss: attributed.miss } : {}) };
+      ...(attributed.miss ? { miss: attributed.miss } : {}),
+      ...(attributed.vector === null && attributed.failureClass ? { failureClass: attributed.failureClass } : {}) };
   }
   return { vector: await provider.embedDocument(text), binding: null, attribution: null };
 }
@@ -249,11 +253,14 @@ export async function embedDocumentBatchAttributed(
     const attributed = await provider.embedDocumentBatchAttributed(texts);
     const vectors = attributed.vectors;
     if (vectors.length === texts.length && attributed.bindings.length === vectors.length) {
+      const narrowed = vectors.map((v, i) => narrowOne(v, attributed.bindings[i],
+        attributed.attributions?.length === vectors.length ? attributed.attributions[i] : null));
       return {
-        vectors,
-        bindings: vectors.map((v, i) => narrowOne(v, attributed.bindings[i]).binding),
-        attributions: vectors.map((v, i) => attributed.attributions?.length === vectors.length
-          ? narrowOne(v, attributed.bindings[i], attributed.attributions[i]).attribution ?? null : null),
+        vectors: narrowed.map(v => v.vector),
+        bindings: narrowed.map(v => v.binding),
+        attributions: narrowed.map(v => v.attribution ?? null),
+        // CP-stm-111 v0.5.1: the drains' single-item retry reads this; it is meaningful only when all are null.
+        ...(attributed.failureClass && vectors.every(v => v === null) ? { failureClass: attributed.failureClass } : {}),
       };
     }
     samsDebug.warn('embedding', 'attributed batch length mismatch — attribution discarded', {
@@ -268,7 +275,15 @@ export async function embedDocumentBatchAttributed(
   return { vectors, bindings: vectors.map(() => null), attributions: vectors.map(() => null) };
 }
 
-/** One vector's attribution, with the tabled-vocabulary narrowing applied. */
+let unknownBindingVectors = 0;
+/** Content-free process diagnostic; one count per discarded vector, including batch items. */
+export function embeddingAttributionDiagnostics(): { readonly unknownBindingVectors: number } {
+  return { unknownBindingVectors };
+}
+
+/** One vector's attribution, with closed producing-vocabulary narrowing applied.
+ * Numerical admission is a separate gate: CP-121's Linux label is known but unadmitted until G1.
+ */
 function narrowOne(vector: Float32Array | null, binding: unknown, attribution?: EmbeddingAttribution | null): AttributedEmbedding {
   if (vector === null) return { vector: null, binding: null, attribution: null };
   if (binding === null || binding === undefined) return { vector, binding: null, attribution: null };
@@ -276,13 +291,15 @@ function narrowOne(vector: Float32Array | null, binding: unknown, attribution?: 
     attribution: attribution?.binding === binding && typeof attribution.modelArtifactManifest === 'string'
       && attribution.modelArtifactManifest.length > 0 && typeof attribution.tokenizerArtifactManifest === 'string'
       && attribution.tokenizerArtifactManifest.length > 0 ? attribution : null };
-  // A binding outside PROFILE_BINDINGS is a provenance claim SAMS never characterized. It is
-  // dropped rather than stored, and warned about with the label withheld — the vocabulary is
+  // A binding outside the admission vocabulary is a provenance claim SAMS never characterized. The vector is
+  // discarded rather than returned unattributed, and warned about with the label withheld — the vocabulary is
   // closed, so an unexpected value is a defect to investigate, not content to log.
-  samsDebug.warn('embedding', 'untabled execution binding reported — vector left unattributed', {
+  unknownBindingVectors++;
+  samsDebug.warn('embedding', 'untabled execution binding reported — vector discarded', {
     tabled: EXECUTION_BINDINGS.length,
+    unknownBindingVectors,
   });
-  return { vector, binding: null, attribution: null };
+  return { vector: null, binding: null, attribution: null };
 }
 
 /**
@@ -395,7 +412,8 @@ export class InProcessEmbeddingProvider implements EmbeddingProvider {
   async embedDocumentBatchAttributed(texts: string[]): Promise<AttributedEmbeddings> {
     const inner = await this.load();
     return inner ? embedDocumentBatchAttributed(inner, texts)
-      : { vectors: texts.map(() => null), bindings: texts.map(() => null), attributions: texts.map(() => null) };
+      : { vectors: texts.map(() => null), bindings: texts.map(() => null), attributions: texts.map(() => null),
+        failureClass: 'service' };
   }
 }
 
@@ -437,9 +455,9 @@ export class InProcessEmbeddingProvider implements EmbeddingProvider {
  * vacuously.
  */
 export class UnavailableEmbeddingProvider implements EmbeddingProvider {
-  /** Fixed facts about the model, answerable without one — as the broker façade answers them. */
-  readonly dimensions = EMBEDDING_DIMENSIONS;
-  readonly modelId = EMBEDDING_MODEL_ID;
+  /** No model is served; never advertise nomic (or another space) as this provider's identity. */
+  readonly dimensions = 0;
+  readonly modelId = 'unavailable';
   readonly setup_action?: string;
   /**
    * CP-stm-092 P7: the refusal's typed cause, known at construction, so `sams_status` and search
@@ -484,9 +502,19 @@ export class UnavailableEmbeddingProvider implements EmbeddingProvider {
 
 /** A conflicting initialization owns no realm seam/mirror and cannot change another project's health. */
 export class LocalUnavailableEmbeddingProvider implements EmbeddingProvider {
-  readonly dimensions = EMBEDDING_DIMENSIONS;
-  readonly modelId = EMBEDDING_MODEL_ID;
+  readonly dimensions = 0;
+  readonly modelId = 'unavailable';
   readonly localUnavailable = { reason: 'broker_composition_refused', detail: 'realm_composition_conflict' } as const;
+  async embedDocument(_text: string): Promise<null> { return null; }
+  async embedQuery(_text: string): Promise<null> { return null; }
+  async embedDocumentBatch(texts: string[]): Promise<null[]> { return texts.map(() => null); }
+}
+
+/** Linux GPU mode owns no nomic realm. This local placeholder never emits a health event. */
+export class NomicGpuPlatformPlaceholder implements EmbeddingProvider {
+  readonly dimensions = 0;
+  readonly modelId = 'unavailable';
+  readonly platformUnavailable = 'nomic has no GPU build on this platform' as const;
   async embedDocument(_text: string): Promise<null> { return null; }
   async embedQuery(_text: string): Promise<null> { return null; }
   async embedDocumentBatch(texts: string[]): Promise<null[]> { return texts.map(() => null); }
@@ -510,6 +538,7 @@ export interface EmbeddingProviderSelection {
   readonly embedding_mode?: EmbeddingMode;
   readonly embedding_mode_source?: string;
   readonly embedding_mode_anomaly?: string;
+  readonly embedding_default_selection?: DefaultSelectionSnapshot;
   /** CP-stm-106 G1 M3: the computer key controlling the mode (from resolveEmbeddingMode), named by the CPU-only setup action. */
   readonly embedding_mode_key?: EmbeddingModeKey;
   /** CP-stm-106 G1 M3-L: the computer configuration file whose layer set the mode, named by the setup action. */
@@ -598,15 +627,23 @@ export function createEmbeddingProvider(
   overrides?: Pick<ProductionBrokerOptions, 'modelsRoot'>,
   onLocalNotice?: LocalBrokerNotice,
 ): EmbeddingProviderPair {
-  const mode = config.embedding_mode ?? 'gpu';
+  const mode = config.embedding_mode ?? config.embedding_default_selection?.selection.mode ?? platformDefaultEmbeddingMode();
   const source = config.embedding_mode_source ?? 'default';
   const anomaly = config.embedding_mode_anomaly;
+  const snapshot = config.embedding_default_selection;
+  const spaceSelectionOptions = {
+    ...(snapshot?.selection.launchSelection ? { llamaSelection: snapshot.selection.launchSelection } : {}),
+    ...(snapshot ? { gpuTimingRoot: dirname(snapshot.facts.recordPath) } : {}),
+  };
   const describe = (pair: EmbeddingProviderPair): EmbeddingProviderPair => {
     for (const provider of new Set([pair.foreground, pair.background])) {
       if (provider.embeddingMode === undefined) Object.defineProperties(provider, {
         embeddingMode: { value: mode, enumerable: true }, embeddingModeSource: { value: source, enumerable: true },
         embeddingModeAnomaly: { value: anomaly, enumerable: true },
       });
+      if (config.embedding_default_selection && provider.embeddingDefaultSelection === undefined) {
+        Object.defineProperty(provider, 'embeddingDefaultSelection', { value: config.embedding_default_selection, enumerable: true });
+      }
     }
     return pair;
   };
@@ -621,13 +658,21 @@ export function createEmbeddingProvider(
     // CP-stm-106 G1 M2: the in-process transport runs in the computer's mode (config derives its device from the
     // mode). Where this build has no GPU binding on this platform (embedding/mode.ts), it cannot honour GPU mode:
     // refuse it visibly with the broker's named reason rather than try an unqualified device.
-    if (mode === 'gpu' && !buildHasGpuEmbedding(process.platform)) {
+    if (mode === 'gpu' && !buildHasNomicGpu(process.platform)) {
       const local = new UnavailableEmbeddingProvider(new AvailabilitySeam(), 'gpu_unsupported_platform', config.embedding_mode_key,
         config.embedding_mode_config_file);
       return describe({ foreground: local, background: local });
     }
     const inProcess = new InProcessEmbeddingProvider(config.embedding_device ?? DEFAULT_EMBEDDING_DEVICE, mode, source, anomaly);
-    return { foreground: inProcess, background: inProcess };
+    return describe({ foreground: inProcess, background: inProcess });
+  }
+
+  if (process.platform === 'linux' && mode === 'gpu' && config.embedding_broker_execution_provider === 'webgpu') {
+    const pair = { foreground: new NomicGpuPlatformPlaceholder(), background: new NomicGpuPlatformPlaceholder() };
+    registerSpaceContext([pair.foreground, pair.background], { embeddingMode: mode, realmShared: overrides === undefined,
+      ...spaceSelectionOptions,
+      ...(overrides?.modelsRoot === undefined ? {} : { modelsRoot: overrides.modelsRoot }) });
+    return describe(pair);
   }
 
   const result = composeProductionBroker({
@@ -651,7 +696,7 @@ export function createEmbeddingProvider(
           if ('startupDetail' in retried) return { kind: 'retry', detail: retried.startupDetail };
           return { kind: 'conflict' };
         } });
-      return deferred;
+      return describe(deferred);
     }
     if ('conflict' in result) {
       samsDebug.info('embedding', 'local broker composition conflict — realm client retained', {
@@ -668,10 +713,17 @@ export function createEmbeddingProvider(
     return describe(refusedEmbeddingProviderPair(result.reason));
   }
 
-  return {
+  // CP-stm-108 C10: this pair may reach another space's realm through providerForSpace, with the same
+  // computer mode, model root and sharing rule. Composition stays lazy; nothing starts here.
+  registerSpaceContext([result.composition.providers.foreground, result.composition.providers.background], {
+    embeddingMode: mode, realmShared: overrides === undefined,
+    ...spaceSelectionOptions,
+    ...(overrides?.modelsRoot === undefined ? {} : { modelsRoot: overrides.modelsRoot }),
+  });
+  return describe({
     foreground: result.composition.providers.foreground,
     background: result.composition.providers.background,
-  };
+  });
 }
 
 /**

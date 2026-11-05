@@ -25,6 +25,9 @@
 
 import { CP104_HISTORY_WRITE_ID_MIGRATION_VERSION } from '../../src/core/migrations.js';
 import { VECTOR_PROVENANCE_MIGRATION_VERSION } from '../../src/core/schema.js';
+import { FILE_LAYOUT_MIGRATION_VERSION } from '../../src/core/file-layout-schema.js';
+import { FILE_SEARCH_OBSERVATION_MIGRATION_VERSION } from '../../src/core/file-search-observation-schema.js';
+import { VECTOR_SWITCH_MIGRATION_VERSION } from '../../src/core/vector-switch-schema.js';
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -531,8 +534,11 @@ describe('migration 16 counts as E only under its own name', () => {
       expect(ensureIndexTables(none, { vecLoaded: false }).created).not.toContain('session_index_directories');
       const run = runMigrations(none);
       expect(run.success).toBe(true);
-      // CP-stm-106 appends 18 (cp106_vector_provenance) behind CP-104's 17; a pre-16 database applies all three.
-      expect(run.applied).toEqual([SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION, CP104_HISTORY_WRITE_ID_MIGRATION_VERSION, VECTOR_PROVENANCE_MIGRATION_VERSION]);
+      // CP-stm-106 appends 18 (cp106_vector_provenance) behind CP-104's 17, and CP-stm-111 19 (cp111_file_layout_scope)
+      // behind it, then CP-stm-113 20 and CP-stm-108 21; a pre-16 database applies all six.
+      expect(run.applied).toEqual([SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION, CP104_HISTORY_WRITE_ID_MIGRATION_VERSION,
+        VECTOR_PROVENANCE_MIGRATION_VERSION, FILE_LAYOUT_MIGRATION_VERSION, FILE_SEARCH_OBSERVATION_MIGRATION_VERSION,
+        VECTOR_SWITCH_MIGRATION_VERSION]);
       expect(catalogShape(none)).toBe('present');
       expect(cursor(none)).toBeNull(); // the one reset for the changed domain
     } finally { none.close(); }

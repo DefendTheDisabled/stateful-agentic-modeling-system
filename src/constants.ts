@@ -16,6 +16,8 @@ export const SAMS_WRITE_TOOLS = [
   'sams_sql',
   'sams_rate_retrieval',
   'sams_finding',
+  // CP-stm-109 C2: the read-only citer lookup, state-manager's alone like sams_finding (cascade review is its duty).
+  'sams_citers',
 ] as const;
 
 /** Permission key for the sams_sql maintenance sub-mode (§5.1, CP-052 redesign, DD-2b; CP-stm-098).
@@ -388,6 +390,11 @@ export const SEARCH_PASSAGES_PER_ROW = 3;
 export const SEARCH_PASSAGE_ROW_BYTES = 2000;
 /** CP-stm-099: most UTF-8 bytes of a partial row's `opening` (shown when it has no summary). */
 export const SEARCH_EXCERPT_BYTES = 300;
+/**
+ * CP-stm-120 M1: most UTF-8 bytes of an OWL lane row's `passage` when the page makes room for lane rows (an excerpt from
+ * the span's start, its closing ellipsis included). The row keeps the whole span's coordinates and marks the passage partial.
+ */
+export const SEARCH_LANE_EXCERPT_BYTES = 600;
 /** CP-stm-099 Part D: most UTF-8 bytes of a session-search excerpt's span (W). */
 export const SESSION_EXCERPT_WINDOW_BYTES = 300;
 /** CP-stm-099 Part D: most UTF-8 bytes of a session-search excerpt's section label (H). */
@@ -673,6 +680,16 @@ export const LONG_BY_DESIGN_SECTIONS = [
   'project-identity', 'project-status', 'standing-decisions',
 ] as const;
 
+/**
+ * CP-stm-118: a standing limit's reach tags. A limit holding exactly one of them, and that one scoped, applies to
+ * particular work; every other limit, including one with neither or both, applies to all work and shows in full.
+ */
+export const LIMIT_REACH_ALL_TAG = 'limit-reach-all';
+export const LIMIT_REACH_SCOPED_TAG = 'limit-reach-scoped';
+
+/** CP-stm-118 §2.3: an all-reach or untagged limit above this many tokens is listed for a tidy (provisional review aid). */
+export const LONG_LIMIT_TOKENS = 600;
+
 /** Fragment entry count threshold (§7.6.2) */
 export const FRAGMENT_ENTRY_COUNT_THRESHOLD = 5;
 
@@ -799,6 +816,28 @@ export const DEFAULT_FILE_EXCLUDE_PATTERNS = [
 
 /** Default code file extensions — empty by default, code is opt-in (§3.22) */
 export const DEFAULT_FILE_INDEX_CODE_EXTENSIONS: string[] = [];
+
+/** CP-stm-111: model-free file recipe, separate from state-entry chunker versions. */
+export const FILE_INDEX_LAYOUT_VERSION = 2;
+
+/** CP-stm-113: independent file-observation retention; active days are UTC dates with a SAMS session. */
+export const FILE_SEARCH_OBSERVATION_ACTIVE_DAYS = 180;
+export const FILE_SEARCH_OBSERVATION_MIN_ROWS = 500;
+export const FILE_SEARCH_OBSERVATION_REVIEW_BYTES = 1_000_000_000;
+export const FILE_INDEX_RECIPE = 'utf8-utf16bom-lossy-v1/sections-greedy-tail2-v1/label512-v1';
+
+/** Reversible retrieval scope, not deletion/retention or Gitignore policy. */
+export const DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS = [
+  '**/raw/**', '**/logs/**', '**/run-output/**', '**/captures/**',
+  '**/screenshots/**', '**/tmp/**', '**/temp/**', '**/.cache/**',
+  '**/dist/**', '**/build/**', '**/coverage/**', '**/tui-captures/**',
+  '**/{stdout,stderr,test-output,suite-output,run-output}.txt',
+  '**/{stdout,stderr,test-output,suite-output,run-output}[-_.]*.txt',
+  '**/*[-_.]{stdout,stderr,test-output,suite-output,run-output}.txt',
+  '**/*[-_.]{stdout,stderr,test-output,suite-output,run-output}[-_.]*.txt',
+  '**/{evidence,oc-migrations}/**/runs/**/*.txt',
+];
+export const DEFAULT_FILE_SCOPE_ALLOW_PATTERNS: string[] = [];
 
 /** Default file category suffix mappings (§2.4, §3.22).
  *  ⚠ Maps suffixes to PREDEFINED categories only — does NOT create new ones.

@@ -14,7 +14,7 @@ A selected marker/config/environment or explicit isolation needs no question. An
 
 This setting controls which agents receive state-update instructions — persistence triggers, data gathering guidance, and SAMS skill loading directives for preparing state data to send to state-manager.
 
-**Important**: State-manager ALWAYS receives state-update instructions regardless of this setting. It is always implicitly included. You do NOT need to add state-manager to this list. This setting is about which OTHER agents also participate in gathering and forwarding state-relevant information to state-manager.
+**Important**: State-manager has its own instructions for carrying out state requests and does not take this layer; do not add it to this list. This setting is about which OTHER agents participate in gathering and forwarding state-relevant information to state-manager.
 
 Present EXACTLY these options to the user. Do not add, remove, or reword options:
 

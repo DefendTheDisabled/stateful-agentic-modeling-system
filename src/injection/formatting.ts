@@ -2,7 +2,7 @@
 import type {
   InjectionState, InjectionEntry, ListedInjectionEntry, DeltaDetail, AvailableStateEntry,
   SnapshotRepresentation, StartIndexEntry, LimitOrigin, SnapshotEvent, HeldSection,
-  CitedCurrencyState, SnapshotCurrency,
+  CitedCurrencyState, SnapshotCurrency, SessionStartSnapshot,
 } from '../types.js';
 import { isActiveEntryType } from '../types.js';
 import { ownCitationPattern } from '../core/citations.js';
@@ -33,6 +33,11 @@ export const TASK_UNCHECKED = 'currency not checked';
 export const TASK_NO_SUCCESSOR = 'retired; no successor recorded';
 export const TASK_NOT_ESTABLISHED = 'replaced; current successor not found';
 export const taskMoreLine = (count: number): string => `(${count} more named IDs not listed.)`;
+/** CP-stm-117 C1: the one-line subheading above the cited-entry lines (66 characters; 67 charged with its newline). */
+export const TASK_HOP_HEADING = 'Entries the named entries cite, not shown elsewhere in this start.';
+/** CP-stm-117 C1: a cited-entry line — the ordinary listed form, then the current named entry whose content cites it. */
+export const taskHopLine = (entry: ListedInjectionEntry, seedId: string, project: string): string =>
+  `${formatListedEntry(entry, project)} (cited by ${displayEntryId(seedId, project)})`;
 /** The block's section text: its separator, heading and lines (the opening sentence names it first). */
 export function formatTaskSection(lines: readonly string[] | undefined): string {
   return lines?.length ? `\n\n## ${TASK_HEADING}\n${lines.join('\n')}` : '';
@@ -171,7 +176,8 @@ function fullEntries(state: InjectionState): InjectionEntry[] {
 export function hasInjectionSections(state: InjectionState): boolean {
   if (state.snapshot) {
     const plan = state.snapshot;
-    return fullEntries(state).length > 0 || plan.backbone.length > 0 || plan.pins.length > 0 ||
+    // CP-stm-118 (N3): a pointer limit is a section entry with no full body.
+    return fullEntries(state).length > 0 || plan.limits.length > 0 || plan.backbone.length > 0 || plan.pins.length > 0 ||
       plan.profiles.length > 0 || plan.without_profiles.length > 0 || plan.session_performance_count > 0 ||
       plan.recent.length > 0 || plan.index.length > 0 || state.notifications.length > 0 ||
       (state.metadata.missing_model_sections?.length ?? 0) > 0;
@@ -231,13 +237,18 @@ function fullEntryCoveredText(entry: InjectionEntry): string {
   return entry.content.replaceAll('</entry', '<\\/entry') + (generated ? `\n${generated}` : '');
 }
 
-function formatFullEntry(entry: InjectionEntry, projectName: string, options: FullEntryOptions = {}): string {
-  const displayId = displayEntryId(entry.entry_id, projectName);
+/** A limit heading's tail after its title (CP-stm-088 C5): origin label, then qualifiers; no type or age. */
+function limitHeadingTail(entry: Pick<InjectionEntry, 'confidence' | 'epistemic_status'>, origin: LimitOrigin | null): string {
   // r2 (F12): an unsettled limit reads as the open question it is, matching its group label.
   const limitQualifiers = entry.epistemic_status === 'hypothesis'
     ? ` · open question${entry.confidence !== 0.8 ? ` · confidence ${entry.confidence}` : ''}` : qualifiers(entry);
+  return `${origin ? ` · ${ORIGIN_LABELS[origin]}` : ''}${limitQualifiers}`;
+}
+
+function formatFullEntry(entry: InjectionEntry, projectName: string, options: FullEntryOptions = {}): string {
+  const displayId = displayEntryId(entry.entry_id, projectName);
   const heading = `### ${displayId} · ${oneLine(entry.title ?? 'Untitled')}` + (options.limit
-    ? `${options.limit.origin ? ` · ${ORIGIN_LABELS[options.limit.origin]}` : ''}${limitQualifiers}`
+    ? limitHeadingTail(entry, options.limit.origin)
     : ` · ${entry.type} · ${ageLabel(entry.staleness_days)}${qualifiers(entry)}`);
   const generated = generatedSummaryLine(entry);
   const summary = generated ? `\n${generated}` : '';
@@ -255,16 +266,17 @@ export function formatStartIndexLine(entry: StartIndexEntry, projectName: string
     if (!at) return 'age unavailable';
     return `${Math.floor(Date.parse(selectedAt) / 86400000) - Math.floor(Date.parse(at) / 86400000)}d ago`;
   };
+  // CP-stm-117 C3: the match head's own ordinal, not a bare label every member of an enabled lane would share.
   const reasons = entry.reserved ? ['curated'] : [
-    ...(entry.heads.match ? ['match'] : []), ...(entry.heads.cited ? ['cited'] : []),
+    ...(entry.heads.match ? [`opening #${entry.heads.match}`] : []), ...(entry.heads.cited ? ['cited'] : []),
     ...(entry.heads.revised ? [`revised ${age(entry.revision_at)}`] : []),
     ...(entry.heads['rated useful'] ? [`${entry.rated_useful_carried ? 'earlier version ' : ''}rated useful ${age(entry.rated_useful_at)}`] : []),
   ];
   return `${formatListedEntry(entry, projectName)} (${reasons.join(', ')})`;
 }
 
-/** CP-stm-088 C2: fixed legend inside the heading, so the fixed overhead charges it to the firm index. */
-export const START_INDEX_LEGEND = 'Each line ends with why it is listed: match (similar to this session\'s opening message), ' +
+/** CP-stm-088 C2: fixed legend inside the heading, so the fixed overhead charges it to the firm index (CP-stm-117 C3 wording). */
+export const START_INDEX_LEGEND = 'Each line ends with why it is listed: opening #N (meaning rank N for the opening among index-eligible entries; not a relevance check), ' +
   'cited (named by the project\'s identity or status, a standing decision, or an entry under How the project works or Kept in view), revised Nd ago ' +
   '(created, or changed in content or status, N days ago), rated useful Nd ago (an agent last rated it useful N days ago), curated (reserved by a curator ' +
   'for a limited time).';
@@ -384,16 +396,49 @@ function snapshotOpening(present: string[]): string {
 
 /** CP-stm-088 B1: names the three origins and the labels B2 prints for them; r2 (F8) states the order. */
 export const LIMIT_FRAMING = 'Standing decisions and the limits they set, each with its scope and source, listed oldest first. Each comes from a decision the user made (user decision), an agent\'s proposal the user approved (user-approved), or agents\' derivation from work the user directed, where the user\'s intent is clear (agent-derived); the heading names the origin where one is recorded. They inform your judgment: weigh them with your instructions, and when they conflict, raise it with whoever directed you.';
+/** CP-stm-118 §2.2: the framing when the section has a pointer group; a start without one keeps LIMIT_FRAMING exactly. */
+export const LIMIT_FRAMING_GROUPED = LIMIT_FRAMING.replace('listed oldest first.', 'listed oldest first within each group.');
+/** CP-stm-118 §2.2: the sub-heading and framing above the pointer lines. */
+export const LIMIT_POINTER_FRAMING = '**Limits on particular work** — one line each: the rule\'s heading and what engages it. A line is not the limit: its conditions, grants, who may change it and what its record proves are in the entry. Before you do anything a line names, read the entry with `sams_get_state`. When you delegate such work, name the limit\'s ID in the task, so the recipient\'s start shows it in full. Hooks aid recognition; they are not boundaries.';
 
-/** CP-stm-088 C2: defines the change count, shown only when some line carries one. */
-export const RECENT_COUNT_LEGEND = '×N: N recorded changes to the line\'s first entry (creation, content or status revisions, retirement); a retired entry\'s line names its retirement, otherwise its latest change.';
+/** CP-stm-118 §2.2: a limit on particular work as one line — ID, title, origin and qualifiers, then what engages it. */
+export function formatLimitPointer(entryId: string, pointer: NonNullable<SessionStartSnapshot['limits'][number]['pointer']>,
+  origin: LimitOrigin | null, projectName: string): string {
+  return `- ${displayEntryId(entryId, projectName)} · ${oneLine(pointer.title ?? 'Untitled')}${limitHeadingTail(pointer, origin)}` +
+    ` — engages: ${pointer.triggers.join(', ')}`;
+}
+
+/** CP-stm-118 §2.2: the footer line, printed only when a start has a pointer or a promoted limit. */
+export function limitFormsLine(pointers: number, promoted: number): string {
+  return `Limits on particular work: ${pointers} as ${pointers === 1 ? 'a pointer line' : 'pointer lines'}, ${promoted} in full ` +
+    `because the opening message names ${promoted === 1 ? 'it' : 'them'}.`;
+}
+
+/** CP-stm-088 C2: defines the change count, shown only when some line carries one (CP-stm-117 C2 wording). */
+export const RECENT_COUNT_LEGEND = '×N counts lifetime recorded creation, content or status changes and retirements across the entries grouped into a line, not just the last 7 days. “replaces K entries” counts replaced source entries, not events; a line without a current successor still describes the retired entry.';
+
+/** CP-stm-117 C2: whether a line prints a ×N count (a grouped line always does). */
+export const recentLineCounted = (event: SnapshotEvent): boolean => event.event_kind === 'changed' || event.event_count > 1;
+
+/** CP-stm-117 §4.2: the footer under Recent changes. */
+export const recentFooter = (shown: number, back: string, changed: number): string =>
+  `(These ${shown} lines show the most recently changed entries, each entry once with any replaced versions counted, back to ${back}; ${changed} entries changed in the last 7 days.)`;
 
 /**
  * CP-stm-088 C1: a replacement row describes the current entry; the retired ID is only the arrow's origin.
  * A row whose described entry is already shown above, in full or with its summary, says so instead of
  * repeating the summary; `shown` is updated as rows render, so a repeated destination prints it once.
+ * CP-stm-117 C2: a grouped row (`changed`) describes its current endpoint once, with no arrow or predecessor IDs, the
+ * lifetime count of its members' recorded events and how many replaced entries it counts.
  */
 function formatRecentEvent(event: SnapshotEvent, project: string, shown: Set<string>): string {
+  if (event.event_kind === 'changed') {
+    const summary = shown.has(event.entry_id) ? '(shown above)' : summaryView(event);
+    shown.add(event.entry_id);
+    const k = event.replaced_entries ?? 0;
+    return `- ${event.event_at.split('T')[0]} · changed ×${event.event_count} · ${displayEntryId(event.entry_id, project)} ` +
+      `${oneLine(event.title ?? 'Untitled')} (${event.type})${qualifiers(event)} — ${summary} (replaces ${k} ${k === 1 ? 'entry' : 'entries'})`;
+  }
   const head = `- ${event.event_at.split('T')[0]} · ${event.event_kind}${event.event_count > 1 ? ` ×${event.event_count}` : ''} · `;
   const current = event.current_replacement;
   const described = current ?? event;
@@ -466,9 +511,19 @@ function snapshotSectionBuilders(state: InjectionState, stats?: CitationStats): 
   const projectPhrase = plan.task?.lines.length ? ownPhrase.replace(/^its /, "the project's ") : ownPhrase;
   const limits = (): string => {
     const parts: string[] = [];
-    if (plan.limits.length) parts.push(LIMIT_FRAMING);
+    // CP-stm-118: pointer lines form one group, after the full limits and before open questions (plan order).
+    const pointers = plan.limits.filter(limit => limit.pointer);
+    if (plan.limits.length) parts.push(pointers.length ? LIMIT_FRAMING_GROUPED : LIMIT_FRAMING);
     let openQuestions = false;
+    let pointerGroup = false;
     for (const limit of plan.limits) {
+      if (limit.pointer) {
+        if (!pointerGroup) {
+          parts.push([LIMIT_POINTER_FRAMING, ...pointers.map(item => formatLimitPointer(item.entry_id, item.pointer!, item.origin, project))].join('\n'));
+          pointerGroup = true;
+        }
+        continue;
+      }
       if (limit.open_question && !openQuestions) { parts.push('**Open questions on authority**'); openQuestions = true; }
       const entry = full.get(limit.entry_id)!;
       // A limit's own Source check lines already state their sources' replacements (§3.1 exclusion).
@@ -504,7 +559,7 @@ function snapshotSectionBuilders(state: InjectionState, stats?: CitationStats): 
       ...[...plan.backbone, ...plan.pins, ...plan.profiles.map(profile => profile.representation)]
         .map(item => item.kind === 'full' ? item.entry_id : item.entry.entry_id)]);
     const lines = [
-      ...(plan.recent.some(event => event.event_count > 1) ? [RECENT_COUNT_LEGEND] : []),
+      ...(plan.recent.some(recentLineCounted) ? [RECENT_COUNT_LEGEND] : []),
       ...plan.recent.map(event => {
         const line = formatRecentEvent(event, project, shown);
         // CP-stm-100 §3.1: a Recent changes line names two entries, so its cue never says "this entry".
@@ -513,7 +568,7 @@ function snapshotSectionBuilders(state: InjectionState, stats?: CitationStats): 
         return marked ? `${line}\n  ${marked}` : line;
       }),
       // r2 (F21): what the lines are, then the wider count, so the two figures do not read as one.
-      `(These are the ${plan.recent.length} most recently changed entries, back to ${plan.recent.at(-1)!.event_at.split('T')[0]}; ${plan.changed_last_seven_days} entries changed in the last 7 days.)`,
+      recentFooter(plan.recent.length, plan.recent.at(-1)!.event_at.split('T')[0], plan.changed_last_seven_days),
     ];
     return section('Recent changes', [lines.join('\n')]);
   };
@@ -601,6 +656,10 @@ function renderSnapshotBody(state: InjectionState, wholeTokens: number, modelTok
   if ((meta.standing_decisions_over_share ?? 0) > 0 && limits) {
     footer.push(`Standing decisions take ${roundedTokens(limits.used)} rendered tokens, more than their minimum share of ${roundedTokens(limits.minimum)} (${Math.round(limits.share * 100)}% of the room planned for sections after the block's opening, footer and notifications); they are never shortened, so other sections give way when the allowance is full.`);
   }
+  // CP-stm-118: only when the start has a pointer or promoted limit, so other starts stay as they were.
+  const pointerCount = plan.limits.filter(limit => limit.pointer).length;
+  const promotedCount = plan.limits.filter(limit => limit.promoted).length;
+  if (pointerCount || promotedCount) footer.push(limitFormsLine(pointerCount, promotedCount));
   const shortened = accounts.filter(account => account.shortened > 0 && account.section in SHORTENED_LABELS).map(account => {
     const [label, order] = SHORTENED_LABELS[account.section as keyof typeof SHORTENED_LABELS];
     return `${label}: ${account.shortened} of ${account.entries} as summary lines, ${order}`;
