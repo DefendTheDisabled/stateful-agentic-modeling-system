@@ -2,13 +2,13 @@
 import type { Context, ChangesResult } from '@sams/opencode-v2';
 import type { MessageHandlerDeps, HistoryRequestView, HistoryReadResult, OpenCodeMessage } from '../../plugin/message.js';
 import type { HistoryView } from '../../session/stored-history.js';
-import { samsNotice, refused } from './normalize.js';
+import { samsNotice, refused, record } from './normalize.js';
 import { SourceStatus, sourceFailure } from './source-status.js';
 import type { HistoryDeps } from './history.js';
 import { startView, type StartRecognition } from './start-view.js';
 
 type Position = { id: string; seq: number; timeCreated: number };
-type Notice = Position & { key: string; kind: 'event' | 'context' };
+type Notice = Position & { key: string; kind: 'event' | 'context'; copyOf?: string };
 /** Notice metadata before the epoch preserves the earliest bound, local ownership and fork facts.
  * No notice body, assistant content, tool output or native replay window is retained. */
 export type HistoryRecord = {
@@ -55,8 +55,11 @@ function scan(previous: HistoryRecord | undefined, result: ChangesResult, carrie
     if (known && known.seq !== seq) throw new Rebaseline('S14 changed an original stored position');
     const position = { id: row.id, seq, timeCreated: row.time.created };
     const notice = samsNotice(row);
-    if (notice) next.notices.set(row.id, { ...position, key: notice.key, kind: notice.kind });
-    else next.notices.delete(row.id);
+    if (notice) {
+      const copyOf = record(row.metadata?.acf)?.copyOf;
+      next.notices.set(row.id, { ...position, key: notice.key, kind: notice.kind,
+        ...(typeof copyOf === 'string' ? { copyOf } : {}) });
+    } else next.notices.delete(row.id);
     if (carrierIDs.has(row.id)) next.carriers.set(row.id, { ...position,
       eligible: !refused(row) && ['user', 'synthetic', 'assistant'].includes(row.type) });
     if (row.type === 'compaction' && row.status === 'completed') {

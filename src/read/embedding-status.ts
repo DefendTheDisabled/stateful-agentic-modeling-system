@@ -2,6 +2,7 @@
  * CP-stm-108 C17/C18: per-consumer families and per-model services once a second space is in play; an unswitched
  * project on a computer selecting nomic reports exactly as before (G-REGRESS). */
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { EmbeddingProvider } from '../types.js';
@@ -80,10 +81,10 @@ function count(db: Database, sql: string, ...params: SQLQueryBindings[]): number
 function quote(value: string): string {
   return process.platform === 'win32' ? `'${value.replaceAll("'", "''")}'` : `'${value.replaceAll("'", "'\\''")}'`;
 }
+const vectorAuditScript = fileURLToPath(new URL('../../scripts/vector-audit.ts', import.meta.url));
 /** Explicit check/repair commands; emitted only at the point a currency/backlog problem is reported. */
 export function vectorAuditCommands(databasePath: string): { check: string; repair: string; boundary: string } {
-  const script = fileURLToPath(new URL('../../scripts/vector-audit.ts', import.meta.url));
-  const prefix = `bun --no-env-file ${quote(script)} --db ${quote(databasePath)}`;
+  const prefix = `bun --no-env-file ${quote(vectorAuditScript)} --db ${quote(databasePath)}`;
   return { check: `${prefix} --check`, repair: `${prefix} --repair`,
     boundary: 'Check is read-only. Repair changes only derived vector provenance, vector rows and embedding status, and re-arms checkpointed legacy checks for the next normal job pass; it does not embed, edit entry bodies/history/FTS or restart the GPU. Obtain authorization before production execution. Pending work alone is not evidence of stale vectors.' };
 }
@@ -279,7 +280,8 @@ function vectorStatusSnapshot(db: Database, provider: EmbeddingProvider | null, 
       counts_space: observed ? 'observed_in_this_process' : meta.has(VECTOR_JOB_CHECK_SPACE) ? 'last_checked_job' : meta.has('vector_job_completed_space') ? 'last_completed_job' : 'not_yet_observed',
       ...(completed ? { completion: completed } : {}) }, ...(lastAudit ? { last_audit: lastAudit } : {}) };
   const legacyStateActive = roleOf('vec_state_entries') === 'active';
-  if (checking || checkpoints.length || pending > 0 || (legacyStateActive && currentLegacy > 0) || withoutProvenance > 0 || unresolvedAudit) {
+  if ((checking || checkpoints.length || pending > 0 || (legacyStateActive && currentLegacy > 0) || withoutProvenance > 0 || unresolvedAudit)
+    && existsSync(vectorAuditScript)) {
     result.audit = vectorAuditCommands(databasePath);
   }
   if (switched) {
@@ -343,10 +345,11 @@ export function gpuStatusSetupAction(gpu: Record<string, unknown>,
   models: { readonly model?: string; readonly other?: string; readonly othersNote?: string } = {}): string {
   const { model, other } = models;
   const start = `${gpu.since ?? 'see incident log'}`;
+  const guide = gpuIncidentDiagnosisPath();
   const find = (process.platform === 'linux'
-    ? 'find the cause read-only: compare the failure times listed here with the kernel journal and NVIDIA driver events, following '
-    : 'find the cause read-only: compare the failure times listed here with the Windows System log, following ')
-    + `${gpuIncidentDiagnosisPath()}, then tell the user the likely cause once`;
+    ? 'find the cause read-only: compare the failure times listed here with the kernel journal and NVIDIA driver events'
+    : 'find the cause read-only: compare the failure times listed here with the Windows System log')
+    + (existsSync(guide) ? `, following ${guide}` : '') + ', then tell the user the likely cause once';
   const lead = model === undefined
     ? `Lead agent: first search SAMS for an observation of this incident (start time ${start}); if one exists, it has been `
       + `reported, so add only a changed cause. Otherwise ${find} and have state-manager record the observation.`

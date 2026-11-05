@@ -150,12 +150,16 @@ export async function registerWork(context: Context, activation: Activation, sta
     // Import preserves these IDs but drops Session.Info.fork (transfer.ts:93-109), so the
     // stored row's origin, not the session flag, governs. Normal own starts pay no SQL read.
     if (!start || !forkCopy(start.id)) return null;
+    // A handover copies this session's own facts. A later fork preserves copyOf but remaps all row IDs.
+    // This optional primitive is validated by both native adapters, not added to v1's shared history contract.
+    const copyOf = (start as typeof start & { copyOf?: string }).copyOf;
+    if (typeof copyOf === 'string' && read.storedSnapshot.notices.some(notice => notice.id === copyOf)) return null;
     const adopted = hasAdoptedLifecycleAuthority(readMigrationStatus(state.db!));
     const current = read.storedSnapshot.presence.present || (!adopted && entry.minimalStartPresent);
     if (!current) return null;
     let notice = pendingForkFacts.get(id);
     if (!notice) {
-      const facts = entry.deps.startFacts?.(id, agent);
+      const facts = state.systemInstructionHandler?.getSessionStartFacts(agent, id);
       if (!facts) return null;
       notice = { producer: 'sams', key, kind: 'event',
         text: `These facts apply to this session and replace the inherited session facts:${facts}` };

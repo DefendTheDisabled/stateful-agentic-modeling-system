@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { Context, EncodedSessionMessage } from '@sams/opencode-v2';
 import type { HistoryView, HistoryPosition, StoredSamsNotice } from '../../session/stored-history.js';
 import type { MessageHandlerDeps, HistoryRequestView, HistoryReadResult } from '../../plugin/message.js';
-import { normalizeMessages, samsNotice, refused } from './normalize.js';
+import { normalizeMessages, samsNotice, refused, record } from './normalize.js';
 import { SourceStatus, sourceFailure } from './source-status.js';
 import { createChangesAdapter, ChangesSource } from './history-changes.js';
 import { isAuthoredUserMessage, isUserWrittenTextPart } from '../../session/notice-marker.js';
@@ -54,7 +54,9 @@ export function materializeHistory(rows: readonly EncodedSessionMessage[], sessi
   const compaction = completed < 0 ? null : position(rows[completed]);
   const notices = rows.flatMap((row, index) => {
     const marker = samsNotice(row);
-    return marker ? [{ ...position(row), ...marker, index }] : [];
+    if (!marker) return [];
+    const copyOf = record(row.metadata?.acf)?.copyOf;
+    return [{ ...position(row), ...marker, index, ...(typeof copyOf === 'string' ? { copyOf } : {}) }];
   });
   const local = startView(notices, sessionID, notice => notice.index > completed, compaction?.id ?? 'none', ownership, floor);
 
