@@ -64,7 +64,7 @@ import {
   owlWindowSpan, OwlWindowCache, validateOwlParams, type OwlCallResult, type OwlEntryModel, type OwlEntryText, type OwlParams, type OwlRowInput,
 } from './search-owl.js';
 import {
-  OWL_CORPUS, OwlCorpusCall, owlCorpusEnsure, owlCorpusUsable, owlPageMemoToken, type OwlCorpusCallTelemetry, type OwlCorpusRow, type OwlCorpusUncached,
+  OWL_CORPUS, OwlCorpusCall, owlCorpusEnsure, owlCorpusSettle, owlCorpusUsable, owlPageMemoToken, type OwlCorpusCallTelemetry, type OwlCorpusRow, type OwlCorpusUncached,
 } from './search-owl-corpus.js';
 import { callNulls, type CallNulls, type NullRow } from './search-meaning.js';
 import { coverage as coverageOf, queryTerms } from './search-coverage.js';
@@ -606,6 +606,7 @@ export async function hybridSearch(
   const offset = searchOffset(input);
   const held = new Map<string, { db: Database; usable: boolean }>();
   const planOpenFailures = new Map<string, 'unavailable' | 'error'>();
+  let owlDeferred = false; // CP-stm-120 M3: an OWL phase 1 ran, so this call settles the corpus budgets it deferred
   try {
   // All remote handles opened for regime selection/phase 1 are held through phase 2 and
   // closed by the same lease's finalizer, including a query or phase-1 exception.
@@ -680,6 +681,7 @@ export async function hybridSearch(
   let owlExactMode: 'exact' | 'ordinary' | undefined;
   if (OWL_PROFILE.on) xt = owlLap('x.fusion_p1', xt);
   if (owlX) {
+    owlDeferred = true;
     const union: NullRow[] = [];
     let n = 0, matches = 0;
     const uniform = !owlX.production && scope.projects.some(project => !owlX.vectorsFor!(project.result_id));
@@ -818,7 +820,7 @@ export async function hybridSearch(
   }
   return { sources, results, total_matches: totalMatches, ...queryLossFields(queryResult),
     ...(plan?.metadataUnavailable ? { space_metadata_unavailable: plan.metadataUnavailable } : {}) };
-  } finally { for (const kept of held.values()) kept.db.close(); }
+  } finally { for (const kept of held.values()) kept.db.close(); if (owlDeferred) owlCorpusSettle(); }
 }
 
 export interface StateProjectSearchOptions {
@@ -1492,7 +1494,7 @@ export function collectOwlPhase1(db: Database, input: SearchInput, tuning: Parti
     }
     if (OWL_PROFILE.on) owlLap('p1.exact', pt);
     return { rows, n: stored.length, exactMatches };
-  }); } finally { active.corpus?.finish(); }
+  }); } finally { active.corpus?.finish(false); } // CP-stm-120 M3: budgets apply after phase 2 (its pass, or the dispatcher's settle)
 }
 
 async function b2Search(

@@ -1,7 +1,7 @@
 /**
  * CP-stm-114: in-process OWL corpus, derived from frozen R2b. Scoring is unchanged.
  * Author: Partner-Opus 2026-10-29T05:10-05:00
- * Edited by: Partner-Opus 2026-11-01T23:45-06:00 — memory: typed-array rows/postings/frequencies, resident estimate calibrated on five workloads (factor 1.6), remote idle release.
+ * Edited by: Partner-Opus 2026-11-04T14:10-06:00 — CP-stm-120 M3: current rows retained, archived rows in an idle-released partition with its own budget, population-refresh pruning, no eviction between a cross-project call's phases.
  *
  * Each database/project holds header text, one typed array per row model (search-owl-model.ts), a
  * compressed term index (CSR postings by term ID, folded from the rows) and population document
@@ -22,6 +22,16 @@
  * scales with its population; these are retention budgets, not a transient heap cap. A project
  * reached only remotely (a cross-project lease) is released after OWL_CORPUS_REMOTE_IDLE_MS idle.
  * TEMP objects are connection-local; this module creates no persistent table or migration.
+ *
+ * CP-stm-120 M3 (retention only; every model, presence array and frequency is unchanged): a project's retained corpus
+ * holds its CURRENT rows (invalid_at null); archived rows a call needs (include_archived) live in the project's archived
+ * partition, which has its own copy of the per-project budget and is released after OWL_CORPUS_REMOTE_IDLE_MS unused. A row
+ * goes to the partition its row's live validity in this call names; each population refresh drops current-partition rows
+ * that are no longer current (and archived-partition rows that are current again). A cross-project call's phase 1 defers
+ * budget eviction (finish(false)); its own phase-2 pass or the dispatcher's owlCorpusSettle() applies it, so no budget drops
+ * a corpus between the phases of one call while calls do not overlap. The pending flag is not owned by its call: an
+ * overlapping call's settle clears every flag, and its pass on the same project clears that file's, so the first call can
+ * then rebuild a corpus its phase 1 built (a cost, never a different result: a later opening validates its rows afresh).
  */
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
@@ -43,7 +53,9 @@ export const OWL_CORPUS = {
   stats: { trusted: 0, validated: 0, headRows: 0, contentRows: 0, dfBuilds: 0, dfDeltas: 0, tokenless: 0, narrowMismatch: 0, presenceRows: 0, bodyHashes: 0, witnessed: 0,
     folds: 0, probedRows: 0, remoteReleased: 0,
     /** CP-stm-120 M2: calls that found no retained corpus (rebuiltCalls: of those, after a budget eviction of that corpus), and whole corpora dropped over the project or total budget. */
-    coldCalls: 0, rebuiltCalls: 0, evictedOverProject: 0, evictedOverTotal: 0 },
+    coldCalls: 0, rebuiltCalls: 0, evictedOverProject: 0, evictedOverTotal: 0,
+    /** CP-stm-120 M3: archived partitions released after the idle interval, and dropped over the per-project budget. */
+    archivedIdle: 0, archivedOverBudget: 0 },
 };
 export function owlCorpusReset(): void {
   FILES.clear();
@@ -54,8 +66,12 @@ export function owlCorpusReset(): void {
 
 /** A cached row as a call sees it (content empty; slot: its place in the file's term index). */
 export interface OwlCorpusRow { readonly id: number; readonly text: OwlEntryText; readonly model: OwlCompactModel; readonly slot: number; readonly contentSha256: string; readonly version: number }
-/** The narrow columns a call already holds for its rows (B2_NARROW_COLUMNS). */
-export interface OwlNarrowRow { id: number; entry_id: string; subject_id: string | null; section: string | null; tags: string | null; triggers: string | null }
+/**
+ * The narrow columns a call already holds for its rows (B2_NARROW_COLUMNS). invalid_at (M3): the row's validity as the call's
+ * own eligibility read it; a non-null value puts the row in the archived partition (absent or null: current).
+ */
+export interface OwlNarrowRow { id: number; entry_id: string; subject_id: string | null; section: string | null; tags: string | null; triggers: string | null; invalid_at?: string | null }
+const archivedRow = (r: OwlNarrowRow): boolean => r.invalid_at !== null && r.invalid_at !== undefined;
 /** A cached row: its header text (content left empty: every consumer of raw content reads it fresh, as 94b39ce3 did), its window model, the project name the model was built under, and the epoch that last confirmed it. */
 interface RowState { readonly id: number; readonly version: number; readonly contentSha256: string; readonly bytes: number; readonly project: string; readonly text: OwlEntryText; readonly model: OwlCompactModel; stamp: number; slot: number }
 /** Population frequencies by term ID (0: absent); the array may be longer than the pool. */
@@ -67,8 +83,19 @@ interface PopState { ids: number[]; states: RowState[]; df: Int32Array; stamp: n
  * fold. A replaced row state's slot goes dead (never mapped again); a fold drops dead slots.
  */
 interface TermIndex { off: Int32Array; slot: Int32Array; occ: Int32Array; csr: number; slots: number; dead: number; map: Int32Array; mark: Int32Array; gen: number }
-/** home: reached at least once through a home (non-lease) call; used: last use (Date.now()), for remote idle release. */
-interface FileState { rows: Map<number, RowState>; pop: PopState | null; epoch: number; idx: TermIndex; pool: OwlTermPool; bytes: number; home: boolean; used: number }
+/**
+ * CP-stm-120 M3: a project's archived rows (invalid_at not null) that calls needed. Its row states share the file's term pool
+ * and epochs (so presence and freshness are the current rows' own rules), take no slot in the file's postings (presence
+ * probes them directly, as it does any row outside the postings) and never enter the population. Released after the idle
+ * interval (used: last call that read it) or over its own copy of the per-project budget.
+ */
+interface ArchState { rows: Map<number, RowState>; bytes: number; used: number }
+/**
+ * home: reached at least once through a home (non-lease) call; used: last use (Date.now()), for remote idle release.
+ * arch: the archived partition (M3). pending: a cross-project phase 1 deferred this file's budget check to its phase 2.
+ */
+interface FileState { rows: Map<number, RowState>; pop: PopState | null; epoch: number; idx: TermIndex; pool: OwlTermPool; bytes: number; home: boolean; used: number;
+  arch: ArchState | null; pending: boolean }
 const FILES = new Map<string, FileState>();
 /** CP-stm-120 M2: keys whose corpus a budget dropped and no call has rebuilt since (telemetry only: never consulted for retention). */
 const BUDGET_EVICTED = new Set<string>();
@@ -85,6 +112,8 @@ export function __testOnlyOwlCorpusBudgets(project = OWL_CORPUS_BYTES_PER_PROJEC
  * A project reached only through cross-project leases is released after this long unused. Remote searches come in bursts
  * within one piece of work; ten minutes keeps a burst warm (a remote rebuild costs a cold first call) without holding other
  * projects' corpora for the rest of a long-lived window. The home project is not released on idle.
+ * CP-stm-120 M3: a project's archived partition is released after the same interval unused, home or remote, for the same
+ * reason: include_archived searches are rare and come within one piece of work, and a rebuild costs one cold archived pass.
  */
 export const OWL_CORPUS_REMOTE_IDLE_MS = 10 * 60 * 1000;
 let remoteIdleMs = OWL_CORPUS_REMOTE_IDLE_MS;
@@ -96,17 +125,26 @@ export function __testOnlyOwlCorpusRemoteIdle(ms = OWL_CORPUS_REMOTE_IDLE_MS): v
   if (sweepTimer) { clearTimeout(sweepTimer); sweepTimer = null; }
   armSweep();
 }
-/** Release remote-only projects unused for the idle interval; returns how many were released. */
+/**
+ * Release remote-only projects unused for the idle interval; returns how many were released. M3: also release every
+ * archived partition unused for the interval (counted in stats.archivedIdle, not in the return value).
+ */
 export function owlCorpusSweep(now = Date.now()): number {
   let released = 0;
-  for (const [key, file] of FILES) if (!file.home && now - file.used >= remoteIdleMs) { FILES.delete(key); released++; }
+  for (const [key, file] of FILES) {
+    if (!file.home && now - file.used >= remoteIdleMs) { FILES.delete(key); released++; }
+    else if (file.arch && now - file.arch.used >= remoteIdleMs) { file.arch = null; OWL_CORPUS.stats.archivedIdle++; }
+  }
   OWL_CORPUS.stats.remoteReleased += released;
   return released;
 }
 function armSweep(): void {
   if (sweepTimer) return;
   let due = Infinity;
-  for (const file of FILES.values()) if (!file.home) due = Math.min(due, file.used + remoteIdleMs);
+  for (const file of FILES.values()) {
+    if (!file.home) due = Math.min(due, file.used + remoteIdleMs);
+    if (file.arch) due = Math.min(due, file.arch.used + remoteIdleMs);
+  }
   if (due === Infinity) return;
   sweepTimer = setTimeout(() => { sweepTimer = null; owlCorpusSweep(); armSweep(); }, Math.max(0, due - Date.now()) + 25);
   (sweepTimer as { unref?: () => void }).unref?.(); // never keeps a process alive
@@ -159,9 +197,19 @@ function readToken(db: Database): string | null {
 /** The same freshness evidence serves every ranker's page memo, independently of window scoring. */
 export function owlPageMemoToken(db: Database): string | null { return owlCorpusUsable(db) ? readToken(db) : null; }
 
+/**
+ * Private test seam (M3): each retained corpus's key, current and archived row ids (null: no archived partition), pending flag,
+ * and the two partitions' resident estimates in bytes.
+ */
+export function __testOnlyOwlCorpusPartitions(): { key: string; current: number[]; archived: number[] | null; pending: boolean; currentBytes: number; archivedBytes: number }[] {
+  const ids = (m: Map<number, RowState>) => [...m.keys()].sort((a, b) => a - b);
+  return [...FILES].map(([key, f]) => ({ key, current: ids(f.rows), archived: f.arch ? ids(f.arch.rows) : null, pending: f.pending,
+    currentBytes: fileBytes(f), archivedBytes: archBytes(f) }));
+}
+/** Retained estimate of every project, archived partitions included. */
 export function owlCorpusMemory(): { projects: number; estimatedBytes: number } {
   let estimatedBytes = 0;
-  for (const file of FILES.values()) estimatedBytes += fileBytes(file);
+  for (const file of FILES.values()) estimatedBytes += retainedBytes(file);
   return { projects: FILES.size, estimatedBytes };
 }
 
@@ -178,23 +226,24 @@ export interface OwlCorpusCallTelemetry {
   /** This database connection had no corpus binding before the call (a new or reopened handle, or a tokenless store). */
   new_handle: boolean;
   rows_built: number;
-  /** The corpus's resident estimate after the call (MiB, two decimals). */
+  /** The corpus's resident estimate after the call (MiB, two decimals): its current rows plus any retained archived partition (M3). */
   est_mib: number;
-  /** The corpus was not retained after the call (over a budget): the project's next call starts cold. */
+  /** The corpus (its current rows) was not retained after the call (over a budget): the project's next call starts cold. */
   evicted: boolean;
 }
 /** CP-stm-120 M2: an OWL pass that ranked without the retained corpus (replay, a caller's transaction, a shadowing TEMP table, mode off). */
 export interface OwlCorpusUncached { state: 'uncached' }
 /** CP-stm-120 M2: this process's retained OWL corpora, for sams_status (estimates, not measured memory). */
 export function owlCorpusStatus(): Record<string, unknown> {
-  let total = 0, largest = 0;
-  for (const file of FILES.values()) { const b = fileBytes(file); total += b; largest = Math.max(largest, b); }
+  let total = 0, largest = 0, archived = 0;
+  for (const file of FILES.values()) { const b = retainedBytes(file); total += b; largest = Math.max(largest, b); archived += archBytes(file); }
   const s = OWL_CORPUS.stats;
-  return { projects: FILES.size, estimated_mib: mib(total), largest_mib: mib(largest),
+  return { projects: FILES.size, estimated_mib: mib(total), largest_mib: mib(largest), archived_mib: mib(archived),
     budgets: { project_mib: mib(projectBudget), total_mib: mib(totalBudget) },
     // A cold call is never trusted (its file's epoch is 0), so `validated` counts cold and revalidated calls.
     calls: { cold: s.coldCalls - s.rebuiltCalls, rebuilt: s.rebuiltCalls, trusted: s.trusted, revalidated: s.validated - s.coldCalls }, rows_built: s.contentRows,
-    evictions: { over_project_budget: s.evictedOverProject, over_total_budget: s.evictedOverTotal, remote_idle: s.remoteReleased } };
+    evictions: { over_project_budget: s.evictedOverProject, over_total_budget: s.evictedOverTotal, remote_idle: s.remoteReleased,
+      archived_idle: s.archivedIdle, archived_over_budget: s.archivedOverBudget } };
 }
 /**
  * Resident-memory estimate (memory F3). Typed arrays (row term data, the term pool, the postings index, frequencies) count
@@ -208,6 +257,7 @@ const EST = { row: 1130, piece: 130, char: 1, resident: 1.6 };
 function rowBytes(model: OwlCompactModel, headerChars: number): number {
   return model.data.byteLength + EST.row + EST.piece * model.pieces.length + EST.char * headerChars;
 }
+/** The current rows' corpus: rows, the term pool (shared with the archived partition), postings and frequencies. */
 function fileBytes(file: FileState): number {
   const ix = file.idx;
   const raw = file.bytes + file.pool.bytes
@@ -215,16 +265,37 @@ function fileBytes(file: FileState): number {
     + (file.pop ? file.pop.df.byteLength + file.pop.ids.length * 16 : 0);
   return Math.round(raw * EST.resident);
 }
+/** M3: the archived partition's rows, by the same per-row estimate and resident factor (its terms are in the file's pool). */
+function archBytes(file: FileState): number { return file.arch ? Math.round(file.arch.bytes * EST.resident) : 0; }
+function retainedBytes(file: FileState): number { return fileBytes(file) + archBytes(file); }
+/**
+ * Budget eviction. A file over the per-project budget is dropped whole; an archived partition over its own copy of it is
+ * dropped alone (M3); then least-recently-used files go while the aggregate is over. A file a cross-project phase 1 left
+ * pending is skipped (counted, never dropped) until its own phase 2 or a settle (M3: no eviction between phases; see the
+ * header for overlapping calls).
+ */
 function trimFiles(): void {
   let total = 0;
   for (const [key, file] of FILES) {
-    if (fileBytes(file) > projectBudget) { FILES.delete(key); BUDGET_EVICTED.add(key); OWL_CORPUS.stats.evictedOverProject++; }
-    else total += fileBytes(file);
+    if (file.pending) { total += retainedBytes(file); continue; }
+    if (fileBytes(file) > projectBudget) { FILES.delete(key); BUDGET_EVICTED.add(key); OWL_CORPUS.stats.evictedOverProject++; continue; }
+    if (file.arch && archBytes(file) > projectBudget) { file.arch = null; OWL_CORPUS.stats.archivedOverBudget++; }
+    total += retainedBytes(file);
   }
   for (const [key, file] of FILES) {
     if (total <= totalBudget) break;
-    FILES.delete(key); BUDGET_EVICTED.add(key); total -= fileBytes(file); OWL_CORPUS.stats.evictedOverTotal++;
+    if (file.pending) continue;
+    FILES.delete(key); BUDGET_EVICTED.add(key); total -= retainedBytes(file); OWL_CORPUS.stats.evictedOverTotal++;
   }
+}
+/**
+ * M3: the end of a cross-project call: apply the budgets its phase 1 deferred (every pending file). Called by the dispatcher
+ * after phase 2, whether or not each project's phase 2 ran.
+ */
+export function owlCorpusSettle(): void {
+  for (const file of FILES.values()) file.pending = false;
+  trimFiles();
+  armSweep();
 }
 
 /**
@@ -262,6 +333,8 @@ export class OwlCorpusCall {
   private readonly rebuilt: boolean;
   private readonly newHandle: boolean;
   private built = 0;
+  /** M3: this call read or built an archived row (its finish marks the partition used). */
+  private archUsed = false;
   /** retention 'remote': reached through a cross-project lease (released after OWL_CORPUS_REMOTE_IDLE_MS unused, unless ever 'home'). */
   constructor(private readonly db: Database, key: string, private readonly project: string, private readonly modelOf: (text: OwlEntryText, version: number) => OwlEntryModel,
     projectIdentity = project, retention: 'home' | 'remote' = 'home') {
@@ -271,7 +344,7 @@ export class OwlCorpusCall {
     let file = FILES.get(key);
     this.cold = !file;
     this.rebuilt = !file && BUDGET_EVICTED.delete(key);
-    if (!file) { file = { rows: new Map(), pop: null, epoch: 0, idx: newIndex(), pool: new OwlTermPool(), bytes: 0, home: false, used: 0 }; OWL_CORPUS.stats.coldCalls++; }
+    if (!file) { file = { rows: new Map(), pop: null, epoch: 0, idx: newIndex(), pool: new OwlTermPool(), bytes: 0, home: false, used: 0, arch: null, pending: false }; OWL_CORPUS.stats.coldCalls++; }
     if (this.rebuilt) OWL_CORPUS.stats.rebuiltCalls++;
     FILES.delete(key); FILES.set(key, file); // least-recently-used projects leave first
     if (retention === 'home') file.home = true;
@@ -295,7 +368,7 @@ export class OwlCorpusCall {
     const out = new Array<RowState>(rows.length);
     let need: number[] = [];
     for (let i = 0; i < rows.length; i++) {
-      const r = rows[i]!, st = this.file.rows.get(r.id);
+      const r = rows[i]!, st = this.stateOf(r);
       if (st && (this.stale || st.stamp === this.epoch)) { if (this.stale || (sameNarrow(st, r) && st.project === this.project)) { out[i] = st; continue; } OWL_CORPUS.stats.narrowMismatch++; }
       need.push(i);
     }
@@ -309,7 +382,7 @@ export class OwlCorpusCall {
       OWL_CORPUS.stats.headRows += need.length;
       const raw: number[] = [];
       for (const i of need) {
-        const r = rows[i]!, h = heads.get(r.id), st = this.file.rows.get(r.id);
+        const r = rows[i]!, h = heads.get(r.id), st = this.stateOf(r);
         if (!h) throw new Error(`CP114 OWL: row ${r.id} unreadable`);
         const witness = witnesses.get(r.id)?.contentSha256;
         if (st && witness && /^[a-f0-9]{64}$/.test(witness) && st.contentSha256 === witness && st.version === h.version
@@ -328,14 +401,21 @@ export class OwlCorpusCall {
       for (const i of need) {
         const r = rows[i]!, h = heads.get(r.id);
         if (!h) throw new Error(`CP114 OWL: row ${r.id} unreadable`);
-        const st = this.file.rows.get(r.id);
+        const st = this.stateOf(r);
         if (st && st.version === h.version && st.contentSha256 === sha(h.content) && st.text.title === h.title && st.text.summary === h.compact_summary && sameNarrow(st, r) && st.project === this.project) { st.stamp = this.epoch; out[i] = st; }
         else rebuild.push({ i, h: { ...h, entry_id: r.entry_id, subject_id: r.subject_id, section: r.section, tags: r.tags, triggers: r.triggers } });
       }
-      const built = this.build(rebuild.map(x => x.h));
+      const built = this.build(rebuild.map(x => x.h), rebuild.map(x => archivedRow(rows[x.i]!)));
       rebuild.forEach((x, k) => { out[x.i] = built[k]!; });
     }
     return out;
+  }
+
+  /** M3: the row's retained state in the partition its live validity names (archived rows never read the current partition). */
+  private stateOf(r: OwlNarrowRow): RowState | undefined {
+    if (!archivedRow(r)) return this.file.rows.get(r.id);
+    this.archUsed = true;
+    return this.file.arch?.rows.get(r.id);
   }
 
   /**
@@ -445,19 +525,44 @@ export class OwlCorpusCall {
     }
     const pop: PopState = { ids: [...popIds], states, df, stamp: this.epoch };
     this.file.pop = pop;
+    this.retainCurrent(pop.ids);
     return pop;
   }
 
-  private build(heads: readonly FullHead[]): RowState[] {
+  /**
+   * M3: the population is every current row of the project (validity at call time, independent of the request), so after its
+   * refresh the current partition keeps exactly those rows: a row superseded, archived or deleted since it was built leaves
+   * (its postings slot goes dead, as a replaced row's does), and the archived partition drops rows that are current again.
+   * Retention only: this call's rows are population rows or archived-partition rows, and a dropped state is never consulted.
+   */
+  private retainCurrent(popIds: readonly number[]): void {
+    const file = this.file, arch = file.arch;
+    // refreshPop has just put a state for every population row in file.rows, so equal sizes mean nothing else is there.
+    if (file.rows.size === popIds.length && !arch) return;
+    const live = new Set(popIds);
+    for (const [id, st] of file.rows) if (!live.has(id)) { file.rows.delete(id); file.bytes -= st.bytes; file.idx.dead++; }
+    if (arch) for (const [id, st] of arch.rows) if (live.has(id)) { arch.rows.delete(id); arch.bytes -= st.bytes; }
+  }
+
+  /** Build row states into the current partition, or (archived[k], M3) into the archived partition: no postings slot there. */
+  private build(heads: readonly FullHead[], archived?: readonly boolean[]): RowState[] {
     if (!heads.length) return [];
     OWL_CORPUS.stats.contentRows += heads.length;
     this.built += heads.length;
-    return heads.map(h => {
+    return heads.map((h, k) => {
       const text: OwlEntryText = { entry_id: h.entry_id, title: h.title, summary: h.compact_summary, subject: h.subject_id, section: h.section, tags: h.tags,
         triggers: h.triggers, content: h.content ?? '' };
       const model = compactOwlModel(this.modelOf(text, h.version), this.file.pool);
       const bytes = rowBytes(model, [text.entry_id, text.title, text.summary, text.subject, text.section, text.tags, text.triggers].reduce((n, s) => n + (s?.length ?? 0), 0));
       const st: RowState = { id: h.id, version: h.version, contentSha256: sha(text.content), bytes, project: this.project, text: { ...text, content: '' }, model, stamp: this.epoch, slot: -1 };
+      if (archived?.[k]) {
+        const arch = this.file.arch ??= { rows: new Map(), bytes: 0, used: Date.now() };
+        const old = arch.rows.get(h.id);
+        if (old) arch.bytes -= old.bytes;
+        arch.bytes += bytes;
+        arch.rows.set(h.id, st);
+        return st;
+      }
       const old = this.file.rows.get(h.id);
       if (old) { this.file.idx.dead++; this.file.bytes -= old.bytes; }
       this.file.bytes += bytes;
@@ -466,12 +571,22 @@ export class OwlCorpusCall {
       return st;
     });
   }
-  /** Call after scoring. Eviction never invalidates objects held by this synchronous call. */
-  finish(): void { trimFiles(); this.file.used = Date.now(); armSweep(); }
+  /**
+   * Call after scoring. Eviction never invalidates objects held by this synchronous call. trim false (M3: a cross-project
+   * phase 1) leaves this file's budget check pending for its phase 2 or the call's owlCorpusSettle().
+   */
+  finish(trim = true): void {
+    const now = Date.now();
+    this.file.used = now;
+    if (this.archUsed && this.file.arch) this.file.arch.used = now;
+    this.file.pending = !trim;
+    if (trim) trimFiles();
+    armSweep();
+  }
   /** CP-stm-120 M2: read after finish(): the call's cache state, rows built, the corpus's estimate and whether it was kept. */
   telemetry(): OwlCorpusCallTelemetry {
     return { state: this.rebuilt ? 'rebuilt' : this.cold ? 'cold' : this.trusted ? 'trusted' : 'revalidated', new_handle: this.newHandle,
-      rows_built: this.built, est_mib: mib(fileBytes(this.file)), evicted: FILES.get(this.key) !== this.file };
+      rows_built: this.built, est_mib: mib(retainedBytes(this.file)), evicted: FILES.get(this.key) !== this.file };
   }
 }
 
