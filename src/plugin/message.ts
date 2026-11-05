@@ -1105,7 +1105,13 @@ export class MessageHandler {
         });
         return;
       }
-      if (result === 'refused' || result === 'pending') return;
+      if (result === 'refused') return;
+      if (result === 'pending') {
+        // Native inbox acceptance is not delivery. Keep the exact revisions under its
+        // key, unheld/unsaved, so ordinary reconciliation confirms the promoted row.
+        if (this.historyBound) acknowledgeChanges(this.deps.db, context.session_id, notice, key, false);
+        return;
+      }
       // Not acknowledged if a removal was recorded meanwhile (it may have removed this notice):
       // the changes stay pending, and recomputing the same list answers "existing" if it survived.
       if (this.historyChangedSince(context, generation, 'Notice host: stored history changed while the notice was stored — not acknowledged')) return;

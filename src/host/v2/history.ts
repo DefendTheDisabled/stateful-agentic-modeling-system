@@ -40,12 +40,12 @@ export class S9Source implements HistorySource {
 const position = (row: EncodedSessionMessage): HistoryPosition => ({ id: row.id, timeCreated: row.time.created });
 
 /** Snapshot data is owned by this hook invocation, never replaced underneath another await. */
-export function materializeHistory(rows: readonly EncodedSessionMessage[], sessionID = '', ownership?: StartRecognition, floor?: number) {
+export function materializeHistory(rows: readonly EncodedSessionMessage[], sessionID = '', ownership?: StartRecognition, floor?: number, factsOnly = false) {
   // Principal V5-1: every view gets a fresh token, even when every row ID/time stays unchanged.
   // No semantic digest/witness is needed or trusted when the entire source is refreshed anyway.
   const viewGeneration = randomUUID();
   const byID = new Map(rows.map((row, index) => [row.id, index]));
-  const snapshotMessages = normalizeMessages(rows, sessionID);
+  const snapshotMessages = normalizeMessages(rows, sessionID, factsOnly);
   const normalized = new Map(snapshotMessages.map(message => [message.info.id, message]));
   // Core's synthetic -> LLM projection drops metadata. Only stored native user
   // IDs prove authored stimulus; this also excludes every notice producer.
@@ -106,7 +106,7 @@ export function createHistoryAdapter(source: HistorySource, startFacts?: Message
         // Staged revert is committed AFTER prompt hooks. Preview the exact retained prefix
         // in S9's authoritative ascending order; missing is unknown, never an empty prefix.
         if (boundary < 0) failure = 'staged revert boundary is absent from S9';
-        else data = materializeHistory(preview ? rows.slice(0, boundary) : rows, sessionID, ownership, refreshFloor?.(sessionID));
+        else data = materializeHistory(preview ? rows.slice(0, boundary) : rows, sessionID, ownership, refreshFloor?.(sessionID), true);
       }
       catch (error) {
         failure = sourceFailure(error);

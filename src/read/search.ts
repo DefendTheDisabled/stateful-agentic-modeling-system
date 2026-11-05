@@ -48,7 +48,7 @@ import { findLatestSearchSuccessor } from './search-successor.js';
 import { buildSearchReplay, SEARCH_PROJECTED_FIELDS } from './search-replay.js';
 import type { SearchReplay, SearchReconstructionTrace } from './search-replay.js';
 import {
-  resolveSearchScope, searchScopeMode, searchSources, openSearchProject,
+  resolveSearchScope, searchScopeMode, searchSources, openSearchProject as openUnboundSearchProject,
   searchProjectFailure, searchMeaningVerdict, SearchLeaseDatabase,
 } from '../core/search-scope.js';
 import type { SearchListOutcomes } from '../core/search-scope.js';
@@ -65,7 +65,7 @@ import {
   owlWindowSpan, OwlWindowCache, validateOwlParams, type OwlCallResult, type OwlEntryModel, type OwlEntryText, type OwlParams, type OwlRowInput,
 } from './search-owl.js';
 import {
-  OWL_CORPUS, OwlCorpusCall, owlCorpusEnsure, owlCorpusSettle, owlCorpusUsable, owlPageMemoToken, type OwlCorpusCallTelemetry, type OwlCorpusRow, type OwlCorpusUncached,
+  OWL_CORPUS, OwlCorpusCall, owlCorpusEnsure, owlCorpusSettle, owlCorpusUsable, owlPageMemoToken, inheritOwlCorpusCache, type OwlCorpusCallTelemetry, type OwlCorpusRow, type OwlCorpusUncached,
 } from './search-owl-corpus.js';
 import { callNulls, type CallNulls, type NullRow } from './search-meaning.js';
 import { coverage as coverageOf, queryTerms } from './search-coverage.js';
@@ -75,13 +75,22 @@ import type { CoverageResult } from './search-coverage-postings.js';
 import { coverageStoreCondition } from '../core/search-coverage-schema.js';
 import { withResultLabels } from './search-labels.js';
 import { citedCurrencyFields, type CitedMemo, type CitedNotCurrentItem } from './cited-currency.js';
-import { pageMemoFor, type PageMemo } from './search-page-memo.js';
+import { pageMemoFor, inheritPageMemoCache, type PageMemo } from './search-page-memo.js';
 import type { SuccessorReads } from './search-successor.js';
 import { OwlCosineReuse, owlMeaningVerdict, prepareStateSearch, productionOwlCosines, requireOwlParamsForSpace, stateSearchRegimeReason,
   type OwlProductionInput, type StateSearchPlan, type StateSearchRegime, type StateSearchRegimeReason } from './search-owl-production.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
 import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
 import { readStateVectors } from '../embedding/state-vectors.js';
+
+function bindSearchCaches(source: Database | null | undefined, target: Database): void {
+  inheritOwlCorpusCache(source, target); inheritPageMemoCache(source, target);
+}
+function openSearchProject(project: Parameters<typeof openUnboundSearchProject>[0], source?: Database) {
+  const lease = openUnboundSearchProject(project, source);
+  if (lease) bindSearchCaches(source, lease.db);
+  return lease;
+}
 
 
 /** Row shape from FTS5 BM25 query */
@@ -821,7 +830,7 @@ export async function hybridSearch(
   }
   return { sources, results, total_matches: totalMatches, ...queryLossFields(queryResult),
     ...(plan?.metadataUnavailable ? { space_metadata_unavailable: plan.metadataUnavailable } : {}) };
-  } finally { for (const kept of held.values()) kept.db.close(); if (owlDeferred) owlCorpusSettle(); }
+  } finally { for (const kept of held.values()) kept.db.close(); if (owlDeferred) owlCorpusSettle(db); }
 }
 
 export interface StateProjectSearchOptions {
@@ -2011,6 +2020,7 @@ function exactIdSearch(
       const path = join(project.path, project.db_relative);
       admitDatabaseFrom(federationDb, path);
       remoteDb = new SearchLeaseDatabase(path, { readonly: true });
+      bindSearchCaches(federationDb, remoteDb);
       remoteDb.exec('PRAGMA busy_timeout = 2000');
       home = remoteDb;
       homeId = project.id;

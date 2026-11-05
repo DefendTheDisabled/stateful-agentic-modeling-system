@@ -24,19 +24,19 @@ export function samsNotice(row: EncodedSessionMessage) {
 }
 
 /** Native synthetics remain synthetic user parts; non-SAMS stored notices are not SAMS stimulus. */
-export function normalizeMessage(row: EncodedSessionMessage, sessionID = ''): OpenCodeMessage | null {
+export function normalizeMessage(row: EncodedSessionMessage, sessionID = '', factsOnly = false): OpenCodeMessage | null {
   const info = { id: row.id, sessionID, role: 'user' as 'user' | 'assistant' };
   switch (row.type) {
     case 'user': return { info, parts: [{ type: 'text', text: row.text }] };
     case 'synthetic': {
       if (row.metadata?.stored_notice !== undefined && !samsNotice(row)) return null;
       const notice = samsNotice(row);
-      return { info: { ...info, ...(notice ? { notice } : {}) }, parts: [{ type: 'text', text: row.text, synthetic: true }] };
+      return { info: { ...info, ...(notice ? { notice } : {}) }, parts: [{ type: 'text', text: factsOnly ? '' : row.text, synthetic: true }] };
     }
     case 'assistant': {
       if (refused(row)) return null;
       const parts: OpenCodePart[] = [];
-      for (const item of row.content) {
+      for (const item of factsOnly ? [] : row.content) {
         if (item.type === 'text') parts.push({ type: 'text', text: item.text });
         // Reasoning and non-read payloads are never carried into the activation stimulus.
         else if (item.type === 'tool' && ['read', 'grep', 'glob', 'webfetch'].includes(item.name)) {
@@ -49,15 +49,15 @@ export function normalizeMessage(row: EncodedSessionMessage, sessionID = ''): Op
     }
     // v1 summaries were assistant text. The P4 comparison settles the final public per-kind table.
     case 'compaction': return row.status === 'completed' && row.native?.messages === undefined
-      ? { info: { ...info, role: 'assistant', agent: 'compaction', summary: true }, parts: [{ type: 'text', text: row.summary }] }
+      ? { info: { ...info, role: 'assistant', agent: 'compaction', summary: true }, parts: factsOnly ? [] : [{ type: 'text', text: row.summary }] }
       : null;
     // Not public user/assistant text under §5.5; raw row positions are not public offsets.
     default: return null;
   }
 }
 
-export function normalizeMessages(rows: readonly EncodedSessionMessage[], sessionID = ''): OpenCodeMessage[] {
-  return rows.flatMap(row => { const message = normalizeMessage(row, sessionID); return message ? [message] : []; });
+export function normalizeMessages(rows: readonly EncodedSessionMessage[], sessionID = '', factsOnly = false): OpenCodeMessage[] {
+  return rows.flatMap(row => { const message = normalizeMessage(row, sessionID, factsOnly); return message ? [message] : []; });
 }
 
 /** Core recent-text.ts:101–107, including attachment placeholders. S9 already validated Content. */

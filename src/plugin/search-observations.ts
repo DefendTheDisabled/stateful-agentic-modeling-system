@@ -460,10 +460,14 @@ export function observeNonfatally(record: () => boolean,
 }
 
 /** CP-stm-113: same caller-connection/zero-wait transaction as A2, with strictly separate counters and population. */
-export function appendFileSearchObservation(db: Database, sessionDb: Database | null, record: Omit<ObservationRecord, 'kind'>): boolean {
+export function appendFileSearchObservation(db: Database, sessionDb: Database | null, record: Omit<ObservationRecord, 'kind'>,
+  ancestry?: ObservationHost['ancestry']): boolean {
   let inTransaction = false;
   try {
-    const { root, evidence } = resolveRootSession(sessionDb, record.executorSessionId);
+    const resolved = ancestry ? ancestry(record.executorSessionId) : resolveRootSession(sessionDb, record.executorSessionId);
+    const { root, evidence } = 'status' in resolved
+      ? { root: null, evidence: { method: 'host_capability', status: 'host_unavailable', hops: 0, chain: [], error: resolved.reason } }
+      : resolved;
     const payload = JSON.stringify(record.payload), bytes = Buffer.byteLength(payload, 'utf8');
     if (db.inTransaction) throw Object.assign(new Error(), { code: 'in_transaction' });
     if (!tryBeginImmediate(db, 0)) throw Object.assign(new Error(), { code: 'SQLITE_BUSY' });
@@ -511,13 +515,13 @@ export function recordFileSearchObservation(site: ObservationSite, input: {
       semantic_unavailable: result?.semantic_unavailable ?? null, file_index: result?.file_index ?? null, page,
       total_matches: result?.total_matches ?? null, truncated: result?.truncated ?? null,
       presentation: input.errorCode === null ? input.presentation : null, regime: input.regime,
-      produced: producedTextFacts(typeof input.text === 'function' ? input.text() : input.text, site.surface), error_code: input.errorCode };
+      produced: producedTextFacts(typeof input.text === 'function' ? input.text() : input.text, site.surface, site.outputLimits), error_code: input.errorCode };
     if (!site.db) {
       fileSearchObservationProcessCounters.lost++; fileSearchObservationProcessCounters.last_loss_code = 'no_connection'; return false;
     }
     return appendFileSearchObservation(site.db, site.sessionDb, { ownerProjectUuid: site.ownerProjectUuid,
       executorSessionId: site.executorSessionId, executorMessageId: site.executorMessageId, observedAgentId: site.observedAgentId,
-      hostCallId: site.hostCallId, startedAtMs: input.startedAtMs, producedAtMs: Date.now(), payload });
+      hostCallId: site.hostCallId, startedAtMs: input.startedAtMs, producedAtMs: Date.now(), payload }, site.ancestry);
   }, fileSearchObservationProcessCounters);
 }
 

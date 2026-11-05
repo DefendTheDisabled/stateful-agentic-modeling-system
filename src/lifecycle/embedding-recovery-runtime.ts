@@ -88,6 +88,7 @@ export interface EmbeddingRecoveryOptions {
   pumpClock?: Pick<GpuRecoveryPumpOptions, 'now' | 'random' | 'setTimer' | 'clearTimer'>;
   /** Optional awaited-host ownership; absent on the unchanged v1 lifecycle. */
   runOwned?: (kind: string, work: () => Promise<EmbeddingDrainResult>) => Promise<EmbeddingDrainResult>;
+  schedule?: import('../host/v2/activation.js').Activation['schedule'];
   claim?: import('../host/v2/settlement.js').ClaimTracker;
   /** CP-stm-108: reconciliation, checks and commit run before and after each drain run. Absent: no switch work. */
   spaceSwitch?: SpaceSwitchEnvironment;
@@ -401,7 +402,8 @@ export function createEmbeddingRecoveryRuntime(options: EmbeddingRecoveryOptions
         // A full request that arrived after this run's last count: run again (only a run that reached its counts, so a
         // run that could not take the lease or failed earlier does not loop; the next resume of any kind serves it).
         if (counted && served < requests && live()) {
-          const follow = setTimeout(() => { if (live()) void runtime.resume('maintenance').catch(logError); }, 0);
+          const task = () => { if (live()) void runtime.resume('maintenance').catch(logError); };
+          const follow = options.schedule ? options.schedule('embedding-recovery-follow', 0, task) : setTimeout(task, 0);
           (follow as { unref?: () => void }).unref?.();
         }
       });

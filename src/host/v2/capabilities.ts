@@ -6,6 +6,8 @@ import { createLivenessState } from '../../plugin/liveness.js';
 import type { Activation, OwnedRun } from './activation.js';
 import type { ClaimTable, ClaimTracker } from './settlement.js';
 import { embeddingClaimLease } from './settlement.js';
+import { createOwlCorpusCache, bindOwlCorpusCache, releaseOwlCorpusCache } from '../../read/search-owl-corpus.js';
+import { createPageMemoCache, bindPageMemoCache, releasePageMemoCache } from '../../read/search-page-memo.js';
 
 export interface SamsHostCapabilities {
   resolvedConfig?: SamsConfig;
@@ -25,13 +27,19 @@ export interface SamsHostCapabilities {
   claimLease?: (dbPath: string, table: ClaimTable) => string;
   releaseTargetCache?: () => void;
   backupLifetime?: { run: OwnedRun; waitForClose: true };
+  bindSearchCaches?: (db: Database) => void;
+  /** No model-free GPU measurement or recovery bookkeeping has a function on the contained v2 lane. */
+  modelWork?: boolean;
 }
 
 export const INDEXING_INACTIVE = 'Session indexing is not yet available on OpenCode v2; existing session indexes are read-only.';
 
 /** Native history readers are separate. Never run the v1 discovery, indexer or tripwire. */
 export function capabilities(activation: Activation, configureDebug: (config: SamsConfig) => void): SamsHostCapabilities {
+  const corpus = createOwlCorpusCache(), memo = createPageMemoCache();
+  activation.own('search-caches', () => { releaseOwlCorpusCache(corpus); releasePageMemoCache(memo); });
   return {
+    bindSearchCaches: db => { bindOwlCorpusCache(db, corpus); bindPageMemoCache(db, memo); },
     owner: activation.owner, abort: activation.abort, run: activation.run, schedule: activation.schedule.bind(activation), configureDebug,
     sessionRuntime: () => ({
       db: null, path: null, projectId: null,

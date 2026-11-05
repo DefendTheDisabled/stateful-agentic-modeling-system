@@ -78,9 +78,12 @@ export async function setup(context: Context, options: SetupOptions = {}) {
       return activation.cleanup;
     }
     outage.admit();
-    await registerTemplates(context, activation, pluginOptions.stateManager);
+    await registerTemplates(context, activation, pluginOptions.stateManager, host.resolvedConfig.state_manager_definition);
     const embeddingProvider = options.embeddingProvider === undefined
       ? configuredModelAbsence(host.resolvedConfig) : options.embeddingProvider;
+    const unavailable = embeddingProvider?.localUnavailable;
+    host.modelWork = embeddingProvider !== null
+      && !(unavailable?.reason === 'broker_composition_refused' && unavailable.detail === 'model_artifacts_missing');
     const statusHostView: StatusHostView = {
       sessionPipeline: { host: 'v2', indexing: 'inactive', observation: INDEXING_INACTIVE },
       sessionIndexing: { active: false, existing_indexes: 'read-only', observation: INDEXING_INACTIVE },

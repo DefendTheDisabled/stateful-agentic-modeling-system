@@ -60,7 +60,7 @@ export const OWL_CORPUS = {
 export function owlCorpusReset(): void {
   FILES.clear();
   BUDGET_EVICTED.clear();
-  if (sweepTimer) { clearTimeout(sweepTimer); sweepTimer = null; }
+  if (DEFAULT_CACHE.timer) { clearTimeout(DEFAULT_CACHE.timer); DEFAULT_CACHE.timer = null; }
   for (const k of Object.keys(OWL_CORPUS.stats) as (keyof typeof OWL_CORPUS.stats)[]) OWL_CORPUS.stats[k] = 0;
 }
 
@@ -99,6 +99,22 @@ interface FileState { rows: Map<number, RowState>; pop: PopState | null; epoch: 
 const FILES = new Map<string, FileState>();
 /** CP-stm-120 M2: keys whose corpus a budget dropped and no call has rebuilt since (telemetry only: never consulted for retention). */
 const BUDGET_EVICTED = new Set<string>();
+/** Optional v2 lifetime: one retained corpus/timer set per activation; v1 keeps its module scope. */
+export interface OwlCorpusCache {
+  files: Map<string, FileState>; evicted: Set<string>; timer: ReturnType<typeof setTimeout> | null;
+}
+export const createOwlCorpusCache = (): OwlCorpusCache => ({ files: new Map(), evicted: new Set(), timer: null });
+const DEFAULT_CACHE: OwlCorpusCache = { files: FILES, evicted: BUDGET_EVICTED, timer: null };
+const OWNED_CACHE = new WeakMap<Database, OwlCorpusCache>();
+export function bindOwlCorpusCache(db: Database, cache: OwlCorpusCache): void { OWNED_CACHE.set(db, cache); }
+export function inheritOwlCorpusCache(source: Database | undefined | null, target: Database): void {
+  const cache = source && OWNED_CACHE.get(source); if (cache) bindOwlCorpusCache(target, cache);
+}
+export function releaseOwlCorpusCache(cache: OwlCorpusCache): void {
+  if (cache.timer) clearTimeout(cache.timer);
+  cache.timer = null; cache.files.clear(); cache.evicted.clear();
+}
+const cacheFor = (db?: Database): OwlCorpusCache => db && OWNED_CACHE.get(db) || DEFAULT_CACHE;
 /** Retained cache budgets, applied to the resident estimate; in-flight query working memory is reported separately. */
 export const OWL_CORPUS_BYTES_PER_PROJECT = 96 * 1024 * 1024;
 export const OWL_CORPUS_BYTES_TOTAL = 256 * 1024 * 1024;
@@ -117,37 +133,36 @@ export function __testOnlyOwlCorpusBudgets(project = OWL_CORPUS_BYTES_PER_PROJEC
  */
 export const OWL_CORPUS_REMOTE_IDLE_MS = 10 * 60 * 1000;
 let remoteIdleMs = OWL_CORPUS_REMOTE_IDLE_MS;
-let sweepTimer: ReturnType<typeof setTimeout> | null = null;
 /** Private test seam: a short remote idle interval. */
 export function __testOnlyOwlCorpusRemoteIdle(ms = OWL_CORPUS_REMOTE_IDLE_MS): void {
   if (!Number.isSafeInteger(ms) || ms < 1) throw new Error('CP114_INVALID_IDLE');
   remoteIdleMs = ms;
-  if (sweepTimer) { clearTimeout(sweepTimer); sweepTimer = null; }
+  if (DEFAULT_CACHE.timer) { clearTimeout(DEFAULT_CACHE.timer); DEFAULT_CACHE.timer = null; }
   armSweep();
 }
 /**
  * Release remote-only projects unused for the idle interval; returns how many were released. M3: also release every
  * archived partition unused for the interval (counted in stats.archivedIdle, not in the return value).
  */
-export function owlCorpusSweep(now = Date.now()): number {
+export function owlCorpusSweep(now = Date.now(), cache = DEFAULT_CACHE): number {
   let released = 0;
-  for (const [key, file] of FILES) {
-    if (!file.home && now - file.used >= remoteIdleMs) { FILES.delete(key); released++; }
+  for (const [key, file] of cache.files) {
+    if (!file.home && now - file.used >= remoteIdleMs) { cache.files.delete(key); released++; }
     else if (file.arch && now - file.arch.used >= remoteIdleMs) { file.arch = null; OWL_CORPUS.stats.archivedIdle++; }
   }
   OWL_CORPUS.stats.remoteReleased += released;
   return released;
 }
-function armSweep(): void {
-  if (sweepTimer) return;
+function armSweep(cache = DEFAULT_CACHE): void {
+  if (cache.timer) return;
   let due = Infinity;
-  for (const file of FILES.values()) {
+  for (const file of cache.files.values()) {
     if (!file.home) due = Math.min(due, file.used + remoteIdleMs);
     if (file.arch) due = Math.min(due, file.arch.used + remoteIdleMs);
   }
   if (due === Infinity) return;
-  sweepTimer = setTimeout(() => { sweepTimer = null; owlCorpusSweep(); armSweep(); }, Math.max(0, due - Date.now()) + 25);
-  (sweepTimer as { unref?: () => void }).unref?.(); // never keeps a process alive
+  cache.timer = setTimeout(() => { cache.timer = null; owlCorpusSweep(Date.now(), cache); armSweep(cache); }, Math.max(0, due - Date.now()) + 25);
+  (cache.timer as { unref?: () => void }).unref?.(); // never keeps a process alive
 }
 /** Epochs are process-wide and only increase, so no connection's remembered epoch can equal a later file state's by accident (a reset included). */
 let EPOCH = 0;
@@ -207,10 +222,10 @@ export function __testOnlyOwlCorpusPartitions(): { key: string; current: number[
     currentBytes: fileBytes(f), archivedBytes: archBytes(f) }));
 }
 /** Retained estimate of every project, archived partitions included. */
-export function owlCorpusMemory(): { projects: number; estimatedBytes: number } {
+export function owlCorpusMemory(cache = DEFAULT_CACHE): { projects: number; estimatedBytes: number } {
   let estimatedBytes = 0;
-  for (const file of FILES.values()) estimatedBytes += retainedBytes(file);
-  return { projects: FILES.size, estimatedBytes };
+  for (const file of cache.files.values()) estimatedBytes += retainedBytes(file);
+  return { projects: cache.files.size, estimatedBytes };
 }
 
 const MIB = 1024 * 1024;
@@ -234,11 +249,13 @@ export interface OwlCorpusCallTelemetry {
 /** CP-stm-120 M2: an OWL pass that ranked without the retained corpus (replay, a caller's transaction, a shadowing TEMP table, mode off). */
 export interface OwlCorpusUncached { state: 'uncached' }
 /** CP-stm-120 M2: this process's retained OWL corpora, for sams_status (estimates, not measured memory). */
-export function owlCorpusStatus(): Record<string, unknown> {
+export function owlCorpusStatus(db?: Database): Record<string, unknown> {
+  const cache = cacheFor(db), files = cache.files;
   let total = 0, largest = 0, archived = 0;
-  for (const file of FILES.values()) { const b = retainedBytes(file); total += b; largest = Math.max(largest, b); archived += archBytes(file); }
+  for (const file of files.values()) { const b = retainedBytes(file); total += b; largest = Math.max(largest, b); archived += archBytes(file); }
   const s = OWL_CORPUS.stats;
-  return { projects: FILES.size, estimated_mib: mib(total), largest_mib: mib(largest), archived_mib: mib(archived),
+  return { ...(cache === DEFAULT_CACHE ? {} : { retention_scope: 'activation', counters_scope: 'loaded_module' }),
+    projects: files.size, estimated_mib: mib(total), largest_mib: mib(largest), archived_mib: mib(archived),
     budgets: { project_mib: mib(projectBudget), total_mib: mib(totalBudget) },
     // A cold call is never trusted (its file's epoch is 0), so `validated` counts cold and revalidated calls.
     calls: { cold: s.coldCalls - s.rebuiltCalls, rebuilt: s.rebuiltCalls, trusted: s.trusted, revalidated: s.validated - s.coldCalls }, rows_built: s.contentRows,
@@ -274,7 +291,8 @@ function retainedBytes(file: FileState): number { return fileBytes(file) + archB
  * pending is skipped (counted, never dropped) until its own phase 2 or a settle (M3: no eviction between phases; see the
  * header for overlapping calls).
  */
-function trimFiles(): void {
+function trimFiles(cache = DEFAULT_CACHE): void {
+  const FILES = cache.files, BUDGET_EVICTED = cache.evicted;
   let total = 0;
   for (const [key, file] of FILES) {
     if (file.pending) { total += retainedBytes(file); continue; }
@@ -292,10 +310,11 @@ function trimFiles(): void {
  * M3: the end of a cross-project call: apply the budgets its phase 1 deferred (every pending file). Called by the dispatcher
  * after phase 2, whether or not each project's phase 2 ran.
  */
-export function owlCorpusSettle(): void {
-  for (const file of FILES.values()) file.pending = false;
-  trimFiles();
-  armSweep();
+export function owlCorpusSettle(db?: Database): void {
+  const cache = cacheFor(db);
+  for (const file of cache.files.values()) file.pending = false;
+  trimFiles(cache);
+  armSweep(cache);
 }
 
 /**
@@ -318,6 +337,7 @@ type FullHead = Head & OwlNarrowRow;
 
 /** One OWL call's view of the cache, opened inside its read snapshot after the first table read. */
 export class OwlCorpusCall {
+  private readonly cache: OwlCorpusCache;
   private readonly file: FileState;
   private readonly epoch: number;
   readonly trusted: boolean;
@@ -338,9 +358,10 @@ export class OwlCorpusCall {
   /** retention 'remote': reached through a cross-project lease (released after OWL_CORPUS_REMOTE_IDLE_MS unused, unless ever 'home'). */
   constructor(private readonly db: Database, key: string, private readonly project: string, private readonly modelOf: (text: OwlEntryText, version: number) => OwlEntryModel,
     projectIdentity = project, retention: 'home' | 'remote' = 'home') {
+    const cache = this.cache = cacheFor(db), FILES = cache.files, BUDGET_EVICTED = cache.evicted;
     key = JSON.stringify([key, projectIdentity, project]);
     this.key = key;
-    trimFiles();
+    trimFiles(cache);
     let file = FILES.get(key);
     this.cold = !file;
     this.rebuilt = !file && BUDGET_EVICTED.delete(key);
@@ -349,7 +370,7 @@ export class OwlCorpusCall {
     FILES.delete(key); FILES.set(key, file); // least-recently-used projects leave first
     if (retention === 'home') file.home = true;
     file.used = Date.now();
-    armSweep();
+    armSweep(cache);
     this.file = file;
     const token = readToken(db), conn = CONNS.get(db);
     this.token = token;
@@ -580,13 +601,13 @@ export class OwlCorpusCall {
     this.file.used = now;
     if (this.archUsed && this.file.arch) this.file.arch.used = now;
     this.file.pending = !trim;
-    if (trim) trimFiles();
-    armSweep();
+    if (trim) trimFiles(this.cache);
+    armSweep(this.cache);
   }
   /** CP-stm-120 M2: read after finish(): the call's cache state, rows built, the corpus's estimate and whether it was kept. */
   telemetry(): OwlCorpusCallTelemetry {
     return { state: this.rebuilt ? 'rebuilt' : this.cold ? 'cold' : this.trusted ? 'trusted' : 'revalidated', new_handle: this.newHandle,
-      rows_built: this.built, est_mib: mib(retainedBytes(this.file)), evicted: FILES.get(this.key) !== this.file };
+      rows_built: this.built, est_mib: mib(retainedBytes(this.file)), evicted: this.cache.files.get(this.key) !== this.file };
   }
 }
 

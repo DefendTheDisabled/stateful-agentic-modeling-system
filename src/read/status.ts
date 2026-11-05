@@ -196,7 +196,7 @@ function searchStatus(db: Database, local: boolean, anomalies: string[]): Record
     observations,
     ...(local ? { this_process: { ...searchObservationProcessCounters,
       // CP-stm-120 M2: OWL's retained corpora in this process (resident estimates, not measured memory).
-      owl_corpus: owlCorpusStatus(),
+      owl_corpus: owlCorpusStatus(db),
       observation: 'Known to this process since it started; other windows are not counted.' } } : {}),
   };
 }

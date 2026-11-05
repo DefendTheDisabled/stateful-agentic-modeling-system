@@ -88,6 +88,18 @@ class MemoState {
 const STATES = new WeakMap<Database, MemoState>();
 /** Weak references to the states, for the aggregate count and the total eviction only; they keep nothing alive and dead ones are dropped at the next scan. */
 const LIVE = new Set<WeakRef<MemoState>>();
+/** Optional v2 lifetime; aggregate eviction and Cleanup cannot clear a peer activation's memo. */
+export type PageMemoCache = Set<WeakRef<MemoState>>;
+export const createPageMemoCache = (): PageMemoCache => new Set();
+const OWNED_CACHE = new WeakMap<Database, PageMemoCache>();
+export function bindPageMemoCache(db: Database, cache: PageMemoCache): void { OWNED_CACHE.set(db, cache); }
+export function inheritPageMemoCache(source: Database | undefined | null, target: Database): void {
+  const cache = source && OWNED_CACHE.get(source); if (cache) bindPageMemoCache(target, cache);
+}
+export function releasePageMemoCache(cache: PageMemoCache): void {
+  for (const ref of cache) ref.deref()?.clear();
+  cache.clear();
+}
 
 /** Test seam: drop every memo and zero the counters (the mode and limits are the test's to set and restore). */
 export function pageMemoReset(): void {
@@ -111,13 +123,14 @@ export function pageMemoCountsOf(db: Database): { rows: number; kids: number; ad
  */
 export function pageMemoFor(db: Database, token: string | null): PageMemo | null {
   if (PAGE_MEMO.mode === 'off' || token === null) return null;
+  const live = OWNED_CACHE.get(db) ?? LIVE;
   let st = STATES.get(db);
-  if (!st) { st = new MemoState(token); STATES.set(db, st); LIVE.add(new WeakRef(st)); }
+  if (!st) { st = new MemoState(token); STATES.set(db, st); live.add(new WeakRef(st)); }
   else if (PAGE_MEMO.mode !== 'stale-control' && st.token !== token) { st.clear(); st.token = token; PAGE_MEMO.stats.resets++; }
   if (st.size > PAGE_MEMO.limitPerDb) { st.clear(); PAGE_MEMO.stats.evictions++; }
   let total = 0;
-  for (const ref of LIVE) { const s = ref.deref(); if (s) total += s.size; else LIVE.delete(ref); }
-  if (total > PAGE_MEMO.limitTotal) { for (const ref of LIVE) ref.deref()?.clear(); PAGE_MEMO.stats.evictions++; }
+  for (const ref of live) { const s = ref.deref(); if (s) total += s.size; else live.delete(ref); }
+  if (total > PAGE_MEMO.limitTotal) { for (const ref of live) ref.deref()?.clear(); PAGE_MEMO.stats.evictions++; }
   PAGE_MEMO.stats.views++;
   return new View(db, st);
 }

@@ -308,7 +308,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   const startupTimers = host ? new Set<ReturnType<typeof setTimeout>>() : undefined;
   const backgroundTasks = host ? new Set<Promise<unknown>>() : undefined;
   const acquired: Database[] = [];
-  const track = (connection: Database): Database => { acquired.push(connection); return connection; };
+  const track = (connection: Database): Database => { acquired.push(connection); host?.bindSearchCaches?.(connection); return connection; };
   const runOwned = <T>(kind: string, work: () => T | Promise<T>, leases: readonly string[] = []): Promise<T> => {
     const task = host?.run ? host.run(kind, work, leases) : Promise.resolve().then(work);
     backgroundTasks!.add(task);
@@ -969,6 +969,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   };
 
   pluginState = state;
+  if (host?.modelWork !== false) {
   const embeddingRecovery = createEmbeddingRecoveryRuntime({
     db, aliases: [readDb, internalDb], dbPath, owner: instanceOwner,
     provider: backgroundEmbeddingProvider, vecAvailable: dbVecLoaded,
@@ -977,6 +978,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       runOwned: (kind: string, work: () => Promise<import('../lifecycle/embedding-drains.js').EmbeddingDrainResult>) =>
         runOwned(kind, work, host.claimLease ? [host.claimLease(dbPath, 'state_entries')] : []),
       claim: host.claim,
+      schedule: host.schedule,
     } : {}),
     // CP-stm-108: the computer's space selection; servability is stream A's (S6), nomic-only until it is composed.
     spaceSwitch: { selection: { gpuSpace: resolvedConfig.embedding_gpu_space, retiredSpaces: resolvedConfig.embedding_retired_spaces },
@@ -985,6 +987,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
         ? { kind: 'configured', root: federationSelection.root } : { kind: 'none' } },
   });
   embeddingRecovery.start();
+  }
   samsDebug.info('plugin', 'Init complete', {
     dbPath,
     vecAvailable: vecLoaded,
@@ -999,15 +1002,17 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   });
   // CP-stm-122: no startup probe. Windows GPU/default modes measure; Linux explicit modes still suppress it.
   // The existing background abort is first at shutdown; a pending import also observes it before doing work.
-  if (shouldReadGpuFacts(process.platform, { mode: resolvedConfig.embedding_mode ?? 'gpu', source: resolvedConfig.embedding_mode_source ?? 'default' })) {
-    void Promise.resolve().then(async () => {
+  if (host?.modelWork !== false && shouldReadGpuFacts(process.platform, { mode: resolvedConfig.embedding_mode ?? 'gpu', source: resolvedConfig.embedding_mode_source ?? 'default' })) {
+    const measure = async () => {
       if (backgroundAbort.signal.aborted) return;
       const { measureCudaGpu, measureVulkanGpu } = await import('../embedding/gpu-detection.js');
       if (backgroundAbort.signal.aborted) return;
       await measureCudaGpu({ environment, signal: backgroundAbort.signal });
       if (backgroundAbort.signal.aborted) return;
       if (process.platform === 'win32') await measureVulkanGpu({ environment, signal: backgroundAbort.signal });
-    }).catch(() => { /* selection remains immutable; a later plugin start retries */ });
+    };
+    void (host ? runOwned('gpu-detection', measure) : Promise.resolve().then(measure))
+      .catch(() => { /* selection remains immutable; a later plugin start retries */ });
   }
   return state;
   } catch (error) {

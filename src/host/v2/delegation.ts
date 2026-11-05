@@ -2,7 +2,7 @@ import type { Context, ModelRef, Registration, SessionEvent } from '@sams/openco
 import type { SAMSPluginState } from '../../plugin/index.js';
 import type { Activation } from './activation.js';
 import { record } from './normalize.js';
-import { modelRef, modelText, readRosterAgents } from './roster.js';
+import { modelRef, modelText } from './roster.js';
 
 /** Promise tool.ts / core/tool.ts: after runs AFTER output encoding, BEFORE final normalization. */
 export type DelegationAfter = {
@@ -10,14 +10,13 @@ export type DelegationAfter = {
   readonly messageID: string; readonly id: string; readonly input: unknown;
 } & ({ readonly status: 'completed'; readonly result: { readonly output?: unknown; readonly metadata?: unknown; readonly content?: unknown } }
   | { readonly status: 'error'; readonly error: { readonly message: string; readonly metadata?: unknown } });
-export type DelegationContext = Pick<Context, 'location' | 'session' | 'agent'> & {
+export type DelegationContext = Pick<Context, 'location' | 'session'> & {
   readonly tool: { readonly hook: (name: 'execute.after', callback: (event: DelegationAfter) => Promise<void>) => Promise<Registration> };
 };
 type Fact<T> = { status: 'known'; value: T } | { status: 'unknown'; reason: string };
 const known = <T>(value: T): Fact<T> => ({ status: 'known', value });
 const unknown = <T>(reason: string): Fact<T> => ({ status: 'unknown', reason });
 const nonempty = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
-const modelKey = (model: ModelRef): string => JSON.stringify([model.providerID, model.id, model.variant ?? 'default']);
 type Receipt = 'started' | 'released' | 'joined-async' | 'joined-sync';
 const receipts = new Set<unknown>(['started', 'released', 'joined-async', 'joined-sync']);
 export interface DelegationObservation {
@@ -30,7 +29,6 @@ type State = Pick<SAMSPluginState, 'db' | 'projectPath' | 'sessionManager' | 're
 /** Registers no second event subscriber. Feed created() only from the owned events.ts dispatcher. */
 export async function registerDelegation(context: DelegationContext, activation: Activation, state: State,
   observe?: (observation: DelegationObservation) => void) {
-  const profiles = new Map<string, { agent: string; model: string; profile: Fact<string | null> }>();
   const report = (kind: string, error: unknown) => {
     try { activation.record('delegation-failed', { kind, reason: String(error) }); } catch { /* nonfatal observer */ }
   };
@@ -104,22 +102,9 @@ export async function registerDelegation(context: DelegationContext, activation:
           observation.target = nonempty(child.agent) ? known(child.agent) : unknown('child_agent_unavailable');
           const model = modelRef(child.model);
           observation.model = model ? known(model) : unknown('child_model_unavailable');
-          const cached = profiles.get(childID), signature = model && modelKey(model);
           if (event.status === 'completed' && input && input.agent === child.agent) {
             if (nonempty(input.model_profile)) observation.profile = known(input.model_profile);
-            else if (observation.continuation) {
-              observation.profile = cached && cached.agent === child.agent && cached.model === signature
-                ? cached.profile : unknown('profile_unavailable_on_cold_resume');
-            } else {
-              const roster = await readRosterAgents(context, 2000, activation.abort.signal);
-              if (roster.status === 'unknown') observation.profile = unknown(`roster:${roster.reason}`);
-              else {
-                const target = roster.agents.find(agent => agent.id === child.agent);
-                const first = target?.modelProfiles?.[0];
-                observation.profile = !target ? unknown('target_not_in_roster') : !first ? known(null)
-                  : model && modelKey(first.model) === signature ? known(first.alias) : unknown('default_profile_model_mismatch');
-              }
-            }
+            else observation.profile = unknown('profile_unavailable');
           } else observation.profile = unknown(event.status === 'error' ? 'failed_call_profile_unconfirmed' : 'target_mismatch');
           if (!activation.admitting) return;
           link(event.sessionID, childID, child.agent, model, true);
@@ -127,7 +112,6 @@ export async function registerDelegation(context: DelegationContext, activation:
             state.sessionManager.getOrCreateSession(state.db, event.sessionID, state.projectPath, event.agent);
             state.sessionManager.setResolvedAgentName(event.sessionID, event.agent, state.db);
           }
-          if (child.agent && signature) profiles.set(childID, { agent: child.agent, model: signature, profile: observation.profile });
         }
       } catch (error) {
         const reason = `child_read_failed:${String(error)}`;
@@ -159,7 +143,7 @@ export async function registerDelegation(context: DelegationContext, activation:
   });
   let disposal: Promise<void> | undefined;
   const dispose = () => disposal ??= registration.dispose();
-  activation.register(() => { profiles.clear(); void dispose().catch(error => report('dispose', error)); });
+  activation.register(() => { void dispose().catch(error => report('dispose', error)); });
   try { activation.own('delegation-hook', dispose); }
   catch (error) { await dispose(); throw error; }
   return { created, after };

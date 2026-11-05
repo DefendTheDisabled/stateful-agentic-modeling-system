@@ -73,19 +73,22 @@ export function applyAgentTemplate(agent: AgentInfo, item: ReturnType<typeof mig
 }
 
 /** Read canonical bytes at setup. No deployed tier, config write, installer call or reload. */
-export async function registerTemplates(context: Context, activation: Activation, overrides?: unknown): Promise<void> {
+export async function registerTemplates(context: Context, activation: Activation, overrides?: unknown,
+  definition: 'bundled' | 'external' = 'bundled'): Promise<void> {
   const root = getTemplatesDir();
-  const agent = migrateAgentTemplate(readFileSync(join(root, 'agent/state-manager.md'), 'utf8'));
-  applyHomeOverrides(agent, overrides);
   const skills: SkillInfo[] = TEMPLATE_MANIFEST.filter(item => /^skills\/[^/]+\/SKILL\.md$/.test(item.source)).map(item => {
     const path = join(root, item.source);
     const { data, content } = matter(readFileSync(path, 'utf8'));
     return { id: data.name, name: data.name, description: data.description, path, content: content.trim() };
   });
-  const agentRegistration = await context.agent.transform(editor => editor.update('state-manager', current => applyAgentTemplate(current, agent)));
-  activation.register(() => { void agentRegistration.dispose().catch(error => {
-    try { activation.record('agent-template-dispose-failed', { owner: activation.owner, error: String(error) }); } catch { /* nonfatal */ }
-  }); });
+  if (definition === 'bundled') {
+    const agent = migrateAgentTemplate(readFileSync(join(root, 'agent/state-manager.md'), 'utf8'));
+    applyHomeOverrides(agent, overrides);
+    const agentRegistration = await context.agent.transform(editor => editor.update('state-manager', current => applyAgentTemplate(current, agent)));
+    activation.register(() => { void agentRegistration.dispose().catch(error => {
+      try { activation.record('agent-template-dispose-failed', { owner: activation.owner, error: String(error) }); } catch { /* nonfatal */ }
+    }); });
+  }
   const skillRegistration = await context.skill.transform(editor => { for (const skill of skills) editor.add(skill); });
   activation.register(() => { void skillRegistration.dispose().catch(error => {
     try { activation.record('skill-template-dispose-failed', { owner: activation.owner, error: String(error) }); } catch { /* nonfatal */ }
