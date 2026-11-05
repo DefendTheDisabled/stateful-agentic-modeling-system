@@ -74,20 +74,28 @@ test('T9 the actual post-init code uses the same mode/source gate and retains sh
   const count = (source: string) => {
     const tree = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true); let gates = 0;
     const visit = (node: ts.Node) => {
-      if (ts.isIfStatement(node) && ts.isCallExpression(node.expression) && ts.isIdentifier(node.expression.expression)
-        && node.expression.expression.text === 'shouldReadGpuFacts') {
-        expect(node.expression.arguments[0]?.getText(tree)).toBe('process.platform');
-        expect(node.expression.arguments[1]?.getText(tree)).toContain('resolvedConfig.embedding_mode_source');
-        expect(node.expression.arguments[1]?.getText(tree)).toContain('resolvedConfig.embedding_mode');
-        expect(node.thenStatement.getText(tree).match(/backgroundAbort.signal.aborted/g)).toHaveLength(3);
-        expect(node.thenStatement.getText(tree)).toContain("import('../embedding/gpu-detection.js')");
-        expect(node.thenStatement.getText(tree)).toContain('await measureCudaGpu({ environment, signal: backgroundAbort.signal })'); gates++;
-        expect(node.thenStatement.getText(tree)).toContain("if (process.platform === 'win32') await measureVulkanGpu({ environment, signal: backgroundAbort.signal })");
+      if (ts.isIfStatement(node)) {
+        const expression = node.expression;
+        // N2's optional host guard suppresses functionless work; the field mode/source gate remains exact.
+        const gate = ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+          && expression.left.getText(tree).replace(/\s/g, '') === 'host?.modelWork!==false' ? expression.right : expression;
+        if (ts.isCallExpression(gate) && ts.isIdentifier(gate.expression) && gate.expression.text === 'shouldReadGpuFacts') {
+          expect(gate.arguments[0]?.getText(tree)).toBe('process.platform');
+          expect(gate.arguments[1]?.getText(tree)).toContain('resolvedConfig.embedding_mode_source');
+          expect(gate.arguments[1]?.getText(tree)).toContain('resolvedConfig.embedding_mode');
+          expect(node.thenStatement.getText(tree).match(/backgroundAbort.signal.aborted/g)).toHaveLength(3);
+          expect(node.thenStatement.getText(tree)).toContain("import('../embedding/gpu-detection.js')");
+          expect(node.thenStatement.getText(tree)).toContain('await measureCudaGpu({ environment, signal: backgroundAbort.signal })'); gates++;
+          expect(node.thenStatement.getText(tree)).toContain("if (process.platform === 'win32') await measureVulkanGpu({ environment, signal: backgroundAbort.signal })");
+        }
       }
       ts.forEachChild(node, visit);
     }; visit(tree); return gates;
   };
-  expect(count(source)).toBe(1); expect(count(source.replace('if (shouldReadGpuFacts(', 'if (false && shouldReadGpuFacts('))).toBe(0);
+  const fieldShape = source.replace('host?.modelWork !== false && ', '');
+  expect(count(source)).toBe(1); expect(count(fieldShape)).toBe(1);
+  expect(count(fieldShape.replace('if (shouldReadGpuFacts(', 'if (false && shouldReadGpuFacts('))).toBe(0);
+  expect(count(fieldShape.replace('if (shouldReadGpuFacts(', 'if (host?.modelWork === false && shouldReadGpuFacts('))).toBe(0);
 });
 test.skipIf(process.platform !== 'win32')('T9 actual provider/context/client/elector transport retains selection and the explicit timing root', async () => {
   const child = Bun.spawn([process.execPath, '--no-env-file', fileURLToPath(new URL('../fixtures/cp122-config-actor.ts', import.meta.url))], {

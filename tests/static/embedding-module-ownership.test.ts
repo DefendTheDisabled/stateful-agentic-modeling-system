@@ -710,9 +710,13 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // unacknowledged. v1's CP-094 fault part and all default paths stay as at 2e87a36.
     // Targeted Opus audit, raw CRLF check and BN hook controls cover the composed intent;
     // no new Group-B hook, provider or payload. Previous final3 pin 085a4dcf… .
+    // CP-stm-107 N2: reviewed 181cf3d3 adds keyed pending revisions only on history-bound native clones;
+    // default v1 acknowledgement values stay unchanged. Pin the immutable reviewed Git blob (also at 4ce3f0d0),
+    // not a hash derived from the working candidate. These bytes include seven LF-only added lines amid CRLF;
+    // no newline normalisation is performed. N2 C1 positive/negative tests cover pending vs delivered rows.
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('4112839da44891a26053498d35b8775c18726be68f475b70c82c6794308b550d');
+      .toBe('f34a30f82f5a9780babd6373f70999b2e39ae68ae2b0e70da855774d900ad33d');
   });
 
   test('the registered hook set is frozen - none added', () => {

@@ -34,15 +34,21 @@ test('CP121/122 measurement is lazy at the exact Linux/Windows post-init guards;
   expect(config).not.toContain('gpu-detection');
   const entry = readFileSync(sourcePath('src', 'plugin', 'index.ts'), 'utf8');
   const tree = ts.createSourceFile('index.ts', entry, ts.ScriptTarget.Latest, true);
-  const gates: ts.IfStatement[] = [];
+  const gates: { node: ts.IfStatement; call: ts.CallExpression }[] = [];
   const visit = (node: ts.Node) => {
-    if (ts.isIfStatement(node) && ts.isCallExpression(node.expression) && node.expression.expression.getText(tree) === 'shouldReadGpuFacts') gates.push(node);
+    if (ts.isIfStatement(node)) {
+      const expression = node.expression;
+      const gate = ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+        && expression.left.getText(tree).replace(/\s/g, '') === 'host?.modelWork!==false' ? expression.right : expression;
+      if (ts.isCallExpression(gate) && gate.expression.getText(tree) === 'shouldReadGpuFacts') gates.push({ node, call: gate });
+    }
     ts.forEachChild(node, visit);
   }; visit(tree);
   expect(gates).toHaveLength(1);
-  expect(gates[0]!.expression.getText(tree)).toBe("shouldReadGpuFacts(process.platform, { mode: resolvedConfig.embedding_mode ?? 'gpu', source: resolvedConfig.embedding_mode_source ?? 'default' })");
-  const body = gates[0]!.thenStatement.getText(tree);
-  expect(body).toContain('void Promise.resolve().then(async () =>');
+  expect(gates[0]!.call.getText(tree)).toBe("shouldReadGpuFacts(process.platform, { mode: resolvedConfig.embedding_mode ?? 'gpu', source: resolvedConfig.embedding_mode_source ?? 'default' })");
+  const body = gates[0]!.node.thenStatement.getText(tree);
+  expect(body.includes('void Promise.resolve().then(async () =>')
+    || body.includes("void (host ? runOwned('gpu-detection', measure) : Promise.resolve().then(measure))")).toBe(true);
   expect(body.match(/import\('\.\.\/embedding\/gpu-detection\.js'\)/g)).toHaveLength(1);
   expect(body.match(/backgroundAbort.signal.aborted/g)).toHaveLength(3);
   expect(body).toContain('await measureCudaGpu({ environment, signal: backgroundAbort.signal })');
