@@ -29,7 +29,9 @@
  * goes to the partition its row's live validity in this call names; each population refresh drops current-partition rows
  * that are no longer current (and archived-partition rows that are current again). A cross-project call's phase 1 defers
  * budget eviction (finish(false)); its own phase-2 pass or the dispatcher's owlCorpusSettle() applies it, so no budget drops
- * a corpus between the phases of one call.
+ * a corpus between the phases of one call while calls do not overlap. The pending flag is not owned by its call: an
+ * overlapping call's settle clears every flag, and its pass on the same project clears that file's, so the first call can
+ * then rebuild a corpus its phase 1 built (a cost, never a different result: a later opening validates its rows afresh).
  */
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
@@ -269,7 +271,8 @@ function retainedBytes(file: FileState): number { return fileBytes(file) + archB
 /**
  * Budget eviction. A file over the per-project budget is dropped whole; an archived partition over its own copy of it is
  * dropped alone (M3); then least-recently-used files go while the aggregate is over. A file a cross-project phase 1 left
- * pending is skipped (counted, never dropped) until its own phase 2 or the call's settle (M3: no eviction between phases).
+ * pending is skipped (counted, never dropped) until its own phase 2 or a settle (M3: no eviction between phases; see the
+ * header for overlapping calls).
  */
 function trimFiles(): void {
   let total = 0;
