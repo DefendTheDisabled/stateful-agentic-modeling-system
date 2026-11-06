@@ -6,7 +6,7 @@ import { LLAMA_MODELS, llamaModel, llamaModelEnabled, type LlamaModel } from './
 import { bindingAdmitted } from './broker/binding-admissions.js';
 import { physicalVectorRowidsSql, sourcedVectorRowidsSql, vectorFamily, vectorFamilySourcesPresent, type VectorSourceRow } from './vector-family.js';
 import { prepareDocumentForSpace, TEXT_PREPARATION_ID } from './text-preparation.js';
-import { coverage, NO_ELIGIBLE_ROWIDS_SQL } from './vector-coverage.js';
+import { coverage, coverageListsIneligible, NO_ELIGIBLE_ROWIDS_SQL } from './vector-coverage.js';
 
 /** Family IDs are compiled registrations; a string alone grants no store/read permission. */
 export type VectorTable = string;
@@ -471,6 +471,9 @@ export function eligibleCutSql(db: Database, table: VectorTable, querySpace: Vec
   const joined = () => eligibleRowidsSql(db, table, querySpace, scopeSql, scopeParams);
   const family = vectorFamily(table);
   if (!db.inTransaction || !querySpace || !family || family.storage.kind === 'blob') return joined();
+  // CP-stm-125 S1: without a maintained memo coverage() answers with the two full reference counts and no list, which
+  // this cut cannot use (a CP-stm-108 space family: ~230 ms per session search on a 100,000-chunk index). Same cut.
+  if (!coverageListsIneligible(db, table)) return joined();
   const ids = eligibleRowidsSql(db, table, querySpace);
   if (ids.sql === NO_ELIGIBLE_ROWIDS_SQL) return joined();
   const { ineligible } = coverage(db, table, ids);

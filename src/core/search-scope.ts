@@ -162,6 +162,14 @@ export class SearchLeaseDatabase extends Database {
   }
 }
 
+/** CP-stm-125 A: a lease's page cache, in KiB (SQLite's default is 2,000). A vec0 table keeps each chunk's vectors in
+ * one BLOB (1,024 vectors × 4 KiB at 1,024 dimensions = 4 MiB, a chain of ~1,000 overflow pages), and a full read of a
+ * lead table (the accessor cache's first load, state-vectors.ts) re-walks that chain from its start for every vector. While
+ * the chain fits in the cache the walk stays in memory; with the default cache it does not, and each vector costs a pass
+ * over the file (state-model's ~2,100 lead vectors: 1.7-1.9 s at the default, 35-46 ms with 8 MiB or more). The cache
+ * fills only with pages a call reads and is freed when the lease closes at the call's end. */
+export const SEARCH_LEASE_CACHE_KIB = 16_000;
+
 /** Per-call read-only lease. Does not create, migrate, cache, or use openTargetDb. */
 export function openSearchProject(project: SearchProject): { db: Database; vecLoaded: boolean } | null {
   const path = join(project.path!, project.db_relative!);
@@ -169,6 +177,7 @@ export function openSearchProject(project: SearchProject): { db: Database; vecLo
   const db = new SearchLeaseDatabase(path, { readonly: true });
   try {
     db.exec('PRAGMA busy_timeout = 2000');
+    db.exec(`PRAGMA cache_size = -${SEARCH_LEASE_CACHE_KIB}`);
     return { db, vecLoaded: loadExtensions(db).vecLoaded };
   } catch (error) {
     db.close();

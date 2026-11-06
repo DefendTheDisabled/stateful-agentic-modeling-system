@@ -49,6 +49,7 @@ import {
 import { readScopeProgress } from './session-classification.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
 import { eligibleCutSql } from '../embedding/vector-space.js';
+import { scopedNearest } from '../embedding/vec0-nearest.js';
 import { requestSpaceId } from '../embedding/space-readers.js';
 import { searchMeaningVerdict } from '../core/search-scope.js';
 import { anyNomicFamily, consumerReadTable, defaultReaderSpaceResolver, requestSpaceFor,
@@ -1126,7 +1127,9 @@ export async function sessionSearchDetailed(
           const vectorScope = eligible ?? `SELECT id FROM session_message_embeddings${params.session_id ? ' WHERE session_id = ?' : ''}`;
           const admitted = eligibleCutSql(samsDb, vecTable, queryResult.space,
             vectorScope, params.session_id ? [params.session_id] : []);
-          const vecRows = samsDb.query<VecHitRow, any[]>(`
+          // CP-stm-125 S2: a small admitted set (one session's chunks) is read by point lookups, in the KNN's own order.
+          const vecRows: VecHitRow[] = scopedNearest(samsDb, vecTable, vecColumn, admitted, queryEmbedding, k)
+            ?? samsDb.query<VecHitRow, any[]>(`
             SELECT rowid, distance FROM ${vecTable}
             WHERE ${vecColumn} MATCH ? AND rowid IN (${admitted.sql}) AND k = ?
             ORDER BY distance`).all(queryEmbedding, ...admitted.params, k);

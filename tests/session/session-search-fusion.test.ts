@@ -19,6 +19,7 @@ import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { samsDebug } from '../../src/core/debug.js';
+import * as vec0Nearest from '../../src/embedding/vec0-nearest.js';
 import {
   SESSION_SEARCH_RRF_K,
   EMBEDDING_DIMENSIONS,
@@ -747,13 +748,16 @@ describe('CP-stm-080 Part B: session_search vector eligibility (C11) and k limit
   sessionVectorTest('C11: an empty eligible set runs the vector query and returns nothing, without error', async () => {
     addNearMessages('ses_other', 8);
     const vectors = spyVectorQueries();
+    const read = spyOn(vec0Nearest, 'scopedNearest'); // calls through
     const warn = spyOn(samsDebug, 'warn');
     try {
       const scoped = await search({ session_id: 'ses_without_rows', limit: 2 });
       expect(scoped).toEqual([]);
-      expect(vectors.calls).toHaveLength(1); // not an early return
+      // Not an early return: the arm ran once, as the KNN or (CP-stm-125 S2) as its scoped read, which found no admitted row.
+      expect(vectors.calls.length + read.mock.results.filter(r => Array.isArray(r.value)).length).toBe(1);
+      expect(read).toHaveBeenCalledTimes(1);
       expect(sessionWarnings(warn)).toEqual([]);
-    } finally { vectors.restore(); warn.mockRestore(); }
+    } finally { vectors.restore(); read.mockRestore(); warn.mockRestore(); }
   });
 
   sessionVectorTest('C11: chunks of one in-session message still collapse to its best chunk', async () => {

@@ -186,7 +186,7 @@ async function recordedSearch(db: Database, p: EmbeddingProvider) {
     const rows = db.query<{ observation_id: string; payload_version: number; payload_json: string }, []>(
       "SELECT observation_id,payload_version,payload_json FROM search_observations WHERE kind='search' ORDER BY event_seq").all();
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.payload_version).toBe(4); // CP-stm-120: v4 is additive over v3
+    expect(rows[0]!.payload_version).toBe(5); // CP-stm-120 v4 and CP-stm-125 v5 are additive over v3
     expect(out.search_ref).toBe(`${BOUNDARY_UUID}/${rows[0]!.observation_id}`);
     const payload = JSON.parse(rows[0]!.payload_json) as RecordedSearch;
     expect(payload).toMatchObject({ route: 'ranked', total_matches: out.total_matches, error_code: null });
