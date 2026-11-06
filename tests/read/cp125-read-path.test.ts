@@ -48,9 +48,9 @@ async function vectorHome(file: string, uuid: string, topic: string) {
   await drainSpaceFamilies(db, provider, { owner: 'cp125-test', resolver: resolverFor(provider) });
   return db;
 }
-/** The rename is reset()'s check that no handle to a remote is left open. A handle another process holds briefly (Windows
- * returned EBUSY here in 2 of 9 runs on one worktree, evidence/cp125/raw/flake-check.json) is waited out for up to ~1 s, 20 x 50 ms; a
- * handle the code under test leaked stays open and still fails. */
+/** The rename is reset()'s check that no handle to a remote is left open by the code under test. A handle another process
+ * holds briefly is waited out for up to ~1 s, 20 x 50 ms, with no garbage collection in between: a lease the search left
+ * open, or one closed with statements only the collector would finalize, still fails. */
 function renameWhenFree(from: string, to: string) {
   for (let attempt = 1; ; attempt++) {
     try { renameSync(from, to); return; }
@@ -67,9 +67,13 @@ async function world() {
   for (const [uuid, name, topic] of remotes) {
     const project = join(root, name); mkdirSync(join(project, '.state'), { recursive: true });
     const file = join(project, '.state', 'sams.db'); files.push(file);
-    const db = await vectorHome(file, uuid, topic);
+    // Built at a separate path and copied in: the setup connection is a plain Database that prepares more distinct
+    // statements than Bun finalizes on close, so its file can stay open until garbage collection (EBUSY on a later
+    // rename; evidence/cp125/raw/holder-diag2.jsonl). The remote's own file is then opened only by the code under test.
+    const build = join(root, `${name}.build.db`);
+    const db = await vectorHome(build, uuid, topic);
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); db.exec('PRAGMA journal_mode = DELETE'); db.close(); owned.delete(db);
-    copyFileSync(file, `${file}.pristine`);
+    copyFileSync(build, file); copyFileSync(build, `${file}.pristine`);
     registerProject(fed, uuid, project, name);
   }
   const p = fake8b(); p.embedQueryAttributed = async () => ({ vector: fakeVector('quillon gantry'), binding: QWEN3_8B_ATTRIBUTION.binding, attribution: QWEN3_8B_ATTRIBUTION });
@@ -102,6 +106,15 @@ describe('CP-stm-125 A: remote search leases', () => {
       expect(lease.db.query<{ cache_size: number }, []>('PRAGMA cache_size').get()!.cache_size).toBe(-SEARCH_LEASE_CACHE_KIB);
       expect(SEARCH_LEASE_CACHE_KIB).toBe(16_000);
     } finally { lease.db.close(); }
+  });
+  test('every remote lease is closed when a cross-project call returns, with one target and with several', async () => {
+    const w = await world(); await w.reset();
+    for (const input of [INPUT('quillon gantry', { project_ids: [R1] }), INPUT('quillon gantry', { project_ids: [R1, R2] }), INPUT()]) {
+      await call(w, input);
+      // No garbage collection here: a lease the call left open, or closed with statements only the collector would
+      // finalize, keeps its file open and the rename fails.
+      for (const f of w.files) { renameWhenFree(f, `${f}.moved`); renameSync(`${f}.moved`, f); }
+    }
   });
 });
 
