@@ -48,6 +48,18 @@ async function vectorHome(file: string, uuid: string, topic: string) {
   await drainSpaceFamilies(db, provider, { owner: 'cp125-test', resolver: resolverFor(provider) });
   return db;
 }
+/** The rename is reset()'s check that no handle to a remote is left open. A handle another process holds briefly (Windows
+ * returned EBUSY here in 2 of 9 runs on one worktree, evidence/cp125/raw/flake-check.json) is waited out for up to ~1 s, 20 x 50 ms; a
+ * handle the code under test leaked stays open and still fails. */
+function renameWhenFree(from: string, to: string) {
+  for (let attempt = 1; ; attempt++) {
+    try { renameSync(from, to); return; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EBUSY' || attempt >= 20) throw error;
+      Bun.sleepSync(50);
+    }
+  }
+}
 /** A home (in memory) and two remotes on disk; `reset()` restores the remotes' pristine bytes and builds a fresh home. */
 async function world() {
   const root = createIsolatedTestDir('cp125-read-path-'), fed = openFederation(root); owned.add(fed);
@@ -67,7 +79,7 @@ async function world() {
   const reset = async () => {
     if (home) { home.close(); owned.delete(home); }
     Bun.gc(true);
-    for (const f of files) { renameSync(f, `${f}.moved`); renameSync(`${f}.moved`, f); copyFileSync(`${f}.pristine`, f); } // no handle left open
+    for (const f of files) { renameWhenFree(f, `${f}.moved`); renameSync(`${f}.moved`, f); copyFileSync(`${f}.pristine`, f); } // no handle left open
     accessor.resetStateVectorCache(); owlCorpusReset();
     home = await vectorHome(':memory:', HOME, 'gantry');
     return home;
@@ -152,6 +164,11 @@ describe('CP-stm-125 C: turns of the loop between targets', () => {
     // A single-project call never turns, even with no slice threshold: it has no boundary between targets.
     await w.reset(); turns.mockClear();
     await hybridSearch(w.home(), { query: 'quillon gantry', max_results: 6 } as any, w.p, HCTX, true, w.fed);
+    expect(turns).toHaveBeenCalledTimes(0);
+    // A local call returns before the dispatcher's target loops, so it cannot see the guard; a federated call with one
+    // target goes through them and still must not turn: there is no boundary between targets.
+    await w.reset(); turns.mockClear();
+    await call(w, INPUT('quillon gantry', { project_ids: [R1] }));
     expect(turns).toHaveBeenCalledTimes(0);
   });
 
