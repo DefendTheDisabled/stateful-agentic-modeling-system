@@ -9,7 +9,7 @@ import { admittedBindings, bindingDescription, bindingMatchesSpace, llamaSpace, 
 import { spaceFromAttribution as oldResolve } from '../fixtures/cp122-old-resolver.js';
 import { requiredLlamaTotalMiB } from '../../src/embedding/broker/llama-capacity.js';
 import { bindingCostFor, bindingCostKey, BINDING_COSTS } from '../../src/embedding/binding-cost.js';
-import { batchTimeoutMs, foregroundBudgetMs, backgroundBudgetMs, PROFILE_BATCH_COST, LARGEST_CLIENT_WIRE_BUDGET_MS,
+import { batchTimeoutMs, chunkWorstMs, foregroundBudgetMs, backgroundBudgetMs, PROFILE_BATCH_COST, LARGEST_CLIENT_WIRE_BUDGET_MS,
   CONSERVATIVE_CLASSIFICATION_BOUND_MS, SUPERVISOR_CUSTODY_DEADLINE_MS, BACKGROUND_CLIENT_WAIT_MS } from '../../src/embedding/broker/constants.js';
 import { buildLlamaComparedCore, isLlamaComparedCore } from '../../src/embedding/broker/llama-profile.js';
 import { incumbentLlamaSelection, llamaSelectionArguments } from '../../src/embedding/broker/llama-selection.js';
@@ -87,7 +87,10 @@ test('pair cost keys prevent first/last row aliasing; incumbent budget stays exa
     expect(PROFILE_BATCH_COST.get(key)?.perItemMs).toBe(expected);
     expect(batchTimeoutMs(128, key)).toBe(expected === 325 ? 64400 : 73424);
   }
-  expect(foregroundBudgetMs('query', 1, 'llamacpp-cuda/q8_0')).toBe(688);
+  // The incumbent formula term is unchanged (200 + 488 = 688); CP-stm-108's query-wait floor (ISC 16072) raises the
+  // 8B's effective query wait to nomic's 2,024 ms. Every other kind and row keeps the formula.
+  expect(200 + chunkWorstMs('llamacpp-cuda/q8_0')).toBe(688);
+  expect(foregroundBudgetMs('query', 1, 'llamacpp-cuda/q8_0')).toBe(2_024);
   expect(() => bindingCostKey('llamacpp-cuda/q8_0', 'unknown')).toThrow();
 });
 test('all installed rows preserve the incumbent shared bounds; 375 vs 372 discriminates head-of-line cost', () => {
