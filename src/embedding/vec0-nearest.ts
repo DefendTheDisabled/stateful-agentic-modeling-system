@@ -44,14 +44,19 @@ export function scopedNearest(db: Database, table: string, column: string, admit
     if (!(dims > 0) || query.length !== dims) return null;
     // Chunk visiting order is the _chunks table's rowid order only while no index offers another.
     if (db.query(`SELECT 1 FROM pragma_index_list('${table}_chunks') LIMIT 1`).get()) return null;
+    // The cap comes first and bounds the admitted read (LIMIT cap + 1): a whole-index scope is declined after reading at
+    // most cap + 1 of its rows, not all of them (~130-225 ms on a 100,000-chunk index before this bound).
+    const physical = db.query<{ n: number }, []>(`SELECT count(*) AS n FROM "${table}_rowids"`).get()!.n;
+    const cap = Math.min(SCOPED_NEAREST_MAX_ROWS, Math.floor(physical / SCOPED_NEAREST_MIN_RATIO));
+    if (cap < 1) return null;
+    const admittedRows = db.query<unknown, SQLQueryBindings[]>(`SELECT * FROM (${admitted.sql}) LIMIT ${cap + 1}`)
+      .values(...admitted.params as SQLQueryBindings[]) as [unknown][];
+    if (admittedRows.length > cap) return null;
     const ids = new Set<number>();
-    for (const [id] of db.query<unknown, SQLQueryBindings[]>(`SELECT * FROM (${admitted.sql})`).values(...admitted.params as SQLQueryBindings[]) as [unknown][]) {
+    for (const [id] of admittedRows) {
       if (typeof id === 'number' && Number.isInteger(id)) ids.add(id);
       else if (id !== null) return null;
-      if (ids.size > SCOPED_NEAREST_MAX_ROWS) return null;
     }
-    const physical = db.query<{ n: number }, []>(`SELECT count(*) AS n FROM "${table}_rowids"`).get()!.n;
-    if (ids.size * SCOPED_NEAREST_MIN_RATIO > physical) return null;
     return pointNearest(db, table, column, ids, query, k);
   } catch { return null; }
 }
