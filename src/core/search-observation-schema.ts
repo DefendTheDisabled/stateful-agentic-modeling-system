@@ -39,7 +39,7 @@ import type { Database } from 'bun:sqlite';
  * pass's `owl_corpus` then usually reads 'trusted'. `owl_corpus` keeps its meaning (the ranking pass). In version 4 the
  * phase-1 key is never written, so its absence there says nothing; from version 5 absence means phase 1 built no row
  * models for the target (a local call, a pass without a query vector, or a failed pass). Every version-4 key keeps its
- * meaning; a version-4 reader reads version 5.
+ * meaning; a reader of version-4 keys reads version 5 unless it requires the version to be exactly 4.
  */
 export const SEARCH_OBSERVATION_PAYLOAD_VERSION = 5;
 export const SEARCH_OBSERVATION_SIZE_ESTIMATE = 'design §3: 4–8 KiB/search at N≈8, excluding fetch, SQLite page/index overhead and backup copies';

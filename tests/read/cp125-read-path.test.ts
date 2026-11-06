@@ -149,6 +149,10 @@ describe('CP-stm-125 C: turns of the loop between targets', () => {
     home.exec('BEGIN'); // a caller's transaction on the home connection: no turn, so no other work runs inside it
     try { await call(w, INPUT()); } finally { home.exec('COMMIT'); }
     expect(turns).toHaveBeenCalledTimes(0);
+    // A single-project call never turns, even with no slice threshold: it has no boundary between targets.
+    await w.reset(); turns.mockClear();
+    await hybridSearch(w.home(), { query: 'quillon gantry', max_results: 6 } as any, w.p, HCTX, true, w.fed);
+    expect(turns).toHaveBeenCalledTimes(0);
   });
 
   test('two calls interleaved at every boundary each equal their own call alone, cached and uncached', async () => {
