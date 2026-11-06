@@ -51,13 +51,13 @@ test('a one-session search equals the KNN path, ties at distance 0 included, for
   } finally { read.mockRestore(); }
 });
 
-test('a search over every session keeps the KNN (the admitted set is the whole index)', async () => {
+test('a search over every session keeps the KNN without trying the scoped read (the admitted set is the whole index)', async () => {
   const db = await home();
   const read = spyOn(vec0Nearest, 'scopedNearest');
   try {
-    await sessionSearchDetailed(db, db, query('harbour gantry'), { query: 'harbour gantry', limit: 6 }, undefined, { spaceResolver: resolverFor(query('harbour gantry')) });
-    expect(read).toHaveBeenCalledTimes(1);
-    expect(read.mock.results[0]!.value).toBeNull();
+    const out = await sessionSearchDetailed(db, db, query('harbour gantry'), { query: 'harbour gantry', limit: 6 }, undefined, { spaceResolver: resolverFor(query('harbour gantry')) });
+    expect(read).not.toHaveBeenCalled();
+    expect(out.results.some(r => r.match_type !== 'keyword')).toBe(true); // the meaning arm ran, by the KNN
   } finally { read.mockRestore(); }
 });
 

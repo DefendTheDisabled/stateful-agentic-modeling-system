@@ -1127,8 +1127,9 @@ export async function sessionSearchDetailed(
           const vectorScope = eligible ?? `SELECT id FROM session_message_embeddings${params.session_id ? ' WHERE session_id = ?' : ''}`;
           const admitted = eligibleCutSql(samsDb, vecTable, queryResult.space,
             vectorScope, params.session_id ? [params.session_id] : []);
-          // CP-stm-125 S2: a small admitted set (one session's chunks) is read by point lookups, in the KNN's own order.
-          const vecRows: VecHitRow[] = scopedNearest(samsDb, vecTable, vecColumn, admitted, queryEmbedding, k)
+          // CP-stm-125 S2: one session's admitted chunks, when few, are read by point lookups in the KNN's own order. A
+          // whole-index scope is never small, so it goes straight to the KNN without the admitted read's ~5-40 ms.
+          const vecRows: VecHitRow[] = (params.session_id ? scopedNearest(samsDb, vecTable, vecColumn, admitted, queryEmbedding, k) : null)
             ?? samsDb.query<VecHitRow, any[]>(`
             SELECT rowid, distance FROM ${vecTable}
             WHERE ${vecColumn} MATCH ? AND rowid IN (${admitted.sql}) AND k = ?
