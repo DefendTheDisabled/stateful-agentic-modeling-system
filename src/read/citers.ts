@@ -184,7 +184,7 @@ export function findCiters(db: Database, input: CitersInput): CitersResult {
     return m && prefixes.includes(m[1].toLowerCase()) ? m[2] : null;
   });
   const resolved = resolveOwnNumbers(db, forms, parsed.filter((n): n is string => n !== null));
-  const targetRows = new Map<number, { row: OwnAddressRow; shown: CiterTarget }>();
+  const targetRows = new Map<number, { row: OwnAddressRow; shown: CiterTarget; number: string }>();
   input.entry_ids.forEach((raw, i) => {
     const number = parsed[i];
     if (number === null) { targets.push({ entry_id: raw, error: "not an entry ID of this project; sams_citers reads this project's entries only" }); return; }
@@ -193,7 +193,7 @@ export function findCiters(db: Database, input: CitersInput): CitersResult {
     if (targetRows.has(row.id)) return;
     const shown: CiterTarget = { entry_id: display(row.entry_id) };
     targets.push(shown);
-    targetRows.set(row.id, { row, shown });
+    targetRows.set(row.id, { row, shown, number });
     wanted.push({ number, label: shown.entry_id });
   });
   const replacedIds = [...targetRows.values()].filter(t => t.row.invalid_at !== null).map(t => t.row.id);
@@ -225,12 +225,17 @@ export function findCiters(db: Database, input: CitersInput): CitersResult {
   const phrasePatterns = phrases.map(p => ({ phrase: p, re: new RegExp(escapePattern(p), 'giu') }));
   const out: CiterRow[] = [];
   for (const row of rows) {
-    if (targetRows.has(row.id)) continue;
+    // A target is not its own citer, and its own wording is not a restatement; but it can cite another target named
+    // in the same call, and a cascade over several entries needs that link (field miss: opencode-pr:2251).
+    const ownNumber = targetRows.get(row.id)?.number;
+    const rowNumbers = ownNumber === undefined ? numberPatterns : numberPatterns.filter(w => w.number !== ownNumber);
+    const rowPhrases = ownNumber === undefined ? phrasePatterns : [];
+    if (!rowNumbers.length && !rowPhrases.length) continue;
     const certain: CiterMatch[] = [];
     const possible: CiterMatch[] = [];
     const phraseHits: CiterMatch[] = [];
     for (const [field, text] of [['content', row.content ?? ''], ['compact_summary', row.compact_summary ?? '']] as const) {
-      for (const w of numberPatterns) {
+      for (const w of rowNumbers) {
         if (!text.includes(w.number)) continue;
         w.re.lastIndex = 0;
         for (let m = w.re.exec(text); m; m = w.re.exec(text)) {
@@ -239,7 +244,7 @@ export function findCiters(db: Database, input: CitersInput): CitersResult {
           (CERTAIN.has(form) ? certain : possible).push({ of: w.label, form, field, text: around(text, m.index, m.index + w.number.length) });
         }
       }
-      for (const p of phrasePatterns) {
+      for (const p of rowPhrases) {
         p.re.lastIndex = 0;
         const m = p.re.exec(text);
         if (m) phraseHits.push({ phrase: p.phrase, field, text: around(text, m.index, m.index + m[0].length) });
