@@ -1,10 +1,10 @@
 ---
 name: sams-state-update
-description: "Recognize and synthesize state-worthy understanding for persistence. Load before tasking state-manager, or when state-manager gathers session data for entry."
+description: "Recognize and synthesize state-worthy understanding for persistence. Load before tasking state-manager. State-manager loads it only where its instructions name it: extracting from session history, upkeep items, working-model restructuring."
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Principal-Opus 2026-11-03T00:20-06:00 — CP-stm-119 T3: Maintenance upkeep for directors (read the change lines, answer what state-manager raises, set a hold); Methodology A step 4 is upkeep, not an end-of-session review. The one-time pass is scoped to splitting standing decisions into per-limit entries; tagging or tidying is an ordinary request. Earlier history is in Git.
+Edited by: Principal-Opus 2026-11-08T16:05-06:00 — N+2 field fix: the description and the State-Manager Extended Protocol load this skill and working-model curation for state-manager only where they are needed (field: 71% of state-manager sessions loaded it, 91 as their first call), not on every task. Earlier history is in Git.
 
 ## Purpose
 
@@ -167,7 +167,7 @@ Guard against atomization. When fragments accumulate on a subject (>5 entries av
 
 ### State-Manager Extended Protocol
 
-State-manager MUST load `references/working-model-curation.md` when tasked. State-manager's sole focus is state management — the working-model structural protocol (subject assignment, tier split, content evolution) applies to all working_model operations, not just explicit maintenance tasks. The reference contains the decomposition workflow, anti-pattern detection, and quality gate procedures.
+State-manager loads `references/working-model-curation.md` when its request creates, supersedes or restructures a `working_model` or `guide` entry, or when it triages an oversized or accumulating entry. The working-model structural protocol (subject assignment, tier split, content evolution) applies to all such operations, not just explicit maintenance tasks. The reference contains the decomposition workflow, anti-pattern detection, and quality gate procedures.
 
 ---
 
