@@ -45,8 +45,25 @@ import { normalizeForHashing } from '../injection/anti-feedback.js';
 import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateCompactSummary, compactSummaryRejectionReason, rederiveTier, pendingEmbeddingNote, chooseCompactSummary, generateCompactSummary } from './pipeline.js';
 import { parseMigrationSource } from './migration-source.js';
 import {
-  resolveTargetProject, openTargetDb, createCrossProjectNotification, ownFederationBinding, type OwnBindingFact,
+  resolveTargetProject, acquireTargetDb, createCrossProjectNotification, ownFederationBinding, type OwnBindingFact,
+  type TargetDbLease,
 } from '../core/federation.js';
+
+/** The cross-project target connections one write call holds. Each write function declares one with `using` as its first
+ * statement, so the call's leases are released when its body exits (after its last await, on return or throw) and the
+ * last holder closes the target's file (acquireTargetDb). Every use of a target connection, post-commit reads included,
+ * is inside that body. */
+class TargetHold implements Disposable {
+  readonly #leases: TargetDbLease[] = [];
+  open(dbPath: string): Database {
+    const lease = acquireTargetDb(dbPath);
+    this.#leases.push(lease);
+    return lease.db;
+  }
+  [Symbol.dispose](): void {
+    for (const lease of this.#leases.splice(0)) lease.release();
+  }
+}
 
 /** CP-stm-094 A6: a refused optional cross-project notification, reported beside the committed write. */
 function notificationRefusedWarning(fact: OwnBindingFact): string {
@@ -120,6 +137,7 @@ export async function writeEntry(
   federationDb?: Database | null,
   currentProjectId?: string,
 ): Promise<WriteOutput> {
+  using hold = new TargetHold();
   const migrationSource = parseMigrationSource(input.migration_source);
 
   // A legacy private carrier is not part of WriteInput and is never trusted.
@@ -152,7 +170,7 @@ export async function writeEntry(
       throw new SAMSError('TARGET_NOT_FOUND', `Target project not found: ${input.target_project}`);
     }
     targetProjectId = target.projectId;
-    targetDb = openTargetDb(target.dbPath);
+    targetDb = hold.open(target.dbPath);
 
     // Build system-owned routing data only after genuine target resolution.
     // It travels outside WriteInput so caller fields can never impersonate it.
@@ -220,6 +238,7 @@ export async function updateEntry(
   sessionContext?: SessionContext,
   federationDb?: Database | null,
 ): Promise<UpdateOutput> {
+  using hold = new TargetHold();
   // Cross-project resolution (§8.5, CP-017)
   const sourceDb = db; // Preserve source project DB for notifications (CP-028.11)
   let targetDb = db;
@@ -233,7 +252,7 @@ export async function updateEntry(
       throw new SAMSError('TARGET_NOT_FOUND', `Target project not found: ${input.target_project}`);
     }
     targetProjectId = target.projectId;
-    targetDb = openTargetDb(target.dbPath);
+    targetDb = hold.open(target.dbPath);
     db = targetDb;
   }
   // Validate required fields
@@ -676,6 +695,7 @@ export async function supersedeEntry(
   federationDb?: Database | null,
   currentProjectId?: string,
 ): Promise<SupersedeOutput> {
+  using hold = new TargetHold();
   requireSubjectFlag((input as { different_subject?: unknown }).different_subject);
   let targetProjectId: string | undefined;
   // Cross-project resolution (§8.5, CP-017)
@@ -688,7 +708,7 @@ export async function supersedeEntry(
       throw new SAMSError('TARGET_NOT_FOUND', `Target project not found: ${input.target_project}`);
     }
     targetProjectId = target.projectId;
-    db = openTargetDb(target.dbPath);
+    db = hold.open(target.dbPath);
   }
   const isForeignProject = targetProjectId !== undefined && targetProjectId !== currentProjectId;
   // Validate required fields

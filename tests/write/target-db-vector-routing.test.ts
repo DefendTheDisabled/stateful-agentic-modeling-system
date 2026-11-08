@@ -36,7 +36,6 @@ import { samsDebug } from '../../src/core/debug.js';
 import {
   closeCachedTargetDbs,
   openFederation,
-  openTargetDb,
   registerProject,
   resolveTargetProject,
 } from '../../src/core/federation.js';
@@ -350,8 +349,15 @@ async function routedWrite(
     instrumentation.restore();
     lastEvents = instrumentation.events;
   }
-  // A cache hit: the very connection the routing used (no new open, nothing recorded).
-  const targetConn = openTargetDb(resolveTargetProject(federationDb, targetProject)!.dbPath);
+  // The connection the routing used: the one connection the routed write opened, the only one that loaded sqlite-vec
+  // during it (openTargetDb loads it on the new target connection; neither the local nor the federation connection
+  // loads anything here). Since s5 write-path, the write's release closed it; it is kept here only as an identity.
+  const loaded = new Set(lastEvents.filter(event => event.op === 'loadExtension').map(event => event.conn));
+  expect(loaded.size).toBe(1);
+  const targetConn = [...loaded][0]!;
+  expect(targetConn).not.toBe(local);
+  expect(targetConn).not.toBe(federationDb);
+  expect(resolveTargetProject(federationDb, targetProject)).not.toBeNull();
   return { entryId, content, oldEntryId: operation === 'supersede' ? existingId : undefined, writeProject, localProject, targetConn };
 }
 

@@ -12,7 +12,7 @@
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, opendirSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { applyFederationPragmas, applyConnectionPragmas, loadExtensions } from './database.js';
+import { applyFederationPragmas, applyConnectionPragmas, loadExtensions, FinalizingDatabase } from './database.js';
 import { runMigrations } from './migrations.js';
 import { referenceTableDefinition, storedTableDefinition } from './table-definition.js';
 import {
@@ -1078,8 +1078,8 @@ export interface ResolvedTargetProject {
   projectId: string;
 }
 
-/** Module-level cache for target project DB connections */
-const targetDbCache = new Map<string, Database>();
+/** Open cross-project write target connections, one per target file, each shared by the calls holding it (acquireTargetDb). */
+const targetDbCache = new Map<string, { db: Database; holders: number }>();
 
 /**
  * Resolve a target project by UUID OR project name from federation.db (§8.5, CP-017, CP-028.07).
@@ -1337,27 +1337,63 @@ export function federationLedgerSummary(fed: Database): {
 // ─── targetDbCache Shutdown Cleanup (CP-028.10) ─────────────
 
 /**
- * Close all cached target project DB connections.
- * Called during plugin shutdown to ensure WAL checkpoint and clean close.
+ * Close every open target project connection, held or not (plugin shutdown, v2 instance disposal).
+ * A call still holding one finds it closed, as before; its later release closes nothing again.
  */
 export function closeCachedTargetDbs(): void {
-  for (const [, db] of targetDbCache) {
-    try { db.close(); } catch { /* ignore */ }
+  for (const [, entry] of targetDbCache) {
+    try { entry.db.close(); } catch { /* ignore */ }
   }
   targetDbCache.clear();
 }
 
+/** One call's hold on a cross-project write target's connection; release() once the call no longer uses it. */
+export interface TargetDbLease {
+  readonly db: Database;
+  release(): void;
+}
+
 /**
- * Open or get cached target project DB for cross-project writes (§8.5, CP-017).
- * Lazily cached — connections remain open for repeated cross-project writes.
+ * The connection for a cross-project write's target (§8.5, CP-017), held for one call. Calls that hold the same target at
+ * the same time share one connection, as they always have; the last holder's release closes it. A closed target
+ * connection keeps nothing of the file open (FinalizingDatabase), so a project another window has written to can be
+ * restored, moved or renamed once that window's writes to it have returned, not only when the window exits.
+ * Opening and closing per call costs a cross-project write about 25-30 ms more event-loop time than a cached connection
+ * (open, pragmas, sqlite-vec and migration check; a cold page cache; close), measured on copies of the large homes
+ * (evidence/s5-write-path); cross-project writes are a few a day, and concurrent ones share one open.
+ */
+export function acquireTargetDb(dbPath: string): TargetDbLease {
+  let entry = targetDbCache.get(dbPath);
+  if (!entry) {
+    entry = { db: openTargetDb(dbPath), holders: 0 };
+    targetDbCache.set(dbPath, entry);
+  }
+  entry.holders++;
+  const held = entry;
+  let released = false;
+  return {
+    db: held.db,
+    release() {
+      if (released) return;
+      released = true;
+      held.holders--;
+      // closeCachedTargetDbs may have closed and dropped this connection already; never close one opened after it.
+      if (held.holders > 0 || targetDbCache.get(dbPath) !== held) return;
+      targetDbCache.delete(dbPath);
+      try { held.db.close(); } catch { /* ignore */ }
+    },
+  };
+}
+
+/**
+ * Open a target project's database for cross-project writes (§8.5, CP-017): the project connection pragmas, sqlite-vec,
+ * and the target brought to this build's schema. Not cached: the caller owns the connection. Writes reach it through
+ * acquireTargetDb.
  */
 export function openTargetDb(dbPath: string): Database {
-  const cached = targetDbCache.get(dbPath);
-  if (cached) return cached;
-
   // bun:sqlite requires { create: true } to open existing files without error
   // File existence is already verified by resolveTargetProject()
-  const db = new Database(dbPath);
+  const db = new FinalizingDatabase(dbPath);
   // Apply full project DB pragmas (trusted_schema, recursive_triggers, etc.)
   applyConnectionPragmas(db);
   // CP-stm-080 Part C (audit S-2): sqlite-vec is per-connection, and every target_project write —
@@ -1377,7 +1413,6 @@ export function openTargetDb(dbPath: string): Database {
       `Target project database migration failed for ${dbPath}: ${migrationResult.error}`,
     );
   }
-  targetDbCache.set(dbPath, db);
   return db;
 }
 
@@ -1396,16 +1431,23 @@ export function createCrossProjectNotification(
   actorId: string,
   sourceEntryId?: string,
 ): void {
-  fed.prepare(`
+  // Finalized here: federation.db's connection lives for the process, and an unfinalized statement keeps the file
+  // open after its close until garbage collection.
+  const insert = fed.prepare(`
     INSERT INTO cross_project_notifications
     (from_project_id, to_project_id, source_entry_id, notification_type, content, created_at)
     VALUES (?, ?, ?, 'info', ?, datetime('now'))
-  `).run(
-    sourceProjectId,
-    targetProjectId,
-    sourceEntryId ?? entryId,
-    `New cross-project entry: ${entryTitle} (${entryId}) from ${actorId}`,
-  );
+  `);
+  try {
+    insert.run(
+      sourceProjectId,
+      targetProjectId,
+      sourceEntryId ?? entryId,
+      `New cross-project entry: ${entryTitle} (${entryId}) from ${actorId}`,
+    );
+  } finally {
+    insert.finalize();
+  }
 
   // CP-027 audit F1: Increment federation backup change counter
   try {
