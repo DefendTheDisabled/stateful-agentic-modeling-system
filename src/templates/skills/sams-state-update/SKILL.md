@@ -1,6 +1,6 @@
 ---
 name: sams-state-update
-description: "Recognize and synthesize state-worthy understanding for persistence. Load before tasking state-manager. State-manager loads it only where its instructions name it: extracting from session history, upkeep items, working-model restructuring."
+description: "Recognize and synthesize state-worthy understanding for persistence. Load before tasking state-manager. State-manager loads it only where its instructions name it: extracting from session history, upkeep items, working_model or guide writes."
 ---
 
 # SAMS State Update — Cognitive Protocol

@@ -31,7 +31,7 @@ const text = (path: string): string => readFileSync(path, 'utf8').replace(/\r\n/
 /** Approved current descriptions (CP-stm-075 C07.1–C07.5 and C08), as decoded values. */
 const SKILL_DESCRIPTIONS = {
   'sams-state-update':
-    'Recognize and synthesize state-worthy understanding for persistence. Load before tasking state-manager. State-manager loads it only where its instructions name it: extracting from session history, upkeep items, working-model restructuring.',
+    'Recognize and synthesize state-worthy understanding for persistence. Load before tasking state-manager. State-manager loads it only where its instructions name it: extracting from session history, upkeep items, working_model or guide writes.',
   'sams-schema':
     'SAMS DDL and SQL patterns. State-manager: load for `sams_sql` investigation, analysis, audit, or registry management.',
   'state-migration':
