@@ -9,6 +9,7 @@
  * usage is recorded at step end and missing usage defaults to zero, so zero usage does not show a reply did no work.
  */
 import { ATTRIBUTED_BASES, type ModelBasis } from '../core/served-model-schema.js';
+import { servedModelKey } from '../core/provider-routes.js';
 
 /** Bumped when the derivation rule changes; recorded in every `model_evidence` written live. */
 export const SERVED_MODEL_RULE_VERSION = 1;
@@ -51,6 +52,8 @@ export interface ServedModelDerivation {
   models: Record<string, ModelTally>;
   variants: Record<string, string[]>;
   reason?: string;
+  /** Served keys renamed by the frozen provider-route table (v0.5.1): v2 key -> the keys the host recorded. */
+  served_as?: Record<string, string[]>;
   /** Agents with original replies in the session up to as-of, for the zero-match diagnosis. */
   agents_present?: string[];
 }
@@ -64,7 +67,8 @@ export interface ModelEvidence extends Omit<ServedModelDerivation, 'agents_prese
   inputs: ModelEvidenceInputs;
 }
 
-export const modelKey = (reply: Pick<HostReply, 'providerID' | 'modelID'>) => `${reply.providerID}/${reply.modelID}`;
+/** The served key, after the frozen provider-route rename (an imported v1 `google/gateway-*` reply is the v2 key). */
+export const modelKey = (reply: Pick<HostReply, 'providerID' | 'modelID'>) => servedModelKey(reply.providerID, reply.modelID).key;
 
 /** Read `assessedSessionId`'s replies of exactly `agentId` up to `asOfMs` and derive the served model. */
 export async function deriveServedModel(reader: HostSessionReader | null | undefined,
@@ -87,16 +91,20 @@ export function derive(replies: readonly HostReply[], scope: ServedModelDerivati
   const own = original.filter(reply => reply.agent === agentId);
   const models: Record<string, ModelTally> = {};
   const variants: Record<string, Set<string>> = {};
+  const renamed: Record<string, Set<string>> = {};
   for (const reply of own) {
-    const key = modelKey(reply);
+    const { key, servedAs } = servedModelKey(reply.providerID, reply.modelID);
     const tally = models[key] ??= { messages: 0, output_tokens: 0 };
     tally.messages++;
     tally.output_tokens += reply.outputTokens ?? 0;
     (variants[key] ??= new Set()).add(reply.variant ?? 'unrecorded');
+    if (servedAs) (renamed[key] ??= new Set()).add(servedAs);
   }
   const variantLists = Object.fromEntries(Object.entries(variants).map(([key, set]) => [key, [...set].sort()]));
   const keys = Object.keys(models).sort();
-  const base = { scope, as_of: asOfMs, models, variants: variantLists };
+  const servedAsLists = Object.entries(renamed).map(([key, set]) => [key, [...set].sort()] as const);
+  const base = { scope, as_of: asOfMs, models, variants: variantLists,
+    ...(servedAsLists.length ? { served_as: Object.fromEntries(servedAsLists) } : {}) };
   if (keys.length === 1) return { ...base, model: keys[0], basis: 'named' };
   if (keys.length > 1) return { ...base, model: null, basis: 'mixed' };
   const session = scope.kind === 'named' ? scope.session : '';
