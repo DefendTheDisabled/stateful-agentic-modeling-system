@@ -7,9 +7,16 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { executeAssessment, AssessmentRefusedError, type AssessmentArgs } from '../../src/session/assessment.js';
-import { parseEvidence } from '../../src/session/served-model.js';
+import { attributionValid, parseEvidence } from '../../src/session/served-model.js';
 import { executeSamsSQL, executeMaintenanceSQL } from '../../src/read/tools.js';
-import { applyWriteToolRestrictions } from '../../src/plugin/config-hook.js';
+import { applyWriteToolRestrictions, denyWriteTools } from '../../src/plugin/config-hook.js';
+import { Database as FileDatabase } from 'bun:sqlite';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { applySchema } from '../../src/core/schema.js';
+import { applyServedModelSchema } from '../../src/core/served-model-schema.js';
+import { seedProjectMeta } from '../fixtures/test-helpers.js';
 import { SAMS_WRITE_TOOLS } from '../../src/constants.js';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
@@ -155,6 +162,43 @@ describe('CP-stm-126 T3: correct and delete', () => {
     expect(rows()[0]).toMatchObject({ model: OPUS, model_basis: 'tree', model_evidence: ported });
     expect(reader.calls).toEqual([]);
   });
+  test('a correction that changes a ported row\'s inputs reports unknown, never its old model (audit M1)', async () => {
+    const created = '2026-07-01 00:00:00', asOf = Date.parse('2026-07-01T00:00:00Z') + 999;
+    const seedPorted = (agent: string, task: string, notes: string) => {
+      const evidence = JSON.stringify({ v: 1, inputs: { agent_id: agent, session_id: 'dir1', assessed_session_id: null,
+        created_at: created, notes }, scope: { kind: 'notes', session: 'ses_old' }, as_of: asOf, models: { [SOL]: { messages: 1, output_tokens: 0 } }, variants: {} });
+      db.query(`INSERT INTO session_agents (session_id, agent_id, task_type, quality_rating, notes, created_at, model, model_basis, model_evidence)
+        VALUES ('dir1', ?, ?, 'high', ?, ?, ?, 'notes', ?)`).run(agent, task, notes, created, SOL, evidence);
+      return evidence;
+    };
+    const evidence = seedPorted('associate', 'review', 'assessed session: ses_old; old');
+    seedPorted('partner-opus', 'audit', 'assessed session: ses_old; old');
+    const reader = fixtureReader({ ses_x: [reply('associate', SOL, asOf - 1_000)] });
+    const stale = 'unknown (stored notes attribution to openai/gpt-6.1-sol no longer applies: notes changed since it was derived; supply assessed_session_id to derive it)';
+
+    // The notes now bind another session: the row reads as unknown, and the tool says so; the stored evidence stays as history.
+    const result = await run(reader, { action: 'correct', id: 1, reason: 'binding', notes: 'assessed session: ses_other; corrected' });
+    expect(result.text).toBe(`row 1: corrected; associate · ${stale}`);
+    expect(result.outcomes[0]).toMatchObject({ model: null, model_basis: 'unknown' });
+    expect(rows()[0]).toMatchObject({ model: SOL, model_basis: 'notes', model_evidence: evidence });
+    expect(attributionValid(rows()[0] as never)).toBe(false);
+    expect(JSON.parse(audits()[0].params_json).result).toEqual({ model: null, model_basis: 'unknown', stored: { model: SOL, model_basis: 'notes' } });
+    // A refresh of the now-stale row cannot report its old model as current.
+    const refresh = await run(reader, { action: 'correct', id: 1, reason: 'refresh' });
+    expect(refresh.text).toBe(`row 1: corrected; associate · ${stale} unchanged`);
+    expect(refresh.outcomes[0].model).toBeNull();
+    // A repeat of its four-part key reports it as unknown too.
+    const repeat = await run(reader, { action: 'record', assessments: [item({ assessed_session_id: null })] });
+    expect(repeat.outcomes[0]).toMatchObject({ outcome: 'duplicate', row: 1, model: null, model_basis: 'unknown' });
+    // An agent correction without a named session: unknown, naming the changed input.
+    expect((await run(reader, { action: 'correct', id: 2, reason: 'agent', agent_id: 'partner' })).text)
+      .toBe('row 2: corrected; partner · unknown (stored notes attribution to openai/gpt-6.1-sol no longer applies: agent_id changed since it was derived; supply assessed_session_id to derive it)');
+    // Control: supplying the assessed session derives at the original as-of and restores a valid named attribution.
+    expect((await run(reader, { action: 'correct', id: 1, reason: 'bind', assessed_session_id: 'ses_x' })).text)
+      .toBe('row 1: corrected; associate · openai/gpt-6.1-sol (named, 1 reply)');
+    expect(attributionValid(rows()[0] as never)).toBe(true);
+    expect(parseEvidence(rows()[0].model_evidence)).toMatchObject({ as_of: asOf, inputs: { assessed_session_id: 'ses_x' } });
+  });
   test('a correction whose row changed between its read and the lock is refused', async () => {
     await seedNamed();
     const racing = fixtureReader({ ses_a: [reply('associate', SOL, 1)] });
@@ -200,6 +244,11 @@ describe('CP-stm-126 T3: permissions and the sams_sql boundary', () => {
     applyWriteToolRestrictions(config);
     expect(config.permission.sams_assessment).toBe('deny');
     expect(config.agent['state-manager'].permission.sams_assessment).toBe('allow');
+    // Delivery failure (the state-manager definition could not be loaded): denied to every agent, stale allows replaced.
+    denyWriteTools(config);
+    expect(config.permission.sams_assessment).toBe('deny');
+    expect(config.agent['state-manager'].permission.sams_assessment).toBe('deny');
+    expect(config.agent['associate-gpt'].permission.sams_assessment).toBe('deny');
   });
   test('ordinary sams_sql writes to session_agents are refused with the pointer; other write tables are unchanged', () => {
     db.query("INSERT INTO session_agents (session_id, agent_id) VALUES ('dir1','associate')").run();
@@ -230,5 +279,50 @@ describe('CP-stm-126 T3: permissions and the sams_sql boundary', () => {
       .toBe('row 1: associate · openai/gpt-6.1-sol (named, 1 reply)');
     expect(String(await tools.sams_assessment.execute({ action: 'record', assessments: [item({ quality_rating: 'great' })] } as never, {} as never)))
       .toMatch(/^sams_assessment refused: assessments\[0\]: quality_rating "great"/);
+  });
+});
+
+describe('CP-stm-126 T3: two connections (audit S1)', () => {
+  test('a second connection recording the same key while the first waits on the host makes the first a duplicate; without it the first records', async () => {
+    for (const competing of [true, false]) {
+      const dir = mkdtempSync(join(tmpdir(), 'cp126-dedup-race-'));
+      const path = join(dir, 'sams.db');
+      const a = new FileDatabase(path, { create: true });
+      a.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON');
+      applySchema(a); seedProjectMeta(a, 'p'); applyServedModelSchema(a);
+      a.query("INSERT INTO sessions (id, started_at) VALUES ('dir1', '2026-11-01 00:00:00')").run();
+      const b = new FileDatabase(path);
+      b.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON');
+      try {
+        const plain = fixtureReader({ ses_a: [reply('associate', SOL, 1)] });
+        let reached!: () => void, release!: () => void;
+        const waiting = new Promise<void>(resolve => { reached = resolve; });
+        const gate = new Promise<void>(resolve => { release = resolve; });
+        const gated = { async assistantReplies(session: string, upTo: number) { reached(); await gate; return plain.assistantReplies(session, upTo); } };
+        const first = executeAssessment(a, gated, { action: 'record', assessments: [item()] }, caller);
+        await waiting; // A has read nothing under the lock yet: it is waiting on the host.
+        if (competing) {
+          expect((await executeAssessment(b, plain, { action: 'record', assessments: [item()] }, caller)).text)
+            .toBe('row 1: associate · openai/gpt-6.1-sol (named, 1 reply)');
+        }
+        release();
+        const result = await first;
+        const stored = a.query('SELECT count(*) AS n FROM session_agents').get() as { n: number };
+        const affected = (a.query("SELECT rows_affected FROM tool_write_log WHERE tool_name = 'sams_assessment' ORDER BY id").all() as Array<{ rows_affected: number }>)
+          .map(row => row.rows_affected);
+        expect(stored.n).toBe(1);
+        if (competing) {
+          expect(result.text).toBe('row 1: already recorded as row 1');
+          expect(affected).toEqual([1, 0]);
+        } else {
+          expect(result.text).toBe('row 1: associate · openai/gpt-6.1-sol (named, 1 reply)');
+          expect(affected).toEqual([1]);
+        }
+      } finally {
+        a.close(); b.close();
+        // Windows can hold the WAL pair briefly after close; the test supervisor removes its own run directory.
+        try { rmSync(dir, { recursive: true, force: true }); } catch { /* left for the supervisor */ }
+      }
+    }
   });
 });

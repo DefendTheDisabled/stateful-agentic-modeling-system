@@ -119,14 +119,23 @@ export function parseEvidence(text: string | null): ModelEvidence | null {
   } catch { return null; }
 }
 
+/** The stored inputs that no longer describe the row (CP §4.3); `evidence` when there is none readable. */
+export function changedInputs(row: AttributionRow, evidence: ModelEvidence | null = parseEvidence(row.model_evidence)): string[] {
+  if (!evidence) return ['evidence'];
+  const inputs = evidence.inputs;
+  const changed: string[] = [];
+  if (inputs.agent_id !== row.agent_id) changed.push('agent_id');
+  if (inputs.session_id !== row.session_id) changed.push('session_id');
+  if ((inputs.assessed_session_id ?? null) !== (row.assessed_session_id ?? null)) changed.push('assessed_session_id');
+  if (inputs.created_at !== row.created_at) changed.push('created_at');
+  // A named row is bound to its assessed session, not its notes; the port chose its basis from the notes first.
+  if (row.model_basis !== 'named' && (inputs.notes ?? null) !== (row.notes ?? null)) changed.push('notes');
+  return changed;
+}
+
 /** True when the row's stored inputs still describe the row (CP §4.3), whatever its basis. */
 export function inputsCurrent(row: AttributionRow, evidence: ModelEvidence | null = parseEvidence(row.model_evidence)): boolean {
-  if (!evidence) return false;
-  const inputs = evidence.inputs;
-  if (inputs.agent_id !== row.agent_id || inputs.session_id !== row.session_id
-    || (inputs.assessed_session_id ?? null) !== (row.assessed_session_id ?? null) || inputs.created_at !== row.created_at) return false;
-  // A named row is bound to its assessed session, not its notes; the port chose its basis from the notes first.
-  return row.model_basis === 'named' || (inputs.notes ?? null) === (row.notes ?? null);
+  return changedInputs(row, evidence).length === 0;
 }
 
 /**

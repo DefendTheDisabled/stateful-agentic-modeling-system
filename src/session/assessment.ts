@@ -8,7 +8,8 @@
  * tool_write_log row. Any error rolls back the whole call.
  */
 import type { Database } from 'bun:sqlite';
-import { deriveServedModel, inputsCurrent, parseEvidence, rowAsOf, sqliteUtc, SERVED_MODEL_RULE_VERSION,
+import { ATTRIBUTED_BASES } from '../core/served-model-schema.js';
+import { attributionValid, changedInputs, deriveServedModel, inputsCurrent, parseEvidence, rowAsOf, sqliteUtc, SERVED_MODEL_RULE_VERSION,
   type HostRepliesResult, type HostSessionReader, type ModelEvidence, type ServedModelDerivation } from './served-model.js';
 
 export const ASSESSMENT_AGENT_ROLES = ['principal', 'partner', 'associate', 'assistant', 'state-manager', 'acf-explorer'] as const;
@@ -136,6 +137,23 @@ export function describeModel(row: Pick<SessionAgentRow, 'model' | 'model_basis'
   return `${row.model} (${detail}${variant})`;
 }
 
+interface EffectiveModel { model: string | null; model_basis: string | null; description: string; stale: boolean }
+
+/**
+ * What a reader takes from the row (CP §4.3): its stored attribution only while the stored inputs still describe it.
+ * A stale one is reported as unknown, naming the stored attribution as history, never as the row's current model.
+ */
+export function effectiveModel(row: SessionAgentRow): EffectiveModel {
+  if (row.model_basis !== null && ATTRIBUTED_BASES.has(row.model_basis) && !attributionValid(row)) {
+    const why = row.model ? `${changedInputs(row).join(', ')} changed since it was derived` : 'no model is stored';
+    const recovery = row.assessed_session_id ? 'correct it with only its id to derive it again'
+      : 'supply assessed_session_id to derive it';
+    return { model: null, model_basis: 'unknown', stale: true,
+      description: `unknown (stored ${row.model_basis} attribution${row.model ? ` to ${row.model}` : ''} no longer applies: ${why}; ${recovery})` };
+  }
+  return { model: row.model, model_basis: row.model_basis, description: describeModel(row), stale: false };
+}
+
 const keyOf = (row: Pick<SessionAgentRow, 'session_id' | 'agent_id' | 'task_type' | 'assessed_session_id'>) =>
   [row.session_id, row.agent_id, row.task_type, row.assessed_session_id] as const;
 
@@ -196,8 +214,9 @@ async function record(db: Database, reader: HostSessionReader | null, items: Ass
         assessed_session_id: item.assessed_session_id ?? null };
       const existing = findByKey(db, keyOf(row));
       if (existing) {
-        results.push({ row: existing.id, outcome: 'duplicate', agent_id: existing.agent_id, model: existing.model,
-          model_basis: existing.model_basis, line: `row ${existing.id}: already recorded as row ${existing.id}` });
+        const { model, model_basis } = effectiveModel(existing);
+        results.push({ row: existing.id, outcome: 'duplicate', agent_id: existing.agent_id, model,
+          model_basis, line: `row ${existing.id}: already recorded as row ${existing.id}` });
         return;
       }
       const derivation = derivations[index];
@@ -241,7 +260,8 @@ async function correct(db: Database, reader: HostSessionReader | null, args: Ass
     // The binding was removed: say so, rather than leave a named derivation whose inputs no longer match.
     derivation = await deriveServedModel(reader, { assessedSessionId: null, agentId: after.agent_id, asOfMs: rowAsOf(before) ?? 0 });
   }
-  // A row without an assessed session is not re-derived; ported evidence stays as it is (readers check its inputs).
+  // A row without an assessed session is not re-derived: ported evidence stays as history, and when the correction
+  // changes one of its inputs the row reads, and is reported, as unknown (effectiveModel), never as its old model.
   const outcome = transaction(db, () => {
     const current = readRow(db, id) ?? refuse(`row ${id} was deleted after it was read; nothing was written`);
     if (JSON.stringify(current) !== JSON.stringify(before)) refuse(`row ${id} changed after it was read (another correction?); nothing was written. Retry.`);
@@ -257,11 +277,14 @@ async function correct(db: Database, reader: HostSessionReader | null, args: Ass
       notes = ?, assessed_session_id = ?, model = ?, model_basis = ?, model_evidence = ? WHERE id = ?`)
       .run(after.agent_id, after.agent_role, after.task_type, after.task_description, after.quality_rating, after.notes,
         after.assessed_session_id, after.model, after.model_basis, after.model_evidence, id);
+    const was = effectiveModel(before);
+    const now = effectiveModel(after);
     audit(db, caller, 'UPDATE', args.reason!, { action: 'correct', id, fields: patch, refresh, prior: before,
-      result: { model: after.model, model_basis: after.model_basis } }, 1);
-    const unchanged = after.model === before.model && after.model_basis === before.model_basis;
-    return { row: id, outcome: 'corrected' as const, agent_id: after.agent_id, model: after.model, model_basis: after.model_basis,
-      line: `row ${id}: corrected; ${after.agent_id} · ${describeModel(after)}${unchanged ? ' unchanged' : ''}` };
+      result: { model: now.model, model_basis: now.model_basis,
+        ...(now.stale ? { stored: { model: after.model, model_basis: after.model_basis } } : {}) } }, 1);
+    const unchanged = now.model === was.model && now.model_basis === was.model_basis && now.stale === was.stale;
+    return { row: id, outcome: 'corrected' as const, agent_id: after.agent_id, model: now.model, model_basis: now.model_basis,
+      line: `row ${id}: corrected; ${after.agent_id} · ${now.description}${unchanged ? ' unchanged' : ''}` };
   });
   return { action: 'correct', outcomes: [outcome], text: outcome.line };
 }

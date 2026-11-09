@@ -36,7 +36,8 @@ describe('CP-stm-126 T8: stale attribution', () => {
     expect(attributedAtStart()).toBe(0);
     const refreshed = await executeAssessment(db, fixtureReader({ ses_a: [reply('associate-gpt', SOL, NOW - 10)] }),
       { action: 'correct', id: 1, reason: 'refresh after an edit outside the tool' }, caller);
-    expect(refreshed.text).toBe('row 1: corrected; associate-gpt · openai/gpt-6.1-sol (named, 1 reply) unchanged');
+    // Not "unchanged": the stale row read as unknown before the refresh (audit M1), and is named again after it.
+    expect(refreshed.text).toBe('row 1: corrected; associate-gpt · openai/gpt-6.1-sol (named, 1 reply)');
     expect(attributedAtStart()).toBe(1);
   });
   test('an UPDATE of created_at makes it unknown; a maintenance whole-row restore makes it attributed again', async () => {

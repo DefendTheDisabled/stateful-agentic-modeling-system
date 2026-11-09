@@ -150,6 +150,62 @@ describe('CP-stm-126 T1: slot 22 bound to number and name (state-model:1460)', (
   });
 });
 
+describe('CP-stm-126 T1: a foreign 22 committed between the first check and the write lock (audit S1)', () => {
+  // A v21 database whose session_agents is the canonical nine-column table, 22 not yet applied.
+  const nine = () => {
+    const db = fresh();
+    db.exec(`DROP VIEW agent_task_affinity; DROP TABLE session_agents; ${SESSION_AGENTS_TABLE_DDL} ${SESSION_AGENTS_VIEW_DDL}
+      ${SESSION_AGENTS_INDEX_DDL.join(' ')} DELETE FROM schema_migrations WHERE version = 22;`);
+    return db;
+  };
+  const foreign22 = (db: Database) => db.query("INSERT INTO schema_migrations (version, name) VALUES (22, 'cp999_other')").run();
+  /** Another writer's commit lands just before this connection's first BEGIN IMMEDIATE (after every pre-loop check). */
+  const competeAtLock = (db: Database, compete: () => void) => {
+    const exec = db.exec.bind(db);
+    let done = false;
+    (db as unknown as { exec: (sql: string) => unknown }).exec = (sql: string) => {
+      if (!done && /BEGIN IMMEDIATE/i.test(sql)) { done = true; compete(); }
+      return exec(sql);
+    };
+  };
+
+  test('the runner refuses under the lock and adds nothing; without the competing stamp it applies 22', () => {
+    const raced = nine();
+    competeAtLock(raced, () => foreign22(raced));
+    const refused = runMigrations(raced);
+    expect(refused.success).toBe(false);
+    expect(refused.error).toContain('CP126_MIGRATION_SLOT_CONFLICT');
+    expect(refused.applied).toEqual([]);
+    expect(definition(raced).columns).not.toContain('model');
+    expect(raced.query('SELECT name FROM schema_migrations WHERE version = 22').get()).toEqual({ name: 'cp999_other' });
+
+    const quiet = nine();
+    competeAtLock(quiet, () => {});
+    expect(runMigrations(quiet)).toMatchObject({ success: true, applied: [SERVED_MODEL_MIGRATION_VERSION] });
+    expect(definition(quiet).columns).toContain('model');
+  });
+
+  test('index reconstruction refuses under its lock and leaves its targets as they were; without the stamp it rebuilds', () => {
+    const gap = () => {
+      const db = fresh();
+      db.exec('DELETE FROM schema_migrations WHERE version = 22; DROP TABLE session_content_fts');
+      db.exec("INSERT INTO project_meta(key,value) VALUES('session_embedding_cursor','42')");
+      return db;
+    };
+    const has = (db: Database, name: string) => db.query('SELECT 1 FROM sqlite_master WHERE name = ?').get(name) !== null;
+    const raced = gap();
+    const refused = ensureIndexTables(raced, { beforeLock: () => foreign22(raced) });
+    expect(refused.outcome).toBe('refused');
+    expect(refused.error).toContain('CP126_MIGRATION_SLOT_CONFLICT');
+    expect(has(raced, 'session_content_fts')).toBe(false);
+    expect(raced.query("SELECT value FROM project_meta WHERE key='session_embedding_cursor'").get()).toEqual({ value: '42' });
+
+    const quiet = gap();
+    expect(ensureIndexTables(quiet, { beforeLock: () => {} }).outcome).not.toBe('refused');
+    expect(has(quiet, 'session_content_fts')).toBe(true);
+  });
+});
+
 describe('CP-stm-126 T1: v2 newer-schema guard admits 22 by name', () => {
   test('22 under its name is admitted; 22 under another name, and 23, are refused', () => {
     const dir = mkdtempSync(join(tmpdir(), 'cp126-admit-'));
