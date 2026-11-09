@@ -11,10 +11,10 @@
  * no check forces a garbage collection. The target is built at a separate path and copied in, so no fixture connection
  * ever opens the target file (CP-stm-125's fixture lesson). The concurrency and finalization checks run everywhere.
  */
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { copyFileSync, mkdirSync, renameSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { supersedeEntry, updateEntry, writeEntry } from '../../src/write/tools.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { applyVecSchema } from '../../src/core/schema.js';
@@ -23,6 +23,7 @@ import { initializeProjectDatabase } from '../../src/core/migrations.js';
 import {
   closeCachedTargetDbs, createCrossProjectNotification, openFederation, registerProject,
 } from '../../src/core/federation.js';
+import * as federation from '../../src/core/federation.js';
 import type { EmbeddingProvider, SessionContext } from '../../src/types.js';
 import { cleanupDb, seedProjectMeta } from '../fixtures/test-helpers.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
@@ -126,10 +127,48 @@ describe('a cross-project write releases the target file when it returns (Window
     expect(renameNow(targetFile)).toBe('renamed');
   });
 
-  test.if(WINDOWS)('after closeCachedTargetDbs (shutdown) the target renames immediately, without garbage collection', async () => {
-    await write('Release check: shutdown path.');
-    closeCachedTargetDbs();
-    expect(renameNow(targetFile)).toBe('renamed');
+  test.if(WINDOWS)('closeCachedTargetDbs (shutdown) closes a held target at once, and the old lease cannot close its replacement', () => {
+    // Through the namespace, so this file still loads on a build without acquireTargetDb (where this test fails).
+    const acquire = (federation as unknown as { acquireTargetDb: (path: string) => { db: Database; release(): void } }).acquireTargetDb;
+    const old = acquire(targetFile);
+    try {
+      const statement = old.db.prepare('SELECT 1 AS n');
+      closeCachedTargetDbs();
+      expect((statement as unknown as { isFinalized: boolean }).isFinalized).toBe(true);
+      expect(renameNow(targetFile)).toBe('renamed');
+      const next = acquire(targetFile);
+      try {
+        old.release();
+        old.release();
+        expect(next.db.query('SELECT 1 AS n').get()).toEqual({ n: 1 });
+      } finally {
+        next.release();
+      }
+      expect(renameNow(targetFile)).toBe('renamed');
+    } finally {
+      old.release();
+    }
+  });
+
+  test.if(WINDOWS)('a target that fails to open (not a database) is closed before the error propagates', () => {
+    const bad = join(root, 'bad', '.state', 'sams.db');
+    mkdirSync(dirname(bad), { recursive: true });
+    writeFileSync(bad, Buffer.alloc(4096, 0x5a)); // the open succeeds; the first pragma fails "file is not a database"
+    // Every connection stays reachable, so garbage collection cannot close a leaked one before the rename looks.
+    const seen = new Set<Database>();
+    const exec = Database.prototype.exec;
+    const spy = spyOn(Database.prototype, 'exec').mockImplementation(function (this: Database, ...args: unknown[]) {
+      seen.add(this);
+      return (exec as (...a: unknown[]) => unknown).apply(this, args);
+    } as typeof exec);
+    try {
+      expect(() => federation.openTargetDb(bad)).toThrow();
+      expect(seen.size).toBe(1);
+      expect(renameNow(bad)).toBe('renamed');
+    } finally {
+      spy.mockRestore();
+      for (const conn of seen) try { conn.close(); } catch { /* already closed */ }
+    }
   });
 
   test.if(WINDOWS)('a failed call releases too: an update refused for a stale version leaves the target renameable', async () => {
