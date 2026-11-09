@@ -59,7 +59,7 @@ test('shared S04 roots: v1 config/factories remain total and invalid roots reach
     const line = run.stdout.toString().split(/\r?\n/).find(value => value.startsWith('ROOT_CONSUMERS '));
     expect(line).toBeDefined();
     expect(JSON.parse(line!.slice('ROOT_CONSUMERS '.length))).toEqual({ production: { ok: false, reason: 'embedding_root_invalid' },
-      space: { ok: false, reason: 'embedding_root_invalid' }, facts: null, gpu: null, budget: null,
+      space: { ok: false, reason: 'embedding_root_invalid' }, facts: null, gpu: null, budget: null, nomicBudget: null,
       cause: 'embedding_root_invalid', io: 0, probes: 0, configResolved: true, hasFacts: false });
   }
 });
