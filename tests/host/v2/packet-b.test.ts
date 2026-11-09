@@ -93,18 +93,18 @@ test('packet b probe distinguishes missing files from directories, errors, compl
   mkdirSync(base);
   const probe = spyOn(production, 'expectedModelArtifacts').mockReturnValue({ base, files });
   try {
-    expect(configuredModelAbsence(CONFIG_DEFAULTS)?.localUnavailable).toMatchObject({ detail: 'model_artifacts_missing',
+    expect(configuredModelAbsence(CONFIG_DEFAULTS).provider?.localUnavailable).toMatchObject({ detail: 'model_artifacts_missing',
       missing_artifacts: ['model.onnx', 'tokenizer.json'] });
     mkdirSync(join(base, 'onnx/model.onnx'), { recursive: true });
-    expect(configuredModelAbsence(CONFIG_DEFAULTS)).toBeUndefined();
+    expect(configuredModelAbsence(CONFIG_DEFAULTS)).toEqual({ modelWork: true });
     probe.mockReturnValue({ base, files: ['tokenizer.json'] });
     writeFileSync(join(base, 'tokenizer.json'), '{}');
-    expect(configuredModelAbsence(CONFIG_DEFAULTS)).toBeUndefined();
+    expect(configuredModelAbsence(CONFIG_DEFAULTS)).toEqual({ modelWork: true });
     probe.mockReturnValue({ base, files: ['tokenizer.json/child'] });
-    expect(configuredModelAbsence(CONFIG_DEFAULTS)).toBeUndefined();
-    expect(configuredModelAbsence({ ...CONFIG_DEFAULTS, embedding_broker_enabled: false })).toBeUndefined();
+    expect(configuredModelAbsence(CONFIG_DEFAULTS)).toEqual({ modelWork: true });
+    expect(configuredModelAbsence({ ...CONFIG_DEFAULTS, embedding_broker_enabled: false }).provider?.startRefusal?.cause).toBe('in_process_embedding_unsupported');
     probe.mockReturnValue({ base, files: ['tokenizer.json', 'onnx/partial.onnx'] });
-    const absent = configuredModelAbsence(CONFIG_DEFAULTS)?.localUnavailable;
+    const absent = configuredModelAbsence(CONFIG_DEFAULTS).provider?.localUnavailable;
     expect(absent && 'missing_artifacts' in absent ? absent.missing_artifacts : undefined).toEqual(['partial.onnx']);
   } finally { probe.mockRestore(); }
   const a = production.expectedModelArtifacts('webgpu')!, b = production.expectedModelArtifacts('webgpu')!;
