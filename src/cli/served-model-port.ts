@@ -157,7 +157,15 @@ export async function runServedModelPortCli(argv: string[], out: (line: string) 
         const action = args.switches.has('apply') ? 'regroup-apply' : 'regroup-inverse';
         out(JSON.stringify({ project: plan.project.name, result, evidence: evidence(args, plan, action, result) }));
         return 0;
-      } finally { closeExactSnapshotConnection(connection); }
+      } finally {
+        try { closeExactSnapshotConnection(connection); }
+        catch (error) {
+          // updateEntry prepares through Database.query(), whose statement cache only a deferred close releases. Each of its
+          // writes committed or rolled back inside updateEntry, so the handle is released without the exact-snapshot proof.
+          if (!/database is locked/i.test(String(error))) throw error;
+          connection.db.close(false);
+        }
+      }
     }
     default: throw new PortRefusedError(`unknown command ${args.command}\n${SERVED_MODEL_PORT_HELP}`);
   }
