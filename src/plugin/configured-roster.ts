@@ -1,5 +1,5 @@
 /** CP-stm-085 B5: bounded SDK acquisition at the host boundary, never in core selection. */
-import type { ConfiguredAgent, ConfiguredRoster, RosterModelKey } from '../types.js';
+import type { ConfiguredRoster } from '../types.js';
 
 type RecordValue = Record<string, unknown>;
 function record(value: unknown): value is RecordValue { return typeof value === 'object' && value !== null; }
@@ -19,15 +19,13 @@ function normalize(envelope: unknown): ConfiguredRoster {
   if (response.ok !== true || typeof response.status !== 'number' || response.status < 200 || response.status >= 300) {
     return { status: 'unknown', reason: 'http_error' };
   }
-  const agents: ConfiguredAgent[] = [];
+  const agents: Array<{ name: string; models: string[] }> = [];
   for (const value of envelope.data) {
     if (!record(value) || !nonempty(value.name) || (value.native !== undefined && typeof value.native !== 'boolean')) {
       return { status: 'unknown', reason: 'invalid_agent' };
     }
     if (value.native === true) continue;
     const models: string[] = [];
-    // CP-stm-126 C4: structured keys beside the display strings, with the same all-or-unknown validation.
-    const keys: RosterModelKey[] = [];
     if (value.model_profiles !== undefined) {
       if (!Array.isArray(value.model_profiles)) return { status: 'unknown', reason: 'invalid_profiles' };
       for (const profile of value.model_profiles) {
@@ -38,17 +36,15 @@ function normalize(envelope: unknown): ConfiguredRoster {
         }
         // CP-stm-088 r2 (F23): name the variant as one, so "(xhigh)" is not an unexplained suffix.
         models.push(`${profile.alias}: ${model}${profile.variant ? ` (variant ${profile.variant})` : ''}`);
-        keys.push({ model, alias: profile.alias, ...(profile.variant ? { variant: profile.variant as string } : {}) });
       }
     }
     if (!models.length && value.model !== undefined) {
       const model = modelName(value.model);
       if (model === null) return { status: 'unknown', reason: 'invalid_model' };
       models.push(model);
-      keys.push({ model });
     }
     if (!models.length) models.push("inherits the session's model");
-    agents.push({ name: value.name, models, keys });
+    agents.push({ name: value.name, models });
   }
   return { status: 'known', agents };
 }

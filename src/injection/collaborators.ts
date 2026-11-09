@@ -8,7 +8,8 @@
 import type { Database } from 'bun:sqlite';
 import type { CollaboratorLine, ConfiguredRoster, RosterModelKey, SnapshotCollaborators } from '../types.js';
 import { PROFILE_SUFFICIENT_OCCASIONS } from '../constants.js';
-import { keyOf } from '../core/agent-key.js';
+import { RETAINED_SPECIALISTS, V2_ROLES, keyOf } from '../core/agent-key.js';
+import { samsDebug } from '../core/debug.js';
 import { attributionValid, type AttributionRow } from '../session/served-model.js';
 import { eventTimeMs } from '../core/entry-events.js';
 import { isProfile, navigation, newestCreated, type SnapshotData, type SnapshotRow } from './snapshot-data.js';
@@ -42,18 +43,27 @@ export function profilePair(subjectId: string | null): string | null {
 }
 export const isPerModelProfile = (row: Pick<SnapshotRow, 'subject_id'>) => profilePair(row.subject_id) !== null;
 
-/** One indexed read per start: attributed rows only, each re-checked against its stored inputs (CP §4.3). */
+/**
+ * One indexed read per start: attributed rows only, each re-checked against its stored inputs (CP §4.3). A database
+ * before migration 22 has no model column, so nothing is attributed. Any other read failure is a fault, not an absence:
+ * it is logged and the start goes on without cards rather than failing.
+ */
 export function readAttributedAssessments(db: Database, selectedMs: number): AttributedAssessment[] {
   type Row = AttributionRow & { quality_rating: string | null; task_type: string | null };
   let rows: Row[];
-  const statement = (() => {
-    try {
-      return db.prepare<Row, []>(`SELECT agent_id, session_id, assessed_session_id, created_at, notes, quality_rating, task_type,
-        model, model_basis, model_evidence FROM session_agents WHERE model IS NOT NULL`);
-    } catch { return null; } // a database before migration 22 has no model column: nothing is attributed
-  })();
-  if (!statement) return [];
-  try { rows = statement.all(); } finally { statement.finalize(); }
+  try {
+    const columns = db.prepare<{ name: string }, []>("SELECT name FROM pragma_table_xinfo('session_agents')");
+    let hasModel: boolean;
+    try { hasModel = columns.all().some(column => column.name === 'model'); } finally { columns.finalize(); }
+    if (!hasModel) return [];
+    const statement = db.prepare<Row, []>(`SELECT agent_id, session_id, assessed_session_id, created_at, notes, quality_rating, task_type,
+      model, model_basis, model_evidence FROM session_agents WHERE model IS NOT NULL`);
+    try { rows = statement.all(); } finally { statement.finalize(); }
+  } catch (error) {
+    samsDebug.warn('injection', 'Attributed assessments unreadable; Collaborators shows no cards', {
+      error: error instanceof Error ? error.message : String(error) });
+    return [];
+  }
   const result: AttributedAssessment[] = [];
   for (const row of rows) {
     if (!attributionValid(row)) continue;
@@ -124,7 +134,9 @@ export function selectCollaborators(input: {
   const rowsByPair = new Map<string, AttributedAssessment[]>();
   for (const row of assessments) { const list = rowsByPair.get(row.pair) ?? []; list.push(row); rowsByPair.set(row.pair, list); }
   const cardOf = (pair: string, sparse: boolean) => pairCard(rowsByPair.get(pair) ?? [], sparse);
-  const lastAssessed = new Map([...rowsByPair].map(([pair, rows]) => [pair, Math.max(...rows.map(row => row.createdMs))]));
+  // Planner order (least recently assessed first) uses the rated rows the card counts, so it agrees with each card's last.
+  const lastAssessed = new Map<string, number>();
+  for (const pair of rowsByPair.keys()) { const last = cardOf(pair, false).lastMs; if (last > -Infinity) lastAssessed.set(pair, last); }
 
   const profilesByPair = new Map<string, SnapshotRow[]>();
   for (const row of input.current) {
@@ -142,8 +154,10 @@ export function selectCollaborators(input: {
 
   if (roster.status !== 'known') {
     // §7.5: one compact line per mapped role with attributed evidence or per-model profiles; no bodies, no predecessors.
+    // Unmapped and retired IDs (associate-chatgpt, state-updater, principal-gemini, odd spellings) join no role.
+    const mapped = new Set<string>([...V2_ROLES, ...RETAINED_SPECIALISTS]);
     const roles = [...new Set([...assessments.map(row => row.agentKey),
-      ...[...profilesByPair.keys()].map(pair => pair.slice(0, pair.indexOf(':')))])].sort();
+      ...[...profilesByPair.keys()].map(pair => pair.slice(0, pair.indexOf(':')))])].filter(role => mapped.has(role)).sort();
     const lines = roles.map(role => {
       const pairs = [...rowsByPair.keys()].filter(pair => pair.startsWith(`${role}:`))
         .map(pair => ({ model: pair.slice(role.length + 1), card: cardOf(pair, false) }))
@@ -158,7 +172,16 @@ export function selectCollaborators(input: {
   }
 
   const headings: SnapshotCollaborators['headings'] = [];
-  const shownPredecessors = new Map<string, Set<string>>();
+  // A predecessor is "no longer enabled" only when no heading of its role enables it: before the switchover two old IDs
+  // can map to one role (session 4's F1). Where a role's shared predecessor first nested, by successor and heading.
+  const roleEnabled = new Map<string, Set<string>>();
+  for (const agent of roster.agents) {
+    if (agent.keys === undefined) continue;
+    const role = keyOf(agent.name), enabled = roleEnabled.get(role) ?? new Set<string>();
+    for (const key of agent.keys) enabled.add(key.model);
+    roleEnabled.set(role, enabled);
+  }
+  const shownPredecessors = new Map<string, Map<string, { heading: string; successor: string }>>();
   for (const agent of roster.agents) {
     const lines: CollaboratorLine[] = [];
     if (agent.keys === undefined) {
@@ -169,27 +192,35 @@ export function selectCollaborators(input: {
     }
     const role = keyOf(agent.name);
     const models = [...new Set(agent.keys.map(key => key.model))];
-    const enabled = new Set(models);
+    const enabled = roleEnabled.get(role)!;
     const unassessed: string[] = [];
     for (const model of models) {
       const pair = pairKey(role, model);
       const label = modelLabel(model, agent.keys.filter(key => key.model === model));
       const card = cardOf(pair, true);
       const predecessor = predecessors[role]?.[model];
-      const shown = shownPredecessors.get(role) ?? new Set<string>();
-      const showPredecessor = !!predecessor && !enabled.has(predecessor) && card.occasions < K && !shown.has(predecessor);
+      const shown = shownPredecessors.get(role) ?? new Map<string, { heading: string; successor: string }>();
+      const declared = !!predecessor && !enabled.has(predecessor) && card.occasions < K;
+      const showPredecessor = declared && !shown.has(predecessor!);
+      // A predecessor two successors share nests once; the later successor points back to it (session 4, answer 3).
+      const firstShown = declared && !showPredecessor ? shown.get(predecessor!) : undefined;
       visiblePairs.add(pair);
       const group = profilesByPair.get(pair);
       if (group && !pairGroups.has(pair)) {
         pairGroups.set(pair, group); reservedRows.push(...group);
         lines.push({ kind: 'profile', pair, agent_line: `Agent: ${agent.name} · ${label} · ${card.text ?? 'not yet assessed here'}` });
-      } else if (card.occasions === 0 && !showPredecessor) {
+      } else if (card.occasions === 0 && !showPredecessor && !firstShown) {
         unassessed.push(label); continue;
       } else {
         lines.push({ kind: 'text', text: `- ${label}: ${card.text ?? 'not yet assessed here'}` });
       }
+      if (firstShown) {
+        const where = firstShown.heading === agent.name ? firstShown.successor : `${firstShown.heading}'s ${firstShown.successor}`;
+        lines.push({ kind: 'text', text: `  - replaced ${shortModel(predecessor!)}: its record is shown above, under ${where}` });
+        continue;
+      }
       if (!showPredecessor) continue;
-      shown.add(predecessor!); shownPredecessors.set(role, shown);
+      shown.set(predecessor!, { heading: agent.name, successor: modelId(model) }); shownPredecessors.set(role, shown);
       const previous = pairKey(role, predecessor!);
       visiblePairs.add(previous);
       const own = cardOf(previous, false);

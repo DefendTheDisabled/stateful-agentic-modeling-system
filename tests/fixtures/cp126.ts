@@ -1,8 +1,27 @@
 /** CP-stm-126 test fixtures: a project database carrying migration 22's columns, and a fixture HostSessionReader. */
 import type { Database } from 'bun:sqlite';
 import { createTestDb, seedProjectMeta } from './test-helpers.js';
-import { applyServedModelSchema } from '../../src/core/served-model-schema.js';
+import { SERVED_MODEL_COLUMNS, SERVED_MODEL_MIGRATION_VERSION, applyServedModelSchema } from '../../src/core/served-model-schema.js';
 import type { HostReply, HostSessionReader } from '../../src/session/served-model.js';
+
+/**
+ * A stored session_agents definition as migration 22 leaves it: ALTER TABLE ADD COLUMN inserts each column's text before
+ * the definition's closing parenthesis. For tests that pin the table text of a database migrated through 22.
+ */
+export function withServedModelColumns(storedTableSql: string): string {
+  const columns = SERVED_MODEL_COLUMNS.map(([name, type]) => `${name} ${type}`).join(', ');
+  return storedTableSql.replace(/\)(\s*STRICT)?\s*$/, (_match, strict: string | undefined) => `, ${columns})${strict ?? ''}`);
+}
+
+/**
+ * Takes a migrated database back to before migration 22 - index, columns and stamp - for tests that re-run an earlier
+ * migration (CP-068's classifier at 11 requires the exact nine-column table, state-model:2143).
+ */
+export function revertServedModelSchema(db: Database): void {
+  db.exec('DROP INDEX IF EXISTS idx_session_agents_model');
+  for (const [name] of [...SERVED_MODEL_COLUMNS].reverse()) db.exec(`ALTER TABLE session_agents DROP COLUMN ${name}`);
+  db.query('DELETE FROM schema_migrations WHERE version = ?').run(SERVED_MODEL_MIGRATION_VERSION);
+}
 
 /** createTestDb (applySchema only) plus migration 22's columns, the way runMigrations reaches them. */
 export function createCp126Db(sessions: string[] = ['dir1', 'dir2', 'dir3']): Database {

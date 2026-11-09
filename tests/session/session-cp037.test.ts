@@ -607,36 +607,23 @@ describe('sams_sql session_agents governance', () => {
     ).run(SA_SESSION);
   });
 
-  test('allows INSERT to session_agents in write mode', () => {
-    const result = executeSamsSQL(samsDb, samsDb, {
-      query: `INSERT INTO session_agents (session_id, agent_id, agent_role, task_type, task_description, quality_rating, notes)
-              VALUES ('${SA_SESSION}', 'agent_test', 'associate', 'review', 'Test task', 'high', 'Test notes')`,
-      mode: 'write',
-      write_tables: ['session_agents'],
-      reason: 'Test CP-037 session_agents governance',
+  // CP-stm-126 C3 supersedes CP-037's ordinary session_agents writes: sams_assessment records, corrects and
+  // deletes assessments, and ordinary sams_sql writes are refused with a pointer to it.
+  for (const [label, query] of [
+    ['INSERT', `INSERT INTO session_agents (session_id, agent_id, agent_role, task_type, task_description, quality_rating, notes)
+              VALUES ('${SA_SESSION}', 'agent_test', 'associate', 'review', 'Test task', 'high', 'Test notes')`],
+    ['UPDATE', `UPDATE session_agents SET notes = 'Updated notes' WHERE session_id = '${SA_SESSION}' AND agent_id = 'agent_test'`],
+    ['DELETE', `DELETE FROM session_agents WHERE session_id = '${SA_SESSION}' AND agent_id = 'agent_test'`],
+  ] as const) {
+    test(`refuses ordinary ${label} on session_agents in write mode with the sams_assessment pointer (CP-stm-126)`, () => {
+      expect(() => executeSamsSQL(samsDb, samsDb, {
+        query,
+        mode: 'write',
+        write_tables: ['session_agents'],
+        reason: 'CP-stm-126 refusal',
+      })).toThrow(/Assessments are recorded, corrected and deleted with sams_assessment\./);
     });
-    expect(result).not.toHaveProperty('error');
-  });
-
-  test('allows UPDATE on session_agents in write mode', () => {
-    const result = executeSamsSQL(samsDb, samsDb, {
-      query: `UPDATE session_agents SET notes = 'Updated notes' WHERE session_id = '${SA_SESSION}' AND agent_id = 'agent_test'`,
-      mode: 'write',
-      write_tables: ['session_agents'],
-      reason: 'Test CP-037 session_agents UPDATE',
-    });
-    expect(result).not.toHaveProperty('error');
-  });
-
-  test('allows DELETE on session_agents in write mode', () => {
-    const result = executeSamsSQL(samsDb, samsDb, {
-      query: `DELETE FROM session_agents WHERE session_id = '${SA_SESSION}' AND agent_id = 'agent_test'`,
-      mode: 'write',
-      write_tables: ['session_agents'],
-      reason: 'Cleanup test data',
-    });
-    expect(result).not.toHaveProperty('error');
-  });
+  }
 
   test('rejects session_agents write in read mode', () => {
     expect(() => {

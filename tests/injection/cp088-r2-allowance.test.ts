@@ -184,25 +184,27 @@ describe('CP-stm-088 r2 allotHeldSections - minimum shares, spare by priority, n
 
 describe('CP-stm-088 r2 graded shortening - least important entries first, one at a time, never dropped', () => {
   test('collaborator profiles shorten least recently active in this project first; never active first of all', async () => {
+    // CP-stm-126: profiles are per agent:model pair and order least recently assessed first, then by the agent's activity;
+    // with no assessments recorded, activity alone decides, as it did for CP-088's per-agent profiles.
     const agents = ['a', 'b', 'c'];
     for (const [i, name] of agents.entries()) {
-      seed(10 + i, { type: 'agent_state', section: 'Performance Patterns', subject: name, content: 'x'.repeat(3000) });
+      seed(10 + i, { type: 'agent_state', section: 'Performance Patterns', subject: `${name}:p/m`, content: 'x'.repeat(3000) });
     }
     session('sa', 'a', '2026-10-02 00:00:00'); session('sc1', 'c', '2026-10-03 00:00:00'); session('sc2', 'c', '2026-10-12 00:00:00');
     session('future', 'b', '2026-10-15 00:00:00'); // after selection: does not count
     expect(Object.fromEntries(readAgentActivity(db, Date.parse(T)))).toEqual({ a: Date.parse('2026-10-02T00:00:00Z'), c: Date.parse('2026-10-12T00:00:00Z') });
-    const roster: ConfiguredRoster = { status: 'known', agents: agents.map(name => ({ name, models: ['m'] })) };
+    const roster: ConfiguredRoster = { status: 'known', agents: agents.map(name => ({ name, models: ['p/m'], keys: [{ model: 'p/m' }] })) };
     const sets: string[][] = [];
     for (const budget of budgets) {
       const state = await select(budget, roster);
       const short = state.snapshot!.profiles.filter(p => p.representation.kind === 'summary').map(p => p.name);
       sets.push(short);
-      expect(state.snapshot!.profiles.map(p => p.name)).toEqual(agents); // shortened profiles stay in place
+      expect(state.snapshot!.profiles.map(p => p.name)).toEqual(agents.map(name => `${name}:p/m`)); // shortened profiles stay in place
       const block = formatStateBlock(state);
-      for (const name of agents) expect(block).toContain(`Agent: ${name} — m`);
-      if (short.length) expect(block).toContain(`collaborator profiles: ${short.length} of 3 as summary lines, least recently active in this project first`);
+      for (const name of agents) expect(block).toContain(`Agent: ${name} · m (p) · not yet assessed here`);
+      if (short.length) expect(block).toContain(`collaborator profiles: ${short.length} of 3 as summary lines, least recently assessed first`);
     }
-    expectPrefixes(sets, ['b', 'a', 'c']);
+    expectPrefixes(sets, ['b:p/m', 'a:p/m', 'c:p/m']);
   });
 
   test('standing pins shorten least recently changed or rated useful first', async () => {
@@ -286,9 +288,10 @@ describe('CP-stm-088 r2 graded shortening - least important entries first, one a
   });
 
   test('delivery accounting with mixed full and summary profiles: only full bodies are logged, nothing is reinforced', async () => {
-    const agents = ['ag-1', 'ag-2', 'ag-3', 'ag-4'].map(name => ({ name, models: ['m'] }));
+    // CP-stm-126: per agent:model pair profiles; with no assessments the most recently active agents keep full profiles.
+    const agents = ['ag-1', 'ag-2', 'ag-3', 'ag-4'].map(name => ({ name, models: ['p/m'], keys: [{ model: 'p/m' }] }));
     agents.forEach((agent, i) => {
-      seed(80 + i, { type: 'agent_state', section: 'Performance Patterns', subject: agent.name, content: `${agent.name} `.repeat(400) });
+      seed(80 + i, { type: 'agent_state', section: 'Performance Patterns', subject: `${agent.name}:p/m`, content: `${agent.name} `.repeat(400) });
       session(`s-${i}`, agent.name, `2026-10-1${i} 00:00:00`);
     });
     const credit = () => db.query('SELECT entry_id,access_count,last_accessed_at,storage_strength FROM state_entries ORDER BY id').all();
@@ -406,7 +409,7 @@ describe('CP-stm-088 r2 display fixes', () => {
     expect(block).toContain('\n\n## Kept in view\n### p:4 · ');
     expect(block).not.toContain('Standing pins');
     expect(block).toMatch(/· invalidated ×2 · p:5 Title 5 \(observation\) — summary when retired: Old claim\n/);
-    expect(block).toContain('- x — a: p/m (variant max)');
+    expect(block).toContain('**x**\n- a: p/m (variant max)'); // CP-stm-126: each roster agent heads its block; without structured keys, no card
     expect(block).toContain('Session Performance records (assessments of single sessions): 2;');
     expect(block).toMatch(/\(These \d+ lines show the most recently changed entries, each entry once with any replaced versions counted, back to \d{4}-\d{2}-\d{2}; \d+ entries changed in the last 7 days\.\)/);
     expect(block).toContain('\nStatus is shown unless it is asserted or verified; confidence is shown unless it is 0.8.\n');

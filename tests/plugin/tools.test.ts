@@ -90,6 +90,7 @@ describe('createOpenCodeTools', () => {
 
     expect(toolNames).toEqual([
       'file_search',
+      'sams_assessment', // CP-stm-126 C3
       'sams_citers',
       'sams_finding',
       'sams_get_state',
@@ -129,7 +130,7 @@ describe('createOpenCodeTools', () => {
     // and the check stays live if the exact value below is later changed.
     expect(tools.sams_sql.description).not.toMatch(/\byou(?:r|rs)?\b/iu);
     expect(tools.sams_sql.description).toBe(
-      "Execute governed SQL against SAMS databases. mode:'read' (default) runs one statement on a read-only connection to this project's database, another registered project's (project), or the federation database (target:'federation'); at most 1,000 rows are returned. There is no enforced time limit: a query over five seconds is noted afterwards only when debug logging is enabled. mode:'write' uses the primary connection with a table allowlist and rejects malformed non-scalar bind values before SQL. Ordinary project_meta writes use a closed single-key value UPDATE grammar, plus one exact insert-once migration_manifest exception; generic project_meta INSERT remains forbidden. mode:'maintenance' is the state-manager-only privileged recovery/correction path for this project: Class A content/derived/metadata edits are refused and redirected to sams_update/sams_supersede; Class B safe columns + recoverable tables are permitted (audited, before-images captured); Class C audit/identity/schema/FTS floors are refused.",
+      "Execute governed SQL against SAMS databases. mode:'read' (default) runs one statement on a read-only connection to this project's database, another registered project's (project), or the federation database (target:'federation'); at most 1,000 rows are returned. There is no enforced time limit: a query over five seconds is noted afterwards only when debug logging is enabled. mode:'write' uses the primary connection with a table allowlist and rejects malformed non-scalar bind values before SQL. Ordinary project_meta writes use a closed single-key value UPDATE grammar, plus one exact insert-once migration_manifest exception; generic project_meta INSERT remains forbidden. Assessment rows (session_agents) are written with sams_assessment, not ordinary writes. mode:'maintenance' is the state-manager-only privileged recovery/correction path for this project: Class A content/derived/metadata edits are refused and redirected to sams_update/sams_supersede; Class B safe columns + recoverable tables are permitted (audited, before-images captured); Class C audit/identity/schema/FTS floors are refused.",
     );
 
     const args = tools.sams_sql.args as Record<string, { description?: string }>;
@@ -688,7 +689,7 @@ describe('samsPlugin', () => {
 
     expect(hooks.tool).toBeDefined();
     const toolMap = hooks.tool as Record<string, unknown>;
-    expect(Object.keys(toolMap).length).toBe(16); // CP-stm-104 adds sams_finding; CP-stm-109 C2 adds sams_citers
+    expect(Object.keys(toolMap).length).toBe(17); // CP-stm-104 adds sams_finding; CP-stm-109 C2 adds sams_citers; CP-stm-126 adds sams_assessment
     expect(toolMap.sams_write).toBeDefined();
     expect(toolMap.sams_search).toBeDefined();
     expect(toolMap.session_list).toBeDefined();

@@ -462,6 +462,8 @@ const FROZEN_TOOL_NAMES = [
   'sams_finding',
   // CP-stm-109 C2 adds the state-manager-only read-only citer lookup, under its own authority.
   'sams_citers',
+  // CP-stm-126 C3 adds the state-manager-only assessment record tool (session_agents writes), under its own authority.
+  'sams_assessment',
 ] as const;
 
 /**
@@ -534,8 +536,12 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Re-pinned by CP-stm-108 stream B: migration 21 cp108_vector_space_switch (ISC 12818 registry), schema and seed
     // only via vector-switch-schema.ts after genuine 20, with the pre-lock/under-lock slot/name guard
     // (vectorSwitchSlotConflict). CP-062's own no-DDL claim below is unchanged. Previous pin 8c689386..
+    // Re-pinned by CP-stm-126 C1 (v2 line): migration 22 cp126_served_model_attribution (ISC 16470 provisional registry),
+    // four nullable session_agents columns and one partial index via served-model-schema.ts after genuine 21, with the
+    // pre-lock/under-lock slot/name guard (servedModelSlotConflict). CP-062's own no-DDL claim below is unchanged.
+    // Previous pin c1b53053..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('c1b53053a20bbe54c8a1d07e83b7facb347c74f293cf7b0eaf0233a171c167a5');
+      .toBe('9432102ecb712f3e3d46d337f8f29be42ee908270127174eb154ae0fafa8b50d');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:

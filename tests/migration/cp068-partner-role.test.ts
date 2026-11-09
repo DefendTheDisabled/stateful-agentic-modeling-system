@@ -31,6 +31,7 @@ import {
   MigrationSlotConflictError,
 } from '../../src/core/migrations.js';
 import { applyPreCp068Schema, substituteHistoricalSessionAgents } from '../fixtures/historical-schema.js';
+import { revertServedModelSchema, withServedModelColumns } from '../fixtures/cp126.js';
 
 const PRE_CP068_VERSION = CP068_MIGRATION_VERSION - 1;
 
@@ -198,7 +199,8 @@ describe('CP-068 T-02 / T-19 — fresh database', () => {
     const sql = db.query<{ sql: string }, []>(
       "SELECT sql FROM sqlite_master WHERE type='table' AND name='session_agents'"
     ).get()!.sql;
-    expect(sql).toBe(toStoredDdl(SESSION_AGENTS_TABLE_DDL));
+    // CP-stm-126: migration 22 adds its four columns after CP-068; the base definition is unchanged (state-model:2143).
+    expect(sql).toBe(withServedModelColumns(toStoredDdl(SESSION_AGENTS_TABLE_DDL)));
     expect(sql).toContain(`CONSTRAINT ${SESSION_AGENTS_ROLE_CONSTRAINT_NAME}`);
     db.close();
   });
@@ -346,7 +348,9 @@ describe('CP-068 T-03 — idempotence and re-entry', () => {
     expect(runMigrations(db).success).toBe(true);
     const snapshot = allRows(db);
 
-    // Delete the CP-068 stamp and every later stamp so getCurrentVersion's MAX regresses.
+    // Delete the CP-068 stamp and every later stamp so getCurrentVersion's MAX regresses. CP-stm-126: migration 22's
+    // columns go with its stamp, so CP-068 re-enters against its own nine-column table (state-model:2143).
+    revertServedModelSchema(db);
     db.exec(`DELETE FROM schema_migrations WHERE version >= ${CP068_MIGRATION_VERSION}`);
     const again = runMigrations(db);
 
@@ -578,7 +582,7 @@ describe('CP-068 C-05 — runner concurrency, stamp and FK contract', () => {
     expect(roleCount(db, 'principal-partner')).toBe(4);
     expect(db.query<{ sql: string }, []>(
       "SELECT sql FROM sqlite_master WHERE type='table' AND name='session_agents'"
-    ).get()!.sql).toBe(CP068_OLD_SESSION_AGENTS_DDL);
+    ).get()!.sql).toBe(withServedModelColumns(CP068_OLD_SESSION_AGENTS_DDL)); // CP-stm-126: 22 runs above the skipped 11, like 12-21
     expect(db.query<{ foreign_keys: number }, []>('PRAGMA foreign_keys').get()!.foreign_keys).toBe(1);
     db.close();
   });

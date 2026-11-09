@@ -6,6 +6,7 @@ import type {
 } from '../types.js';
 import { isActiveEntryType } from '../types.js';
 import { ownCitationPattern } from '../core/citations.js';
+import { PROFILE_SUFFICIENT_OCCASIONS } from '../constants.js';
 
 // ─── CP-stm-100: model-visible start strings (CP Appendix A.1–A.2) ─────────────────────────────────────────────────
 
@@ -456,11 +457,12 @@ function formatRecentEvent(event: SnapshotEvent, project: string, shown: Set<str
 
 /** CP-stm-126 §7.2: the Collaborators legend, defining the occasion once. */
 export const COLLABORATORS_LEGEND = 'Assessed occasions here, by agent and model. An occasion is one director session\'s '
-  + 'assessments on one UTC day; (<8) marks fewer than the 8 counted as enough. Counts are assessments, not measures of '
+  + `rated assessments on one UTC day; (<${PROFILE_SUFFICIENT_OCCASIONS}) marks fewer than the ${PROFILE_SUFFICIENT_OCCASIONS} counted as enough. Counts are assessments, not measures of `
   + 'ability. A replaced model shows only where its replacement is recorded.';
 /** CP-stm-126 §7.5: the unknown-roster form's opening line. */
-export const COLLABORATORS_UNKNOWN_ROSTER = 'Configured agent membership is unknown; each agent\'s assessed models are '
-  + 'listed with their occasion counts here, without profile bodies or replaced models.';
+export const COLLABORATORS_UNKNOWN_ROSTER = 'Configured agent membership is unknown; each role\'s assessed models are '
+  + 'listed with their occasion counts here (an occasion is one director session\'s rated assessments on one UTC day), '
+  + 'without profile bodies or replaced models.';
 
 function indent(text: string, prefix: string): string {
   return text.split('\n').map(line => `${prefix}${line}`).join('\n');

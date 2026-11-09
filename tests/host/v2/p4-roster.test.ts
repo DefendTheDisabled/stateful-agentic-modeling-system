@@ -14,9 +14,11 @@ describe('CP107 P4-T6 configured roster', () => {
       { id: 'inherited', name: 'Inherited' },
     ]);
     expect(await acquireConfiguredRoster(host)).toEqual({ status: 'known', agents: [
-      { name: 'profiled', models: ['fast: provider/small', 'deep: provider/large (variant max)'] },
-      { name: 'scalar', models: ['provider/scalar-model (variant high)'] },
-      { name: 'inherited', models: ["inherits the session's model"] },
+      // CP-stm-126 C4: structured model keys beside the display strings.
+      { name: 'profiled', models: ['fast: provider/small', 'deep: provider/large (variant max)'],
+        keys: [{ model: 'provider/small', alias: 'fast' }, { model: 'provider/large', alias: 'deep', variant: 'max' }] },
+      { name: 'scalar', models: ['provider/scalar-model (variant high)'], keys: [{ model: 'provider/scalar-model', variant: 'high' }] },
+      { name: 'inherited', models: ["inherits the session's model"], keys: [] },
     ] });
     expect(await acquireConfiguredRoster({ agent: { list: async () => [ { id: 'bare-array-is-not-native' } ] } }))
       .toEqual({ status: 'unknown', reason: 'invalid_response' });
@@ -29,8 +31,8 @@ describe('CP107 P4-T6 configured roster', () => {
     // Disabled agents have already been removed by Core's post-config transform. No editor/config scan occurs.
     const roster = await acquireConfiguredRoster(context(data));
     expect(roster).toEqual({ status: 'known', agents: [
-      { name: 'hidden-configured', models: ["inherits the session's model"] },
-      { name: 'custom', models: ["inherits the session's model"] },
+      { name: 'hidden-configured', models: ["inherits the session's model"], keys: [] },
+      { name: 'custom', models: ["inherits the session's model"], keys: [] },
     ] });
   });
 

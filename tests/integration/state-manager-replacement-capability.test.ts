@@ -12,6 +12,7 @@ import {
 import { join, resolve } from 'node:path';
 import { SAMS_WRITE_TOOLS } from '../../src/constants.js';
 import { applySchema } from '../../src/core/schema.js';
+import { applyServedModelSchema } from '../../src/core/served-model-schema.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { applyWriteToolRestrictions } from '../../src/plugin/config-hook.js';
 import { SessionManager } from '../../src/plugin/session.js';
@@ -471,6 +472,7 @@ function createSamsFixture(root: string, sessionId: string): SamsFixture {
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA foreign_keys = ON');
   applySchema(db);
+  applyServedModelSchema(db); // CP-stm-126 migration 22 columns, which production databases carry.
   seedProjectMeta(db, 'cp061-fixture');
   db.query("INSERT OR REPLACE INTO project_meta (key, value) VALUES ('project_uuid', 'cp061-fixture-uuid')").run();
   const projectPath = join(root, 'sams-project');
@@ -1092,7 +1094,7 @@ describe('historical CP-061 state-manager replacement capability evidence', () =
     const sams = createSamsFixture(root, 'ses-rc-registration');
     try {
       expect(Object.keys(sams.tools).sort()).toEqual([
-        'file_search', 'sams_citers', 'sams_finding', 'sams_get_state', 'sams_merge', 'sams_rate_retrieval',
+        'file_search', 'sams_assessment', 'sams_citers', 'sams_finding', 'sams_get_state', 'sams_merge', 'sams_rate_retrieval',
         'sams_search', 'sams_sql', 'sams_status', 'sams_supersede', 'sams_update', 'sams_write',
         'session_info', 'session_list', 'session_read', 'session_search',
       ]);
@@ -1354,6 +1356,7 @@ describe('historical CP-061 state-manager replacement capability evidence', () =
         let dedupReadCalls = 0;
         let insertCalls = 0;
         let repeatSuppressed = false;
+        let ordinaryInsertRefused = false;
         let lastDedupRows: any[] = [];
         const source = scenario('RC-11');
         const stateManagerCanonicalSelect = source.stateManagerCanonicalSelect!;
@@ -1400,6 +1403,8 @@ describe('historical CP-061 state-manager replacement capability evidence', () =
             if (schemaSelectExact.error || Number(schemaSelectExact.row_count ?? 0) !== 0) {
               throw new WitnessOperationError('SCHEMA_SELECT_EXACT_FAILED');
             }
+            // CP-stm-126 C3: the historical byte-exact ordinary INSERT is now refused with the sams_assessment
+            // pointer, and sams_assessment records the structured row.
             const schemaInsertExact = await invokeTool(sams, 'sams_sql', {
               mode: 'write',
               query: schemaCanonicalInsert,
@@ -1410,7 +1415,19 @@ describe('historical CP-061 state-manager replacement capability evidence', () =
               write_tables: ['session_agents'],
               reason: 'Disposable byte-exact documented schema INSERT proof',
             });
-            if (schemaInsertExact.error) throw new WitnessOperationError('SCHEMA_INSERT_EXACT_FAILED');
+            if (!String(schemaInsertExact.error ?? '').includes('Assessments are recorded, corrected and deleted with sams_assessment.')) {
+              throw new WitnessOperationError('SCHEMA_INSERT_NOT_REFUSED');
+            }
+            ordinaryInsertRefused = true;
+            const recorded = await sams.tools.sams_assessment!.execute({
+              action: 'record',
+              assessments: [{
+                session_id: 'ses-rc11', agent_id: 'associate-gpt', agent_role: 'associate',
+                task_type: 'technical_audit', task_description: taskDescription, quality_rating: 'high',
+                notes: assessmentText,
+              }],
+            } as any, sams.ctx);
+            if (!/^row \d+: associate-gpt /.test(recorded)) throw new WitnessOperationError(`ASSESSMENT_RECORD_FAILED:${recorded}`);
             insertCalls++;
             schemaProbesCompleted = true;
           },
@@ -1469,7 +1486,8 @@ describe('historical CP-061 state-manager replacement capability evidence', () =
           schemaCanonicalSelect,
           schemaExactSelectAccepted: true,
           schemaCanonicalInsert,
-          schemaExactInsertAccepted: true,
+          schemaExactInsertAccepted: false,
+          cp126StructuredWrite: { tool: 'sams_assessment', ordinaryInsertRefused: ordinaryInsertRefused as true },
           schemaTransportNormalization: 'none',
           dedupReadCalls,
           insertCalls,

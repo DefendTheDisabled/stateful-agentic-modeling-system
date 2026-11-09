@@ -14,6 +14,9 @@ import { observeStartFit } from '../../src/injection/start-fit.js';
 import { CONFIG_DEFAULTS, resolveConfig, type ModelPredecessors } from '../../src/plugin/config.js';
 import { acquireConfiguredRoster } from '../../src/host/v2/roster.js';
 import { createCp126Db } from '../fixtures/cp126.js';
+import { readAttributedAssessments, selectCollaborators } from '../../src/injection/collaborators.js';
+import type { SnapshotData } from '../../src/injection/snapshot-data.js';
+import { createTestDb } from '../fixtures/test-helpers.js';
 import { cleanupDb } from '../fixtures/test-helpers.js';
 
 const T = '2026-11-08T12:00:00.000Z';
@@ -138,8 +141,34 @@ describe('CP-stm-126 T5: declared predecessors', () => {
     expect(text).not.toContain('gpt-5-sol');
     const shared = { associate: { [SOL]: SOL0, 'openai/gpt-6-astra': SOL0 } };
     const twice = collaborators(await start({ status: 'known', agents: [agent('associate', SOL, 'openai/gpt-6-astra')] }, shared));
-    expect(twice.match(/replaced gpt-6-sol/g)).toHaveLength(1);
+    expect(twice.match(/replaced gpt-6-sol \(openai\), no longer enabled/g)).toHaveLength(1);
     expect(twice.indexOf('replaced gpt-6-sol')).toBeLessThan(twice.indexOf('gpt-6-astra'));
+    // The later successor points back to it (session 4's answer 3), naming the other heading when it is under one.
+    expect(twice).toContain('- gpt-6-astra (openai): not yet assessed here\n  - replaced gpt-6-sol (openai): its record is shown above, under gpt-6.1-sol');
+    const across = collaborators(await start({ status: 'known', agents: [agent('associate-gpt', SOL), agent('associate-opus', 'openai/gpt-6-astra')] }, shared));
+    expect(across).toContain("  - replaced gpt-6-sol (openai): its record is shown above, under associate-gpt's gpt-6.1-sol");
+  });
+  test('per-role enabled set (F1): a predecessor enabled under another heading of the role is not nested; disabled everywhere it is', async () => {
+    const OPUS55 = 'anthropic/opus-5-5', OPUS5 = 'anthropic/opus-5';
+    const seed = { associate: { [OPUS55]: OPUS5 } };
+    assess('associate-opus', 'dir1', '2026-10-01 10:00:00', OPUS55);
+    assess('associate-fable', 'dir2', '2026-10-02 10:00:00', OPUS5);
+    const split = collaborators(await start({ status: 'known', agents: [agent('associate-opus', OPUS55), agent('associate-fable', OPUS5)] }, seed));
+    expect(split).not.toContain('replaced opus-5 (anthropic)');
+    expect(card(split, 'opus-5 (anthropic)')).toContain('assessed on 1 occasion here (<8)');
+    const sameHeading = collaborators(await start({ status: 'known', agents: [agent('associate-opus', OPUS55, OPUS5)] }, seed));
+    expect(sameHeading).not.toContain('  - replaced');
+    const disabled = collaborators(await start({ status: 'known', agents: [agent('associate-opus', OPUS55)] }, seed));
+    expect(disabled).toContain("  - replaced opus-5 (anthropic), no longer enabled; its own record, not opus-5-5's: assessed on 1 occasion here");
+  });
+  test('planner order (F2) uses the rated rows the card counts: a newer unrated row does not make a pair recently assessed', () => {
+    assess('associate', 'dir1', '2026-10-01 10:00:00', SOL);
+    assess('associate', 'dir2', '2026-11-01 10:00:00', SOL, { rating: null });
+    const select = () => selectCollaborators({ db, data: { selectedMs: Date.parse(T) } as SnapshotData, current: [],
+      roster: { status: 'known', agents: [agent('associate', SOL)] }, predecessors: {}, displayId: id => id });
+    expect(select().lastAssessed.get(`associate:${SOL}`)).toBe(Date.parse('2026-10-01T10:00:00Z'));
+    db.exec("UPDATE session_agents SET quality_rating = 'high' WHERE quality_rating IS NULL");
+    expect(select().lastAssessed.get(`associate:${SOL}`)).toBe(Date.parse('2026-11-01T10:00:00Z'));
   });
   test('the setting reaches the composer through resolved config: global, custom and project layers merged per pair', async () => {
     const root = mkdtempSync(join(tmpdir(), 'cp126-layers-'));
@@ -166,7 +195,7 @@ describe('CP-stm-126 T7: session start', () => {
     occasions(2, 'associate', SOL);
     const state = await start({ status: 'known', agents: [agent('associate-gpt', SOL)] });
     const text = collaborators(state);
-    expect(text).toContain("An occasion is one director session's assessments on one UTC day; (<8) marks fewer than the 8 counted as enough.");
+    expect(text).toContain("An occasion is one director session's rated assessments on one UTC day; (<8) marks fewer than the 8 counted as enough.");
     const block = formatStateBlock(state);
     expect(block).not.toContain('Associate-GPT blended');
     expect(state.metadata.represented_entry_ids).not.toContain('p:1');
@@ -203,6 +232,7 @@ describe('CP-stm-126 T7: session start', () => {
   });
   test('1(a)/(b): under a tight allowance only written pair profiles shorten; cards stay; start fit counts pair profiles', async () => {
     profile(2, 'associate:openai/gpt-6.1-sol', 'Associate on Sol');
+    profile(3, 'associate:openai/gpt-6-sol', 'Associate on Sol 6'); // a shown predecessor's profile: held as a summary, never counted
     for (let i = 0; i < 40; i++) profile(100 + i, `x-${i}`, `Filler ${i} ${'y'.repeat(400)}`);
     db.exec("UPDATE state_entries SET injection_priority = 'ALWAYS_LOADED', type = 'observation', section = NULL WHERE entry_id LIKE 'p:1__'");
     occasions(2, 'associate', SOL);
@@ -215,20 +245,49 @@ describe('CP-stm-126 T7: session start', () => {
     const fit = observeStartFit(state, T, 's', null)!;
     expect(fit.entries.collaborators).toBe(1);
     expect(fit.ids).toContain('p:2');
+    expect(fit.ids).not.toContain('p:3');
+    expect(text).toContain('Associate on Sol 6 summary');
     expect(formatStateBlock(state)).toContain('least recently assessed first');
+  });
+  test('1(c): an opening naming a shown predecessor profile says it is a summary line below and does not list it again', async () => {
+    profile(3, 'associate:openai/gpt-6-sol', 'Associate on Sol 6');
+    occasions(2, 'associate', SOL);
+    const state = await getContext(db, { session_id: 's', max_tokens: 100000, user_prompt: 'Please read p:3 before starting.' }, undefined,
+      undefined, undefined, { ...CONFIG_DEFAULTS, model_predecessors: SEED }, undefined, { roster: { status: 'known', agents: [agent('associate', SOL)] } });
+    const block = formatStateBlock(state);
+    const at = block.indexOf("## This project's entries named");
+    expect(at).toBeGreaterThan(-1);
+    const named = block.slice(at, block.indexOf('\n## ', at + 5));
+    expect(named).toMatch(/p:3.*as a summary line below/);
+    expect(block.match(/Associate on Sol 6 summary/g)).toHaveLength(1);
+    expect(state.snapshot!.index.map(entry => entry.entry_id)).not.toContain('p:3');
   });
   test('unknown roster: one compact line per agent, no bodies, no predecessor cards, no disabled generations as cards', async () => {
     profile(2, 'associate:openai/gpt-6.1-sol', 'Associate on Sol');
     profile(1, 'associate-gpt', 'Associate-GPT blended');
     occasions(3, 'associate-gpt', SOL0); occasions(2, 'associate', SOL);
+    occasions(2, 'associate-chatgpt', SOL0); // an unmapped historical ID joins no role (F3)
     const state = await start({ status: 'unknown', reason: 'timeout' });
     const text = collaborators(state);
     expect(text).toContain('Configured agent membership is unknown');
+    expect(text).toContain("(an occasion is one director session's rated assessments on one UTC day)");
+    expect(text).not.toContain('- associate-chatgpt');
     expect(text).toContain('- associate: gpt-6-sol (openai) 3 occasions, gpt-6.1-sol (openai) 2 occasions · per-model profiles p:2 (gpt-6.1-sol)');
     expect(text).not.toContain('  - replaced');
     expect(text).not.toContain('Associate on Sol body');
     expect(formatStateBlock(state)).not.toContain('Associate-GPT blended');
     expect(state.snapshot!.index.map(entry => entry.entry_id)).not.toContain('p:2');
+  });
+  test('the attributed read (F4): before migration 22 nothing is attributed; a broken schema is logged as a fault and reads none', () => {
+    occasions(1, 'associate', SOL);
+    expect(readAttributedAssessments(db, Date.parse(T))).toHaveLength(1);
+    const before22 = createTestDb().db;
+    expect(readAttributedAssessments(before22, Date.parse(T))).toEqual([]);
+    const broken = createTestDb().db;
+    broken.exec('ALTER TABLE session_agents ADD COLUMN model TEXT'); // model without its sibling columns: a fault, not an absence
+    expect(() => readAttributedAssessments(broken, Date.parse(T))).not.toThrow();
+    expect(readAttributedAssessments(broken, Date.parse(T))).toEqual([]);
+    before22.close(); broken.close();
   });
   test('v2 roster membership: a hidden compatibility definition is not a roster agent; a hidden specialist is', async () => {
     const roster = await acquireConfiguredRoster({ agent: { list: async () => ({ data: [

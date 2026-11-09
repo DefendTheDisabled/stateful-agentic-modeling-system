@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { getMigrationManifest, initializeProjectDatabase, runMigrations } from '../../src/core/migrations.js';
-import { SESSION_AGENTS_INDEX_DDL, SESSION_AGENTS_TABLE_DDL, SESSION_AGENTS_VIEW_DDL } from '../../src/core/schema.js';
+import { SESSION_AGENTS_INDEX_DDL, SESSION_AGENTS_TABLE_DDL, SESSION_AGENTS_VIEW_DDL, ensureIndexTables } from '../../src/core/schema.js';
 import { SERVED_MODEL_MIGRATION_NAME, SERVED_MODEL_MIGRATION_VERSION, servedModelSchemaPresent } from '../../src/core/served-model-schema.js';
 import { applyPreCp068Schema } from '../fixtures/historical-schema.js';
 import { admitDatabase } from '../../src/host/v2/admission.js';
@@ -120,6 +120,33 @@ describe('CP-stm-126 T1: slot 22 bound to number and name (state-model:1460)', (
     const result = runMigrations(orphan);
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/CP108_MIGRATION_STAMP_MISSING|CP126_PREDECESSOR_MISSING_OR_FOREIGN/);
+  });
+  test('re-entry after the 22 stamp is removed is exact and adds nothing; a column or index in another form refuses unstamped', () => {
+    const again = at21();
+    const before = definition(again);
+    expect(runMigrations(again)).toMatchObject({ success: true, applied: [SERVED_MODEL_MIGRATION_VERSION] });
+    expect(definition(again)).toEqual(before);
+    // Confusable: one of the four names present, added by something else, without the others.
+    const partial = fresh();
+    partial.exec(`DROP VIEW agent_task_affinity; DROP TABLE session_agents; ${SESSION_AGENTS_TABLE_DDL} ${SESSION_AGENTS_VIEW_DDL}
+      ${SESSION_AGENTS_INDEX_DDL.join(' ')} DELETE FROM schema_migrations WHERE version = 22; ALTER TABLE session_agents ADD COLUMN model TEXT;`);
+    const refused = runMigrations(partial);
+    expect(refused.success).toBe(false);
+    expect(refused.error).toContain('CP126_COLUMN_CONFLICT');
+    expect(partial.query('SELECT 1 FROM schema_migrations WHERE version = 22').get()).toBeNull();
+    const index = at21();
+    index.exec('DROP INDEX idx_session_agents_model; CREATE INDEX idx_session_agents_model ON session_agents(model)');
+    expect(runMigrations(index).error).toContain('CP126_INDEX_CONFLICT');
+  });
+  test('index reconstruction (B1) refuses a foreign 22 before touching anything; the true 22 does not', () => {
+    const foreign = at21();
+    foreign.query("INSERT INTO schema_migrations (version, name) VALUES (22, 'cp999_other')").run();
+    foreign.exec("INSERT INTO project_meta(key,value) VALUES('session_embedding_cursor','42')");
+    const refused = ensureIndexTables(foreign);
+    expect(refused.outcome).toBe('refused');
+    expect(refused.error).toContain('CP126_MIGRATION_SLOT_CONFLICT');
+    expect(foreign.query("SELECT value FROM project_meta WHERE key='session_embedding_cursor'").get()).toEqual({ value: '42' });
+    expect(ensureIndexTables(fresh()).outcome).not.toBe('refused');
   });
 });
 

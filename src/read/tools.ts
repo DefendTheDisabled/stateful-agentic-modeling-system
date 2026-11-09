@@ -2920,11 +2920,8 @@ export function executeSamsSQL(
       };
     } catch (err) {
       if (err instanceof SqlSecurityError) throw err;
-      const targetTable = extractTargetTable(request.query);
+      // CP-stm-126: session_agents is no longer an ordinary write table; sams_assessment owns its FK refusal.
       const message = sqliteExecutionMessage(err);
-      if (targetTable === 'session_agents' && /FOREIGN KEY constraint failed/i.test(message)) {
-        throw new SqlExecutionError("session_agents write failed: session_id is absent from this project's sessions table. Verify the intended session_id and project, then retry only with a confirmed existing session. If the row is genuinely missing, report the gap; creating or repairing sessions requires separately authorized maintenance.");
-      }
       throw new SqlExecutionError(`Write query execution failed: ${message}`);
     }
   }

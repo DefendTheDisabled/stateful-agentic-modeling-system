@@ -363,35 +363,24 @@ describe('executeSamsSQL', () => {
     });
 
     test('writes every supported scalar from one validated snapshot and audits bigint deterministically', () => {
-      const sessionId = 'cp067-scalar-session';
+      // CP-stm-126: session_agents left ordinary write mode, so this binds through delegation_events UPDATE.
+      // A bigint bound inexactly would round and match no row, so row_count 1 proves exact binding.
       const largeId = 9223372036854775806n;
       db.prepare(
-        'INSERT OR IGNORE INTO sessions (id, started_at, last_activity_at) VALUES (?, ?, ?)',
-      ).run(sessionId, '2026-07-19T23:29:30-06:00', '2026-07-19T23:29:30-06:00');
-
-      const inserted = executeSamsSQL(db, readonlyDb, {
-        query: 'INSERT INTO session_agents (id, session_id, agent_id, task_type) VALUES (?, ?, ?, ?)',
-        params: [largeId, sessionId, 'CP-067-GPT', null],
-        mode: 'write',
-        write_tables: ['session_agents'],
-        reason: 'CP-067 scalar insert',
-      });
-      expect(inserted.row_count).toBe(1);
-      expect(db.query<{ id_text: string }, [string]>(
-        'SELECT CAST(id AS TEXT) AS id_text FROM session_agents WHERE CAST(id AS TEXT) = ?',
-      ).get(largeId.toString())!.id_text).toBe(largeId.toString());
+        "INSERT INTO delegation_events (id, delegation_id, session_id, caller_agent_id, outcome_status) VALUES (?, 'cp067-scalar', 'cp067-scalar-session', 'CP-067-GPT', 'completed')",
+      ).run(largeId);
 
       const updated = executeSamsSQL(db, readonlyDb, {
-        query: 'UPDATE session_agents SET notes = ? WHERE id = ? AND ? = 1 AND ? IS NULL AND ? = 42',
+        query: 'UPDATE delegation_events SET quality_label = ? WHERE id = ? AND ? = 1 AND ? IS NULL AND ? = 42',
         params: ['scalar-roundtrip', largeId, true, null, 42],
         mode: 'write',
-        write_tables: ['session_agents'],
+        write_tables: ['delegation_events'],
         reason: 'CP-067 scalar update',
       });
       expect(updated.row_count).toBe(1);
-      expect(db.query<{ notes: string }, [string]>(
-        'SELECT notes FROM session_agents WHERE CAST(id AS TEXT) = ?',
-      ).get(largeId.toString())!.notes).toBe('scalar-roundtrip');
+      expect(db.query<{ quality_label: string }, [string]>(
+        'SELECT quality_label FROM delegation_events WHERE CAST(id AS TEXT) = ?',
+      ).get(largeId.toString())!.quality_label).toBe('scalar-roundtrip');
 
       const audit = db.query<{ params_json: string }, []>(
         'SELECT params_json FROM tool_write_log ORDER BY id DESC LIMIT 1',
@@ -408,37 +397,38 @@ describe('executeSamsSQL', () => {
       );
     });
 
-    test('INSERT into session_agents succeeds', () => {
-      // First ensure a session exists
+    test('ordinary INSERT, UPDATE and DELETE on session_agents are refused with the sams_assessment pointer (CP-stm-126)', () => {
       try {
         db.query<null, [string, string, string]>(
           `INSERT INTO sessions (id, started_at, last_activity_at) VALUES (?, ?, ?)`
         ).run('test-sql-session', '2026-03-06T10:00:00', '2026-03-06T10:00:00');
       } catch { /* may already exist */ }
-
-      const result = executeSamsSQL(db, readonlyDb, {
-        query: `INSERT INTO session_agents (session_id, agent_id, agent_role, task_type)
-                VALUES (?, ?, ?, ?)`,
-        params: ['test-sql-session', 'Associate-Opus', 'associate', 'review'],
-        mode: 'write',
-        write_tables: ['session_agents'],
-        reason: 'Testing governed write',
-      });
-
-      expect(result.row_count).toBe(1);
-      expect(result.write_audit_id).toBeDefined();
-      expect(result.write_audit_id).toMatch(/^wlog:/);
-    });
-
-    test('session_agents FK failure returns specific diagnostic', () => {
-      expect(() => executeSamsSQL(db, readonlyDb, {
-        query: `INSERT INTO session_agents (session_id, agent_id, agent_role, task_type)
-                VALUES (?, ?, ?, ?)`,
-        params: ['missing-session-for-fk', 'Associate-Opus', 'associate', 'review'],
-        mode: 'write',
-        write_tables: ['session_agents'],
-        reason: 'Testing FK diagnostic',
-      })).toThrow(/session_id is absent from this project's sessions table/);
+      const beforeRows = db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM session_agents').get()!.count;
+      const beforeAudits = db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM tool_write_log').get()!.count;
+      const writes: Array<{ query: string; params: unknown[] }> = [
+        { query: 'INSERT INTO session_agents (session_id, agent_id, agent_role, task_type) VALUES (?, ?, ?, ?)',
+          params: ['test-sql-session', 'Associate-Opus', 'associate', 'review'] },
+        { query: 'UPDATE session_agents SET notes = ? WHERE id = ?', params: ['x', 1] },
+        { query: 'DELETE FROM session_agents WHERE id = ?', params: [-1] },
+      ];
+      for (const write of writes) {
+        let caught: unknown;
+        try {
+          executeSamsSQL(db, readonlyDb, {
+            query: write.query,
+            params: write.params as any,
+            mode: 'write',
+            write_tables: ['session_agents'],
+            reason: 'CP-stm-126 refusal',
+          });
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught).toBeInstanceOf(SqlSecurityError);
+        expect((caught as Error).message).toContain('Assessments are recorded, corrected and deleted with sams_assessment.');
+      }
+      expect(db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM session_agents').get()!.count).toBe(beforeRows);
+      expect(db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM tool_write_log').get()!.count).toBe(beforeAudits);
     });
 
     test('INSERT into validation_findings_api succeeds', () => {
@@ -456,6 +446,7 @@ describe('executeSamsSQL', () => {
 
       expect(result.row_count).toBe(1);
       expect(result.write_audit_id).toBeDefined();
+      expect(result.write_audit_id).toMatch(/^wlog:/);
     });
 
     test('INSERT into state_entries rejected (not in allowed tables)', () => {
@@ -507,31 +498,16 @@ describe('executeSamsSQL', () => {
       ).toThrow(SqlSecurityError);
     });
 
-    test('DELETE succeeds on session_agents (CP-037 governance)', () => {
-      // session_agents allows INSERT, UPDATE, DELETE
-      const result = executeSamsSQL(db, readonlyDb, {
-        query: 'DELETE FROM session_agents WHERE id = ?',
-        params: [-1],  // Non-existent row — safe
-        mode: 'write',
-        write_tables: ['session_agents'],
-        reason: 'CP-037 governance test',
-      });
-      expect(result.row_count).toBe(0);
-    });
-
     test('write audit log records the operation', () => {
-      try {
-        db.query<null, [string, string, string]>(
-          `INSERT INTO sessions (id, started_at, last_activity_at) VALUES (?, ?, ?)`
-        ).run('test-audit-session', '2026-03-06T10:00:00', '2026-03-06T10:00:00');
-      } catch { /* may already exist */ }
-
       executeSamsSQL(db, readonlyDb, {
-        query: `INSERT INTO session_agents (session_id, agent_id, agent_role)
-                VALUES (?, ?, ?)`,
-        params: ['test-audit-session', 'Test-Agent', 'assistant'],
+        query: `INSERT INTO validation_findings_api (
+                  finding_id, entry_id, session_id, finding_type,
+                  severity, disposition, detected_by_agent
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        params: ['VF-TEST-AUDIT', 'test-entry-001', 'test-audit-session',
+                 'factual_error', 'low', 'open', 'Test-Agent'],
         mode: 'write',
-        write_tables: ['session_agents'],
+        write_tables: ['validation_findings_api'],
         reason: 'Audit test',
       });
 
@@ -541,7 +517,7 @@ describe('executeSamsSQL', () => {
       ).get();
 
       expect(auditLog).toBeDefined();
-      expect(auditLog!.target_table).toBe('session_agents');
+      expect(auditLog!.target_table).toBe('validation_findings_api');
       expect(auditLog!.reason).toBe('Audit test');
     });
   });

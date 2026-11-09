@@ -179,7 +179,10 @@ test('packet b reference plus virtual defaults carries v1 production agent lists
   const omitted = new Set(['state_manager_definition', 'maintenance_notice',
     'file_scope_exclude_patterns', 'file_scope_allow_patterns',
     'file_search_observation_active_days', 'file_search_observation_min_rows',
-    'embedding_gpu_space', 'embedding_retired_spaces']);
+    'embedding_gpu_space', 'embedding_retired_spaces',
+    // CP-stm-126: the home's declared model replacements (default {}); the v2 lead writes the seed value into the home's
+    // reference sams.json at batch time (evidence/cp126/impl/model-predecessors.seed.json), not into this sealed packet.
+    'model_predecessors']);
   expect(Object.keys(reference).sort()).toEqual(Object.keys(CONFIG_DEFAULTS).filter(key => !omitted.has(key)).sort());
   expect(reference.state_update_agents).toEqual(['primary', 'partner-opus', 'partner-gpt']);
   expect(reference.sams_excluded_agents).toEqual([]);
@@ -215,12 +218,12 @@ function stamped(path: string, rows: readonly { version: number; name: string }[
 }
 test('packet b schema admission accepts known/subset/unstamped and refuses newer, foreign-slot and federation stamps', () => {
   const f = fixture('packet-b-stamps'), known = getMigrationManifest();
-  expect(known.map(row => row.version)).toEqual(Array.from({ length: 21 }, (_, i) => i + 1));
+  expect(known.map(row => row.version)).toEqual(Array.from({ length: 22 }, (_, i) => i + 1)); // CP-stm-126: 22
   for (const rows of [known, known.slice(0, 2), []]) {
     const path = join(f.root, crypto.randomUUID() + '.db'), db = stamped(path, rows); db.close();
     expect(() => admitDatabase(path)).not.toThrow();
   }
-  for (const [rows, federation] of [[[{ version: 22, name: 'future' }], false], [[{ version: 999, name: 'future' }], false],
+  for (const [rows, federation] of [[[{ version: 23, name: 'future' }], false], [[{ version: 999, name: 'future' }], false],
     [[{ version: known[0].version, name: 'foreign' }], false], [known.slice(0, 1), true]] as const) {
     const path = join(f.root, crypto.randomUUID() + '.db'), db = stamped(path, rows); db.close();
     const before = tree(dirname(path));

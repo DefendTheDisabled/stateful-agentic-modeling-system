@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { openFederation, openFederationReadonly } from '../../src/core/federation.js';
 import { applySchema } from '../../src/core/schema.js';
+import { applyServedModelSchema } from '../../src/core/served-model-schema.js';
 import { executeSamsSQL } from '../../src/read/tools.js';
 
 const ROOT = resolve(import.meta.dir, '../..');
@@ -95,13 +96,9 @@ const expectedInventory: Array<[Target, Mode, string, string | null, boolean]> =
   ['federation', 'write', 'INSERT', 'registry_project_associations', true],
   ['project', 'read', 'SELECT', null, true],
   ['project', 'read', 'SELECT', null, true],
-  ['project', 'write', 'INSERT', 'session_agents', true],
-  ['project', 'read', 'SELECT', null, true],
-  ['project', 'write', 'UPDATE', 'session_agents', true],
-  ['project', 'write', 'DELETE', 'session_agents', true],
-  ['project', 'read', 'SELECT', null, true],
-  ['project', 'write', 'DELETE', 'session_agents', true],
-  ['project', 'write', 'UPDATE', 'session_agents', true],
+  // CP-stm-126: patterns 9-11 record, correct and delete through sams_assessment; their session_agents writes are gone.
+  ['project', 'read', 'SELECT', null, true], // 9: find a row's id
+  ['project', 'read', 'SELECT', null, true], // 10: one agent model's attributed rows
   ['project', 'read', 'SELECT', null, false],
 ];
 
@@ -113,6 +110,7 @@ let federationRoot: string;
 beforeAll(() => {
   projectDb = new Database(':memory:');
   applySchema(projectDb);
+  applyServedModelSchema(projectDb); // CP-stm-126: patterns 9 and 10 read migration 22's columns
   federationRoot = mkdtempSync(join(tmpdir(), 'sams-schema-examples-'));
   federationDb = openFederation(federationRoot);
   federationReadDb = openFederationReadonly(federationRoot);
@@ -133,9 +131,9 @@ afterAll(() => {
 });
 
 describe('sams-schema Useful Query Patterns executable corpus', () => {
-  test('has the exact 18-example inventory and validateSql-aligned lexical contract', () => {
+  test('has the exact 13-example inventory and validateSql-aligned lexical contract', () => {
     const examples = parseUsefulQueryExamples();
-    expect(examples).toHaveLength(18);
+    expect(examples).toHaveLength(13); // CP-stm-126: 18 less patterns 9-11's five session_agents statements
     expect(examples.map(example => [
       example.target,
       example.mode,
@@ -144,9 +142,9 @@ describe('sams-schema Useful Query Patterns executable corpus', () => {
       example.hasPlaceholders,
     ])).toEqual(expectedInventory);
     expect(examples.filter(example => example.mode === 'read')).toHaveLength(11);
-    expect(examples.filter(example => example.mode === 'write')).toHaveLength(7);
+    expect(examples.filter(example => example.mode === 'write')).toHaveLength(2);
     expect(examples.filter(example => example.mode === 'maintenance')).toHaveLength(0);
-    expect(examples.filter(example => example.hasPlaceholders)).toHaveLength(15);
+    expect(examples.filter(example => example.hasPlaceholders)).toHaveLength(10);
     expect(examples.filter(example => !example.hasPlaceholders && example.mode === 'read')).toHaveLength(3);
 
     for (const example of examples) {
@@ -167,7 +165,7 @@ describe('sams-schema Useful Query Patterns executable corpus', () => {
 
   test('prepares every placeholder example byte-exact against its disposable schema', () => {
     const examples = parseUsefulQueryExamples().filter(example => example.hasPlaceholders);
-    expect(examples).toHaveLength(15);
+    expect(examples).toHaveLength(10);
     for (const example of examples) {
       const targetDb = example.target === 'federation' ? federationDb : projectDb;
       expect(() => {

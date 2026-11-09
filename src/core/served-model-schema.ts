@@ -31,15 +31,35 @@ function one(db: Database, sql: string, ...params: (string | number)[]): Record<
   try { return statement.get(...params) as Record<string, unknown> | null; } finally { statement.finalize(); }
 }
 
-/** Runs inside the runner's transaction. A column of the same name already present refuses (no partial adoption). */
+const normalize = (sql: string) => sql.replace(/\s+/g, ' ').trim();
+/** The text ALTER TABLE leaves at the end of the stored table definition once the four columns are added, in order. */
+const TABLE_SUFFIX = normalize(`, ${SERVED_MODEL_COLUMNS.map(([name, type]) => `${name} ${type}`).join(', ')}) STRICT`);
+const INDEX_SQL = normalize(SERVED_MODEL_INDEX_DDL.replace(' IF NOT EXISTS', ''));
+
+/**
+ * Runs inside the runner's transaction. Re-entry is exact, as for migrations 19-21: when all four columns are already
+ * present in exactly the form this migration writes (re-entry after its stamp was removed), it adds nothing and only
+ * ensures the index. Any other prior form - some of the columns, a different definition or a different index of the
+ * same name - refuses, and nothing is adopted or stamped.
+ */
 export function applyServedModelSchema(db: Database): void {
   const statement = db.prepare("SELECT name FROM pragma_table_xinfo('session_agents')");
   let present: Set<string>;
   try { present = new Set((statement.all() as Array<{ name: string }>).map(row => row.name)); } finally { statement.finalize(); }
   if (!present.size) throw new Error('CP126_SESSION_AGENTS_MISSING: session_agents is absent; migration 22 refused');
-  const clash = SERVED_MODEL_COLUMNS.filter(([name]) => present.has(name)).map(([name]) => name);
-  if (clash.length) throw new Error(`CP126_COLUMN_CONFLICT: session_agents already has ${clash.join(', ')}; migration 22 refused (not stamped)`);
-  for (const [name, type] of SERVED_MODEL_COLUMNS) db.exec(`ALTER TABLE session_agents ADD COLUMN ${name} ${type}`);
+  const existing = SERVED_MODEL_COLUMNS.filter(([name]) => present.has(name)).map(([name]) => name);
+  const index = one(db, "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_session_agents_model'")?.sql as string | null | undefined;
+  if (index !== undefined && (typeof index !== 'string' || normalize(index) !== INDEX_SQL)) {
+    throw new Error('CP126_INDEX_CONFLICT: idx_session_agents_model exists in another form; migration 22 refused (not stamped)');
+  }
+  if (existing.length) {
+    const table = one(db, "SELECT sql FROM sqlite_master WHERE type='table' AND name='session_agents'")?.sql;
+    if (existing.length !== SERVED_MODEL_COLUMNS.length || typeof table !== 'string' || !normalize(table).endsWith(TABLE_SUFFIX)) {
+      throw new Error(`CP126_COLUMN_CONFLICT: session_agents already has ${existing.join(', ')} in another form; migration 22 refused (not stamped)`);
+    }
+  } else {
+    for (const [name, type] of SERVED_MODEL_COLUMNS) db.exec(`ALTER TABLE session_agents ADD COLUMN ${name} ${type}`);
+  }
   db.exec(SERVED_MODEL_INDEX_DDL);
 }
 
