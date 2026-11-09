@@ -37,6 +37,8 @@ function home(label: string) {
   json(join(f.config, 'sams.json'), { backup_enabled: false });
   return { ...f, environment, global: join(xdg, 'opencode/sams.json') };
 }
+const cutoverOptions = (root: string) => ({ projectRoots: [root],
+  projectRootsExclude: ['test-home', 'oc-home', 'home'].map(name => join(root, name)), federationRoot: root });
 function tree(root: string): Record<string, string> {
   const result: Record<string, string> = {};
   if (existsSync(root)) for (const entry of readdirSync(root, { withFileTypes: true })) {
@@ -99,12 +101,13 @@ test('packet c case-variant inside root activates and nonexistent-prefix matchin
   }
 });
 
-for (const value of [null, 'all', {}, ['relative'], [''], [1]]) test(`packet c malformed roots fail closed: ${JSON.stringify(value)}`, async () => {
-  const f = home('packet-c-invalid'), { h, state } = await start(f, f.directory, { projectRoots: value });
+for (const key of ['projectRoots', 'projectRootsExclude'] as const)
+for (const value of [null, 'all', {}, ['relative'], [''], [1]]) test(`packet c malformed ${key} fail closed: ${JSON.stringify(value)}`, async () => {
+  const f = home('packet-c-invalid'), { h, state } = await start(f, f.directory, { projectRoots: [f.directory], [key]: value });
   expect(state).toBeUndefined(); expect(h.tools.size).toBe(0); expect(h.registeredAgents.size).toBe(0);
   expect(existsSync(join(f.directory, '.state'))).toBe(false);
   expect(h.rpcEvents.map(event => event.selector)).toEqual(['disabled:invalid_options']);
-  expect(h.rpcEvents[0].invalidOptions).toEqual(['projectRoots']);
+  expect(h.rpcEvents[0].invalidOptions).toEqual([key]);
   expect(TOASTS[h.rpcEvents[0].selector]).toMatchObject({ variant: 'warning', duration: 16000 });
 });
 test('packet c empty roots are a valid off-everywhere choice with the info carrier', async () => {
@@ -192,16 +195,95 @@ for (const [overrides, message] of [
   expect(existsSync(join(f.directory, '.state'))).toBe(false); expect(existsSync(join(f.directory, '.gitignore'))).toBe(false);
 });
 
-test('C1 an unresolvable project root is a configuration warning, not an outside-folder info', async () => {
+for (const key of ['projectRoots', 'projectRootsExclude'] as const)
+test(`C1 unresolvable ${key} is a configuration warning, not an outside-folder info`, async () => {
   const f = home('v2fix-unresolvable'), original = realpathSync.native;
   const probe = spyOn(realpathSync, 'native').mockImplementation(() => { throw Object.assign(new Error('Owned EACCES fixture'), { code: 'EACCES' }); });
   try {
-    const { h, state } = await start(f, f.directory, { projectRoots: [f.directory] });
+    const { h, state } = await start(f, f.directory, { [key]: [f.directory] });
     expect(state).toBeUndefined(); expect(h.tools.size).toBe(0);
-    expect(h.rpcEvents[0]).toMatchObject({ selector: 'disabled:invalid_options', invalidOptions: ['projectRoots'] });
+    expect(h.rpcEvents[0]).toMatchObject({ selector: 'disabled:invalid_options', invalidOptions: [key] });
     expect(outageToast(h.rpcEvents[0]).variant).toBe('warning');
     expect(existsSync(join(f.directory, '.state'))).toBe(false);
   } finally { probe.mockRestore(); expect(realpathSync.native).toBe(original); }
+});
+test('C3 include and exclude validation joins the same sorted option-name carrier before config reads', async () => {
+  const f = home('cutover-invalid-all'), resolve = spyOn(configModule, 'resolveConfig');
+  try {
+    const { h, state } = await start(f, f.directory, { projectRoots: null, projectRootsExclude: 'all',
+      federationRoot: 'relative', stateManager: { system: 'invalid override' } });
+    expect(state).toBeUndefined(); expect(resolve).not.toHaveBeenCalled(); expect(h.tools.size).toBe(0);
+    expect(h.rpcEvents[0]).toMatchObject({ selector: 'disabled:invalid_options',
+      invalidOptions: ['federationRoot', 'projectRoots', 'projectRootsExclude', 'stateManager'] });
+    expect(outageToast(h.rpcEvents[0]).message).toContain('(federationRoot, projectRoots, projectRootsExclude, stateManager)');
+    expect(existsSync(join(f.directory, '.state'))).toBe(false);
+  } finally { resolve.mockRestore(); }
+});
+
+for (const name of ['test-home', 'oc-home', 'home']) test(`C3 parent coverage excludes ${name} before config or storage`, async () => {
+  const f = home('cutover-excluded-home'), directory = join(f.root, name);
+  mkdirSync(join(directory, '.state'), { recursive: true });
+  const planted = new Database(join(directory, '.state/sams.db')); planted.exec('PRAGMA user_version=7'); planted.close();
+  const before = tree(directory), resolve = spyOn(configModule, 'resolveConfig');
+  try {
+    const { h, state } = await start(f, directory, cutoverOptions(f.root));
+    expect(resolve).not.toHaveBeenCalled(); expect(state).toBeUndefined(); expect(tree(directory)).toEqual(before);
+    expect(h.tools.size).toBe(0); expect(h.hooks.size).toBe(0); expect(h.registeredAgents.size).toBe(0); expect(h.registeredSkills.size).toBe(0);
+    expect(h.rpcEvents.map(event => event.selector)).toEqual(['disabled:outside_project_roots']);
+    expect(outageToast(h.rpcEvents[0]).title).toBe('SAMS: off for this folder');
+    expect(existsSync(join(directory, '.gitignore'))).toBe(false);
+  } finally { resolve.mockRestore(); }
+});
+
+for (const path of ['new-sibling-project', '_agent-worktrees/repo/task/worktree'])
+test(`C3 parent coverage activates ${path} with the separately pinned federation`, async () => {
+  const f = home('cutover-parent-project'), directory = join(f.root, path); mkdirSync(directory, { recursive: true });
+  const { h, state } = await start(f, directory, cutoverOptions(f.root));
+  expect(state?.db).toBeDefined(); expect(h.tools.size).toBe(17);
+  expect(h.registeredAgents.has('state-manager')).toBe(true); expect(h.registeredSkills.size).toBe(6);
+  expect(state!.federationDb?.filename).toBe(join(f.root, '.sams/federation.db')); expect(h.rpcEvents).toEqual([]);
+});
+
+test('C3 exclusion wins over explicit inclusion, folds case, and matches whole realpath segments', () => {
+  const f = home('cutover-exclusion-policy'), excluded = join(f.root, 'FutureHome');
+  const policy = projectRootsPolicy({ projectRoots: [f.root, excluded], projectRootsExclude: [excluded] });
+  expect(policy.invalid).toBe(false); expect(policy.invalidOptions).toEqual([]);
+  expect(policy.allows(excluded)).toBe(false); expect(policy.allows(join(excluded, 'child/.state/sams.db'))).toBe(false);
+  expect(policy.allows(excluded + '2')).toBe(true); expect(policy.allows(f.directory)).toBe(true);
+  if (process.platform === 'win32') expect(policy.allows(join(excluded.toUpperCase(), 'child'))).toBe(false);
+  const alone = projectRootsPolicy({ projectRootsExclude: [excluded] });
+  expect(alone.contained).toBe(true); expect(alone.allows(excluded)).toBe(false); expect(alone.allows(f.directory)).toBe(true);
+  expect(projectRootsPolicy({ projectRoots: [], projectRootsExclude: [] }).allows(f.directory)).toBe(false);
+  expect(projectRootsPolicy({ projectRoots: [f.root], projectRootsExclude: [] }).allows(f.directory)).toBe(true);
+});
+test('C3 unrestricted and empty-include decisions need no target realpath probe', () => {
+  const probe = spyOn(realpathSync, 'native').mockImplementation(() => { throw new Error('No target probe needed'); });
+  try {
+    expect(projectRootsPolicy().allows('unprobed')).toBe(true);
+    expect(projectRootsPolicy({ projectRootsExclude: [] }).allows('unprobed')).toBe(true);
+    expect(projectRootsPolicy({ projectRoots: [] }).allows('unprobed')).toBe(false);
+    expect(probe).not.toHaveBeenCalled();
+  } finally { probe.mockRestore(); }
+});
+
+test('C3 a Location junction into an excluded home is off before project initialization', async () => {
+  const f = home('cutover-excluded-location'), target = join(f.root, 'oc-home/project'), alias = join(f.root, 'allowed-looking-alias');
+  mkdirSync(target, { recursive: true }); symlinkSync(target, alias, 'junction'); const before = tree(target);
+  const { h, state } = await start(f, alias, cutoverOptions(f.root));
+  expect(state).toBeUndefined(); expect(h.tools.size).toBe(0); expect(tree(target)).toEqual(before);
+  expect(h.rpcEvents[0].selector).toBe('disabled:outside_project_roots');
+  expect(existsSync(join(target, '.state'))).toBe(false); expect(existsSync(join(target, '.gitignore'))).toBe(false);
+});
+
+for (const includes of [true, false]) test(`C3 project storage cannot junction into an excluded home; includes=${includes}`, async () => {
+  const f = home('cutover-excluded-storage'), target = join(f.root, 'test-home/storage'); mkdirSync(target, { recursive: true });
+  const planted = new Database(join(target, 'sams.db')); planted.exec('PRAGMA user_version=7'); planted.close();
+  symlinkSync(target, join(f.directory, '.state'), 'junction'); const before = tree(target);
+  const options: Record<string, unknown> = cutoverOptions(f.root); if (!includes) delete options.projectRoots;
+  const { h, state } = await start(f, f.directory, options);
+  expect(state).toBeUndefined(); expect(h.tools.size).toBe(0); expect(tree(target)).toEqual(before);
+  expect(h.rpcEvents[0].selector).toBe('disabled:outside_project_roots');
+  expect(existsSync(join(f.directory, '.gitignore'))).toBe(false);
 });
 test('C1 all invalid companion names are signposted before an outside-folder decision or config read', async () => {
   const f = home('v2fix-options'), resolve = spyOn(configModule, 'resolveConfig');
@@ -260,7 +342,7 @@ test('C3 explicit sibling federation still requires the known schema before a wr
   expect(!existsSync(path + '-wal') || statSync(path + '-wal').size === 0).toBe(true);
 });
 
-test('packet c caller-bound remote reads and writes cannot escape, including cached targets', async () => {
+for (const excluded of [false, true]) test(`packet c caller-bound remote reads and writes cannot escape, including cached targets; excluded=${excluded}`, async () => {
   const f = home('packet-c-remote'), foreign = federationFixture(), outside = foreign.project('outside', OTHER);
   const id = seed(outside.db, 1, { entry_id: `${OTHER}:1`, title: 'ROOTCBOUNDARY', content: 'ROOTCBOUNDARY evidence' });
   writeFileSync(join(outside.path, 'remote.md'), '# ROOTCBOUNDARY\n\nOwned searchable evidence');
@@ -272,7 +354,8 @@ test('packet c caller-bound remote reads and writes cannot escape, including cac
   }
   outside.db.close(); foreign.close();
   const ledger = openFederation(f.root); registerProject(ledger, OTHER, outside.path, 'outside'); ledger.close();
-  const { h, state } = await start(f, f.directory, { projectRoots: [f.directory], federationRoot: f.root });
+  const { h, state } = await start(f, f.directory, { projectRoots: [f.directory, ...(excluded ? [foreign.root] : [])],
+    ...(excluded ? { projectRootsExclude: [outside.path] } : {}), federationRoot: f.root });
   const before = tree(outside.path);
   const fetched = await invoke(h, 'sams_get_state', { entry_ids: [id] });
   expect(typeof fetched.entries[0]?.error).toBe('string'); expect(fetched.entries[0].error).toContain('projectRoots');

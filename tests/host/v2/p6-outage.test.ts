@@ -149,6 +149,17 @@ test('C1 invalid-option names are rendered, validated and updated without replay
   ui.reconnect(); await tick(); expect(ui.toasts).toHaveLength(2);
   expect(ui.toasts[1].message).toContain('(stateManager)');
 });
+test('C3 excluded-root option survives live and late TUI validation; a confusable name does not', async () => {
+  const a = route('exclude-options'), ui = tui('exclude-options', async () => a.current()); ui.attach(); await tick();
+  expect(rpc.events.outage.schema.properties.invalidOptions.items.enum).toContain('projectRootsExclude');
+  a.disable('disabled:invalid_options', ['projectRootsExclude']); ui.emit(a.events[0]);
+  expect(ui.toasts).toEqual([outageToast(a.events[0])]);
+  expect(ui.toasts[0].message).toContain('(projectRootsExclude)');
+  ui.emit({ ...a.events[0], invalidOptions: ['projectRootsExcluded'] });
+  expect(ui.toasts).toHaveLength(1);
+  const late = tui('exclude-options', async () => a.current()); late.attach(); await tick();
+  expect(late.toasts).toEqual([outageToast(a.events[0])]);
+});
 test('P6-T1: realm fans out once to each Location; repeat, escalation and clear follow health', () => {
   const a = route('a'), b = route('b');
   expect(enterUnavailable('ownership_stall', 1, 1).toastClaimed).toBe(true);
