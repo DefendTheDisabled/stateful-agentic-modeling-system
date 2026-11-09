@@ -18,6 +18,8 @@ export const SAMS_WRITE_TOOLS = [
   'sams_finding',
   // CP-stm-109 C2: the read-only citer lookup, state-manager's alone like sams_finding (cascade review is its duty).
   'sams_citers',
+  // CP-stm-126 C3: assessment rows (session_agents), with the served model; ordinary sams_sql writes no longer reach the table.
+  'sams_assessment',
 ] as const;
 
 /** Permission key for the sams_sql maintenance sub-mode (§5.1, CP-052 redesign, DD-2b; CP-stm-098).
@@ -405,6 +407,13 @@ export const SESSION_EXCERPT_LABEL_BYTES = 60;
 
 /** Token budget for available-state index (§5.5) */
 export const INDEX_TOKEN_BUDGET = 8000;
+
+/**
+ * CP-stm-126 §6: a role:model pair has enough evidence when its rated, attributed rows here come from at least this many
+ * distinct occasions (one director session's assessments on one UTC recording day). Below it a card ends `(<8)` and a
+ * declared, disabled predecessor's card shows. An engineering default, adjustable from field evidence (SPEC Appendix B).
+ */
+export const PROFILE_SUFFICIENT_OCCASIONS = 8;
 
 /**
  * CP-stm-090 B-S (U2-C): compiled rating-carry switch; rollback without checkout. When true, session start reads each

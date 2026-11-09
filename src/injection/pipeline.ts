@@ -147,6 +147,8 @@ export async function getContext(
     modelBudget: maxTokens, indexBudget: config?.index_token_budget ?? INDEX_TOKEN_BUDGET,
     notifications, roster: composition?.roster ?? { status: 'unknown' },
     prompt: params.user_prompt, provider: embeddingProvider,
+    // CP-stm-126 C5: the already-resolved setting, threaded as index_token_budget is; no second config read.
+    modelPredecessors: config?.model_predecessors ?? {},
   });
   // B11: only finally-full raw bodies, once each. Navigation creates no delivery row.
   // CP-stm-088 r3 A1: a plugin session start (it passes a roster) also samples the project's start fit, after the

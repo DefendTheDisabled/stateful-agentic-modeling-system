@@ -102,6 +102,10 @@ import { rateRetrieval } from '../read/feedback.js';
 import type { StatusHostView } from '../types.js';
 import { admitDatabaseFrom, admitRemoteDatabase } from '../core/remote-admission.js';
 import { executeFinding, type FindingArgs } from '../repair/findings.js';
+import { executeAssessment, AssessmentRefusedError, ASSESSMENT_AGENT_ROLES, ASSESSMENT_QUALITY_RATINGS, ASSESSMENT_MAX_ITEMS,
+  type AssessmentArgs } from '../session/assessment.js';
+import type { HostSessionReader } from '../session/served-model.js';
+import { ASSESSMENT_DESCRIPTION, ASSESSMENT_ARGS } from './assessment-text.js';
 import { CITERS_ARGS, CITERS_DESCRIPTION, CITERS_MAX_PHRASES, CITERS_MAX_TARGETS, CITERS_MIN_PHRASE_CHARS, findCiters, type CitersInput } from '../read/citers.js';
 import { FINDING_ARGS, FINDING_DESCRIPTION, STATUS_CONSOLE_DAYS, STATUS_CONSOLE_SENTENCE } from './finding-text.js';
 import { getStatus, getConsole } from '../read/status.js';
@@ -184,6 +188,8 @@ export interface ToolRegistrationDeps {
   sessionPipeline?: SessionPipelineState;
   sessionOperations?: SessionOperations;
   observationHost?: ObservationHost;
+  /** CP-stm-126 C2: the host's read of an assessed session's replies (v2 native S9); absent elsewhere, so rows read unknown. */
+  hostSessionReader?: HostSessionReader | null;
 }
 
 // CP-022.15: ToolContext and ToolDefinition imported from @opencode-ai/plugin
@@ -977,7 +983,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.sams_sql = {
-    description: "Execute governed SQL against SAMS databases. mode:'read' (default) runs one statement on a read-only connection to this project's database, another registered project's (project), or the federation database (target:'federation'); at most 1,000 rows are returned. There is no enforced time limit: a query over five seconds is noted afterwards only when debug logging is enabled. mode:'write' uses the primary connection with a table allowlist and rejects malformed non-scalar bind values before SQL. Ordinary project_meta writes use a closed single-key value UPDATE grammar, plus one exact insert-once migration_manifest exception; generic project_meta INSERT remains forbidden. mode:'maintenance' is the state-manager-only privileged recovery/correction path for this project: Class A content/derived/metadata edits are refused and redirected to sams_update/sams_supersede; Class B safe columns + recoverable tables are permitted (audited, before-images captured); Class C audit/identity/schema/FTS floors are refused.",
+    description: "Execute governed SQL against SAMS databases. mode:'read' (default) runs one statement on a read-only connection to this project's database, another registered project's (project), or the federation database (target:'federation'); at most 1,000 rows are returned. There is no enforced time limit: a query over five seconds is noted afterwards only when debug logging is enabled. mode:'write' uses the primary connection with a table allowlist and rejects malformed non-scalar bind values before SQL. Ordinary project_meta writes use a closed single-key value UPDATE grammar, plus one exact insert-once migration_manifest exception; generic project_meta INSERT remains forbidden. Assessment rows (session_agents) are written with sams_assessment, not ordinary writes. mode:'maintenance' is the state-manager-only privileged recovery/correction path for this project: Class A content/derived/metadata edits are refused and redirected to sams_update/sams_supersede; Class B safe columns + recoverable tables are permitted (audited, before-images captured); Class C audit/identity/schema/FTS floors are refused.",
     args: {
       query: z.string().describe('SQL query to execute'),
       project: z.string().optional().describe(SQL_PROJECT_DESCRIPTION),
@@ -1157,6 +1163,47 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           { session_id: sessionContext.session_id, agent: sessionContext.agent_name ?? ctx.agent ?? 'state-manager', director_session: directorSession });
         return JSON.stringify(result);
       } catch (e: unknown) {
+        if (isBusinessError(e)) return JSON.stringify(serializeBusinessError(e));
+        throw e;
+      }
+    },
+  };
+
+  // CP-stm-126 C3: assessment rows, with the served model read from the assessed session (state-manager only, through SAMS_WRITE_TOOLS).
+  const assessmentRole = z.enum(ASSESSMENT_AGENT_ROLES).nullable().optional().describe(ASSESSMENT_ARGS.agent_role);
+  const assessmentRating = z.enum(ASSESSMENT_QUALITY_RATINGS).nullable().optional().describe(ASSESSMENT_ARGS.quality_rating);
+  tools.sams_assessment = {
+    description: ASSESSMENT_DESCRIPTION,
+    args: {
+      action: z.enum(['record', 'correct', 'delete']).describe(ASSESSMENT_ARGS.action),
+      assessments: z.array(z.object({
+        session_id: z.string().describe(ASSESSMENT_ARGS.session_id),
+        agent_id: z.string().describe(ASSESSMENT_ARGS.agent_id),
+        agent_role: assessmentRole,
+        task_type: z.string().nullable().optional().describe(ASSESSMENT_ARGS.task_type),
+        task_description: z.string().nullable().optional().describe(ASSESSMENT_ARGS.task_description),
+        quality_rating: assessmentRating,
+        notes: z.string().nullable().optional().describe(ASSESSMENT_ARGS.notes),
+        assessed_session_id: z.string().nullable().optional().describe(ASSESSMENT_ARGS.assessed_session_id),
+      })).min(1).max(ASSESSMENT_MAX_ITEMS).optional().describe(ASSESSMENT_ARGS.assessments),
+      id: z.number().int().positive().optional().describe(ASSESSMENT_ARGS.id),
+      reason: z.string().optional().describe(ASSESSMENT_ARGS.reason),
+      agent_id: z.string().optional().describe(ASSESSMENT_ARGS.agent_id),
+      agent_role: assessmentRole,
+      task_type: z.string().nullable().optional().describe(ASSESSMENT_ARGS.task_type),
+      task_description: z.string().nullable().optional().describe(ASSESSMENT_ARGS.task_description),
+      quality_rating: assessmentRating,
+      notes: z.string().nullable().optional().describe(ASSESSMENT_ARGS.notes),
+      assessed_session_id: z.string().nullable().optional().describe(ASSESSMENT_ARGS.assessed_session_id),
+    },
+    execute: async (args, ctx) => {
+      try {
+        const sessionContext = resolveSessionContext(deps, ctx);
+        const result = await executeAssessment(deps.db, deps.hostSessionReader, args as unknown as AssessmentArgs,
+          { session_id: sessionContext.session_id, agent: sessionContext.agent_name ?? ctx.agent ?? 'state-manager' });
+        return result.text;
+      } catch (e: unknown) {
+        if (e instanceof AssessmentRefusedError) return `sams_assessment refused: ${e.message}`;
         if (isBusinessError(e)) return JSON.stringify(serializeBusinessError(e));
         throw e;
       }

@@ -57,6 +57,8 @@ import { applyFileSearchObservationSchema, fileObservationSlotConflict, fileObse
   FILE_SEARCH_OBSERVATION_MIGRATION_VERSION, FILE_SEARCH_OBSERVATION_MIGRATION_NAME } from './file-search-observation-schema.js';
 import { applyVectorSwitchSchema, vectorSwitchPredecessorConflict, vectorSwitchSlotConflict,
   VECTOR_SWITCH_MIGRATION_NAME, VECTOR_SWITCH_MIGRATION_VERSION } from './vector-switch-schema.js';
+import { SERVED_MODEL_MIGRATION_VERSION, SERVED_MODEL_MIGRATION_NAME, applyServedModelSchema,
+  servedModelPredecessorConflict, servedModelSlotConflict } from './served-model-schema.js';
 
 export { FILE_LAYOUT_MIGRATION_VERSION, FILE_LAYOUT_MIGRATION_NAME };
 
@@ -899,6 +901,17 @@ const MIGRATIONS: Migration[] = [
       applyVectorSwitchSchema(db);
     },
   },
+  {
+    // CP-stm-126 C1: four nullable session_agents columns and a partial index; no existing value changes. Slot 22,
+    // registered by number and name (ISC 16470; state-model:1460), carried only on the v2 line.
+    version: SERVED_MODEL_MIGRATION_VERSION,
+    name: SERVED_MODEL_MIGRATION_NAME,
+    apply: (db: Database) => {
+      const conflict = servedModelPredecessorConflict(db);
+      if (conflict) throw new Error(conflict);
+      applyServedModelSchema(db);
+    },
+  },
 ];
 
 /**
@@ -1163,6 +1176,9 @@ export function runMigrations(db: Database): MigrationResult {
   if (fileObservationConflict) return { applied, current_version: startVersion, success: false, error: fileObservationConflict };
   const vectorSwitchConflict = vectorSwitchSlotConflict(db);
   if (vectorSwitchConflict) return { applied, current_version: startVersion, success: false, error: vectorSwitchConflict };
+  const servedModelConflict = servedModelSlotConflict(db);
+  if (servedModelConflict) return { applied, current_version: startVersion, success: false, error: servedModelConflict };
+
 
   for (const migration of pendingMigrations) {
     let inTransaction = false;
@@ -1181,6 +1197,8 @@ export function runMigrations(db: Database): MigrationResult {
       if (fileConflict) throw new Error(fileConflict);
       const switchConflict = vectorSwitchSlotConflict(db);
       if (switchConflict) throw new Error(switchConflict);
+      const servedConflict = servedModelSlotConflict(db);
+      if (servedConflict) throw new Error(servedConflict);
       const stamp = db.query<{ version: number; name: string }, [number]>(
         'SELECT version, name FROM schema_migrations WHERE version = ?'
       ).get(migration.version);

@@ -468,7 +468,7 @@ function processEntryRow(db: Database, entry: EntryDBRow, input: GetStateInput):
 
 /** Project target: tables allowed for write mode — maps table to allowed statement kinds */
 const WRITE_ALLOWED_TABLES: Record<string, Set<string>> = {
-  'session_agents': new Set(['INSERT', 'UPDATE', 'DELETE']),
+  // CP-stm-126 C3: session_agents left this list; sams_assessment records, corrects and deletes assessments.
   'validation_findings_api': new Set(['INSERT']),
   'delegation_events': new Set(['UPDATE']),
   'project_meta': new Set(['UPDATE']),
@@ -998,8 +998,11 @@ function validateSql(
     // Validate each declared write table against target-appropriate allowlist
     for (const table of writeTables) {
       if (!allowedTables[table]) {
+        // CP-stm-126 C3: one pointer sentence for the assessment table (ordinary write mode only; maintenance keeps it).
+        const pointer = !options?.allowedTables && target !== 'federation' && table === 'session_agents'
+          ? ' Assessments are recorded, corrected and deleted with sams_assessment.' : '';
         throw new SqlSecurityError(
-          `Table "${table}" is not in the allowed ${target} write tables. Allowed: ${Object.keys(allowedTables).join(', ')}`,
+          `Table "${table}" is not in the allowed ${target} write tables. Allowed: ${Object.keys(allowedTables).join(', ')}${pointer ? `.${pointer}` : ''}`,
           'forbidden_table'
         );
       }

@@ -707,8 +707,20 @@ export type ListedInjectionEntry = Pick<InjectionEntry,
 
 /** Host acquisition is outside core selection; unknown is not an empty configured list. */
 export type ConfiguredRoster =
-  | { status: 'known'; agents: Array<{ name: string; models: string[] }> }
+  | { status: 'known'; agents: Array<ConfiguredAgent> }
   | { status: 'unknown'; reason?: string };
+
+/** CP-stm-126 C4: one declared model of a roster agent, as a structured key beside its display string. */
+export interface RosterModelKey { model: string; alias?: string; variant?: string }
+
+export interface ConfiguredAgent {
+  name: string; models: string[];
+  /**
+   * CP-stm-126 C4: the agent's declared models (profiles in order, else its scalar model) as `provider/modelID` keys.
+   * Absent when the host supplied none (older test builders); empty when the agent inherits the session's model.
+   */
+  keys?: RosterModelKey[];
+}
 
 export interface StartCompositionContext { roster: ConfiguredRoster }
 
@@ -717,10 +729,27 @@ export type SnapshotRepresentation =
   | { kind: 'summary'; entry: ListedInjectionEntry };
 
 export interface SnapshotProfile {
+  /** Before CP-stm-126: the agent name. With the collaborators plan: the pair key `role:provider/model`. */
   name: string;
   models: string[];
   representation: SnapshotRepresentation;
   also: ListedInjectionEntry[];
+}
+
+/**
+ * CP-stm-126 §7: one line of an agent heading's Collaborators block. Cards, predecessor lines and not-yet-assessed lines
+ * are fixed text (session 4's 1(a)); a `profile` line renders its pair's written profile (a shortenable unit in
+ * `profiles`, matched by `pair`) with `agent_line` as its Agent: line; a predecessor's `summary` is a held summary unit.
+ */
+export type CollaboratorLine =
+  | { kind: 'text'; text: string }
+  | { kind: 'profile'; pair: string; agent_line: string }
+  | { kind: 'predecessor'; text: string; summary?: ListedInjectionEntry };
+
+export interface SnapshotCollaborators {
+  headings: Array<{ agent: string; lines: CollaboratorLine[] }>;
+  /** Unknown roster (§7.5): one compact line per mapped role; no bodies, no predecessor cards. */
+  unknown_roster?: string[];
 }
 
 export type RecordedEventKind = 'created' | 'revised' | 'status changed' | 'superseded' | 'merged' | 'invalidated';
@@ -824,6 +853,8 @@ export interface SessionStartSnapshot {
   roster_status: ConfiguredRoster['status'];
   profiles: SnapshotProfile[];
   without_profiles: Array<{ name: string; models: string[] }>;
+  /** CP-stm-126: present on compositions that group by agent and model; absent on plans built before it. */
+  collaborators?: SnapshotCollaborators;
   session_performance_count: number;
   pins: SnapshotRepresentation[];
   recent: SnapshotEvent[];

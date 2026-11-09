@@ -25,6 +25,10 @@ import { recordQueryEmbeddingMiss } from '../core/embedding-operational-log.js';
 import type { VectorSpace } from '../embedding/vector-space.js';
 import { requestSpaceId } from '../embedding/space-readers.js';
 import { activeReadSpace, defaultReaderSpaceResolver, type ReaderSpaceResolver } from '../embedding/space-readers.js';
+import { selectCollaborators } from './collaborators.js';
+import { keyOf } from '../core/agent-key.js';
+import { displayEntryId } from './formatting.js';
+import type { ModelPredecessors } from '../plugin/config.js';
 
 export interface SnapshotSelectionInput {
   projectId: string; projectName: string; selectedAt: string; sessionBoundary: string | null;
@@ -32,6 +36,8 @@ export interface SnapshotSelectionInput {
   roster: ConfiguredRoster; prompt?: string; provider?: EmbeddingProvider;
   /** CP-stm-108: test seam for the active space's query provider (production: providerForSpace on `provider`). */
   spaceResolver?: ReaderSpaceResolver;
+  /** CP-stm-126 C5: the resolved `model_predecessors` setting (pipeline.ts threads it; absent means none declared). */
+  modelPredecessors?: ModelPredecessors;
 }
 
 /**
@@ -152,9 +158,12 @@ export function resolveHeldCurrency(
 export async function composeSessionStart(db: Database, input: SnapshotSelectionInput): Promise<InjectionState> {
   const data = readSnapshotData(db, input.selectedAt);
   const current = data.rows.filter(isCurrentStartRow);
-  const names = input.roster.status === 'known' ? new Set(input.roster.agents.map(agent => agent.name)) : null;
-  const profileVisible = (row: SnapshotRow) => !isProfile(row) || names === null ||
-    (row.subject_id !== null && names.has(row.subject_id));
+  // CP-stm-126 §7.6: visibility is computed once, before recentEvents. A Performance Patterns entry is visible when it
+  // is the per-model profile of an enabled pair or of a shown predecessor; old blended profiles and every profile
+  // under an unknown roster are not: out of eligibility, the index universe and recent changes.
+  const collaborators = selectCollaborators({ db, data, current, roster: input.roster,
+    predecessors: input.modelPredecessors ?? {}, displayId: id => displayEntryId(id, input.projectName) });
+  const profileVisible = (row: SnapshotRow) => !isProfile(row) || collaborators.visible(row);
   const eligible = current.filter(row => !isSessionPerformance(row) && profileVisible(row));
   const singleton = (section: string) => current.filter(row => row.type === 'project_state' && row.section === section)
     .sort(newestCreated)[0];
@@ -166,19 +175,13 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   const limits = [...orderedLimits.filter(row => row.epistemic_status !== 'hypothesis'),
     ...orderedLimits.filter(row => row.epistemic_status === 'hypothesis')];
   const cues = checkedCitationCues(db, data, limits, input.projectName);
-  const profileGroups = new Map<string, SnapshotRow[]>();
-  for (const row of current.filter(row => isProfile(row) && profileVisible(row))) {
-    const name = row.subject_id ?? `Profile without an agent subject (${row.entry_id})`;
-    const group = profileGroups.get(name) ?? [];
-    group.push(row); profileGroups.set(name, group);
-  }
-  for (const group of profileGroups.values()) group.sort(newestCreated);
-  const rosterModels = new Map(input.roster.status === 'known'
-    ? input.roster.agents.map(agent => [agent.name, agent.models] as const) : []);
+  // CP-stm-126: the shortenable Collaborators units are written profiles of enabled pairs, keyed by pair (session 4
+  // answer 1). Cards, predecessor lines and not-yet-assessed lines are fixed section text (1(a)); every roster agent
+  // heads its own cards, so no separate "without a profile" list remains.
+  const profileGroups = collaborators.pairGroups;
   const profileNames = [...profileGroups.keys()].sort();
-  const withoutProfiles = input.roster.status === 'known'
-    ? input.roster.agents.filter(agent => !profileGroups.has(agent.name)).map(agent => ({ ...agent, models: [...agent.models] })) : [];
-  const reserved = new Set([...project, ...limits, ...[...profileGroups.values()].flat()].map(row => row.entry_id));
+  const withoutProfiles: Array<{ name: string; models: string[] }> = [];
+  const reserved = new Set([...project, ...limits, ...collaborators.reservedRows].map(row => row.entry_id));
   const backbone = eligible.filter(row => row.type === 'working_model' && row.injection_priority === 'ALWAYS_LOADED' &&
     !reserved.has(row.entry_id)).sort((a, b) => latestEventOrder(data, a, b));
   for (const row of backbone) reserved.add(row.entry_id);
@@ -207,7 +210,9 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   // Full limits oldest first (promoted ones included), then the pointer lines oldest first, then open questions.
   const limitOrder = [...fullLimits.filter(row => row.epistemic_status !== 'hypothesis'),
     ...limits.filter(row => pointerLimits.has(row.entry_id)), ...fullLimits.filter(row => row.epistemic_status === 'hypothesis')];
-  const heldCandidates = [...project, ...limits, ...backbone, ...pins, ...[...profileGroups.values()].map(group => group[0])];
+  // 1(c): predecessor profile summaries are held units for currency cues too.
+  const heldCandidates = [...project, ...limits, ...backbone, ...pins, ...[...profileGroups.values()].map(group => group[0]),
+    ...collaborators.predecessorRows];
   const currency = resolveHeldCurrency(db, data, [
     ...heldCandidates.flatMap(row => [row.title, row.content, row.compact_summary]),
     ...recent.events.flatMap(event => [event.title, event.compact_summary, event.current_replacement?.title, event.current_replacement?.compact_summary]),
@@ -267,8 +272,17 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
   const pinKey = (row: SnapshotRow) => Math.max(latest(row), usefulAt(row));
   const pinOrder = [...pins].sort((a, b) => pinKey(a) - pinKey(b) || typePosition(b) - typePosition(a) ||
     a.entry_id.localeCompare(b.entry_id)).map(row => row.entry_id);
+  // CP-stm-126 §7.3 (session 4 answer 2): written pair profiles shorten least recently assessed first, then by the
+  // pair's agent activity in this project (any roster ID that maps to its agent), then by key.
   const activity = profileNames.length ? readAgentActivity(db, data.selectedMs) : new Map<string, number>();
-  const profileOrder = [...profileNames].sort((a, b) => (activity.get(a) ?? -Infinity) - (activity.get(b) ?? -Infinity) ||
+  const pairActivity = (pair: string) => {
+    const agent = pair.slice(0, pair.indexOf(':'));
+    let latest = -Infinity;
+    for (const [id, at] of activity) if (keyOf(id) === agent && at > latest) latest = at;
+    return latest;
+  };
+  const assessed = (pair: string) => collaborators.lastAssessed.get(pair) ?? -Infinity;
+  const profileOrder = [...profileNames].sort((a, b) => assessed(a) - assessed(b) || pairActivity(a) - pairActivity(b) ||
     a.localeCompare(b));
 
   const typeCounts: InjectionMetadata['current_entries_by_type'] = {};
@@ -343,6 +357,7 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
       const prefix = input.indexBudget === 0 ? [] : curatedPrefix(ranked.entries, capacity, input.projectName, input.selectedAt).entries;
       const summaryShown = new Set([...backbone.filter(row => choice.backbone.has(row.entry_id)),
         ...profileNames.filter(name => choice.profiles.has(name)).map(name => profileGroups.get(name)![0]),
+        ...collaborators.predecessorRows,
         ...pins.filter(row => choice.pins.has(row.entry_id))].map(row => row.entry_id).concat([...pointerLimits]));
       const recentShown = new Set(shownRecent.flatMap(event => [event.entry_id, ...(event.current_replacement ? [event.current_replacement.entry_id] : [])]));
       const heldFull = new Set(held.map(entry => entry.entry_id));
@@ -367,7 +382,7 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
       input.selectedAt, taken(task)) : noIndex;
     const profiles: SnapshotProfile[] = profileNames.map(name => {
       const group = profileGroups.get(name)!;
-      return { name, models: rosterModels.get(name) ?? [], representation: choice.profiles.has(name) ? summary(group[0]) : full(group[0]),
+      return { name, models: [], representation: choice.profiles.has(name) ? summary(group[0]) : full(group[0]),
         also: group.slice(1).map(row => navigation(row, data)) };
     });
     const plan: SessionStartSnapshot = {
@@ -381,6 +396,7 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
           source_checks: cues.get(row.entry_id) ?? [], origin: limitOrigin(row.tags), ...(promoted.has(row.entry_id) ? { promoted: true as const } : {}) }),
       backbone: backbone.map(row => choice.backbone.has(row.entry_id) ? summary(row) : full(row)),
       roster_status: input.roster.status, profiles, without_profiles: withoutProfiles,
+      collaborators: collaborators.section,
       session_performance_count: evidenceCount,
       pins: pins.map(row => choice.pins.has(row.entry_id) ? summary(row) : full(row)),
       recent: shownRecent, changed_last_seven_days: recent.sevenDayCount,
@@ -395,7 +411,8 @@ export async function composeSessionStart(db: Database, input: SnapshotSelection
       tier_1_entries: held.length, tier_2_entries: 0, entries_available: fitted.omitted,
       session_boundary: input.sessionBoundary,
       cold_start: held.length === 0 && limits.length === 0 && backbone.length === 0 && pins.length === 0 && profiles.length === 0 &&
-        withoutProfiles.length === 0 && evidenceCount === 0 && shownRecent.length === 0 && fitted.entries.length === 0 &&
+        withoutProfiles.length === 0 && !collaborators.section.headings.length && !collaborators.section.unknown_roster?.length
+        && evidenceCount === 0 && shownRecent.length === 0 && fitted.entries.length === 0 &&
         input.notifications.length === 0 && task.state !== 'rendered',
       scoring_mode: indexEvidence.queryEvaluated ? 'query_aware' : 'base', cold_start_scenario: null,
       match_list_enabled: ranked.matchEnabled,

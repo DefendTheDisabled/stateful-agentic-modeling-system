@@ -127,6 +127,12 @@ export interface SamsConfig {
   file_index_code_extensions: string[];
   /** Agents excluded from all SAMS functionality (default: []) */
   sams_excluded_agents: string[];
+  /**
+   * CP-stm-126 C7: declared model replacements, `{ role: { "provider/successor": "provider/predecessor" } }` (default {}).
+   * Merged per role and successor across layers; a malformed pair is ignored with a diagnostic, the rest apply.
+   * Written by whoever changes a role's model, in the same change set; nothing is parsed from model names.
+   */
+  model_predecessors: ModelPredecessors;
   /** Agents with state-update write privilege (default: ['state-manager']) */
   state_update_agents: string[];
   /** Max results for sams_search (default: 10) */
@@ -236,6 +242,7 @@ const CONFIG_DEFAULTS: SamsConfig = {
   file_authority_patterns: { ...DEFAULT_FILE_AUTHORITY_PATTERNS },
   file_index_code_extensions: [...DEFAULT_FILE_INDEX_CODE_EXTENSIONS],
   sams_excluded_agents: [],
+  model_predecessors: {},
   state_update_agents: ['state-manager'],
   sams_search_max_results: 10,
   file_search_max_results: 8,
@@ -463,6 +470,33 @@ function mergeAgentList(base: string[], override: unknown): string[] {
   return mergeStringArray(base, override);
 }
 
+/** CP-stm-126 C7: `{ role: { "provider/successor": "provider/predecessor" } }`. */
+export type ModelPredecessors = Readonly<Record<string, Readonly<Record<string, string>>>>;
+
+const MODEL_REF_PATTERN = /^[^/\s]+\/\S+$/;
+
+/**
+ * Merge one layer's `model_predecessors` onto the earlier layers', per role and successor: a later layer's pair replaces
+ * the same role and successor, other pairs stay. A malformed role block or pair is ignored with the config diagnostic;
+ * the rest still apply. A successor equal to its predecessor is malformed (a model cannot replace itself).
+ */
+export function mergeModelPredecessors(base: ModelPredecessors, override: unknown): ModelPredecessors {
+  if (override === undefined) return base;
+  const warn = (detail: Record<string, unknown>) => samsDebug.warn('config', 'model_predecessors: malformed entry ignored', detail);
+  if (!override || typeof override !== 'object' || Array.isArray(override)) { warn({ value: typeof override }); return base; }
+  const result: Record<string, Record<string, string>> = Object.fromEntries(
+    Object.entries(base).map(([role, pairs]) => [role, { ...pairs }]));
+  for (const [role, pairs] of Object.entries(override as Record<string, unknown>)) {
+    if (!role.trim() || !pairs || typeof pairs !== 'object' || Array.isArray(pairs)) { warn({ role }); continue; }
+    for (const [successor, predecessor] of Object.entries(pairs as Record<string, unknown>)) {
+      if (!MODEL_REF_PATTERN.test(successor) || typeof predecessor !== 'string' || !MODEL_REF_PATTERN.test(predecessor)
+        || predecessor === successor) { warn({ role, successor }); continue; }
+      (result[role] ??= {})[successor] = predecessor;
+    }
+  }
+  return result;
+}
+
 function mergeStringRecord(base: Record<string, string>, override: unknown): Record<string, string> {
   if (override && typeof override === 'object' && !Array.isArray(override)) {
     const result: Record<string, string> = {};
@@ -599,6 +633,7 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     file_authority_patterns: mergeStringArrayRecord(config.file_authority_patterns, overrides.file_authority_patterns),
     file_index_code_extensions: mergeStringArray(config.file_index_code_extensions, overrides.file_index_code_extensions),
     sams_excluded_agents: mergeStringArray(config.sams_excluded_agents, overrides.sams_excluded_agents),
+    model_predecessors: mergeModelPredecessors(config.model_predecessors, overrides.model_predecessors),
     state_update_agents: mergeAgentList(config.state_update_agents, overrides.state_update_agents),
     sams_search_max_results: mergeNumber(config.sams_search_max_results, overrides.sams_search_max_results, 1, 100),
     file_search_max_results: mergeNumber(config.file_search_max_results, overrides.file_search_max_results, 1, 100),
