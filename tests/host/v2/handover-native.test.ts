@@ -1,5 +1,5 @@
 /** Author: Partner-GPT 2026-11-05T04:32:11-06:00 — real Core handover; no history change, server, provider or production home. */
-/** Edited by: Partner-GPT 2026-11-05T07:25:49-06:00 — S1 same-session, refreshed and genuine-fork facts on real Core, S9/S14 and refuse. */
+/** Edited by: Partner-GPT 2026-11-09T15:43:00-06:00 — retain S1 and cover Core011c's non-model note using the S14 membership-only facade, on S9/S14 and refuse. */
 import { expect, test } from 'bun:test';
 import { realCore, served, CORE_PIN } from './p3-replica-core-fixtures.js';
 import { createTestDb, seedProjectMeta } from '../../fixtures/test-helpers.js';
@@ -12,10 +12,11 @@ import { CONFIG_DEFAULTS } from '../../../src/plugin/config.js';
 import { computeContentHash } from '../../../src/injection/anti-feedback.js';
 import type { SAMSPluginState } from '../../../src/plugin/index.js';
 import { parseStartSelectionMs } from '../../../src/session/stored-history.js';
+import { readProjection } from '../../../src/host/v2/session-tools.js';
 
 const SNAPSHOT_LINE = 'This is the current SAMS snapshot; it supersedes any earlier SAMS snapshot in this conversation.';
 for (const changes of [true, false]) for (const refreshed of [false, true])
-test(`packet-f2 S1 real Core ${changes ? 'S14' : 'S9'} ${refreshed ? 'refresh then ' : ''}handover/forks under refuse`, () => realCore((m, host, ctx) => {
+test(`packet-g S1 real Core ${changes ? 'S14' : 'S9'} ${refreshed ? 'refresh then ' : ''}note/handover/forks under refuse`, () => realCore((m, host, ctx) => {
   const E = m.effect.Effect;
   return E.gen(function* () {
     const bus = yield* m.Bus.Service, sessions = yield* m.Session.Service;
@@ -29,8 +30,10 @@ test(`packet-f2 S1 real Core ${changes ? 'S14' : 'S9'} ${refreshed ? 'refresh th
     const state = { db, projectPath: ctx.location.directory, resolvedConfig: config, sessionManager: manager,
       messageHandler: new MessageHandler({ db, projectPath: ctx.location.directory, resolvedConfig: config, sessionManager: manager, embeddingProvider: null }),
       systemInstructionHandler: new SystemInstructionHandler(db, config) } as SAMSPluginState;
-    const writes: any[] = [];
-    const observed = { ...ctx, session: { ...ctx.session, ...(!changes ? { changes: undefined } : {}), synthetic: async (input: any) => {
+    const writes: any[] = [], deltas: Array<{ reset: boolean }> = [];
+    const observed = { ...ctx, session: { ...ctx.session, ...(!changes ? { changes: undefined } : { changes: async (input: any) => {
+      const result = await ctx.session.changes(input); deltas.push({ reset: result.reset }); return result;
+    } }), synthetic: async (input: any) => {
       writes.push(structuredClone(input)); return ctx.session.synthetic(input);
     } } };
     try {
@@ -70,6 +73,43 @@ test(`packet-f2 S1 real Core ${changes ? 'S14' : 'S9'} ${refreshed ? 'refresh th
         expect(fresh.metadata.stored_notice.key).not.toBe(old.metadata.stored_notice.key);
         expect(fresh.text).toContain(SNAPSHOT_LINE);
       }
+      // 011c's note is a real stored synthetic, but Core deliberately keeps it out of model requests.
+      // Opposite witnesses: the real authored row must count; this later, user-like body must not.
+      const beforeNote = yield* E.promise(() => work.history.enter(sid, { served }));
+      const previousView = beforeNote.deps.readHistory!(sid, []);
+      if (previousView.status !== 'available') throw new Error('Pre-note history unavailable');
+      const epoch = previousView.storedSnapshot.presence.epochId;
+      const nativeBeforeNote = yield* E.promise(() => rows());
+      const authored = nativeBeforeNote.find((row: any) => row.type === 'user' && row.text === latestText)!;
+      expect(beforeNote.authoredUserIDs.has(authored.id)).toBe(true);
+      // S14 deliberately exposes membership only, not the retained Set or an iterable replica.
+      const authoredMembership = nativeBeforeNote.map((row: any) => [row.id, beforeNote.authoredUserIDs.has(row.id)]);
+      const noteWriteBoundary = writes.length, deltaBoundary = deltas.length;
+      const selectedBefore = db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM injection_log').get()!.n;
+      const noteText = 'PACKET_G_USER_ONLY_NOTE: later text is not a new authored task.';
+      const note = yield* sessions.note({ sessionID: sid, title: 'Owned non-model note', body: noteText });
+      const nativeNote = (yield* E.promise(() => rows())).find((row: any) => row.id === note.id)!;
+      expect(nativeNote).toMatchObject({ type: 'synthetic', text: noteText, metadata: { acf: { userOnly: true } } });
+      const eventAfterNote = yield* prepare();
+      expect(JSON.stringify(eventAfterNote.messages)).not.toContain(noteText);
+      yield* m.SessionInbox.promote(coreDB, bus, sid, 'steer'); yield* prepare();
+      const afterNote = yield* E.promise(() => work.history.enter(sid, { served }));
+      const noteView = afterNote.deps.readHistory!(sid, []);
+      if (noteView.status !== 'available') throw new Error('Post-note history unavailable');
+      expect(authoredMembership.map(([id]: any[]) => [id, afterNote.authoredUserIDs.has(id)])).toEqual(authoredMembership);
+      expect(afterNote.authoredUserIDs.has(note.id)).toBe(false);
+      expect(afterNote.latestAuthoredPrompt?.parts).toEqual([{ type: 'text', text: latestText }]);
+      expect(noteView.storedSnapshot.presence.present).toBe(true);
+      expect(noteView.storedSnapshot.presence.epochId).toBe(epoch);
+      expect(writes.slice(noteWriteBoundary)).toEqual([]);
+      expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM injection_log').get()!.n).toBe(selectedBefore);
+      if (changes) {
+        expect(deltas.slice(deltaBoundary).length).toBeGreaterThan(0);
+        expect(deltas.slice(deltaBoundary).every(delta => delta.reset === false)).toBe(true);
+      }
+      const publicRows = readProjection(yield* E.promise(() => rows()), { session_id: sid, exclude_synthetic: true });
+      expect(publicRows.find(row => row.message_id === note.id)).toMatchObject({ role: 'user', content: '', has_synthetic: true });
+      expect(publicRows.find(row => row.message_id === authored.id)?.content).toBe(latestText);
       const before = yield* E.promise(() => rows()), firstKey = starts(before).at(-1)!.metadata.stored_notice.key;
       const originalStartCount = starts(before).length;
       const changeNotices = before.filter((row: any) => row.metadata?.stored_notice?.producer === 'sams'
@@ -101,6 +141,7 @@ test(`packet-f2 S1 real Core ${changes ? 'S14' : 'S9'} ${refreshed ? 'refresh th
       expect(yield* m.ContextHandover.handover(sid, { owner: 'packet-f-fixture', revision: shown.presentation.revision,
         newestSeq: shown.presentation.watermark, check: E.succeed(true) })).toBe('handed-over');
       const copied = (yield* E.promise(() => rows())).filter((row: any) => typeof row.metadata?.acf?.copyOf === 'string');
+      expect(copied.some((row: any) => row.metadata.acf.copyOf === note.id)).toBe(false);
       const copiedStart = starts(copied);
       expect(copiedStart).toHaveLength(originalStartCount);
       expect(copiedStart.at(-1)!.metadata.stored_notice.key).toBe(firstKey);
@@ -131,8 +172,9 @@ test(`packet-f2 S1 real Core ${changes ? 'S14' : 'S9'} ${refreshed ? 'refresh th
       const final = yield* E.promise(() => work.history.enter(sid, { served }));
       expect(final.latestAuthoredPrompt?.parts).toEqual([{ type: 'text', text: latestText }]);
       yield* checkForkFacts(sid, true);
-      console.info(JSON.stringify({ lane: 'packet-f2 real Core handover', core: CORE_PIN, source: changes ? 'S14' : 'S9', refreshed,
+      console.info(JSON.stringify({ lane: 'packet-g real Core handover', core: CORE_PIN, source: changes ? 'S14' : 'S9', refreshed,
         requestOnly: 'refuse', result: ['no second SAMS start', 'no re-sent change notice', 'latest authored prompt preserved',
+          'real user-only note is not authored/model-shown/copied and keeps presence/selection log',
           'no same-session facts', 'ordinary and post-handover forks retain base corrective facts without snapshot line'],
         sourceStart: firstKey, copiedRows: copied.length, additionalNonChangeWrites: writes.slice(writeBoundary)
           .filter(input => input.sessionID === sid).map(input => input.metadata?.stored_notice?.key),
