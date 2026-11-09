@@ -96,6 +96,8 @@
  *     compatible client per realm; C-A2 classifies post-proof closes and outbound faults as
  *     `proven_peer_closed`, refused at triage and at either under-lock probe. This protection
  *     works even when an older broker owns the endpoint; it needs no new wire frame.
+ *   - **Authenticated health-version skew** is `protocol_incompatible` (CP-107 M3),
+ *     refused at triage and either re-probe. Other framing/schema faults remain suspicious.
  *   - **Under the lock**, an absent pair is `endpoint_vanished` for every entrance — as it
  *     always has been, because the paired read precedes the probe. Stated here as a standing
  *     protection rather than as a Stage-B gain, because it is one.
@@ -393,7 +395,8 @@ export type NotApplicableReason =
    */
   | 'connect_timeout'
   /** CP-stm-079: proof succeeded before close/write failure. Never repair-eligible. */
-  | 'proven_peer_closed';
+  | 'proven_peer_closed'
+  | 'protocol_incompatible';
 
 export type MonitorOutcome =
   /** Triage refused before the lock was taken. No side effect whatsoever. */
@@ -441,6 +444,7 @@ export type MonitorOutcome =
   | { readonly status: 'connect_timeout'; readonly detail: string }
   /** Proof succeeded at either under-lock probe, then the connection closed. */
   | { readonly status: 'proven_peer_closed'; readonly detail: string }
+  | { readonly status: 'protocol_incompatible'; readonly detail: string }
   /**
    * The generation pair CHANGED between the two under-lock probes (§4.11.3's M-3
    * discriminator requires them *"against an unchanged pair"*).
@@ -710,6 +714,8 @@ export function triage(
       return 'peer_busy';
     case 'proven_peer_closed':
       return 'proven_peer_closed';
+    case 'protocol_incompatible':
+      return 'protocol_incompatible';
     case 'endpoint_connect_timeout':
       // The client abandoned its own connect at the §4.4 bound. Nothing was learned about the
       // peer, so there is nothing here to repair ON — see {@link 'connect_timeout'}. §4.7's
@@ -850,6 +856,7 @@ export async function monitor(
        */
       | { readonly kind: 'connect_timeout'; readonly detail: string }
       | { readonly kind: 'proven_peer_closed'; readonly detail: string }
+      | { readonly kind: 'protocol_incompatible'; readonly detail: string }
       | { readonly kind: 'records'; readonly absent: boolean; readonly detail: string };
 
     const probeUnderLock = async (): Promise<UnderLock> => {
@@ -913,6 +920,9 @@ export async function monitor(
       if (outcome.status === 'proven_peer_closed') {
         return { kind: 'proven_peer_closed', detail: outcome.detail };
       }
+      if (outcome.status === 'protocol_incompatible') {
+        return { kind: 'protocol_incompatible', detail: outcome.detail };
+      }
 
       // `reason` is narrower than `ProbeOutcome['status']`, so a probe outcome added without a
       // branch above fails to compile HERE. That is the compiler-covered half of this change;
@@ -921,7 +931,7 @@ export async function monitor(
     };
 
     const settleNonDestructive = (
-      probe: UnderLock & { kind: 'records' | 'proven' | 'busy' | 'connect_timeout' | 'proven_peer_closed' },
+      probe: UnderLock & { kind: 'records' | 'proven' | 'busy' | 'connect_timeout' | 'proven_peer_closed' | 'protocol_incompatible' },
     ): MonitorOutcome => {
       // PROVEN and serving under the stable snapshot. §4.11.3: release without termination.
       // This is the branch that keeps a healthy post-rotation supervisor alive.
@@ -933,6 +943,7 @@ export async function monitor(
       // terminating a tree on one failure plus one non-observation.
       if (probe.kind === 'connect_timeout') return { status: 'connect_timeout', detail: probe.detail };
       if (probe.kind === 'proven_peer_closed') return { status: 'proven_peer_closed', detail: probe.detail };
+      if (probe.kind === 'protocol_incompatible') return { status: 'protocol_incompatible', detail: probe.detail };
       // Both records absent means the generation retired cleanly between discovery and now.
       // Nothing to terminate; not a proof failure. **Gated on this observation, for every
       // entrance** — the Stage-A reading keyed it on `unproven_peer`, which left the DD-10
@@ -1009,6 +1020,8 @@ export async function monitor(
     //     evidence §b7 — small, but a rate rather than a closure).
     //   - CP-stm-079 closes duplicate-identity refusal: one compatible client per realm,
     //     and post-proof close/write failure excluded at triage AND both under-lock probes.
+    //   - CP-107 M3 excludes authenticated health-version incompatibility at triage
+    //     AND both under-lock probes; it is not evidence of a hung supervisor.
     //
     // Remove any and this widening becomes the defect the audit found. It is recorded that
     // way deliberately — a reader who deletes one of these protections must know that this line stops

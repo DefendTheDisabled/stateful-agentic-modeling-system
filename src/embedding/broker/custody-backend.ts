@@ -284,7 +284,7 @@ export interface CustodyLaunchRequest {
  * ## The transfer point, which is the whole contract
  *
  * By the time this object exists, the client's own ownership handle has ALREADY been
- * closed and the supervisor is the sole owner (§4.11.1a step 5). **This interface
+ * closed and the running supervisor is the sole owner (§4.11.1a; CP-107 M2). **This interface
  * therefore exposes no client-held ownership handle, by construction** — a client that
  * retained one would prevent kill-on-owner-release, and the worker would be orphaned
  * holding the GPU allocation when the supervisor died.
@@ -503,9 +503,10 @@ export interface CustodyBackend {
   probeSupport(): Promise<CustodyResult<void>>;
 
   /**
-   * THE primary operation: create the outer tree, launch the supervisor into it suspended,
-   * transfer ownership to it, release the client's own claim, and resume — as ONE
-   * transaction (§4.11.1a).
+   * THE primary operation: establish the outer tree and return a running supervisor
+   * as its sole owner, as ONE transaction (§4.11.1a). On Windows, create inside the
+   * armed job suspended, read back membership, resume BEFORE transferring ownership,
+   * then close the client's own ownership handle last (CP-107 M2).
    *
    * The interface exposes this as a single operation rather than as the individual calls
    * precisely because every constituent step can fail, and a partial failure otherwise
@@ -514,10 +515,10 @@ export interface CustodyBackend {
    *
    * **Rollback is normative, not left to the implementer (§4.11.1a).** On failure at any
    * step the backend disposes every resource acquired so far — terminating an
-   * already-launched suspended supervisor, and releasing the client's own tree claim —
-   * and returns a failure. **A partially built custody arrangement is never returned and
-   * never resumed.** A caller receiving `ok: false` therefore owns nothing and must clean
-   * up nothing.
+   * already-launched supervisor, suspended or running, and releasing the client's own
+   * tree claim — and returns a failure. **A partially built custody arrangement is
+   * never returned.** A caller receiving `ok: false` therefore owns nothing and must
+   * clean up nothing.
    *
    * On success the supervisor is running, is the sole owner of the tree, and survives this
    * client's exit.

@@ -485,19 +485,9 @@ describe('CP-063 §9.1 item 20 — the two conditions that never reach the wire'
 
     expect(await client.embed({ kind: 'query', texts: ['q'], serviceClass: 'foreground' })).toEqual([null]);
 
-    // `unreachable`, NOT `refused_profile` — and the reason is worth recording rather than
-    // asserting past. `parseHealthObject` rejects a foreign `protocolVersion` at
-    // `protocol.ts:666`, before the client's own version check in `onHealth` can run. The
-    // frame is therefore *unparseable*, which is a handshake failure, not a profile refusal.
-    //
-    // **`client.ts`'s `protocolVersion` branch in `onHealth` is consequently unreachable.**
-    // It is dead defensive code: the parser upstream already enforces the literal. Queued for
-    // the CP rather than deleted here — deleting a guard because today's parser subsumes it
-    // couples two modules that are separately frozen (§4.4 and §4.6).
-    //
-    // What §9.1 item 3 actually requires of this control is unchanged and is asserted below:
-    // a mismatched protocol version must still refuse, and no text may be sent.
-    expect(events.map((e) => e.reason)).toEqual(['unreachable']);
+    // CP-107 M3: proof verified before this foreign-version envelope arrived.
+    // Refuse without reclassifying a working peer as repairable/unreachable.
+    expect(events.map((e) => e.reason)).toEqual(['refused_profile']);
     expect(server.requestsSeen()).toBe(0);
     expect(server.observed.join('\n')).not.toContain('"q"');
     await client.close();

@@ -238,6 +238,8 @@ export type ProbeOutcome =
   /** Server possession proof succeeded, then the peer closed or our outbound write failed.
    * A live-peer refusal, never evidence licensing destructive repair. */
   | { readonly status: 'proven_peer_closed'; readonly detail: string }
+  /** Server proof verified, but the health envelope uses another protocol. Never repair. */
+  | { readonly status: 'protocol_incompatible'; readonly detail: string }
   /** Answered, but failed the §4.4 possession proof, or violated the handshake schema. */
   | { readonly status: 'proof_failed'; readonly detail: string };
 
@@ -289,6 +291,7 @@ export type DiscoveryFailure =
   | { readonly status: 'endpoint_connect_timeout'; readonly detail: string }
   /** Closed after server proof; retry on the next call, never repair within this one. */
   | { readonly status: 'proven_peer_closed'; readonly detail: string }
+  | { readonly status: 'protocol_incompatible'; readonly detail: string }
   /** Answered but unproven, after the retry budget was spent. §4.11.3 may now classify it
    *  unresponsive — subject to that section's own final under-lock re-probe. */
   | { readonly status: 'unproven_peer'; readonly detail: string }
@@ -380,7 +383,7 @@ export async function discover(
     // peer as still coming up.
     // A post-proof refusal can last for the lifetime of another admitted connection.
     // It shares the call's budget, but spends no reconnect merely to meet it again.
-    if (outcome.status === 'proven_peer_closed' || reconnectsUsed >= MAX_RECONNECTS_PER_CALL) {
+    if (outcome.status === 'proven_peer_closed' || outcome.status === 'protocol_incompatible' || reconnectsUsed >= MAX_RECONNECTS_PER_CALL) {
       // **Every member is written out, and the `never` binding is why.** Through Rev 45 this
       // switch ended in a `default` that mapped everything left to `endpoint_unreachable` —
       // which is the most consequential classification in the file, since it is the one DD-10
@@ -391,6 +394,8 @@ export async function discover(
       switch (outcome.status) {
         case 'proven_peer_closed':
           return { status: 'proven_peer_closed', detail: outcome.detail, reconnectsUsed };
+        case 'protocol_incompatible':
+          return { status: 'protocol_incompatible', detail: outcome.detail, reconnectsUsed };
         case 'proof_failed':
           return { status: 'unproven_peer', detail: outcome.detail, reconnectsUsed };
         case 'busy':
