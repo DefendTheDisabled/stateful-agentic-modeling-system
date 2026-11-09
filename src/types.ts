@@ -1153,6 +1153,7 @@ export type EmbeddingUnavailableReason =
  * `types.ts` keeps its no-`embedding/` dependency direction; the broker's
  * `BrokerCompositionRefusal` (`embedding/broker/production.ts`) is an alias of it.
  *
+ * - `embedding_root_invalid`: a supplied runtime/model root is not a valid absolute address.
  * - `unsupported_platform`: no broker for this platform in this SAMS release.
  * - `unsupported_architecture`: `process.arch` is neither `x64` nor `arm64`.
  * - `untabled_provider`: `embedding_broker_execution_provider` has no unique tabled binding.

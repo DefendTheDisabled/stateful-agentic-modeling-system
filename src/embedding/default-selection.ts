@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { EmbeddingMode } from '../types.js';
 import { requiredLlamaTotalMiB } from './broker/llama-capacity.js';
 import { bindingAdmitted } from './broker/binding-admissions.js';
-import { resolveRuntimeDirectoryWithBranch } from './broker/runtime-root.js';
+import { embeddingRootOverride, resolveRuntimeDirectoryWithBranch } from './broker/runtime-root.js';
 import { LLAMA_MODELS, llamaModelEnabled, type LlamaModel } from './llama-models.js';
 import { gpuTimingBuild, readGpuTimings, timingMatches, type GpuBackend, type GpuTimingRecord } from './gpu-timing.js';
 import { readLinuxMachineId, readLinuxBootId, windowsMachineId, windowsBootId } from './gpu-identity.js';
@@ -139,7 +139,10 @@ export function readDefaultSelectionFacts(platform: string = process.platform, o
 } = {}): DefaultSelectionFacts | undefined {
   if (platform !== 'linux' && platform !== 'win32') return undefined;
   const read = options.read ?? readText;
-  const root = options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch(options.environment, platform).path;
+  let root: string;
+  try { embeddingRootOverride('SAMS_MODELS_ROOT', options.environment);
+    root = options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch(options.environment, platform).path; }
+  catch { return undefined; } // An invalid explicit root supplies no machine facts, never fallback I/O.
   const machineId = platform === 'linux' ? readLinuxMachineId(read) : windowsMachineId(options.hostname);
   const bootId = platform === 'linux' ? readLinuxBootId(read) : windowsBootId(options.nowMs, options.uptimeSeconds);
   return Object.freeze({ platform, recordPath: join(root, GPU_DETECTION_RECORD_FILE), machineId, bootId,
