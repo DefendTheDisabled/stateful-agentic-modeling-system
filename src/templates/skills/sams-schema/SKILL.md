@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-11-04T02:27-06:00 — CP-stm-122: embedding-space families and thresholds per Qwen3-Embedding model (8B, 4B, 0.6B).
+Edited by: Partner-Opus 2026-11-08T22:19-06:00 — CP-stm-126 C9: session_agents gains the served-model columns; assessments are written with sams_assessment (patterns 9-11), pattern 10 reads one agent model's attributed rows, and ordinary write mode no longer reaches the table. Earlier history is in Git.
 
 ## Purpose
 
@@ -111,6 +111,12 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | `task_description` | Brief description of the assigned task |
 | `quality_rating` | `exceptional`, `excellent`, `high`, `good-high`, `good`, `medium-high`, `medium`, `low` (nullable) |
 | `notes` | Qualitative observations |
+| `assessed_session_id` | The session where the assessed work was done (the Task's session); nullable |
+| `model` | `providerID/modelID` that served the assessed agent there; NULL when unknown, mixed or never derived. Set by SAMS |
+| `model_basis` | `named` (from `assessed_session_id`); `notes`, `tree`, `config` (the history port's inferences, strongest first); `mixed`; `unknown`; NULL when never derived. Set by SAMS |
+| `model_evidence` | JSON: the derivation's inputs (`agent_id`, `session_id`, `assessed_session_id`, `created_at`), scope, as-of time, per-model counts, variants, reason. Set by SAMS |
+
+Rows are written only by `sams_assessment` (and maintenance for recovery). A row counts as attributed to its model only while `model_evidence.inputs` still match its columns. v1 IDs count toward v2 roles: `principal-opus|gpt|fable` → `principal`; `partner-opus|gpt` → `partner`; `associate-opus|gpt|gemini|fable|kimi|glm|deep` → `associate`; `assistant-sonnet|flash` → `assistant`; other IDs stay themselves.
 
 ### `delegation_events` — Delegation Telemetry
 
@@ -359,12 +365,11 @@ One row distinguishes 1 from 0; zero rows means the entry was not found by this 
 
 | Table | Allowed Operations |
 |-------|-------------------|
-| `session_agents` | INSERT, UPDATE, DELETE |
 | `delegation_events` | UPDATE on enrichment columns only: `quality_score`, `quality_label`, `context_package_type`, `output_mode` |
 | `validation_findings_api` | INSERT (view with INSTEAD OF trigger) |
 | `project_meta` | Closed single-key UPDATE of non-manifest `value`; plus the one exact insert-once `migration_manifest` statement below |
 
-**Denied**: `state_entries`, `state_history`, `write_audit_log`, `tool_write_log` — use dedicated tools.
+**Denied**: `state_entries`, `state_history`, `write_audit_log`, `tool_write_log`, `session_agents` — use dedicated tools (`sams_assessment` for assessments).
 
 #### Exact `migration_manifest` INSERT exception
 
@@ -533,6 +538,7 @@ SELECT * FROM agent_task_affinity
 WHERE task_type = ?1
 ORDER BY quality_ratio DESC
 ```
+The view groups by agent ID across every model it ran; read it as role history, not one model's record (pattern 10 gives one model's rows).
 
 ### 8. Temporal change triage (what changed since session X)
 
@@ -553,66 +559,38 @@ WHERE se.created_session_index >= ?1
 ORDER BY se.modified_at DESC
 ```
 
-### 9. Insert session_agents record (Dual Output Protocol)
+### 9. Record an assessment (Dual Output Protocol)
 
-**Invocation:** `target: 'project'`, `mode: 'write'`, `write_tables: ['session_agents']`
-```sql
-INSERT INTO session_agents (session_id, agent_id, agent_role, task_type, task_description, quality_rating, notes)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-```
+Accompanies Session Performance narrative entries per SPEC §9.4.6. Record with `sams_assessment` action `record`, one item per agent per task type per assessed session. **Filling the item.** Use the caller's `agent_assessments` data when provided. Where it is absent, source `agent_id` from the session and delegation record (`session_info`, `delegation_events.callee_agent_id`), set `agent_role` to a framework-established role when the vocabulary in the `session_agents` table above admits it and omit it otherwise, and synthesize the descriptive fields — `task_type`, `task_description`, `quality_rating`, `notes` — from the narrative content. Where an agent's identity cannot be established, write the narrative entry and the rows you can, and report the gap. Where a supplied identity plainly conflicts with delegation evidence already in front of you, surface the discrepancy for resolution and record that row once the identity is resolved. The tool skips a repeat of an existing row and says so.
 
-Accompanies Session Performance narrative entries per SPEC §9.4.6. One row per agent per task type per session. `quality_rating` uses the ordinal scale: `exceptional`, `excellent`, `high`, `good-high`, `good`, `medium-high`, `medium`, `low`, or NULL if not assessed.
-
-**Filling the row.** Use the caller's `agent_assessments` data when provided. Where it is absent, source `agent_id` from the session and delegation record (`session_info`, `delegation_events.callee_agent_id`), set `agent_role` to a framework-established role when the vocabulary in the `session_agents` table above admits it and NULL otherwise, and synthesize the descriptive fields — `task_type`, `task_description`, `quality_rating`, `notes` — from the narrative content. Where an agent's identity cannot be established, write the narrative entry and the rows you can, and report the gap. Where a supplied identity plainly conflicts with delegation evidence already in front of you, surface the discrepancy for resolution and insert that row once the identity is resolved. Run the dedup check below before each INSERT.
-
-**Dedup check** (separate `mode: 'read'` call — SELECT is NOT allowed in write mode):
+To find a row's `id`:
 **Invocation:** `target: 'project'`, `mode: 'read'`
 ```sql
-SELECT 1 FROM session_agents
-WHERE session_id = ?1 AND agent_id = ?2
-  AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL))
-```
-**Params:** `[session_id, agent_id, task_type]`
-Skip INSERT if row returned. Execute the INSERT via `mode: 'write'`, `write_tables: ['session_agents']`.
-
-### 10. Update session_agents assessment (CP-037)
-
-Fix `quality_rating` or `notes` for an existing row.
-**Invocation:** `target: 'project'`, `mode: 'write'`, `write_tables: ['session_agents']`
-```sql
-UPDATE session_agents
-SET quality_rating = ?1, notes = ?2
-WHERE id = ?3
-```
-
-### 11. Delete incorrect session_agents row (CP-037)
-
-Remove a duplicate or FK-broken row.
-**Invocation:** `target: 'project'`, `mode: 'write'`, `write_tables: ['session_agents']`
-```sql
-DELETE FROM session_agents WHERE id = ?1
-```
-
-**Recommended pattern** — find then modify:
-
-Find the row first.
-**Invocation:** `target: 'project'`, `mode: 'read'`
-```sql
-SELECT id, session_id, agent_id, task_type, quality_rating, notes
+SELECT id, session_id, agent_id, assessed_session_id, task_type, quality_rating, model, model_basis, created_at
 FROM session_agents WHERE session_id = ?1 AND agent_id = ?2
 ```
 
-Delete by id.
-**Invocation:** `target: 'project'`, `mode: 'write'`, `write_tables: ['session_agents']`
-```sql
-DELETE FROM session_agents WHERE id = ?1
-```
+### 10. One agent model's assessment rows
 
-Update by id.
-**Invocation:** `target: 'project'`, `mode: 'write'`, `write_tables: ['session_agents']`
+For writing or reviewing a per-model profile (state-manager item 5).
+**Invocation:** `target: 'project'`, `mode: 'read'`
 ```sql
-UPDATE session_agents SET quality_rating = ?1, notes = ?2 WHERE id = ?3
+SELECT id, session_id, agent_id, task_type, task_description, quality_rating, notes, model_basis, created_at
+FROM session_agents
+WHERE model = ?1 AND agent_id IN (SELECT value FROM json_each(?2))
+  AND model_basis IN ('named', 'notes', 'tree', 'config')
+  AND json_extract(model_evidence, '$.inputs.agent_id') = agent_id
+  AND json_extract(model_evidence, '$.inputs.session_id') = session_id
+  AND json_extract(model_evidence, '$.inputs.assessed_session_id') IS assessed_session_id
+  AND json_extract(model_evidence, '$.inputs.created_at') = created_at
+  AND (model_basis = 'named' OR json_extract(model_evidence, '$.inputs.notes') IS notes)
+ORDER BY created_at DESC
 ```
+**Params:** `['<providerID>/<modelID>', '["<role>", "<v1 IDs that map to it>"]']`, for example `['openai/gpt-6.1-sol', '["associate","associate-gpt","associate-opus","associate-gemini","associate-fable","associate-kimi","associate-glm","associate-deep"]']`. The `model_evidence` conditions drop rows changed after their model was derived, as session start does; ported rows also depend on their notes.
+
+### 11. Correct or delete an assessment
+
+Find the row with pattern 9, then call `sams_assessment` action `correct` (fields to change and a `reason`) or `delete` (`id` and `reason`). A row naming an assessed session whose model reads as unknown — after a host read failed, or after an edit outside the tool — is refreshed by `correct` with only its `id` and a `reason`. A correction that would duplicate another row's director session, agent, task type and assessed session is refused with that row's ID: resolve the two deliberately.
 
 ### 12. Recent produced file searches (CP-stm-113)
 

@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Principal-Opus 2026-11-03T00:20-06:00 — CP-stm-119 T3: Maintenance upkeep for directors (read the change lines, answer what state-manager raises, set a hold); Methodology A step 4 is upkeep, not an end-of-session review. The one-time pass is scoped to splitting standing decisions into per-limit entries; tagging or tidying is an ordinary request. Earlier history is in Git.
+Edited by: Partner-Opus 2026-11-08T22:19-06:00 — CP-stm-126 C9: assessments name the assessed session (agent_assessments.assessed_session), from which sams_assessment reads which model did the work; one assessment per assessed session; agent_id is the exact executing ID. Earlier history is in Git.
 
 ## Purpose
 
@@ -301,16 +301,19 @@ For each agent assessed in the session, include:
       task_type: "<free-text classification, e.g., 'technical_audit', 'structure_review'>"
       task_description: "<brief description of the task assigned>"
       quality_rating: "<ordinal: exceptional|excellent|high|good-high|good|medium-high|medium|low — or omit if not assessed>"
+      assessed_session: "<the session ID of the assessed agent's work (its Task ID), when you have it>"
       notes: "<qualitative observations>"
 ```
 
+**Assessed session**: Name it whenever you can. It records which session's work the rating covers, from which SAMS reads which model did that work.
+
 **Mapping from narrative to structured**: The same quality assessment in the Session Performance entry content maps directly to `session_agents` columns. Derive both outputs from the same assessment — don't duplicate effort.
 
-**Multiple tasks per agent**: If an agent performed distinctly different task types in the same session (e.g., both 'technical_audit' and 'implementation'), include one assessment per task type.
+**Multiple tasks per agent**: If an agent performed distinctly different task types in the same session (e.g., both 'technical_audit' and 'implementation'), include one assessment per task type. Include one assessment per assessed session too: two reviewers of the same role, or one agent's work split across sessions, each get their own.
 
 **When to include**: Only for **new** Session Performance entries (`sams_write`). Do NOT re-insert when updating an existing entry (`sams_update`/`sams_supersede`).
 
-**Identity**: `agent_id` is the agent's designation as your framework names it — the identifier you used to task it. Describe the assignment itself in `task_type` and `task_description`.
+**Identity**: `agent_id` is the agent's designation as your framework names it — the identifier you used to task it, which the assessed session records; not a display name or an `agent:model` label. Describe the assignment itself in `task_type` and `task_description`.
 
 **Mixed requests**: If a single state-manager task mixes new Session Performance entries (`sams_write`) with updates to existing ones (`sams_update`/`sams_supersede`), only include `agent_assessments` for the newly written agents. If this is difficult to separate, split into two state-manager tasks — one for new writes (with `agent_assessments`) and one for updates (without).
 
@@ -364,6 +367,7 @@ Task state-manager with:
       task_type: "technical_audit"
       task_description: "Audit deposition transcript for timeline contradictions"
       quality_rating: "high"
+      assessed_session: "ses_def456"
       notes: "Thorough, caught edge cases in date sequencing"
   reason: "End-of-phase synthesis — deposition review revealed primary impeachment path."
 ```
