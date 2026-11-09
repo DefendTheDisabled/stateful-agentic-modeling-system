@@ -23,6 +23,7 @@ function isOutage(value: unknown): value is Outage {
   return typeof v.location?.directory === 'string' && (v.location.workspaceID === undefined || typeof v.location.workspaceID === 'string')
     && (v.scope === 'realm' || v.scope === 'local') && typeof v.episode === 'string'
     && Object.hasOwn(TOASTS, v.selector) && (v.sessionID === undefined || typeof v.sessionID === 'string')
+    && (v.setupAction === undefined || typeof v.setupAction === 'string')
     && (v.selector !== 'disabled:invalid_options' || Array.isArray(v.invalidOptions) && v.invalidOptions.length > 0
       && v.invalidOptions.every(name => PLUGIN_OPTION_NAMES.includes(name)) && new Set(v.invalidOptions).size === v.invalidOptions.length);
 }

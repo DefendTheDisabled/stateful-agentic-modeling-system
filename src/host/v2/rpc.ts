@@ -21,7 +21,7 @@ export const TOASTS = Object.freeze({
   } as const),
   'entered:operator_change': Object.freeze({
     title: 'SAMS: semantic embeddings unavailable',
-    message: 'SAMS could not start its separate embedding service in this OpenCode process, so semantic search is unavailable. Keyword/FTS retrieval remains available. Restarting alone will not change this: it needs a change of platform support, installation or configuration; sams_status shows the cause. Where SAMS supports it, "embedding_broker_enabled": false in sams.json runs the model inside each newly opened OpenCode window instead, without the service\'s crash isolation.',
+    message: 'SAMS could not start its separate embedding service in this OpenCode process, so semantic search is unavailable. Keyword/FTS retrieval remains available. Restarting alone will not change this: it needs a change of platform support, installation or configuration; sams_status shows the cause.',
     variant: 'warning', duration: 16000,
   } as const),
   'escalated:replace_realm': Object.freeze({
@@ -61,9 +61,11 @@ export interface Outage {
   readonly episode: string;
   readonly selector: OutageSelector;
   readonly invalidOptions?: readonly PluginOptionName[];
+  readonly setupAction?: string;
 }
 export function outageToast(event: Outage): Toast {
   const toast = TOASTS[event.selector];
+  if (event.selector === 'entered:operator_change' && event.setupAction) return { ...toast, message: event.setupAction };
   return event.selector === 'disabled:invalid_options'
     ? { ...toast, message: toast.message.replace('<option names>', event.invalidOptions!.join(', ')) } : toast;
 }
@@ -71,7 +73,7 @@ export interface Availability { readonly location: LocationRef; readonly realmID
 const location = { type: 'object', properties: { directory: { type: 'string' }, workspaceID: { type: 'string' } },
   required: ['directory'], additionalProperties: false } as const;
 const outage = { type: 'object', properties: { location, scope: { enum: ['realm', 'local'] },
-  sessionID: { type: 'string' }, episode: { type: 'string' }, selector: { enum: Object.keys(TOASTS) },
+  sessionID: { type: 'string' }, episode: { type: 'string' }, selector: { enum: Object.keys(TOASTS) }, setupAction: { type: 'string' },
   invalidOptions: { type: 'array', items: { enum: PLUGIN_OPTION_NAMES }, minItems: 1, uniqueItems: true } },
   required: ['location', 'scope', 'episode', 'selector'], additionalProperties: false } as const;
 export const rpc = { id: 'sams', methods: { currentAvailability: {

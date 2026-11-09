@@ -81,7 +81,7 @@ export function attachOutageRoute(owner: string, location: LocationRef, emit: Em
     refuseNewerDatabase(): void { this.disable('disabled:newer_database'); },
     /** Owner-only adapter for project-local producers (Build N wires its local
      * broker notice here at merge). No realm health write or peer fan-out. */
-    local(payload: FrozenToastPayload, sessionID?: string): void {
+    local(payload: FrozenToastPayload, sessionID?: string, setupAction?: string): void {
       if (router.routes.get(owner) !== route || route.refused) return;
       const selector = router.payloads.get(payload);
       if (!selector) return;
@@ -90,7 +90,7 @@ export function attachOutageRoute(owner: string, location: LocationRef, emit: Em
       if (prior?.selector === selector) return;
       if (selector === 'cleared:broker_may_recover' && prior?.selector !== 'entered:broker_may_recover') return;
       const event: Outage = { location: route.location, scope: 'local',
-        ...(sessionID === undefined ? {} : { sessionID }), episode: `${router.id}:local:${++router.serial}`, selector };
+        ...(sessionID === undefined ? {} : { sessionID }), ...(setupAction ? { setupAction } : {}), episode: `${router.id}:local:${++router.serial}`, selector };
       if (selector === 'cleared:broker_may_recover') route.local.delete(key);
       else route.local.set(key, Object.freeze(event));
       send(route, event);
