@@ -74,7 +74,10 @@ export function admitStoredSchemas(project: string, config: SamsConfig, environm
   admitPath?.(projectDb);
   if (config.backup_path) admitPath?.(config.backup_path);
   if (root) {
-    admitPath?.(join(root, '.sams', 'federation.db'));
+    // Contained setup pins config.federation_root to the home's absolute option (or false).
+    // That option grants this federation endpoint, not another project/storage root. Keep
+    // project DBs, backups, the registry and remote targets under their own path checks.
+    // Reopen this boundary if contained setup ever permits another selector to choose it.
     const registry = join(root, '_dev-registry');
     if (existsSync(registry)) admitPath?.(join(registry, '.state', 'sams.db'));
   }

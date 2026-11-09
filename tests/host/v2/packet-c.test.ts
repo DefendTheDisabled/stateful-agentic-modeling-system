@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setup } from '../../../src/host/v2/server.js';
 import * as admission from '../../../src/host/v2/admission.js';
@@ -213,11 +213,51 @@ test('C1 all invalid companion names are signposted before an outside-folder dec
     expect(existsSync(join(f.directory, '.state'))).toBe(false);
   } finally { resolve.mockRestore(); }
 });
-test('C1 an absolute federationRoot outside allowed roots is invalid before storage work', async () => {
-  const f = home('v2fix-federation-outside'), { h, state } = await start(f, f.directory,
-    { projectRoots: [f.directory], federationRoot: join(f.root, 'outside') });
-  expect(state).toBeUndefined(); expect(h.rpcEvents[0]).toMatchObject({ selector: 'disabled:invalid_options', invalidOptions: ['federationRoot'] });
-  expect(existsSync(join(f.directory, '.state'))).toBe(false);
+for (const exists of [true, false]) test(`C3 explicit sibling federation is its own endpoint grant; root exists=${exists}`, async () => {
+  const f = home('cutover-federation-sibling'), root = join(f.root, 'federation');
+  if (exists) mkdirSync(root);
+  const { h, state } = await start(f, f.directory, { projectRoots: [f.directory], federationRoot: root });
+  expect(state?.db).toBeDefined(); expect(h.tools.size).toBe(17);
+  expect(state!.resolvedConfig.federation_root).toBe(root);
+  if (exists) {
+    expect(state!.federationDb?.filename).toBe(join(root, '.sams', 'federation.db'));
+    expect(state!.federationDb!.query('SELECT COUNT(*) AS n FROM schema_migrations').get()).toEqual({ n: 0 });
+  } else {
+    expect(state!.federationDb).toBeNull(); expect(existsSync(root)).toBe(false);
+  }
+  expect(h.rpcEvents.some(event => event.selector === 'disabled:invalid_options')).toBe(false);
+});
+
+test('C3 a project .state junction into the explicitly granted federation folder still refuses before project writes', async () => {
+  const f = home('cutover-federation-junction'), fed = openFederation(f.root); fed.close();
+  const storage = join(f.root, '.sams');
+  symlinkSync(storage, join(f.directory, '.state'), 'junction');
+  const before = tree(storage), { h, state } = await start(f, f.directory,
+    { projectRoots: [f.directory], federationRoot: f.root });
+  expect(state).toBeUndefined(); expect(h.tools.size).toBe(0);
+  expect(h.rpcEvents[0].selector).toBe('disabled:outside_project_roots');
+  expect(existsSync(join(f.directory, '.gitignore'))).toBe(false); expect(tree(storage)).toEqual(before);
+});
+
+test('C3 the registry project remains subject to project roots even when the federation endpoint is granted', async () => {
+  const f = home('cutover-registry-roots'), registry = join(f.root, '_dev-registry'); mkdirSync(registry);
+  const before = tree(registry), { h, state } = await start(f, f.directory,
+    { projectRoots: [f.directory], federationRoot: f.root });
+  expect(state).toBeUndefined(); expect(h.tools.size).toBe(0);
+  expect(h.rpcEvents[0].selector).toBe('disabled:outside_project_roots');
+  expect(tree(registry)).toEqual(before); expect(existsSync(join(f.directory, '.state'))).toBe(false);
+});
+
+test('C3 explicit sibling federation still requires the known schema before a writable project open', async () => {
+  const f = home('cutover-federation-schema'), fed = openFederation(f.root);
+  fed.query('INSERT INTO schema_migrations(version,name) VALUES(23,?)').run('future-federation'); fed.close();
+  const path = join(f.root, '.sams/federation.db'), before = readFileSync(path), { h, state } = await start(f, f.directory,
+    { projectRoots: [f.directory], federationRoot: f.root });
+  expect(state).toBeUndefined(); expect(h.tools.size).toBe(0);
+  expect(h.rpcEvents[0].selector).toBe('disabled:newer_database');
+  // Read-only SQLite may create empty WAL/SHM coordination files; the stored database must stay exact.
+  expect(readFileSync(path)).toEqual(before); expect(existsSync(join(f.directory, '.state'))).toBe(false);
+  expect(!existsSync(path + '-wal') || statSync(path + '-wal').size === 0).toBe(true);
 });
 
 test('packet c caller-bound remote reads and writes cannot escape, including cached targets', async () => {
@@ -231,8 +271,8 @@ test('packet c caller-bound remote reads and writes cannot escape, including cac
     expect(result.results).toHaveLength(1); // a denied zero is not an unindexed-corpus zero
   }
   outside.db.close(); foreign.close();
-  const ledger = openFederation(f.directory); registerProject(ledger, OTHER, outside.path, 'outside'); ledger.close();
-  const { h, state } = await start(f, f.directory, { projectRoots: [f.directory], federationRoot: f.directory });
+  const ledger = openFederation(f.root); registerProject(ledger, OTHER, outside.path, 'outside'); ledger.close();
+  const { h, state } = await start(f, f.directory, { projectRoots: [f.directory], federationRoot: f.root });
   const before = tree(outside.path);
   const fetched = await invoke(h, 'sams_get_state', { entry_ids: [id] });
   expect(typeof fetched.entries[0]?.error).toBe('string'); expect(fetched.entries[0].error).toContain('projectRoots');
