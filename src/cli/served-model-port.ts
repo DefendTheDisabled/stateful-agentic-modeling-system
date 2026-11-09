@@ -132,10 +132,8 @@ export async function runServedModelPortCli(argv: string[], out: (line: string) 
           const result = args.command === 'verify' ? verifyPlan(connection.db, plan) : verifyRegroup(connection.db, plan);
           const file = evidence(args, plan, args.command === 'verify' ? 'verify' : 'regroup-verify', result);
           out(JSON.stringify({ project: plan.project.name, result, evidence: file }));
-          const ok = args.command === 'verify'
-            ? (result as ReturnType<typeof verifyPlan>).state === 'APPLIED' && (result as ReturnType<typeof verifyPlan>).quick_check === 'ok'
-            : (result as ReturnType<typeof verifyRegroup>).items.every(item => item.ok);
-          return ok ? 0 : 1;
+          // Success only when every predicate holds (audit M2, M3); the result keeps the failed checks as evidence.
+          return result.ok ? 0 : 1;
         } finally { closeExactSnapshotConnection(connection); }
       }
       assertWritable(path, plan, one(args, 'confirm-real', false));
