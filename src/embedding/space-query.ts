@@ -164,7 +164,7 @@ export function spaceProviders(provider: EmbeddingProvider, spaceId: string, now
   }
   if (!composed.ok) {
     return { foreground: null, background: null,
-      reason: composed.reason === 'realm_composition_conflict' || composed.reason === 'embedding_root_invalid' ? 'space_unavailable_here' : composed.reason };
+      reason: composed.reason === 'realm_composition_conflict' || composed.reason === 'embedding_root_invalid' || composed.reason === 'broker_join_only_invalid' ? 'space_unavailable_here' : composed.reason };
   }
   const { foreground, background } = composed.composition.providers;
   tagSpaceProvider(foreground, spaceId); tagSpaceProvider(background, spaceId);

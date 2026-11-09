@@ -1101,7 +1101,9 @@ export type EmbeddingBrokerReason =
   | 'worker_failed'
   | 'model_unavailable'
   | 'unreachable'
-  | 'refused_profile';
+  | 'refused_profile'
+  | 'broker_absent_join_only'
+  | 'broker_join_only_invalid';
 
 /**
  * Closed unavailability reason set (§6.12). There is no
@@ -1154,6 +1156,7 @@ export type EmbeddingUnavailableReason =
  * `BrokerCompositionRefusal` (`embedding/broker/production.ts`) is an alias of it.
  *
  * - `embedding_root_invalid`: a supplied runtime/model root is not a valid absolute address.
+ * - `broker_join_only_invalid`: the join-only setting is neither absent, empty nor `1`.
  * - `unsupported_platform`: no broker for this platform in this SAMS release.
  * - `unsupported_architecture`: `process.arch` is neither `x64` nor `arm64`.
  * - `untabled_provider`: `embedding_broker_execution_provider` has no unique tabled binding.
@@ -1163,6 +1166,7 @@ export type EmbeddingUnavailableReason =
  */
 export type EmbeddingStartRefusalCause =
   | 'embedding_root_invalid'
+  | 'broker_join_only_invalid'
   | 'gpu_unsupported_platform'
   | 'unsupported_platform'
   | 'unsupported_architecture'

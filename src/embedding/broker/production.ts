@@ -100,7 +100,7 @@ import {
   resolveModelsRoot,
 } from './constants.js';
 import { resolveRuntimeDirectoryWithBranch } from './discovery.js';
-import { EmbeddingRootInvalidError, type ResolvedRuntimeDirectory } from './runtime-root.js';
+import { brokerJoinOnly, EmbeddingRootInvalidError, type ResolvedRuntimeDirectory } from './runtime-root.js';
 import {
   RUNTIME_DEFAULT_SESSION_OPTIONS,
   archNameFor,
@@ -419,6 +419,7 @@ function onDiagnostic(diagnostic: ClientDiagnostic): void {
  * the caller wiring §7.2b deferred to Phase D.
  */
 export function composeProductionBroker(options: ProductionBrokerOptions): BrokerCompositionResult {
+  if (brokerJoinOnly() === 'invalid') return { ok: false, reason: 'broker_join_only_invalid' };
   const mode = options.embeddingMode ?? 'gpu';
   // Refuse unsupported hosts without touching the filesystem; the caller degrades to
   // keyword-only (DD-09) and reports `broker_cannot_start`. The in-process path is reached only
