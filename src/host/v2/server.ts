@@ -25,6 +25,9 @@ import { projectRootsPolicy, containedFederationRoot } from './project-roots.js'
 import { bindDatabaseAdmission } from '../../core/remote-admission.js';
 import { FROZEN_TOAST_PAYLOADS } from '../../core/embedding-health.js';
 import type { PluginOptionName } from './rpc.js';
+import { sessionDatabase } from './session-db.js';
+import { createSessionIndexer, indexProgress } from './session-index.js';
+import type { SessionIndexRunner } from '../../session/session-index-run.js';
 
 export interface SetupOptions {
   environment?: NodeJS.ProcessEnv;
@@ -39,6 +42,11 @@ export async function setup(context: Context, options: SetupOptions = {}) {
   const activation = new Activation(`${paths.project}#${context.location.workspaceID ?? ''}`, (event, detail) => sink(event, detail));
   try {
     const host = capabilities(activation, config => { sink = debugSink(paths.config, config.debug || config.debug_verbose); });
+    const bulk=sessionDatabase(context.app.channel,paths.environment);
+    activation.own('session-bulk-reader',()=>bulk.close());
+    let nativeRunner: SessionIndexRunner | undefined;
+    const sessionRuntime=host.sessionRuntime!;
+    host.sessionRuntime=input=>{ const value=sessionRuntime(input); nativeRunner=value.runner; delete value.unavailable; return value; };
     // P1-W2 observes actual cache sharing in both packet layouts. Until that observation,
     // cache close follows the module's ordinary scope; no realm reset is introduced here.
     host.releaseTargetCache = closeCachedTargetDbs;
@@ -85,8 +93,9 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     host.modelWork = embeddingProvider !== null
       && !(unavailable?.reason === 'broker_composition_refused' && unavailable.detail === 'model_artifacts_missing');
     const statusHostView: StatusHostView = {
-      sessionPipeline: { host: 'v2', indexing: 'inactive', observation: INDEXING_INACTIVE },
-      sessionIndexing: { active: false, existing_indexes: 'read-only', observation: INDEXING_INACTIVE },
+      sessionPipeline: { host: 'v2', indexing: 'active', observation: 'Native v2 text-only background indexing; search admits reconciled homes only.' },
+      sessionIndexing: { active: true, existing_indexes: 'writable', observation: 'Imported coordinates reconcile once per project; no remote writes from search.' },
+      sessionReconciliation: db=>indexProgress(db)??{state:'not yet reconciled on v2'},
       configuration: { mode: 'read-only', sources,
         ...(ignoredKeys.length ? { ignored_keys: ignoredKeys.sort(),
           ignored: `Ignored in this OpenCode home: ${ignoredKeys.join(', ')} (set only by the home's SAMS configuration).` } : {}),
@@ -98,18 +107,20 @@ export async function setup(context: Context, options: SetupOptions = {}) {
         ? 'entered:broker_may_recover' : 'cleared:broker_may_recover']),
       acquireConfiguredRoster: () => acquireConfiguredRoster(context, 2000, activation.abort.signal) });
     activation.own(`runtime:${state.dbPath}`, () => shutdownPlugin(state));
+    Object.assign(nativeRunner!,createSessionIndexer(state,activation,()=>bulk.get()));
     if (roots.contained) for (const db of [state.db, state.readDb, state.internalDb, state.federationDb, state.federationReadDb]) {
       if (db) bindDatabaseAdmission(db, roots.admit);
     }
     // Stop the live watcher before draining any handler that may be using its DB.
     activation.register(() => state.fileWatcher?.stop());
     registerCotenancyProbe(activation, state, paths.home);
-    await registerTools(context, activation, state, paths.environment, statusHostView);
+    await registerTools(context, activation, state, paths.environment, statusHostView,bulk);
     await registerShaping(context, activation, state);
     await registerCompaction(context, activation);
     const work = await registerWork(context, activation, state);
     const delegation = await registerDelegation(context, activation, state);
-    registerEvents(context, activation, { ...work, manager: state.sessionManager, created: delegation.created });
+    registerEvents(context, activation, { ...work, manager: state.sessionManager, created: delegation.created,
+      index:()=>{ nativeRunner!.start('on_demand'); } });
     options.observe?.(activation, state);
     sink('setup-complete', { owner: activation.owner, directory: paths.project, dbPath: state.dbPath,
       sessionSource: state.sessionRuntimeUnavailable, ready: activation.ready });

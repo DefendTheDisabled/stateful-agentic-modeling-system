@@ -62,9 +62,10 @@ export async function adaptTools(context: Context, activation: Activation, defin
 }
 
 export async function registerTools(context: Context, activation: Activation, state: SAMSPluginState,
-  environment: NodeJS.ProcessEnv = process.env, statusHostView?: StatusHostView): Promise<void> {
-  const bulk = sessionDatabase(context.app.channel, environment);
-  activation.own('session-bulk-reader', () => bulk.close());
+  environment: NodeJS.ProcessEnv = process.env, statusHostView?: StatusHostView,
+  suppliedBulk?: ReturnType<typeof sessionDatabase>): Promise<void> {
+  const bulk = suppliedBulk ?? sessionDatabase(context.app.channel, environment);
+  if (!suppliedBulk) activation.own('session-bulk-reader', () => bulk.close());
   await adaptTools(context, activation, createOpenCodeTools({
     db: state.db!, readDb: state.readDb!, embeddingProvider: state.embeddingProvider,
     sessionManager: state.sessionManager, federationDb: state.federationDb, federationReadDb: state.federationReadDb,

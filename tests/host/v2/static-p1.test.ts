@@ -120,3 +120,17 @@ test('packet b preservation: embedding-health bytes and v1 createToastAdapter sp
   expect(span(before.stdout + '\n// outside the adapter\n')).toBe(expected);
   expect(span(before.stdout.replace('function createToastAdapter(client:', 'function createToastAdapter(changed:'))).not.toBe(expected);
 });
+
+test('P7 sixth seam adds only the normalized sink export; BN bytes remain exact [confusable mutation controls]', () => {
+  const before = git(['show', `${BUILD_N}:src/session/session-embeddings.ts`]);
+  expect(before.exitCode).toBe(0);
+  const current = readFileSync(join(root, 'src/session/session-embeddings.ts'), 'utf8');
+  const declaration = 'function indexNormalizedSessionMessage(options: {';
+  const admitted = `export ${declaration}`;
+  const withoutOnlyThisExport = (source: string) => source.replace(admitted, declaration);
+  expect(current.split(admitted)).toHaveLength(2);
+  expect(withoutOnlyThisExport(current)).toBe(before.stdout);
+  expect(withoutOnlyThisExport(current.replace('mode === \'insert-ignore\'', 'mode !== \'insert-ignore\''))).not.toBe(before.stdout);
+  expect(withoutOnlyThisExport(current.replace(admitted, 'export function indexNormalizedSessionMessag3(options: {'))).not.toBe(before.stdout);
+  expect(withoutOnlyThisExport(current + '\nexport const unrelatedEffect = true;\n')).not.toBe(before.stdout);
+});

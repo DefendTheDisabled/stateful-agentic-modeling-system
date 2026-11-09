@@ -1743,8 +1743,9 @@ export interface StateReplacementInfo {
 }
 /** Optional host projection; omitted by v1. No legacy liveness fields are implied. */
 export interface StatusHostView {
-  sessionPipeline: { host: 'v2'; indexing: 'inactive'; observation: string };
-  sessionIndexing: { active: false; existing_indexes: 'read-only'; observation: string };
+  sessionPipeline: { host: 'v2'; indexing: 'inactive' | 'active'; observation: string };
+  sessionIndexing: { active: boolean; existing_indexes: 'read-only' | 'writable'; observation: string };
+  sessionReconciliation?: (db: import('bun:sqlite').Database) => unknown;
   configuration: { mode: 'read-only'; observation: string;
     sources: Array<{ layer: string; path: string; state: string; missing_keys?: string[] }>;
     ignored_keys?: string[]; ignored?: string };

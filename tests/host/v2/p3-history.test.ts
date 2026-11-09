@@ -172,7 +172,7 @@ describe('P3-T6 explicit source status', () => {
     expect(adapter.status.read(sid).s9).toEqual({ status: 'not read yet' });
     const empty = await adapter.enter(sid, { storeOnly: true });
     expect(empty.deps.historyAvailable!(sid)).toBe(true);
-    expect(adapter.status.read(sid)).toEqual({ s9: { status: 'available' }, indexing: { status: 'not yet available (P7)' } });
+    expect(adapter.status.read(sid)).toEqual({ s9: { status: 'available' }, indexing: { status: 'see project session index status' } });
     const unknown = await adapter.enter('ses_missing', { storeOnly: true });
     expect(unknown.deps.readHistory!('ses_missing', []).status).toBe('unavailable');
     expect(adapter.status.read('ses_missing').s9.status).toBe('failed');

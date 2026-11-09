@@ -3,7 +3,7 @@ export type S9Status = { status: 'available' } | { status: 'absent' } | { status
   | { status: 'not read yet' };
 export interface NativeSourceStatus {
   s9: S9Status;
-  indexing: { status: 'not yet available (P7)' };
+  indexing: { status: 'see project session index status' };
 }
 
 export class SourceStatus {
@@ -12,7 +12,7 @@ export class SourceStatus {
   record(sessionID: string, status: S9Status): void { this.sessions.set(sessionID, status); }
   read(sessionID: string): NativeSourceStatus {
     return { s9: this.present() ? this.sessions.get(sessionID) ?? { status: 'not read yet' } : { status: 'absent' },
-      indexing: { status: 'not yet available (P7)' } };
+      indexing: { status: 'see project session index status' } };
   }
 }
 

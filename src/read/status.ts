@@ -500,7 +500,8 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
     maintenance, session_index: { session_embedding_cursor: value('session_embedding_cursor'),
       by_embedding_status: sessionCounts, last_run: lastRun,
       last_full_run: lastFullRun, scope: sessionScopeStatus(db, anomalies),
-      ...(native ? { indexing: native.sessionIndexing } : {}) },
+      ...(native ? { indexing: native.sessionIndexing } : {}),
+      ...(deps.statusHostView?.sessionReconciliation ? { v2_reconciliation: deps.statusHostView.sessionReconciliation(db) } : {}) },
     index_tables_recreated: recreated,
     // CP-stm-119 C3: the notice switch is this process's resolved config, known for the own project only.
     notifications, curation: await getMaintenanceCandidates(db, {
