@@ -176,15 +176,13 @@ describe('CP-063 freeze row 5 — the restated vocabularies cannot drift', () =>
       .toEqual(Object.keys(coverage).sort());
   });
 
-  test('DIAGNOSTICS_BRANCHES covers discovery\u2019s formula, plus `supplied`', () => {
+  test('DIAGNOSTICS_BRANCHES covers discovery\u2019s formula including the explicit root', () => {
     const coverage: Record<RuntimeDirectoryBranch, true> = {
       xdg_state_home: true, localappdata: true, home_appdata_local: true,
-      home_local_state: true,
+      home_local_state: true, supplied: true,
     };
-    // `supplied` is this module's addition and is deliberately NOT a derivation branch — see
-    // `branchFor`. Asserting the exact difference stops it drifting into either list.
     expect(([...DIAGNOSTICS_BRANCHES] as string[]).sort())
-      .toEqual([...Object.keys(coverage), 'supplied'].sort());
+      .toEqual(Object.keys(coverage).sort());
   });
 });
 

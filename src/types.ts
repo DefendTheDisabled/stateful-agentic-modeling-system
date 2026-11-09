@@ -1161,6 +1161,7 @@ export type EmbeddingUnavailableReason =
  * - `dependency_manifest_unreadable`: the installed model packages' manifests were unreadable.
  */
 export type EmbeddingStartRefusalCause =
+  | 'embedding_root_invalid'
   | 'gpu_unsupported_platform'
   | 'unsupported_platform'
   | 'unsupported_architecture'
