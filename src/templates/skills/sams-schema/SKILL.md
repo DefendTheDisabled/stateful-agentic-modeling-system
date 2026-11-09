@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-11-04T02:27-06:00 — CP-stm-122: embedding-space families and thresholds per Qwen3-Embedding model (8B, 4B, 0.6B).
+Edited by: Principal-Opus 2026-11-08T20:07-06:00 — pattern 9: an assessed session the caller names opens the row's notes, for later model attribution (CP-stm-126). Earlier history is in Git.
 
 ## Purpose
 
@@ -563,7 +563,7 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
 
 Accompanies Session Performance narrative entries per SPEC §9.4.6. One row per agent per task type per session. `quality_rating` uses the ordinal scale: `exceptional`, `excellent`, `high`, `good-high`, `good`, `medium-high`, `medium`, `low`, or NULL if not assessed.
 
-**Filling the row.** Use the caller's `agent_assessments` data when provided. Where it is absent, source `agent_id` from the session and delegation record (`session_info`, `delegation_events.callee_agent_id`), set `agent_role` to a framework-established role when the vocabulary in the `session_agents` table above admits it and NULL otherwise, and synthesize the descriptive fields — `task_type`, `task_description`, `quality_rating`, `notes` — from the narrative content. Where an agent's identity cannot be established, write the narrative entry and the rows you can, and report the gap. Where a supplied identity plainly conflicts with delegation evidence already in front of you, surface the discrepancy for resolution and insert that row once the identity is resolved. Run the dedup check below before each INSERT.
+**Filling the row.** Use the caller's `agent_assessments` data when provided. Where it is absent, source `agent_id` from the session and delegation record (`session_info`, `delegation_events.callee_agent_id`), set `agent_role` to a framework-established role when the vocabulary in the `session_agents` table above admits it and NULL otherwise, and synthesize the descriptive fields — `task_type`, `task_description`, `quality_rating`, `notes` — from the narrative content. When the caller names the assessed session, begin `notes` with `assessed session: <ID>; `. Where an agent's identity cannot be established, write the narrative entry and the rows you can, and report the gap. Where a supplied identity plainly conflicts with delegation evidence already in front of you, surface the discrepancy for resolution and insert that row once the identity is resolved. Run the dedup check below before each INSERT.
 
 **Dedup check** (separate `mode: 'read'` call — SELECT is NOT allowed in write mode):
 **Invocation:** `target: 'project'`, `mode: 'read'`

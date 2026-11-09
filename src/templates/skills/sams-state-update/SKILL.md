@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Principal-Opus 2026-11-08T16:05-06:00 — N+2 field fix: the description and the State-Manager Extended Protocol load this skill and working-model curation for state-manager only where they are needed (field: 71% of state-manager sessions loaded it, 91 as their first call), not on every task. Earlier history is in Git.
+Edited by: Principal-Opus 2026-11-08T20:07-06:00 — N+2 field fix: state-manager loads this skill and working-model curation only where needed (field: 71% of its sessions loaded it), not on every task; assessments name the assessed session so a later model attribution can use it (CP-stm-126). Earlier history is in Git.
 
 ## Purpose
 
@@ -301,8 +301,11 @@ For each agent assessed in the session, include:
       task_type: "<free-text classification, e.g., 'technical_audit', 'structure_review'>"
       task_description: "<brief description of the task assigned>"
       quality_rating: "<ordinal: exceptional|excellent|high|good-high|good|medium-high|medium|low — or omit if not assessed>"
+      assessed_session: "<the session ID of the assessed agent's work (its Task ID), when you have it>"
       notes: "<qualitative observations>"
 ```
+
+**Assessed session**: Name it whenever you can. It records which session's work the rating covers, from which SAMS can later tell which model did that work.
 
 **Mapping from narrative to structured**: The same quality assessment in the Session Performance entry content maps directly to `session_agents` columns. Derive both outputs from the same assessment — don't duplicate effort.
 
