@@ -626,8 +626,12 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // startup probe also reads the three existing project_files query indexes (PROJECT_FILES_INDEX_NAMES) and re-creates
     // any missing one with the unchanged PROJECT_FILES_INDEX_DDL under its existing lock. No new table, index, trigger or
     // DDL text. Previous pin dd31e4c3..
+    // Re-pinned by CP-stm-126 C1 (v2 line): ensureIndexTables also refuses a foreign or skipped slot 22, or its missing
+    // predecessor 21, before reconstruction and under its existing lock (servedModelSlotConflict, read-only, declared in
+    // served-model-schema.ts; state-model:1460). Migration 22's columns and index are not in schema.ts (state-model:2143).
+    // No new table, index, trigger or DDL text. Previous pin 45fc803e..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('45fc803ead01996e7d960606cc19901392918f416c24345c707a964ba2352ffe');
+      .toBe('9600ed7ce488d44b53240f76ab8ae53f39010399b05132140a63924dc2bfd869');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {
