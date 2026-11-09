@@ -50,3 +50,16 @@ test('shared S04 roots: inheritance filters both keys and metadata cannot reinse
     expect(() => buildCurrentIsolatedChildEnvironment({ [key]: join(layout.root, 'metadata') })).toThrow('Protected test environment override rejected');
   }
 });
+test('shared S04 roots: v1 config/factories remain total and invalid roots reach no fallback I/O', () => {
+  for (const key of keys) {
+    const root = createIsolatedTestDir('shared-root-consumers');
+    const run = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', resolve(import.meta.dir, '../fixtures/embedding-root-consumers.ts'), root],
+      { env: { ...buildCurrentIsolatedChildEnvironment(), [key]: 'relative' }, stdout: 'pipe', stderr: 'pipe' });
+    expect(run.exitCode, run.stderr.toString()).toBe(0);
+    const line = run.stdout.toString().split(/\r?\n/).find(value => value.startsWith('ROOT_CONSUMERS '));
+    expect(line).toBeDefined();
+    expect(JSON.parse(line!.slice('ROOT_CONSUMERS '.length))).toEqual({ production: { ok: false, reason: 'embedding_root_invalid' },
+      space: { ok: false, reason: 'embedding_root_invalid' }, facts: null, gpu: null, budget: null,
+      cause: 'embedding_root_invalid', io: 0, probes: 0, configResolved: true, hasFacts: false });
+  }
+});

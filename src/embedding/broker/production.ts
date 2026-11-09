@@ -100,6 +100,7 @@ import {
   resolveModelsRoot,
 } from './constants.js';
 import { resolveRuntimeDirectoryWithBranch } from './discovery.js';
+import { EmbeddingRootInvalidError, type ResolvedRuntimeDirectory } from './runtime-root.js';
 import {
   RUNTIME_DEFAULT_SESSION_OPTIONS,
   archNameFor,
@@ -449,12 +450,17 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
   // could not disagree today, but the digest base and the child's `cacheRoot` are required to
   // be the same directory (§3.5.1), and one derivation is what makes that true by
   // construction rather than by two call sites happening to match.
-  const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
+  let modelsRoot: string, runtime: ResolvedRuntimeDirectory;
+  try { runtime = resolveRuntimeDirectoryWithBranch(); modelsRoot = options.modelsRoot ?? resolveModelsRoot(); }
+  catch (error) {
+    if (error instanceof EmbeddingRootInvalidError) return { ok: false, reason: 'embedding_root_invalid' };
+    throw error;
+  }
 
   const built = reconstructExpectedProfile(binding, modelsRoot);
   if (!built.ok) return { ok: false, reason: built.reason };
 
-  return composeRuntimeBroker(options, binding, modelsRoot, built.profile);
+  return composeRuntimeBroker(options, binding, modelsRoot, built.profile, runtime);
 }
 
 /** Structural checks above are not repeated/lifetime-reclassified by this retry
@@ -462,13 +468,13 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
  * so concurrent project/module-copy calls borrow one existing same-version client.
  */
 function composeRuntimeBroker(options: ProductionBrokerOptions, binding: ProfileBinding, modelsRoot: string,
-  profile: ComparedCore): BrokerCompositionResult {
+  profile: ComparedCore, resolvedRuntime: ResolvedRuntimeDirectory): BrokerCompositionResult {
   const built = { profile };
 
   // The broker owns this derivation (§4.3). Two instances deriving different values fork the
   // singleton with every mechanism reporting correctly, so the branch is recorded: it converts
   // "two models are resident and I cannot tell why" into a fact an operator can read.
-  const runtime = { ...resolveRuntimeDirectoryWithBranch() };
+  const runtime = { ...resolvedRuntime };
   if (process.platform === 'linux') {
     let qualification: typeof import('./linux-ownership.js') | undefined;
     try {
@@ -479,7 +485,7 @@ function composeRuntimeBroker(options: ProductionBrokerOptions, binding: Profile
     } catch (error) {
       return { ok: false, startupDetail: linuxStartupDetail('linux_runtime_directory_unavailable',
           qualification?.linuxRuntimeQualificationRetryable(error) ?? true),
-        retry: () => composeRuntimeBroker(options, binding, modelsRoot, profile) };
+        retry: () => composeRuntimeBroker(options, binding, modelsRoot, profile, resolvedRuntime) };
     }
   }
 
