@@ -18,6 +18,11 @@ export function embeddingRootOverride(key: EmbeddingRootKey, env: RuntimeDirecto
   if (!isAbsolute(value) || value.includes('\0')) throw new EmbeddingRootInvalidError(key);
   return resolve(value);
 }
+/** Acceptance borrows a realm without acquiring process-lifecycle authority. No I/O. */
+export function brokerJoinOnly(env: RuntimeDirectoryEnvironment = process.env): boolean | 'invalid' {
+  const value = env.SAMS_BROKER_JOIN_ONLY;
+  return !value ? false : value === '1' ? true : 'invalid';
+}
 export const RUNTIME_DIRECTORY_SEGMENTS = ['sams', 'broker'] as const;
 export interface RuntimeDirectoryEnvironment {
   readonly XDG_STATE_HOME?: string | undefined;

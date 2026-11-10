@@ -42,10 +42,10 @@ test('shared S04 roots: invalid explicit values throw typed refusals, without am
     expect(child({ [key]: 'relative' })).toEqual({ exit: 2, value: { code: 'SAMS_EMBEDDING_ROOT_INVALID', key } });
   }
 });
-test('shared S04 roots: inheritance filters both keys and metadata cannot reinsert either', () => {
+test('shared S04 roots: inheritance filters all three keys and metadata cannot reinsert them', () => {
   const layout = getCurrentIsolationLayout(), env = buildIsolatedProcessEnvironment(layout, { ...process.env,
-    SAMS_BROKER_RUNTIME_DIR: join(layout.root, 'pretend-live-R'), SAMS_MODELS_ROOT: join(layout.root, 'pretend-live-M') });
-  for (const key of keys) {
+    SAMS_BROKER_RUNTIME_DIR: join(layout.root, 'pretend-live-R'), SAMS_MODELS_ROOT: join(layout.root, 'pretend-live-M'), SAMS_BROKER_JOIN_ONLY: '1' });
+  for (const key of [...keys, 'SAMS_BROKER_JOIN_ONLY']) {
     expect(env[key]).toBeUndefined(); expect(isProtectedEnvironmentKey(key.toLowerCase(), 'win32')).toBe(true);
     expect(() => buildCurrentIsolatedChildEnvironment({ [key]: join(layout.root, 'metadata') })).toThrow('Protected test environment override rejected');
   }
@@ -62,4 +62,13 @@ test('shared S04 roots: v1 config/factories remain total and invalid roots reach
       space: { ok: false, reason: 'embedding_root_invalid' }, facts: null, gpu: null, budget: null, nomicBudget: null,
       cause: 'embedding_root_invalid', io: 0, probes: 0, configResolved: true, hasFacts: false });
   }
+});
+test('shared S04 join-only: invalid mode reaches typed factory refusals before fallback I/O', () => {
+  const run = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', resolve(import.meta.dir, '../fixtures/embedding-join-only-consumers.ts')],
+    { env: { ...buildCurrentIsolatedChildEnvironment(), SAMS_BROKER_JOIN_ONLY: 'false' }, stdout: 'pipe', stderr: 'pipe' });
+  expect(run.exitCode, run.stderr.toString()).toBe(0);
+  const line = run.stdout.toString().split(/\r?\n/).find(value => value.startsWith('JOIN_ONLY_CONSUMERS '));
+  expect(line).toBeDefined();
+  expect(JSON.parse(line!.slice('JOIN_ONLY_CONSUMERS '.length))).toEqual({ production: { ok: false, reason: 'broker_join_only_invalid' },
+    space: { ok: false, reason: 'broker_join_only_invalid' }, cause: 'broker_join_only_invalid', io: 0 });
 });

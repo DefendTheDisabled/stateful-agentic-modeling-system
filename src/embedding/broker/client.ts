@@ -72,6 +72,7 @@
  */
 
 import type { AvailabilityReason, AvailabilitySeam } from './availability.js';
+import { brokerJoinOnly } from './runtime-root.js';
 import { bindingCostKey } from '../binding-cost.js';
 import {
   BACKGROUND_CLIENT_WAIT_MS,
@@ -1420,9 +1421,14 @@ export class BrokerClient {
       return { status: 'refused', reason: attempt.reason ?? fallback };
     };
 
+    const joinOnly = brokerJoinOnly();
+    if (joinOnly === 'invalid') return { status: 'refused', reason: 'broker_join_only_invalid' };
     if (this.deps.beforeEstablish && !await this.deps.beforeEstablish()) return refused('unavailable');
 
     let result = await this.discoverOnce(attempt);
+    // One gate before BOTH election and repair, including test seams and every space.
+    // A later recovery call discovers afresh; absence is not a permanent composition refusal.
+    if (joinOnly && result.status !== 'connected') return { status: 'refused', reason: attempt.reason ?? 'broker_absent_join_only' };
 
     // §4.3's auto-start, composition element (e). ONE election per establishment.
     //

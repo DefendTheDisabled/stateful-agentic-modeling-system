@@ -23,7 +23,7 @@ import {
   HANDSHAKE_DEADLINE_MS, SUPERVISOR_TEARDOWN_LOCK_WAIT_MS, resolveModelsRoot,
 } from './constants.js';
 import { resolveRuntimeDirectoryWithBranch } from './discovery.js';
-import { EmbeddingRootInvalidError } from './runtime-root.js';
+import { brokerJoinOnly, EmbeddingRootInvalidError } from './runtime-root.js';
 import { buildLlamaComparedCore, isLlamaUnitItems, type LlamaUnitItems } from './llama-profile.js';
 import { productionConnect, type BrokerComposition } from './production.js';
 import { createBrokerProviders } from './provider.js';
@@ -115,7 +115,7 @@ export function markSpaceRefused(spaceId: string, refused: SpaceRefusalRecord): 
 
 export type SpaceBrokerResult =
   | { readonly ok: true; readonly composition: BrokerComposition; readonly unitItems: LlamaUnitItems }
-  | { readonly ok: false; readonly reason: 'space_unavailable_here' | 'binding_not_admitted' | 'realm_composition_conflict' | 'embedding_root_invalid' };
+  | { readonly ok: false; readonly reason: 'space_unavailable_here' | 'binding_not_admitted' | 'realm_composition_conflict' | 'embedding_root_invalid' | 'broker_join_only_invalid' };
 
 /** The composition's static refusals, process-free (shared with spaceServableHere): binding, mode, platform, U. */
 export function spaceBrokerPrecondition(space: VectorSpace, options: SpaceBrokerOptions,
@@ -136,6 +136,7 @@ export function spaceBrokerPrecondition(space: VectorSpace, options: SpaceBroker
 }
 
 export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptions): SpaceBrokerResult {
+  if (brokerJoinOnly() === 'invalid') return { ok: false, reason: 'broker_join_only_invalid' };
   const refused = spaceBrokerPrecondition(space, options);
   if (refused !== null) return { ok: false, reason: refused };
   const producingBinding = llamaProducingBinding(process.platform, options.llamaSelection?.provider);

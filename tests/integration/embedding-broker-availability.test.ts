@@ -1367,7 +1367,7 @@ describe('CP-063 §4.11.1a — a throwing runWorker() must not hang its caller',
 
 describe('CP-063 B3 — broker availability reaches CP-062 realm readers', () => {
   /**
-   * The complete broker vocabulary (§9.1 item 20): §4.6's seven wire reasons plus the two
+   * The complete broker vocabulary (§9.1 item 20): §4.6's seven wire reasons plus the four
    * decided client-side. Built from `FAILURE_REASONS` rather than retyped, so a new wire
    * reason grows this list instead of silently escaping it.
    */
@@ -1375,6 +1375,8 @@ describe('CP-063 B3 — broker availability reaches CP-062 realm readers', () =>
     ...FAILURE_REASONS,
     'unreachable',
     'refused_profile',
+    'broker_absent_join_only',
+    'broker_join_only_invalid',
   ];
 
   /** Records what `enterUnavailable`/`clearUnavailable` were actually asked to do. */
@@ -1417,7 +1419,7 @@ describe('CP-063 B3 — broker availability reaches CP-062 realm readers', () =>
     // Pin the population. A shrunken `FAILURE_REASONS` would otherwise make the loop below
     // pass while covering less than the vocabulary §13.5.1 requires be mapped.
     expect(FAILURE_REASONS).toHaveLength(7);
-    expect(REASONS).toHaveLength(9);
+    expect(REASONS).toHaveLength(11);
     for (const reason of REASONS) expect(brokerRealmReason(reason)).toBe('broker_unavailable');
   });
 
@@ -1451,7 +1453,7 @@ describe('CP-063 B3 — broker availability reaches CP-062 realm readers', () =>
 
   test('MUTATION — drop the wiring and the identical failures reach nothing', () => {
     // B3's wiring IS the mirror, so removing it is the exact mutation. Both directions are
-    // asserted through injected hooks: without a mirror the same nine reasons on the same seam
+    // asserted through injected hooks: without a mirror every declared reason on the same seam
     // reach nothing, and with one the very next failure arrives. The second half is what stops
     // the first being satisfied by a dead seam — or by a dead realm, which is how the earlier
     // live-realm version of this control fooled itself.
