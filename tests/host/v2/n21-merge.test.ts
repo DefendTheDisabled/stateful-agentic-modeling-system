@@ -60,7 +60,9 @@ test('n21: disposing one native Location cannot close a peer call target; its la
   const a = runtimeFixture('n21-location-a'), b = runtimeFixture('n21-location-b');
   const fed = federationFixture(), remote = fed.project('n21-peer-target', OTHER);
   let peer!: Activation;
-  const closeA = await setup(fakeHost(a.directory), { environment: a.environment, embeddingProvider: null });
+  let ownDb!: Database;
+  const closeA = await setup(fakeHost(a.directory), { environment: a.environment, embeddingProvider: null,
+    observe: (_activation, state) => { ownDb = state.db!; } });
   const closeB = await setup(fakeHost(b.directory), { environment: b.environment, embeddingProvider: null, observe: activation => { peer = activation; } });
   const entered = deferred(), gate = deferred();
   let target!: Database;
@@ -70,8 +72,10 @@ test('n21: disposing one native Location cannot close a peer call target; its la
     finally { lease.release(); }
   });
   try {
+    expect(ownDb.query('SELECT 1 AS n').get()).toEqual({ n: 1 }); // A really acquired its runtime, not a disabled no-op.
     await entered.promise;
     await closeA();
+    expect(() => ownDb.query('SELECT 1').get()).toThrow();      // Its runtime actually closed while B's hold stayed live.
     expect(target.query('SELECT 1 AS n').get()).toEqual({ n: 1 });
     gate.resolve(); await running;
     expect(() => target.query('SELECT 1').get()).toThrow();
@@ -93,10 +97,10 @@ test('n21: the native sams_search writer records JSON payload version 5 without 
 
 test('n21 D4: assessment sections keep CP-126 wording, not the v1 transitional notes-prefix protocol', () => {
   const root = resolve(import.meta.dir, '../../..');
-  const source = (path: string) => readFileSync(join(root, path), 'utf8').replace(/\r\n/g, '\n');
+  const source = (path: string) => readFileSync(join(root, path), 'utf8');
   const original = (path: string) => {
     const result = Bun.spawnSync(['git', 'show', `b7659fe7:${path}`], { cwd: root });
-    expect(result.exitCode).toBe(0); return result.stdout.toString().replace(/\r\n/g, '\n');
+    expect(result.exitCode).toBe(0); return result.stdout.toString();
   };
   const between = (text: string, start: string, end: string) => {
     const from = text.indexOf(start), to = text.indexOf(end, from);

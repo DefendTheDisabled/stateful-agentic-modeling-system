@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-GPT 2026-11-10T13:56-06:00 — CP-stm-107 n21: retain CP-stm-126's sams_assessment patterns and served-model columns instead of the v1 transitional notes-prefix protocol. Earlier history is in Git.
+Edited by: Partner-GPT 2026-11-10T15:49-06:00 — CP-stm-107 n21: restore the unchanged pattern-9 line's original newline; retain CP-stm-126's assessment patterns/columns, not the v1 transitional notes prefix. Earlier history is in Git.
 
 ## Purpose
 

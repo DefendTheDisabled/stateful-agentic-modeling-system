@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Partner-GPT 2026-11-10T13:56-06:00 — CP-stm-107 n21: carry conditional skill loading while retaining CP-stm-126's assessed-session and sams_assessment wording under D4. Earlier history is in Git.
+Edited by: Partner-GPT 2026-11-10T15:49-06:00 — CP-stm-107 n21: restore the conflict lines' original newlines; retain conditional skill loading and CP-stm-126's assessed-session/sams_assessment wording under D4. Earlier history is in Git.
 
 ## Purpose
 
