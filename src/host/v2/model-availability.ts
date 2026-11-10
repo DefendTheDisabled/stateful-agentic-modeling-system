@@ -4,7 +4,7 @@ import { expectedModelArtifacts } from '../../embedding/broker/production.js';
 import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID } from '../../constants.js';
 import type { EmbeddingProvider } from '../../types.js';
 import type { SamsConfig } from '../../plugin/config.js';
-import { EmbeddingRootInvalidError, resolveRuntimeDirectoryWithBranch } from '../../embedding/broker/runtime-root.js';
+import { brokerJoinOnly, EmbeddingRootInvalidError, resolveRuntimeDirectoryWithBranch } from '../../embedding/broker/runtime-root.js';
 import { resolveModelsRoot } from '../../embedding/broker/constants.js';
 
 export interface ConfiguredModelAvailability { readonly provider?: EmbeddingProvider; readonly modelWork: boolean }
@@ -25,6 +25,9 @@ export function configuredModelAbsence(config: SamsConfig): ConfiguredModelAvail
     return unavailable({ startRefusal: { reason: 'broker_cannot_start', cause: 'embedding_root_invalid' },
       setup_action: `${error.message}. Semantic search is unavailable; keyword search works. Correct or unset this environment key before restarting the service.` });
   }
+  if (brokerJoinOnly() === 'invalid') return unavailable({
+    startRefusal: { reason: 'broker_cannot_start', cause: 'broker_join_only_invalid' },
+    setup_action: 'SAMS_BROKER_JOIN_ONLY must be unset, empty or exactly 1. Semantic search is unavailable; keyword search works. Correct this environment key and restart the service.' });
   if (!config.embedding_broker_enabled) return unavailable({
     startRefusal: { reason: 'broker_cannot_start', cause: 'in_process_embedding_unsupported' },
     setup_action: 'In-process embeddings (embedding_broker_enabled: false) are not supported in the shared OpenCode v2 service. Enable the separate broker; keyword search works meanwhile.' });
