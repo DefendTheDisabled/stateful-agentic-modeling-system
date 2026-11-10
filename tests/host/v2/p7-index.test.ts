@@ -293,13 +293,33 @@ test('P7 tail compaction keeps correct rows in place while unrelated tool update
   seedMessage(f.host,'s',20,'compaction',{status:'completed',summary:'TAIL_SUMMARY',reason:'manual'},'c');
   f.host.exec("INSERT INTO _acf_message_update VALUES ('c','s',20);UPDATE event_sequence SET seq=20 WHERE aggregate_id='s'");
   armed=true;runner.changed('s');await runner.whenIdle();f.db.query=query as typeof f.db.query;
-  expect(updated).toBe(true);expect(fullReads).toBe(1);IndexSource.prototype.page=page;
+  expect(updated).toBe(true);expect(fullReads).toBe(0);IndexSource.prototype.page=page;
   expect(indexProgress(f.db)).toMatchObject({state:'reconciled',epoch,excluded:{}});
   expect(moved.some(id=>ids.includes(id))).toBe(false);
   expect(f.db.query('SELECT * FROM session_message_embeddings WHERE id IN ('+ids.join(',')+') ORDER BY id').all()).toEqual(before);
   expect((await searchIndexedSessions(f.state,f.host,{query:'TAIL_SUMMARY'})).results[0]).toMatchObject({message_index:2});
   seedMessage(f.host,'s',30,'system',{text:'ADMIN'},'sys');f.host.exec("INSERT INTO _acf_message_update VALUES ('sys','s',31);UPDATE event_sequence SET seq=31 WHERE aggregate_id='s'");
   runner.changed('s');await runner.whenIdle();expect(indexProgress(f.db)!.epoch).toBe(epoch);
+});
+
+test('P7 a completed compaction before the public boundary still re-derives shifted coordinates',async()=>{
+  const f=fixture();seedSession(f.host,'s');
+  seedMessage(f.host,'s',1,'user',{text:'MID_PREFIX'},'u');
+  seedMessage(f.host,'s',2,'compaction',{status:'pending',reason:'manual'},'c');
+  seedMessage(f.host,'s',3,'user',{text:'MID_FOLLOWING'},'later');
+  f.old('s',0,'MID_PREFIX','user');const kept=f.old('s',1,'MID_FOLLOWING','user')[0];
+  f.host.exec("INSERT INTO event_sequence VALUES ('s',10);INSERT INTO _acf_session_history VALUES ('s','life',-1)");
+  const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
+  let fullReads=0;const page=IndexSource.prototype.page;
+  IndexSource.prototype.page=function(this:IndexSource,...args:Parameters<typeof page>){if(args[1]===-1)fullReads++;return page.apply(this,args);};
+  cleanups.push(async()=>{IndexSource.prototype.page=page;});
+  f.host.query('UPDATE session_message SET data=? WHERE id=?').run(JSON.stringify({status:'completed',summary:'MID_SUMMARY',reason:'manual'}),'c');
+  f.host.exec("INSERT INTO _acf_message_update VALUES ('c','s',11);UPDATE event_sequence SET seq=11 WHERE aggregate_id='s'");
+  runner.changed('s');await runner.whenIdle();
+  expect(fullReads).toBe(1);expect(indexProgress(f.db)!.excluded).toEqual({});
+  expect(f.db.query('SELECT message_index FROM session_message_embeddings WHERE id=?').get(kept)).toEqual({message_index:2});
+  expect((await searchIndexedSessions(f.state,f.host,{query:'MID_SUMMARY'})).results[0]).toMatchObject({message_index:1});
+  expect((await searchIndexedSessions(f.state,f.host,{query:'MID_FOLLOWING'})).results[0]).toMatchObject({message_index:2});
 });
 
 test('P7 append reads only past its scalar public boundary, never the old oversized inline payload',async()=>{
@@ -803,4 +823,39 @@ test('P7 same-activation retry hands off retained vector work after an earlier s
   expect(provider.calls.flat()).toHaveLength(3);
   expect(new Set(provider.calls.flat())).toEqual(new Set(['RETRY_MISSING_ACTIVE', 'RETRY_SECOND_RETAINED', 'RETRY_NEW_TEXT']));
   expect(nudged).toBe(3); // Maintenance must add nothing; retry itself hands work to the existing nudge path.
+});
+
+for(const absent of [true,false])test('P7 retirement reuses S5 row caps and yields after each deletion commit: '+(absent?'absent session':'reconciliation'),async()=>{
+  const f=fixture();seedSession(f.host,'s');
+  for(let i=0;i<200;i++){
+    const text='RETIRE_BOUND_'+i;seedMessage(f.host,'s',i+1,'assistant',assistant(text),'a'+i);f.old('s',i,text);
+  }
+  f.host.exec("INSERT INTO event_sequence VALUES ('s',250);INSERT INTO _acf_session_history VALUES ('s','life',-1)");
+  let armed=false,before=0,seen=0;
+  const batches:number[]=[],yielded:number[]=[],exec=f.db.exec.bind(f.db);
+  const count=()=>f.db.query<{n:number},[]>('SELECT count(*) n FROM session_message_embeddings').get()!.n;
+  f.db.exec=((sql:string)=>{
+    if(armed&&sql==='BEGIN IMMEDIATE')before=count();
+    const out=exec(sql);
+    if(armed&&sql==='COMMIT'){const removed=before-count();if(removed>0)batches.push(removed);}
+    return out;
+  }) as typeof f.db.exec;
+  cleanups.push(async()=>{f.db.exec=exec as typeof f.db.exec;});
+  const runner=createSessionIndexer(f.state,f.activation,()=>f.host,{slice:{budgetMs:1_000_000_000,sleep:async()=>{
+    if(armed&&seen<batches.length){seen=batches.length;yielded.push(seen);}
+    await Bun.sleep(0);
+  }}});
+  runner.start('startup');await runner.whenIdle();expect(count()).toBe(200);
+  if(absent)f.host.exec("DELETE FROM session_message WHERE session_id='s';DELETE FROM session_v2 WHERE id='s'");
+  else{
+    f.host.exec("DELETE FROM session_message WHERE session_id='s';UPDATE _acf_session_history SET removed_seq=251 WHERE session_id='s';UPDATE event_sequence SET seq=251 WHERE aggregate_id='s'");
+    seedMessage(f.host,'s',251,'user',{text:'RETIRE_SURVIVOR'},'new');
+  }
+  armed=true;runner.changed('s');await runner.whenIdle();armed=false;
+  expect(indexProgress(f.db)).toMatchObject({state:'reconciled',excluded:{}});
+  expect(batches.reduce((sum,n)=>sum+n,0)).toBe(200);
+  expect(Math.max(...batches)).toBeLessThanOrEqual(16);
+  expect(yielded).toEqual(batches.map((_,i)=>i+1));
+  expect(count()).toBe(absent?0:1);
+  expect(indexProgress(f.db)![absent?'absent_session_chunks':'retired_chunks']).toBe(200);
 });

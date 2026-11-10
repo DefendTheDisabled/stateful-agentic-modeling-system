@@ -15,6 +15,8 @@ import {
   insertFtsRow,
   deleteSessionIndexRow,
   embedPendingChunks,
+  ORPHAN_CLEANUP_TX_MAX_ROWS,
+  ORPHAN_CLEANUP_TX_BUDGET_MS,
 } from '../../session/session-embeddings.js';
 import { nudgeDrains } from '../../write/embedding-route.js';
 
@@ -418,14 +420,18 @@ export function createSessionIndexer(
     for (let at = 0; at < gone.length; ) {
       await tx(slice, () => {
         absent();
+        const started = performance.now();
+        let deleted = 0;
         do {
           deleteSessionIndexRow(db, gone[at++].id, state.vecAvailable);
           progress.absent_session_chunks = (progress.absent_session_chunks ?? 0) + 1;
-        } while (at < gone.length && !slice.shouldYield());
+          deleted++;
+        } while (at < gone.length && deleted < ORPHAN_CLEANUP_TX_MAX_ROWS
+          && performance.now() - started < ORPHAN_CLEANUP_TX_BUDGET_MS && !slice.shouldYield());
         save(db, CURSOR + id, cursor);
         save(db, P7_KEY, progress);
       });
-      await slice.maybeYield();
+      await slice.yield();
     }
     await tx(slice, () => {
       absent();
@@ -442,7 +448,7 @@ export function createSessionIndexer(
     const messages: IndexMessage[] = [];
     const delta = positionsKnown && !!cursor.signature && cursor.count === count(id) && !progress.excluded![id]
       && revision.life === cursor.revision.life && revision.removed <= cursor.revision.event
-      && revision.event >= cursor.revision.event && !source.shifted(id, cursor.revision.event);
+      && revision.event >= cursor.revision.event && !source.shifted(id, cursor.revision.event, cursor.lastPublicSeq!);
     let publicCount = delta ? cursor.publicCount! : 0;
     let lastPublicSeq = delta ? cursor.lastPublicSeq! : -1;
     if (delta)
@@ -579,16 +585,20 @@ export function createSessionIndexer(
       for (let at = 0; at < retired.length; ) {
         await tx(slice, () => {
           admit();
+          const started = performance.now();
+          let deleted = 0;
           do {
             const row = retired[at++];
             deleteSessionIndexRow(db, row.id, state.vecAvailable);
             progress.retired_chunks++;
             if (!row.content || !readable.includes(row.content.replace(/\s+/g, ' '))) progress.no_readable_text_match++;
-          } while (at < retired.length && !slice.shouldYield());
+            deleted++;
+          } while (at < retired.length && deleted < ORPHAN_CLEANUP_TX_MAX_ROWS
+            && performance.now() - started < ORPHAN_CLEANUP_TX_BUDGET_MS && !slice.shouldYield());
           save(db, CURSOR + id, cursor);
           save(db, P7_KEY, progress);
         });
-        await slice.maybeYield();
+        await slice.yield();
       }
     }
     return { certify: desired.some(m => m.texts.length > 0), changed: !exact };
@@ -600,7 +610,7 @@ export function createSessionIndexer(
     await tx(slice, () => {
       const now = source.revision(id);
       const reset = now.life !== revision.life || now.removed > revision.event
-        || now.event < revision.event || source.shifted(id, revision.event);
+        || now.event < revision.event || source.shifted(id, revision.event, changes.lastPublicSeq);
       if (reset) dirty.add(id);
       else {
         const admission = admit();

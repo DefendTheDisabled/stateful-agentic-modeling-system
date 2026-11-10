@@ -117,14 +117,14 @@ export class IndexSource {
     );
   }
 
-  shifted(id: string, since: number): boolean {
+  shifted(id: string, since: number, through: number): boolean {
     return !!this.db
       .query(
         `SELECT 1 FROM _acf_message_update u JOIN session_message m ON m.id=u.id
-      WHERE u.session_id=? AND u.seq>? AND (m.type='compaction' OR
+      WHERE u.session_id=? AND u.seq>? AND m.seq<=? AND (m.type='compaction' OR
         (m.type IN ('user','synthetic','assistant') AND NOT (${original}))) LIMIT 1`,
       )
-      .get(id, since);
+      .get(id, since, through);
   }
 
   updated(id: string, since: number, through: number): number[] {
