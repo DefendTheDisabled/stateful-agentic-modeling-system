@@ -33,7 +33,7 @@ if (isolatedCase) {
 }
 async function runIsolated(name: string, timeout = 30_000) {
   const pattern = '^' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$';
-  const command = [process.execPath, 'run', 'test', '--', './tests/host/v2/p1-cotenancy-child.ts', '--test-name-pattern', pattern];
+  const command = [process.execPath, '--no-env-file', 'tests/isolation/supervisor.ts', './tests/host/v2/p1-cotenancy-child.ts', '--test-name-pattern', pattern];
   console.log('CP107-H4-ISOLATION ' + JSON.stringify({ name, parentPid: process.pid, foreignBackupJobs: activeBackupJobIds() }));
   const child = Bun.spawn(command, { cwd: fileURLToPath(new URL('../../../', import.meta.url)),
     env: { ...process.env }, stdout: 'pipe', stderr: 'pipe' });
@@ -127,21 +127,24 @@ h4Test('H4 actual manifest callbacks cover A/B/replacement/disposal; readiness s
   const a = await activate(f, f.directory), b = await activate(f, join(f.root, 'project-b'));
   const bOwner = b.activation, bWatcher = b.state.fileWatcher;
   const activated = await sample('activated');
-  for (const item of ['identity', 'locks', 'singleton', 'resources']) expect(activated[item].every(r => r.value === 'PASS')).toBe(true);
+  for (const item of ['identity', 'locks', 'resources']) expect(activated[item].every(r => r.value === 'PASS')).toBe(true);
+  expect(activated.singleton.every(r => r.value === 'UNESTABLISHED')).toBe(true); // No broker was exercised.
   expect(activated.readiness.every(r => r.value === 'UNESTABLISHED')).toBe(true);
   await a.activation.cleanup();
   const replacement = await activate(f, f.directory);
   expect(replacement.activation).not.toBe(a.activation);
   expect(b.activation).toBe(bOwner); expect(b.state.fileWatcher).toBe(bWatcher);
   const reloaded = await sample('reload-1');
-  for (const item of ['identity', 'locks', 'singleton', 'resources']) expect(reloaded[item].map(r => r.value)).toEqual(['PASS','PASS','PASS']);
+  for (const item of ['identity', 'locks', 'resources']) expect(reloaded[item].map(r => r.value)).toEqual(['PASS','PASS','PASS']);
+  expect(reloaded.singleton.map(r => r.value)).toEqual(['UNESTABLISHED','UNESTABLISHED','UNESTABLISHED']);
   expect(reloaded.readiness.map(r => r.value)).toEqual(['UNESTABLISHED','UNESTABLISHED','UNESTABLISHED']);
   await b.activation.cleanup(); const changedB = await activate(f, join(f.root, 'project-b'));
   receipt('B-owner-replaced-on-A-walk', 'identity', false, await check('identity', changedB.activation, 'reload-2'));
   await changedB.activation.cleanup();
   await replacement.activation.cleanup(); await b.activation.cleanup();
   const disposed = await sample('disposed');
-  for (const item of ['identity', 'locks', 'singleton', 'resources']) expect(disposed[item].map(r => r.value)).toEqual(['PASS','PASS','PASS','PASS']);
+  for (const item of ['identity', 'locks', 'resources']) expect(disposed[item].map(r => r.value)).toEqual(['PASS','PASS','PASS','PASS']);
+  expect(disposed.singleton.map(r => r.value)).toEqual(['UNESTABLISHED','UNESTABLISHED','UNESTABLISHED','UNESTABLISHED']);
   console.log('CP107-H4-SNAPSHOTS ' + JSON.stringify({ home: f.root, pid: process.pid, activated, reloaded, disposed }));
 });
 
@@ -352,11 +355,12 @@ h4Test('H4 specifics: actual files, a live owned child and false residual comple
     const r = Bun.spawnSync(['C:\\Program Files\\PowerShell\\7\\pwsh.exe','-NoProfile','-File',script,'-Home',f.root,'-Snapshot',snapshot], { stdout:'pipe',stderr:'pipe' });
     console.log('CP107-H4-SPECIFICS-STEP ' + JSON.stringify({ ms: performance.now() - began }));
     expect(r.exitCode).toBe(0); expect(r.stderr.toString()).toBe('');
-    return r.stdout.toString().trim() === 'true';
+    const text=r.stdout.toString().trim();expect(['true','false','UNESTABLISHED']).toContain(text);
+    return text === 'UNESTABLISHED' ? 'UNESTABLISHED' : text === 'true';
   };
   const ledger = join(f.root, 'cp107-h4/observations.jsonl');
   const before = readFileSync(ledger, 'utf8');
-  receipt('specifics-owned-positive','specifics',true,run());
+  receipt('specifics-without-broker-proof','specifics','UNESTABLISHED',run());
   const outside = join(f.root, '..', 'cp107-owned-outside-home.txt');
   writeFileSync(outside, 'owned negative control, outside THIS scratch home only');
   appendFileSync(ledger, JSON.stringify({ owner:a.activation.owner,event:'write',path:outside })+'\n');
@@ -373,7 +377,7 @@ h4Test('H4 specifics: actual files, a live owned child and false residual comple
   await b.activation.cleanup(); await sample('disposed');
   const residual=[...b.activation.registry.residuals.values()].find(op=>op.owner===b.activation.owner)!;
   expect(residual).toBeTruthy();
-  receipt('specifics-live-residual-positive','specifics',true,run());
+  receipt('specifics-live-residual-without-broker-proof','specifics','UNESTABLISHED',run());
   appendFileSync(ledger,JSON.stringify({owner:b.activation.owner,event:'residual-complete',operations:[{id:residual.id}]})+'\n');
   receipt('specifics-false-completion','specifics',false,run());
   gate.resolve(); await wait(()=>b.activation.disposed);

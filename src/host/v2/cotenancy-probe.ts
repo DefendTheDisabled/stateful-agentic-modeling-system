@@ -6,6 +6,8 @@ import { getEmbeddingRealmGuard } from '../../write/embedding-process-guard.js';
 import { isSamsRuntimeReady } from '../../plugin/runtime-readiness.js';
 import { hasAdoptedLifecycleAuthority, readMigrationStatus } from '../../plugin/lifecycle-authority.js';
 import { activeBackupJobIds } from '../../lifecycle/backup-launcher.js';
+import { BrokerClient } from '../../embedding/broker/client.js';
+import { runtimeDirectoryIdentity } from '../../embedding/broker/discovery.js';
 import type { Activation } from './activation.js';
 
 type Predicate = (stage: string) => boolean | 'UNESTABLISHED' | Promise<boolean | 'UNESTABLISHED'>;
@@ -17,6 +19,9 @@ type Facts = { activation: Activation; owner: string; state: SAMSPluginState;
   routeAtSetup: Activation['readinessRoute']; earnedRoute: Activation['readinessRoute']; invalidPublication: boolean };
 type PeerReadiness = { activation: Activation; ready: boolean; earnedRoute: Activation['readinessRoute'] };
 type Shared = { facts: Map<Activation, Facts>; slots: ReadonlyArray<readonly [symbol, unknown]>;
+  brokerObjects: Map<unknown, unknown>; brokerClients: Map<BrokerClient, { root: string; probes: Map<string, number>;
+    refused: number; repairs: number; closes: number; pending: number }>; brokerPrototypes: Set<object>;
+  brokerConnections: WeakMap<object, string>; instrumentBroken?: boolean;
   readiness: unknown; roots: Map<string, boolean>; initial?: Map<string, Activation>;
   readinessInitial?: Map<string, Activation>; readinessStage?: string;
   readinessLast?: Map<string, PeerReadiness>; readinessBefore?: Map<string, PeerReadiness> };
@@ -36,7 +41,44 @@ export function registerCotenancyProbe(activation: Activation, state: SAMSPlugin
   const shared = registry as Assertions & { [FACTS]?: Shared };
   const first: Shared = shared[FACTS] ??= { facts: new Map(),
     slots: SLOTS.map(key => [Symbol.for(key), realm[Symbol.for(key)]] as const),
+    brokerObjects: new Map(), brokerClients: new Map(), brokerPrototypes: new Set(), brokerConnections: new WeakMap(),
     readiness: realm[Symbol.for('dtd.sams.runtime-readiness.v1')], roots: new Map() };
+  // Private TS methods are ordinary JS methods. Wrap only in the explicit harness
+  // realm, before its first request; never retain argv, tokens, text or vectors.
+  const prototype = BrokerClient.prototype as unknown as Record<string, (...args: any[]) => any>;
+  const clientFact = (client: BrokerClient) => { let fact = first.brokerClients.get(client);
+    if (!fact) first.brokerClients.set(client, fact = { root: client.runtimeDirectory, probes: new Map(), refused: 0, repairs: 0, closes: 0, pending: 0 }); return fact; };
+  if (!first.brokerPrototypes.has(prototype)) {
+    first.brokerPrototypes.add(prototype);
+    for (const method of ['probe', 'adoptServedProfile', 'runRepair', 'close']) {
+      const original = prototype[method];
+      if (typeof original !== 'function') { first.instrumentBroken = true; continue; }
+      if (method === 'adoptServedProfile') {
+        prototype[method] = function(this: BrokerClient, connection: object) {
+          const result = original.call(this, connection);
+          if (realm[Symbol.for('acf.cotenancy.assert')] !== registry) return result;
+          const fact = clientFact(this), endpoint = first.brokerConnections.get(connection);
+          if (endpoint) fact.probes.set(endpoint, (fact.probes.get(endpoint) ?? 0) + 1); else first.instrumentBroken = true;
+          return result;
+        }; continue;
+      }
+      prototype[method] = async function(this: BrokerClient, ...args: any[]) {
+        if (realm[Symbol.for('acf.cotenancy.assert')] !== registry) return original.apply(this, args);
+        const fact = clientFact(this);
+        if (method === 'runRepair') fact.repairs++;
+        if (method === 'close') fact.closes++;
+        fact.pending++;
+        try {
+          const result = await original.apply(this, args);
+          if (method === 'probe') {
+            if (args[2]?.opened) first.brokerConnections.set(args[2].opened, args[0]);
+            if (result.status === 'proven_peer_closed') fact.refused++; // Includes duplicate-PID refusal, not normal starting polls.
+          }
+          return result;
+        } finally { fact.pending--; }
+      };
+    }
+  }
   const mine: Facts = { activation, owner: activation.owner, state, watcher: null, changes: 0,
     readyAtSetup: activation.ready, routeAtSetup: activation.readinessRoute, earnedRoute: null, invalidPublication: false };
   first.facts.set(activation, mine);
@@ -66,7 +108,7 @@ export function registerCotenancyProbe(activation: Activation, state: SAMSPlugin
       sessionID: operation?.sessionID, adopted, eligible, ready: activation.ready });
   };
   observe('opened', { directory: state.projectPath, handles: handles.map(handle => handle!.filename),
-    scope: 'P1 only: RPC/outage routes absent; broker witnesses deferred to S04' });
+    scope: 'S04 client-side broker witnesses; absent/unobserved brokers remain UNESTABLISHED' });
   const usable = (handle: typeof state.db) => {
     try { handle!.query('SELECT 1').get(); return true; } catch { return false; }
   };
@@ -106,7 +148,39 @@ export function registerCotenancyProbe(activation: Activation, state: SAMSPlugin
     }
     return true;
   });
-  add('singleton', () => first.slots.every(([key, value]) => realm[key] === value));
+  add('singleton', stage => {
+    let value: boolean | 'UNESTABLISHED' = first.slots.every(([key, prior]) => realm[key] === prior);
+    for (const [key, object] of first.brokerObjects) if (typeof key === 'symbol' && realm[key] !== object) value = false;
+    const clients: BrokerClient[] = [];
+    const retain = (key: unknown, object: unknown) => {
+      if (first.brokerObjects.has(key) && first.brokerObjects.get(key) !== object) value = false;
+      else if (object !== undefined) first.brokerObjects.set(key, object);
+    };
+    const slot = (key: unknown, object: any) => {
+      retain(key, object);
+      if (object?.composition?.client) { retain(object, object.composition.client); clients.push(object.composition.client); }
+    };
+    slot('nomic', realm[Symbol.for('dtd.sams.embedding-broker')]);
+    const spaces = realm[Symbol.for('dtd.sams.embedding-broker.spaces')];
+    retain('spaces', spaces);
+    if (spaces instanceof Map) {
+      const prior = first.brokerObjects.get(spaces) as Map<string, unknown> | undefined;
+      if (prior && [...prior].some(([key, object]) => spaces.get(key) !== object)) value = false;
+      first.brokerObjects.set(spaces, new Map(spaces));
+      for (const [key, object] of spaces) slot(key, object);
+    }
+    const keys = ['dtd.sams.embedding-space-health', 'dtd.sams.embedding-space-providers', 'dtd.sams.embedding-space-contexts'];
+    const interpreter = Object.getOwnPropertySymbols(realm).filter(key => Symbol.keyFor(key)?.startsWith('dtd.sams.broker-interpreter.'));
+    for (const key of [...keys.map(key => Symbol.for(key)), ...interpreter]) retain(key, realm[key]);
+    const facts = [...first.brokerClients.values()];
+    if (facts.some(fact => fact.refused || fact.repairs || fact.closes || [...fact.probes.values()].some(count => count !== 1))
+      || new Set(facts.map(fact => runtimeDirectoryIdentity(fact.root))).size !== facts.length) value = false;
+    const complete = !first.instrumentBroken && clients.length > 0
+      && clients.every(client => { const fact = first.brokerClients.get(client); return fact && fact.probes.size > 0 && !fact.pending && client.validatedGeneration() !== null; });
+    if (value && !complete) value = 'UNESTABLISHED';
+    observe('broker-observed', { stage, value, clients: facts.map(({ probes, ...fact }) => ({ ...fact, establishments: [...probes.values()] })) });
+    return value;
+  });
   add('locks', () => {
     const flights = realm[Symbol.for('dtd.sams.single-flight-registry')] as
       { entries: Map<string, { owner: string }> };
