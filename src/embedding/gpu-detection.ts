@@ -66,7 +66,10 @@ async function measureGpu(backend: GpuBackend, options: GpuDetectionOptions): Pr
   const platform = options.platform ?? process.platform;
   if (!['win32', 'linux'].includes(platform) || backend === 'Vulkan' && platform !== 'win32' || options.signal?.aborted) return null;
   const provider = backend === 'Vulkan' ? 'llamacpp-vulkan' : 'llamacpp-cuda';
-  const root = options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch(options.environment, platform).path;
+  let root: string, modelsRoot: string;
+  try { root = options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch(options.environment, platform).path;
+    modelsRoot = options.modelsRoot ?? resolveModelsRoot(); }
+  catch { return null; } // No probe, facts, claim or failure-record write for an invalid address.
   const facts = options.facts ?? readDefaultSelectionFacts(platform, { runtimeRoot: root, environment: options.environment })!;
   if (backend === 'Vulkan' && platform === 'win32' && facts.bootId) {
     const fresh = readGpuDetectionRecord(join(root, GPU_DETECTION_RECORD_FILE), facts.machineId);
@@ -84,7 +87,6 @@ async function measureGpu(backend: GpuBackend, options: GpuDetectionOptions): Pr
   let claim: GpuProbeClaim | null = null, measuredDevice = false;
   try {
     if (!facts.machineId || !facts.bootId) { check = result('failed', 'identity_unavailable'); return check; }
-    const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
     const artifacts = options.artifacts ?? llamaRuntimeArtifacts(platform, provider);
     const binding = llamaBindingFor(platform, provider);
     const smallestNeed = Math.min(...Object.values(LLAMA_MODELS).filter(model => llamaModelEnabled(model) && bindingAdmitted(binding, model.label))

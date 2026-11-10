@@ -20,6 +20,7 @@ import { join } from 'node:path';
 import { Tokenizer } from '@huggingface/tokenizers';
 import { EMBEDDING_MODEL_ID } from '../constants.js';
 import { resolveModelsRoot } from './broker/constants.js';
+import { EmbeddingRootInvalidError } from './broker/runtime-root.js';
 import { prepareDocumentInput } from './text-preparation.js';
 import { samsDebug } from '../core/debug.js';
 
@@ -39,8 +40,10 @@ let injectedModelsRoot: string | null = null;
  * Loaded once per model root and process (about 0.7 MB of JSON).
  */
 export function documentTokenBudget(provider: { readonly modelId: string },
-  modelsRoot = injectedModelsRoot ?? resolveModelsRoot()): DocumentTokenBudget | null {
+  modelsRoot?: string): DocumentTokenBudget | null {
   if (provider.modelId !== EMBEDDING_MODEL_ID) return null;
+  try { modelsRoot ??= injectedModelsRoot ?? resolveModelsRoot(); }
+  catch (error) { if (error instanceof EmbeddingRootInvalidError) return null; throw error; }
   const root = join(modelsRoot, ...EMBEDDING_MODEL_ID.split('/'));
   if (budgets.has(root)) return budgets.get(root)!;
   let budget: DocumentTokenBudget | null = null;

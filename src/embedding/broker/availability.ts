@@ -70,7 +70,7 @@ import type { FailureReason } from './protocol.js';
  *
  * §9.1 item 20 fixes the population of completed broker outcomes: *"every non-`ok` outcome — including the new
  * `model_unavailable`, every other §4.6 reason, connection failure, and a refused profile."*
- * That is §4.6's seven wire reasons plus two conditions that never reach the wire because
+ * That is §4.6's seven wire reasons plus four conditions that never reach the wire because
  * they are decided client-side before or instead of a response.
  */
 export type AvailabilityReason =
@@ -83,7 +83,9 @@ export type AvailabilityReason =
    * (§4.4, §9.1 item 3). Distinct from `profile_mismatch`, which is the *worker's* answer to
    * a request already sent.
    */
-  | 'refused_profile';
+  | 'refused_profile'
+  | 'broker_absent_join_only'
+  | 'broker_join_only_invalid';
 
 // Passing an AvailabilityReason as `UnavailableDetail.brokerReason` below makes
 // this relationship a compile-time boundary: a new protocol/private reason
@@ -130,7 +132,7 @@ export class AvailabilitySeam {
  *
  * §13.5.1 requires *"B3's deliberate mapping of the complete broker reason vocabulary"*, and
  * §6 item 7 requires that *"an unrelated broker reason is never coerced into CP-062's
- * `terminal_device_loss | ownership_stall`"*. Both are satisfied by mapping all nine members
+ * `terminal_device_loss | ownership_stall`"*. Both are satisfied by mapping all members
  * of {@link AvailabilityReason} onto the ordinary broker-call condition
  * `broker_unavailable`. The mapping is deliberate rather than lazy: CP-062's own rule for
  * splitting reasons is that *"the only statement that varies with reason is what ENDS the
@@ -157,9 +159,11 @@ export function brokerRealmReason(reason: AvailabilityReason): EmbeddingUnavaila
     case 'timeout':
     case 'worker_failed':
     case 'model_unavailable':
-    // The two decided client-side, which never reach the wire.
+    // Decided client-side; none extends the wire vocabulary.
     case 'unreachable':
     case 'refused_profile':
+    case 'broker_absent_join_only':
+    case 'broker_join_only_invalid':
       return 'broker_unavailable';
     default: {
       const exhaustive: never = reason;

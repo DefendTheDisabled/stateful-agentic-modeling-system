@@ -38,6 +38,7 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { BINDING_COSTS, bindingCostFor } from '../binding-cost.js';
+import { embeddingRootOverride } from './runtime-root.js';
 
 import {
   EMBEDDING_QUERY_TIMEOUT_MS,
@@ -85,6 +86,8 @@ import type { RequestKind, ServiceClass } from './protocol.js';
  * predicate in this codebase skips explicitly.
  */
 export function resolveModelsRoot(): string {
+  const supplied = embeddingRootOverride('SAMS_MODELS_ROOT');
+  if (supplied) return supplied;
   const cacheBase = process.env.XDG_CACHE_HOME
     || (process.platform === 'win32'
       ? (process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'))

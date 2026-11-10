@@ -78,11 +78,13 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     }
     outage.admit();
     await registerTemplates(context, activation, pluginOptions.stateManager, host.resolvedConfig.state_manager_definition);
-    const embeddingProvider = options.embeddingProvider === undefined
-      ? configuredModelAbsence(host.resolvedConfig) : options.embeddingProvider;
-    const unavailable = embeddingProvider?.localUnavailable;
-    host.modelWork = embeddingProvider !== null
-      && !(unavailable?.reason === 'broker_composition_refused' && unavailable.detail === 'model_artifacts_missing');
+    const availability = options.embeddingProvider === undefined ? configuredModelAbsence(host.resolvedConfig)
+      : { provider: options.embeddingProvider, modelWork: options.embeddingProvider !== null };
+    const embeddingProvider = availability.provider;
+    host.modelWork = availability.modelWork;
+    if (!availability.modelWork && embeddingProvider?.setup_action) {
+      outage.local(FROZEN_TOAST_PAYLOADS['entered:operator_change'], undefined, embeddingProvider.setup_action);
+    }
     const statusHostView: StatusHostView = {
       sessionPipeline: { host: 'v2', indexing: 'inactive', observation: INDEXING_INACTIVE },
       sessionIndexing: { active: false, existing_indexes: 'read-only', observation: INDEXING_INACTIVE },

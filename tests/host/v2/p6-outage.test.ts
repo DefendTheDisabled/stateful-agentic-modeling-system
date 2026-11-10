@@ -65,6 +65,16 @@ test('P6-T1: closed five selectors preserve urgency, duration and factual v2 rec
   expect(TOASTS['escalated:replace_realm'].message).toContain('reopening this window is not enough');
   expect(TOASTS['entered:may_self_clear'].message).toContain('operation settles');
   expect(TOASTS['entered:broker_may_recover'].message).toContain('embedding service returns');
+  expect(TOASTS['entered:operator_change'].message).not.toContain('embedding_broker_enabled');
+  expect(V1['entered:operator_change'].message).toContain('embedding_broker_enabled');
+});
+test('S04 setup-action payload is a string: confusable invalid live/late events cannot reach the toast', async () => {
+  const event: Outage = { location: { directory: 's04-root' }, scope: 'local', episode: 's04-root', selector: 'entered:operator_change', setupAction: 'Correct SAMS_MODELS_ROOT.' };
+  const ui = tui('s04-root'); ui.attach();
+  ui.emit({ ...event, setupAction: 17 }); await tick(); expect(ui.toasts).toEqual([]);
+  ui.emit(event); await tick(); expect(ui.toasts[0].message).toBe(event.setupAction!);
+  const late = tui('s04-root', async () => ({ location: event.location, realmID: 's04', outages: [{ ...event, setupAction: {} }] }));
+  late.attach(); await tick(); expect(late.toasts).toEqual([]);
 });
 test('packet b refusal: one Location-only warning survives owner reload and late TUI synchronization', async () => {
   const a = route('refused-a', 'project-a'), b = route('refused-b', 'project-b');
