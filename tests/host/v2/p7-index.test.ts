@@ -8,12 +8,13 @@ import { migratedDb, arrange, fakeVector, Q, fake8b, resolverFor, longText } fro
 import { ensureSessionFTS } from '../../session/session-test-helpers.js';
 import { v2Database, seedSession, seedMessage } from './fixtures/v2-db.js';
 import { IndexSource } from '../../../src/host/v2/session-index-source.js';
-import { createSessionIndexer, indexProgress, P7_KEY } from '../../../src/host/v2/session-index.js';
+import { createSessionIndexer, indexProgress, indexStatus, P7_KEY } from '../../../src/host/v2/session-index.js';
 import { searchIndexedSessions } from '../../../src/host/v2/session-index-search.js';
+import { sessionSearchDetailed } from '../../../src/session/session-access.js';
 import { Activation } from '../../../src/host/v2/activation.js';
 import { CONFIG_DEFAULTS } from '../../../src/plugin/config.js';
 import { indexNormalizedSessionMessage } from '../../../src/session/session-embeddings.js';
-import { certifySession, directoryKey } from '../../../src/session/session-directory.js';
+import { certifySession, directoryKey, retagSessionSource } from '../../../src/session/session-directory.js';
 import { QWEN3_8B_ATTRIBUTION, storeVector } from '../../../src/embedding/vector-space.js';
 import { prepareDocumentForSpace } from '../../../src/embedding/text-preparation.js';
 import { publicProjection } from '../../../src/host/v2/session-tools.js';
@@ -29,7 +30,9 @@ function fixture() {
   writeFileSync(join(root,'OWNER.md'),'Owner: Partner-GPT ses_e3e358164ffeMmCgmUqv6hUhpT\nSynthetic P7 unit fixture; test-owned cleanup after termination.\n');
   const host=v2Database(join(root,'host.db')),db=migratedDb();
   host.exec(`CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,data TEXT);
-    CREATE TABLE event_sequence(aggregate_id TEXT PRIMARY KEY,seq INTEGER);`);
+    CREATE TABLE event_sequence(aggregate_id TEXT PRIMARY KEY,seq INTEGER);
+    CREATE TABLE _acf_message_update(id TEXT PRIMARY KEY,session_id TEXT,seq INTEGER);
+    CREATE TABLE _acf_session_history(session_id TEXT PRIMARY KEY,generation TEXT,removed_seq INTEGER);`);
   ensureSessionFTS(db);
   const activation=new Activation(root),project='C:/repository/sub-a';
   const state={db,readDb:db,dbPath:join(root,'sams.db'),projectPath:project,vecAvailable:true,
@@ -56,7 +59,20 @@ function fixture() {
   };
   return {root,host,db,state,activation,old,family};
 }
-const assistant=(text:string)=>({agent:'agent',model:{providerID:'fake',id:'m'},content:[{type:'text',text}]});
+const assistant=(text:string)=>({agent:'agent',model:{providerID:'fake',id:'m'},content:[{type:'text',text}],time:{created:1000,completed:1001}});
+
+for(const retained of [true,false])test('P7 overlap chunks survive whole-message repair: '+(retained?'moved current vectors':'new session'),async()=>{
+  const f=fixture(),text='Here is the code:\n\n'+'x'.repeat(3000)+'\n\nDone.',expected=chunkMessage(text);
+  expect(expected.some(c=>chunkMessage(c).length>1)).toBe(true); // Confirms this is the non-idempotent shape, not the old uniform-paragraph fixture.
+  seedSession(f.host,'s');seedMessage(f.host,'s',1,'assistant',assistant(text),'a');
+  const ids=retained?f.old('s',4,text):[];f.state.backgroundEmbeddingProvider=new ProvenanceMockEmbeddingProvider();
+  const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
+  expect(indexProgress(f.db)).toMatchObject({state:'reconciled',pending:[],initial:{desired_chunks:expected.length,delta_8b:retained?0:expected.length}});
+  const rows=f.db.query<{id:number;message_index:number;chunk_index:number;content:string},[]>('SELECT e.id,e.message_index,e.chunk_index,f.content FROM session_message_embeddings e JOIN session_content_fts f ON f.rowid=e.id ORDER BY e.chunk_index').all();
+  expect(rows.map(r=>r.content)).toEqual(expected);expect(rows.every(r=>r.message_index===0)).toBe(true);
+  if(retained)expect(rows.map(r=>r.id)).toEqual(ids);
+  else expect(f.db.query<{n:number},[]>("SELECT count(*) n FROM session_message_embeddings WHERE embedding_status='pending'").get()!.n).toBe(expected.length);
+});
 
 test('P7 SQL reader equals F10 positions; parts override inline, notices consume positions but never index',()=>{
   const f=fixture(); seedSession(f.host,'s');
@@ -135,7 +151,7 @@ test('P7 exact prepared-input evidence discriminates whitespace/hash lookalikes 
     seedMessage(f.host,'s',1,'user',{text:fault==='whitespace'?'WORD\n\nWORD2':'WORD\nWORD2'},'u');
     const runner=createSessionIndexer(f.state,f.activation,()=>f.host); runner.start('startup'); await runner.whenIdle();
     expect(indexProgress(f.db)).toMatchObject({state:'reconciled',reused_8b:0,delta_8b:1});
-    expect(f.db.query('SELECT 1 FROM session_message_embeddings WHERE id=?').get(id)).toBeNull();
+    expect(f.db.query('SELECT 1 FROM session_message_embeddings WHERE id=?').get(id)===null).toBe(fault==='whitespace');
     expect(f.db.query('SELECT 1 FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(f.family.lead,id)).toBeNull();
   }
 });
@@ -157,6 +173,261 @@ test('P7 interruption resumes from retained text without rowid loss or publishin
   expect(indexProgress(f.db)?.state).toBe('reconciled');
   expect(f.db.query<{id:number},[]>('SELECT id FROM session_message_embeddings WHERE id IN ('+old.join(',')+') ORDER BY id').all().map(r=>r.id)).toEqual(old);
   expect(f.db.query<{n:number},[]>('SELECT count(*) n FROM session_message_embeddings WHERE message_index<0').get()!.n).toBe(0);
+});
+
+test('P7 live S14 deltas leave other sessions and unchanged rows alone; incomplete text is not embedded',async()=>{
+  const f=fixture(); seedSession(f.host,'s'); seedSession(f.host,'other');
+  seedMessage(f.host,'s',1,'user',{text:'QUESTION'},'u'); seedMessage(f.host,'s',2,'assistant',assistant('ANSWER'),'a');
+  seedMessage(f.host,'other',1,'user',{text:'UNRELATED'},'o');
+  f.host.exec("INSERT INTO event_sequence VALUES ('s',2),('other',1); INSERT INTO _acf_session_history VALUES ('s','life',-1),('other','other-life',-1)");
+  const ids=[...f.old('s',0,'QUESTION','user'),...f.old('s',1,'ANSWER'),...f.old('other',0,'UNRELATED','user')];
+  const runner=createSessionIndexer(f.state,f.activation,()=>f.host); runner.start('startup'); await runner.whenIdle();
+  const rows=f.db.query('SELECT * FROM session_message_embeddings ORDER BY id').all(),epoch=indexProgress(f.db)!.epoch;
+  const original=IndexSource.prototype.page,reads:string[]=[];
+  IndexSource.prototype.page=function(id,...args) { reads.push(id);return original.call(this,id,...args); };
+  try {
+    seedMessage(f.host,'s',3,'user',{text:'LATE_USER'},'late'); f.host.exec("UPDATE event_sequence SET seq=3 WHERE aggregate_id='s'");
+    runner.changed('s'); await runner.whenIdle();
+    expect(reads).not.toContain('other');
+    expect(f.db.query('SELECT * FROM session_message_embeddings WHERE id IN ('+ids.join(',')+') ORDER BY id').all()).toEqual(rows);
+    expect(indexProgress(f.db)).toMatchObject({state:'reconciled',epoch,excluded:{}});
+    seedMessage(f.host,'s',4,'assistant',{...assistant('INCOMPLETE'),time:{created:4000}},'stream');
+    f.host.exec("UPDATE event_sequence SET seq=4 WHERE aggregate_id='s'"); runner.changed('s'); await runner.whenIdle();
+    expect((await searchIndexedSessions(f.state,f.host,{query:'INCOMPLETE'})).results).toHaveLength(0);
+    f.host.query('UPDATE session_message SET data=? WHERE id=?').run(JSON.stringify({...assistant('FINISHED'),time:{created:4000,completed:5000}}),'stream');
+    f.host.exec("UPDATE event_sequence SET seq=5 WHERE aggregate_id='s'; INSERT INTO _acf_message_update VALUES ('stream','s',5)");
+    runner.changed('s'); await runner.whenIdle();
+    expect((await searchIndexedSessions(f.state,f.host,{query:'FINISHED'})).results[0].message_index).toBe(3);
+    expect(indexProgress(f.db)!.epoch).toBe(epoch);
+    for(let n=6;n<10;n++) { f.host.query("UPDATE event_sequence SET seq=? WHERE aggregate_id='s'").run(n); runner.changed('s'); await runner.whenIdle(); }
+    expect(f.db.query('SELECT * FROM session_message_embeddings WHERE id IN ('+ids.join(',')+') ORDER BY id').all()).toEqual(rows);
+    expect(indexProgress(f.db)!.epoch).toBe(epoch);
+  } finally { IndexSource.prototype.page=original; }
+});
+
+test('P7 tail compaction keeps correct rows in place while unrelated tool updates continue',async()=>{
+  const f=fixture();seedSession(f.host,'s');
+  seedMessage(f.host,'s',1,'user',{text:'PREFIX_USER'},'u');seedMessage(f.host,'s',2,'assistant',assistant('PREFIX_ASSISTANT'),'a');
+  const ids=[...f.old('s',0,'PREFIX_USER','user'),...f.old('s',1,'PREFIX_ASSISTANT')];
+  f.host.exec("INSERT INTO event_sequence VALUES ('s',10);INSERT INTO _acf_session_history VALUES ('s','life',-1)");
+  let armed=false,updated=false;
+  const runner=createSessionIndexer(f.state,f.activation,()=>f.host,{onSlice:()=>{if(armed&&!updated){updated=true;
+    f.host.query('UPDATE session_message SET data=? WHERE id=?').run(JSON.stringify({...assistant('PREFIX_ASSISTANT'),content:[{type:'text',text:'PREFIX_ASSISTANT'},{type:'tool',state:{output:'UNRELATED_UPDATE'}}]}),'a');
+    f.host.exec("INSERT OR REPLACE INTO _acf_message_update VALUES ('a','s',21);UPDATE event_sequence SET seq=21 WHERE aggregate_id='s'");}}});
+  runner.start('startup');await runner.whenIdle();const epoch=indexProgress(f.db)!.epoch;
+  let fullReads=0;const page=IndexSource.prototype.page;
+  IndexSource.prototype.page=function(this:IndexSource,...args:Parameters<typeof page>){if(args[1]===-1)fullReads++;return page.apply(this,args);};
+  cleanups.push(async()=>{IndexSource.prototype.page=page;});
+  const before=f.db.query('SELECT * FROM session_message_embeddings WHERE id IN ('+ids.join(',')+') ORDER BY id').all();
+  const moved:number[]=[],query=f.db.query.bind(f.db);
+  f.db.query=((sql:string)=>{const statement=query(sql);if(sql.startsWith('UPDATE session_message_embeddings SET message_index'))return new Proxy(statement,{get(t,p){if(p==='run')return(...args:any[])=>{moved.push(args.at(-1));return (t.run as any)(...args);};const v=Reflect.get(t,p);return typeof v==='function'?v.bind(t):v;}});return statement;}) as typeof f.db.query;
+  seedMessage(f.host,'s',20,'compaction',{status:'completed',summary:'TAIL_SUMMARY',reason:'manual'},'c');
+  f.host.exec("INSERT INTO _acf_message_update VALUES ('c','s',20);UPDATE event_sequence SET seq=20 WHERE aggregate_id='s'");
+  armed=true;runner.changed('s');await runner.whenIdle();f.db.query=query as typeof f.db.query;
+  expect(updated).toBe(true);expect(fullReads).toBe(1);IndexSource.prototype.page=page;
+  expect(indexProgress(f.db)).toMatchObject({state:'reconciled',epoch,excluded:{}});
+  expect(moved.some(id=>ids.includes(id))).toBe(false);
+  expect(f.db.query('SELECT * FROM session_message_embeddings WHERE id IN ('+ids.join(',')+') ORDER BY id').all()).toEqual(before);
+  expect((await searchIndexedSessions(f.state,f.host,{query:'TAIL_SUMMARY'})).results[0]).toMatchObject({message_index:2});
+  seedMessage(f.host,'s',30,'system',{text:'ADMIN'},'sys');f.host.exec("INSERT INTO _acf_message_update VALUES ('sys','s',31);UPDATE event_sequence SET seq=31 WHERE aggregate_id='s'");
+  runner.changed('s');await runner.whenIdle();expect(indexProgress(f.db)!.epoch).toBe(epoch);
+});
+
+test('P7 append reads only past its scalar public boundary, never the old oversized inline payload',async()=>{
+  const f=fixture();seedSession(f.host,'s');seedMessage(f.host,'s',1,'assistant',{...assistant('OLD'),content:[{type:'text',text:'OLD'},{type:'tool',state:{output:'x'.repeat(200_000)}}]},'old');f.old('s',0,'OLD');
+  f.host.exec("INSERT INTO event_sequence VALUES ('s',50);INSERT INTO _acf_session_history VALUES ('s','life',-1)");
+  const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
+  const query=f.host.query.bind(f.host);let pageCalls=0;
+  f.host.query=((sql:string)=>{const statement=query(sql);if(sql.includes('group_concat')&&sql.includes('FROM session_message m WHERE'))return new Proxy(statement,{get(t,p){if(p==='all')return(...args:any[])=>{
+    pageCalls++;if(args[1]<1)throw new Error('older payload would be read');return(t.all as any)(...args);};const v=Reflect.get(t,p);return typeof v==='function'?v.bind(t):v;}});return statement;}) as typeof f.host.query;
+  expect(()=>new IndexSource(f.host).page('s',-1,0)).toThrow('older payload would be read');pageCalls=0;
+  seedMessage(f.host,'s',100,'user',{text:'APPEND_ONLY'},'new');f.host.exec("UPDATE event_sequence SET seq=100 WHERE aggregate_id='s'");
+  runner.changed('s');await runner.whenIdle();f.host.query=query as typeof f.host.query;
+  expect(pageCalls).toBeGreaterThan(0);expect(indexProgress(f.db)!.excluded).toEqual({});
+  expect((await searchIndexedSessions(f.state,f.host,{query:'APPEND_ONLY'})).results[0]).toMatchObject({message_index:1});
+});
+
+test('P7 a raced second append retries as delta after partial progress, not a whole-session rewrite',async()=>{
+  const f=fixture();seedSession(f.host,'s');seedMessage(f.host,'s',1,'user',{text:'BASE'},'u1');f.old('s',0,'BASE','user');
+  f.host.exec("INSERT INTO event_sequence VALUES ('s',1);INSERT INTO _acf_session_history VALUES ('s','life',-1)");
+  let armed=false,raced=false;
+  const runner=createSessionIndexer(f.state,f.activation,()=>f.host,{onSlice:()=>{if(armed&&!raced){raced=true;
+    f.host.query('UPDATE session_message SET data=? WHERE id=?').run(JSON.stringify({text:'AFTER_RACE'}),'u3');
+    f.host.exec("INSERT INTO _acf_message_update VALUES ('u3','s',4);UPDATE event_sequence SET seq=4 WHERE aggregate_id='s'");}}});
+  runner.start('startup');await runner.whenIdle();const epoch=indexProgress(f.db)!.epoch;
+  seedMessage(f.host,'s',2,'user',{text:'FIRST'},'u2');seedMessage(f.host,'s',3,'user',{text:'BEFORE_RACE'},'u3');
+  f.host.exec("UPDATE event_sequence SET seq=3 WHERE aggregate_id='s'");armed=true;runner.changed('s');await runner.whenIdle();
+  expect(raced).toBe(true);expect(indexProgress(f.db)).toMatchObject({epoch,excluded:{},pending:[]});
+  expect((await searchIndexedSessions(f.state,f.host,{query:'AFTER_RACE'})).results[0]).toMatchObject({message_index:2});
+  expect((await searchIndexedSessions(f.state,f.host,{query:'BEFORE_RACE'})).results).toHaveLength(0);
+});
+
+test('P7 incomplete import withholds in background without retiring history; completion resumes automatically',async()=>{
+  const f=fixture(),id=f.old('s',0,'RETAINED')[0];
+  f.host.exec(`CREATE TABLE session(id TEXT); INSERT INTO session VALUES ('s');
+    CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT); CREATE TABLE part(id TEXT,message_id TEXT,session_id TEXT,data TEXT);
+    CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT); INSERT INTO kv VALUES ('migration.v1-v2','{"phase":"sessions"}');`);
+  const prov=f.db.query('SELECT * FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(f.family.lead,id);
+  let entered!:()=>void,release!:()=>void,held=false;
+  const waiting=new Promise<void>(r=>entered=r),gate=new Promise<void>(r=>release=r);
+  cleanups.push(async()=>release());
+  const runner=createSessionIndexer(f.state,f.activation,()=>f.host,{slice:{sleep:async()=>{
+    if(!held && indexProgress(f.db)?.error==='v1 history import is not complete') {held=true;entered();await gate;} else await Bun.sleep(0);
+  }}}); runner.start('startup'); await waiting;
+  expect(indexProgress(f.db)).toMatchObject({state:'unavailable',error:expect.stringContaining('import is not complete')});
+  expect(f.db.query('SELECT * FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(f.family.lead,id)).toEqual(prov);
+  expect([...f.activation.timers]).toHaveLength(0); // Server owns post-subscription startup; waiting adds no retry timer.
+  seedSession(f.host,'s'); seedMessage(f.host,'s',1,'assistant',assistant('RETAINED'),'a');
+  f.host.exec(`UPDATE kv SET value='{"phase":"completed"}' WHERE key='migration.v1-v2'`);
+  release(); await runner.whenIdle();
+  expect(indexProgress(f.db)!.state).toBe('reconciled');
+  expect(f.db.query('SELECT * FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(f.family.lead,id)).toEqual(prov);
+});
+
+test('P7 contradictory session is excluded before ranking without deleting history; resolution re-admits it',async()=>{
+  const f=fixture(); for(const s of ['safe','moved']) {seedSession(f.host,s);seedMessage(f.host,s,1,'user',{text:'SHARED_TOKEN'},s+'-u');f.old(s,0,'SHARED_TOKEN','user');}
+  const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
+  const before=f.db.query('SELECT * FROM session_message_embeddings ORDER BY id').all(),provenance=f.db.query('SELECT * FROM vector_provenance ORDER BY pid').all();
+  f.host.query('UPDATE session_v2 SET directory=? WHERE id=?').run('C:/unrelated','moved');runner.changed('moved');await runner.whenIdle();
+  expect(indexProgress(f.db)).toMatchObject({state:'reconciled',excluded:{moved:'contradictory'}});
+  const page=await searchIndexedSessions(f.state,f.host,{query:'SHARED_TOKEN',limit:1});
+  expect(page.results.map(r=>r.session_id)).toEqual(['safe']);
+  expect(page.withheld_sessions).toEqual([{project:'p7',sessions:1,reasons:{contradictory:1}}]);
+  await expect(searchIndexedSessions(f.state,f.host,{session_id:'moved',query:'SHARED_TOKEN'})).rejects.toThrow('session moved withheld: contradictory');
+  expect(f.db.query('SELECT * FROM session_message_embeddings ORDER BY id').all()).toEqual(before);
+  expect(f.db.query('SELECT * FROM vector_provenance ORDER BY pid').all()).toEqual(provenance);
+  f.host.query('UPDATE session_v2 SET directory=? WHERE id=?').run(f.state.projectPath,'moved');runner.changed('moved');await runner.whenIdle();
+  expect(indexProgress(f.db)!.excluded).toEqual({});expect((await searchIndexedSessions(f.state,f.host,{query:'SHARED_TOKEN'})).results).toHaveLength(2);
+});
+
+test('P7 cannot-verify vector evidence is withholding, not evidence of staleness or permission to delete',async()=>{
+  const f=fixture();seedSession(f.host,'s');seedMessage(f.host,'s',1,'assistant',assistant('PRESERVE'),'a');const id=f.old('s',4,'PRESERVE')[0];
+  const provenance=f.db.query('SELECT * FROM vector_provenance ORDER BY pid').all(),query=f.db.query.bind(f.db);
+  f.db.query=((sql:string)=>{if(sql.includes(f.family.lead+'_rowids'))throw new Error('confusable unavailable shadow table');return query(sql);}) as typeof f.db.query;
+  const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
+  expect(indexProgress(f.db)?.excluded?.s?.includes('vector evidence unavailable')).toBe(true);
+  expect(f.db.query('SELECT * FROM vector_provenance ORDER BY pid').all()).toEqual(provenance);
+  expect(f.db.query('SELECT message_index FROM session_message_embeddings WHERE id=?').get(id)).toEqual({message_index:4});
+  await expect(searchIndexedSessions(f.state,f.host,{query:'PRESERVE'})).rejects.toThrow('not yet reconciled on v2');
+  f.db.query=query as typeof f.db.query;
+});
+
+test('P7 first-open home stays unavailable until transient reconciliation holds settle',async()=>{
+  const f=fixture();for(const id of ['a','b']){seedSession(f.host,id);seedMessage(f.host,id,1,'assistant',assistant('FIRST_'+id),id+'-a');f.old(id,4,'FIRST_'+id);}
+  const b=f.db.query<{id:number},[]>('SELECT id FROM session_message_embeddings WHERE session_id=\'b\'').get()!.id,query=f.db.query.bind(f.db);
+  f.db.query=((sql:string)=>{const statement=query(sql);if(sql.includes(f.family.lead+'_rowids'))return new Proxy(statement,{get(t,p){if(p==='get')return(...args:any[])=>{if(args[0]===b)throw new Error('unavailable evidence');return(t.get as any)(...args);};const v=Reflect.get(t,p);return typeof v==='function'?v.bind(t):v;}});return statement;}) as typeof f.db.query;
+  const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
+  expect(indexProgress(f.db)).toMatchObject({state:'reconciling',pending:['b']});
+  await expect(searchIndexedSessions(f.state,f.host,{query:'FIRST_a'})).rejects.toThrow('not yet reconciled on v2');
+  f.db.query=query as typeof f.db.query;runner.changed('b');await runner.whenIdle();
+  expect(indexProgress(f.db)).toMatchObject({state:'reconciled',pending:[],excluded:{}});
+  expect((await searchIndexedSessions(f.state,f.host,{query:'FIRST_a'})).results).toHaveLength(1);
+});
+
+test('P7 pending drain releases after one batch so live indexing can proceed with pending work left',async()=>{
+  const f=fixture();seedSession(f.host,'s');
+  for(let i=0;i<130;i++){seedMessage(f.host,'s',i+1,'assistant',assistant('PENDING_'+i),'a'+i);f.old('s',i,'PENDING_'+i,'assistant',false);}
+  const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
+  const provider=new ProvenanceMockEmbeddingProvider(),original=provider.embedDocumentBatchAttributed.bind(provider);
+  let entered!:()=>void,release!:()=>void;const started=new Promise<void>(r=>entered=r),gate=new Promise<void>(r=>release=r);
+  provider.embedDocumentBatchAttributed=async texts=>{entered();await gate;return original(texts);};f.state.backgroundEmbeddingProvider=provider;
+  f.db.exec("UPDATE session_message_embeddings SET embedding_status='pending'");
+  const pending=runner.resumePending();await started;
+  seedSession(f.host,'live');seedMessage(f.host,'live',1,'user',{text:'LIVE_DURING_DRAIN'},'live-u');runner.changed('live');release();
+  expect(await pending).toBe(128);
+  const deadline=Date.now()+5000;while(!f.db.query('SELECT 1 FROM session_message_embeddings WHERE session_id=?').get('live')&&Date.now()<deadline)await Bun.sleep(5);
+  await runner.whenIdle();expect((await searchIndexedSessions(f.state,f.host,{query:'LIVE_DURING_DRAIN'})).results).toHaveLength(1);
+  expect(f.db.query<{n:number},[]>('SELECT count(*) n FROM session_message_embeddings WHERE embedding_status=\'pending\'').get()!.n).toBeGreaterThan(0);
+});
+
+test('P7 excluded-session eligibility reaches vec0 before k, not after unsafe hits fill the page',async()=>{
+  const f=fixture(),bad=['bad0','bad1','bad2','bad3'];
+  for(const id of [...bad,'safe']) {seedSession(f.host,id);seedMessage(f.host,id,1,'assistant',assistant('BODY_'+id),id+'-a');f.old(id,0,'BODY_'+id);}
+  const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
+  const query=new Float32Array(Q.dimensions);query[0]=1;
+  for(const r of f.db.query<{id:number;session_id:string;content:string},[]>('SELECT e.id,e.session_id,f.content FROM session_message_embeddings e JOIN session_content_fts f ON f.rowid=e.id').all()) {
+    const vector=query.slice();if(r.session_id==='safe') {vector[0]=0.8;vector[1]=0.6;}
+    expect(storeVector(f.db,{table:f.family.lead,rowid:r.id,sourceText:r.content,vector,attribution:QWEN3_8B_ATTRIBUTION,
+      path:'batch',mode:'gpu',dimensions:Q.dimensions,modelId:Q.modelId!,replace:true}).stored).toBe(true);
+  }
+  const provider=fake8b();let queries=0;provider.embedQueryAttributed=async()=>{queries++;return {vector:query,
+    binding:QWEN3_8B_ATTRIBUTION.binding,attribution:QWEN3_8B_ATTRIBUTION};};
+  for(const allOwnVariant of ['filter','boundary'] as const) {
+    const run=(excludedSessionIds?:string[])=>sessionSearchDetailed(f.host,f.db,new ProvenanceMockEmbeddingProvider(),
+      {query:'VECTOR_QUERY',limit:1},CONFIG_DEFAULTS,{allOwnVariant,spaceResolver:resolverFor(provider),excludedSessionIds});
+    const control=await run();expect(control.meaning_skipped).toBeUndefined();expect(control.results[0]!.session_id).toMatch(/^bad/);
+    expect((await run(bad)).results.map(r=>r.session_id)).toEqual(['safe']);
+  }
+  expect(queries).toBe(4);
+});
+
+test('P7 different-address fallback is witnessed; clearing the marker also invalidates same-path cursor caches',async()=>{
+  const f=fixture();seedSession(f.host,'s');seedMessage(f.host,'s',1,'user',{text:'NATIVE_TEXT'},'u');f.old('s',0,'NATIVE_TEXT','user');
+  const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
+  const overwrite=()=>indexNormalizedSessionMessage({samsDb:f.db,sessionId:'s',messageIndex:0,role:'user',fullText:'FALLBACK_TEXT',
+    embeddingProvider:null,vecAvailable:true,mode:'replace-if-changed'});
+  overwrite();retagSessionSource(f.db,'s',directoryKey(join(f.root,'v1.db'))!);
+  expect((await searchIndexedSessions(f.state,f.host,{query:'FALLBACK_TEXT'})).results).toHaveLength(0);
+  expect(indexProgress(f.db)!.excluded!.s).toContain('source is not this v2 store');
+  runner.start('startup');await runner.whenIdle();
+  expect((await searchIndexedSessions(f.state,f.host,{query:'NATIVE_TEXT'})).results).toHaveLength(1);
+  overwrite(); // Same-address writers have no source-address witness: the governed fallback runbook clears P7_KEY.
+  f.db.query('DELETE FROM project_meta WHERE key=?').run(P7_KEY);
+  await expect(searchIndexedSessions(f.state,f.host,{query:'FALLBACK_TEXT'})).rejects.toThrow('not yet reconciled');
+  runner.start('startup');await runner.whenIdle();
+  expect((await searchIndexedSessions(f.state,f.host,{query:'NATIVE_TEXT'})).results).toHaveLength(1);
+  expect((await searchIndexedSessions(f.state,f.host,{query:'FALLBACK_TEXT'})).results).toHaveLength(0);
+});
+
+test('P7 row-less scope noise is not an exclusion; retained policy holds still permit an honest initial summary',async()=>{
+  const f=fixture();
+  for(const id of ['safe','moved']) {seedSession(f.host,id);seedMessage(f.host,id,1,'assistant',assistant('SCOPE_'+id),id+'-a');f.old(id,0,'SCOPE_'+id);}
+  seedSession(f.host,'noise');certifySession(f.db,'noise',directoryKey(f.state.projectPath)!,directoryKey(join(f.root,'v1.db'))!);
+  f.host.query('UPDATE session_v2 SET directory=? WHERE id IN (?,?)').run('C:/not-this-project','moved','noise');
+  const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
+  expect(indexProgress(f.db)).toMatchObject({excluded:{moved:'contradictory'},pending:[],ignored_candidates:{contradictory:1},initial:{held_chunks:1}});
+  expect(indexStatus(f.db)).toMatchObject({coordinate_coverage:'settled_with_exclusions',pending_sessions:0,withheld_sessions:1});
+  expect(f.db.query('SELECT count(*) n FROM session_message_embeddings WHERE session_id=?').get('moved')).toEqual({n:1});
+});
+
+test('P7 duplicate chunks prefer current 8B without cross-row copying; rowid order breaks equivalent ties',async()=>{
+  for(const scenario of ['stale-first','missing-first','both-valid','both-stale'] as const) {
+    const f=fixture();seedSession(f.host,'s');seedMessage(f.host,'s',1,'assistant',assistant('DUPLICATE'),'a');
+    const a=f.old('s',4,'DUPLICATE')[0],b=f.old('s',5,'DUPLICATE')[0];
+    if(scenario==='stale-first'||scenario==='both-stale')f.db.query('UPDATE vector_provenance SET input_sha256=? WHERE vec_table=? AND vec_rowid=?').run('bad',f.family.lead,a);
+    if(scenario==='both-stale')f.db.query('UPDATE vector_provenance SET input_sha256=? WHERE vec_table=? AND vec_rowid=?').run('bad',f.family.lead,b);
+    if(scenario==='missing-first')f.db.query(`DELETE FROM ${f.family.lead} WHERE rowid=?`).run(a);
+    const expected=scenario==='stale-first'||scenario==='missing-first'?b:a;
+    const provenance=f.db.query('SELECT * FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(f.family.lead,expected);
+    const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
+    expect(f.db.query('SELECT id FROM session_message_embeddings WHERE session_id=?').all('s')).toEqual([{id:expected}]);
+    const delta=scenario==='both-stale'?1:0;expect(indexProgress(f.db)!.initial!.delta_8b).toBe(delta);
+    if(!delta)expect(f.db.query('SELECT * FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(f.family.lead,expected)).toEqual(provenance);
+    const provider=fake8b(),nomic=new ProvenanceMockEmbeddingProvider();
+    const runtime=createEmbeddingRecoveryRuntime({db:f.db,dbPath:f.state.dbPath,owner:f.activation.owner,provider:nomic,vecAvailable:true,
+      signal:f.activation.abort.signal,watcher:()=>null,sessionRunner:runner,spaceResolver:resolverFor(provider),
+      runOwned:(kind,work)=>f.activation.run(kind,work),schedule:f.activation.schedule.bind(f.activation)});
+    const unbind=bindEmbeddingRecovery(f.db,runtime);f.activation.own('duplicate-recovery',()=>{runtime.dispose();unbind();});
+    await runtime.resume('startup');await runtime.whenIdle();expect(provider.calls.flat().length).toBe(delta);
+  }
+});
+
+test('P7 absent history from an unestablished store is withheld, not deleted; imported-store evidence permits retirement',async()=>{
+  const f=fixture(),id=f.old('unseen',0,'OTHER_STORE_HISTORY')[0];
+  const before=f.db.query('SELECT * FROM vector_provenance ORDER BY pid').all();
+  const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
+  expect(indexProgress(f.db)?.excluded?.unseen).toContain('absence is not established');
+  expect(f.db.query('SELECT * FROM vector_provenance ORDER BY pid').all()).toEqual(before);
+  expect(f.db.query('SELECT 1 FROM session_message_embeddings WHERE id=?').get(id)).not.toBeNull();
+  f.host.exec(`CREATE TABLE session(id TEXT,directory TEXT,time_created INTEGER); CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT);
+    CREATE TABLE part(id TEXT,message_id TEXT,session_id TEXT,data TEXT); CREATE TABLE kv(key TEXT,value TEXT);
+    INSERT INTO kv VALUES ('migration.v1-v2','{"phase":"completed"}');`);
+  f.host.query('INSERT INTO session VALUES (?,?,?)').run('unseen',f.state.projectPath,1000);
+  await f.activation.cleanup(); // Host schema replacement/restore requires a new activation, not live DDL reuse.
+  const next=new Activation(f.root+'-reopened');cleanups.push(()=>next.cleanup());
+  const reopened=createSessionIndexer(f.state,next,()=>f.host);reopened.start('startup');await reopened.whenIdle();
+  expect(f.db.query('SELECT 1 FROM session_message_embeddings WHERE id=?').get(id)).toBeNull();
+  expect(indexProgress(f.db)).toMatchObject({absent_session_chunks:1,excluded:{}});
 });
 
 test('P7 partial-chunk reuse feeds only the changed/missing remainder through the normal fake 8B drain',async()=>{
@@ -183,10 +454,12 @@ test('P7 partial-chunk reuse feeds only the changed/missing remainder through th
 
 test('P7 first-run readiness gate precedes ranking, never empty success; restore/late native session catches up',async()=>{
   const f=fixture(); seedSession(f.host,'s'); f.old('s',0,'OLD');
+  f.host.exec("INSERT INTO event_sequence VALUES ('s',50); INSERT INTO _acf_session_history VALUES ('s','restore-life',-1)");
   seedMessage(f.host,'s',1,'user',{text:'NEW'},'u');
   await expect(searchIndexedSessions(f.state,f.host,{query:'OLD'})).rejects.toThrow('not yet reconciled on v2');
   const runner=createSessionIndexer(f.state,f.activation,()=>f.host); runner.start('startup'); await runner.whenIdle();
   seedSession(f.host,'s_later'); seedMessage(f.host,'s_later',10,'assistant',assistant('LIVE_NEW'),'live');
+  f.host.exec("INSERT INTO event_sequence VALUES ('s_later',70); INSERT INTO _acf_session_history VALUES ('s_later','later-life',-1)");
   runner.start('on_demand'); await runner.whenIdle();
   expect((await searchIndexedSessions(f.state,f.host,{query:'LIVE_NEW'})).results[0]).toMatchObject({session_id:'s_later',message_index:0});
   f.db.exec('DELETE FROM session_content_fts; DELETE FROM session_message_embeddings');

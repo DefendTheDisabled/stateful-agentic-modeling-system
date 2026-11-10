@@ -163,14 +163,15 @@ export function sessionOperations(context: Context, state: SAMSPluginState, getD
       const agents = new Set([...projected.flatMap(row => row.agent ? [row.agent] : []), ...rows.flatMap(row => row.type === 'agent-switched' ? [row.agent] : [])]);
       if (session.agent) agents.add(session.agent);
       const project = session.location.directory === context.location.directory ? meta() : undefined;
+      const progress=project?indexProgress(state.readDb!):null;
       return { session_id: session.id, title: session.title ?? '', message_count: projected.length,
         date_range: { first: projected[0]?.timestamp ?? '', last: projected.at(-1)?.timestamp ?? '' }, agents_used: [...agents],
         ...todoStatus(rows, session), project_name: project?.projectName ?? '', project_path: session.location.directory,
         sams_project_uuid: project?.samsProjectUuid ?? '', opencode_project_id: session.projectID,
         origin: session.parentID === undefined ? 'direct' : 'delegated', parent_id: session.parentID,
-        indexed: project ? indexProgress(state.readDb!)?.state === 'reconciled'
+        indexed: project ? progress?.state === 'reconciled' && !progress?.excluded?.[session.id]
           && !!state.readDb!.query('SELECT 1 FROM session_message_embeddings WHERE session_id=? LIMIT 1').get(session.id) : null,
-        indexing_reason: project ? (indexProgress(state.readDb!)?.state === 'reconciled' ? 'Native v2 text-only index' : 'not yet reconciled on v2') : 'Index state unknown for this session home',
+        indexing_reason: project ? (progress?.excluded?.[session.id] ?? (progress?.state === 'reconciled' ? 'Native v2 text-only index' : 'not yet reconciled on v2')) : 'Index state unknown for this session home',
         synthetic_marking: 'Native synthetics are marked; v1-migrated assistant text has no recoverable part-level synthetic flag (SAMS-11)' };
     }),
     search: params => guarded(async () => {

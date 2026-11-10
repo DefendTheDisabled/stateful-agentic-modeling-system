@@ -18,16 +18,21 @@ export async function searchIndexedSessions(state: SAMSPluginState, host: Databa
   const limit=params.limit??state.resolvedConfig.session_search_max_results,offset=params.offset??0;
   if (!Number.isInteger(limit)||limit<0||!Number.isInteger(offset)||offset<0) throw new Error('limit and offset must be nonnegative integers');
   const prefix={...params,offset:0,limit:offset+limit};
-  const failures:Array<{project:string;error:string}>=[],scopes:unknown[]=[],results:Awaited<ReturnType<typeof sessionSearchDetailed>>['results']=[];
+  const failures:Array<{project:string;error:string}>=[],scopes:unknown[]=[],withheld:Array<{project:string;sessions:number;reasons:Record<string,number>}>=[],results:Awaited<ReturnType<typeof sessionSearchDetailed>>['results']=[];
   let singleScope:unknown;
   let meaning:Record<string,unknown>={};
   const read=async(db:Database,name:string,own:boolean) => {
     const progress=indexProgress(db);
     if (!source || progress?.state!=='reconciled' || progress.source!==source) throw new IndexNotReady(`${name}: not yet reconciled on v2${progress?.error?`; ${progress.error}`:''}`);
-    const out=await sessionSearchDetailed(host,db,own?state.embeddingProvider:null,resolved.scope==='all'?prefix:params,state.resolvedConfig);
+    const excluded=progress.excluded??{},ids=Object.keys(excluded);
+    if(params.session_id&&excluded[params.session_id])throw new IndexNotReady(`${name}: session ${params.session_id} withheld: ${excluded[params.session_id]}`);
+    const out=await sessionSearchDetailed(host,db,own?state.embeddingProvider:null,resolved.scope==='all'?prefix:params,state.resolvedConfig,{excludedSessionIds:ids});
     const after=indexProgress(db);
-    if(after?.state!=='reconciled'||after.epoch!==progress.epoch) throw new IndexNotReady(`${name}: not yet reconciled on v2 for this search snapshot (index changed; retry)`);
+    if(after?.state!=='reconciled'||after.epoch!==progress.epoch || JSON.stringify(Object.keys(after.excluded??{}).sort())!==JSON.stringify(ids.sort()))
+      throw new IndexNotReady(`${name}: not yet reconciled on v2 for this search snapshot (index changed; retry)`);
     if (out.indexScope) { if(resolved.scope==='all') scopes.push({project:name,...out.indexScope}); else singleScope=out.indexScope; }
+    if(ids.length) { const reasons:Record<string,number>={}; for(const reason of Object.values(excluded)) reasons[reason]=(reasons[reason]??0)+1;
+      withheld.push({project:name,sessions:ids.length,reasons}); }
     if (own) meaning={...(out.meaning_skipped?{meaning_skipped:out.meaning_skipped}:{}),...(out.semantic_unavailable?{semantic_unavailable:out.semantic_unavailable}:{})};
     results.push(...out.results.map(r=>({...r,score:r.score*(resolved.scope==='all'&&!own?0.75:1),...(resolved.scope==='all'||!own?{project_name:name}:{})})));
   };
@@ -49,5 +54,5 @@ export async function searchIndexedSessions(state: SAMSPluginState, host: Databa
   }
   results.sort((a,b)=>b.score-a.score);
   return {results:resolved.scope==='all'?results.slice(offset,offset+limit):results,...meaning,...(resolved.scope==='all'?{partial_failures:failures}:{}),
-    ...(scopes.length?{index_scope:scopes}:singleScope?{index_scope:singleScope}:{})};
+    ...(scopes.length?{index_scope:scopes}:singleScope?{index_scope:singleScope}:{}),...(withheld.length?{withheld_sessions:withheld}:{})};
 }

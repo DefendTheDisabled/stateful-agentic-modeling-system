@@ -5,7 +5,7 @@ import { ownsSession } from './identity.js';
 import { record } from './normalize.js';
 
 const handled = new Set(['session.created', 'session.compaction.ended', 'session.revert.committed', 'session.forked', 'session.deleted', 'session.moved', 'session.instructions.refreshed']);
-const indexed = new Set([...handled,'session.text.ended','session.step.ended','session.step.failed','session.message.content.updated']);
+const indexed = new Set([...handled,'session.inbox.delivered','session.synthetic','session.text.ended','session.step.ended','session.step.failed','session.message.content.updated']);
 
 export interface EventEffects {
   history: { markStale(sessionID: string): void; forget?(sessionID: string): void; noteRefresh(sessionID: string, created: number): void };
@@ -14,7 +14,7 @@ export interface EventEffects {
   refresh(sessionID: string): Promise<void>;
   removed?(sessionID: string): void;
   knownSession?(sessionID: string): boolean;
-  index?(): void;
+  index?(sessionID:string): void;
   moved?(sessionID: string): void | Promise<void>;
   /** P3c fork recovery (work.ts/fork.ts); never delegated-child classification. */
   forked?(event: Extract<SessionEvent, { type: 'session.forked' }>): void | Promise<void>;
@@ -40,8 +40,9 @@ export function registerEvents(context: Context, activation: Activation, effects
     // may be location-less AFTER deleting Session.Info; permit only already-owned local cleanup.
     if (deletion && location && (!ref || ref.directory !== context.location.directory || ref.workspaceID !== context.location.workspaceID)) return;
     const owned = deletion && !ref ? effects.knownSession?.(data.sessionID) === true : await ownsSession(context, data.sessionID, ref);
-    if (!owned || !activation.admitting) return;
-    if (indexed.has(String(event.type))) effects.index?.();
+    if (!activation.admitting) return;
+    if (!owned) { if(event.type==='session.moved' && effects.knownSession?.(data.sessionID)) effects.index?.(data.sessionID); return; }
+    if (indexed.has(String(event.type))) effects.index?.(data.sessionID);
     const accepted = input as SessionEvent;
     switch (accepted.type) {
       case 'session.created': await effects.created(accepted); break;

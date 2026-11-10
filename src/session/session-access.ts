@@ -911,6 +911,8 @@ export const SESSION_SCOPE_OVERFETCH = 16;
 export const SESSION_SCOPE_ALL_OWN_VARIANT: SessionScopeVariant = 'boundary';
 
 export interface SessionSearchScopeOptions {
+  /** CP107 P7: narrow, never broaden, the certified-own set. Native adapter discloses withheld sessions. */
+  excludedSessionIds?: readonly string[];
   /** Measurement/test seam: the all-own arm to use (mixed scope always filters). */
   allOwnVariant?: SessionScopeVariant;
   /** Diagnostics: which arm ran and whether all-own was proved. */
@@ -1062,6 +1064,11 @@ export async function sessionSearchDetailed(
           ftsParams.push(params.session_id);
         }
 
+        if (options?.excludedSessionIds?.length) {
+          scopeClause += ' AND +rowid IN (SELECT id FROM session_message_embeddings WHERE session_id NOT IN (SELECT value FROM json_each(?)))';
+          ftsParams.push(JSON.stringify(options.excludedSessionIds));
+        }
+
         // session_content_fts columns: session_id (UNINDEXED), message_id (UNINDEXED), chunk_index (UNINDEXED), content
         // rowid matches session_message_embeddings.id
         const ftsSql = `
@@ -1129,6 +1136,10 @@ export async function sessionSearchDetailed(
           const vectorScope = eligible ?? `SELECT id FROM session_message_embeddings${params.session_id ? ' WHERE session_id = ?' : ''}`;
           const admitted = eligibleCutSql(samsDb, vecTable, queryResult.space,
             vectorScope, params.session_id ? [params.session_id] : []);
+          if (options?.excludedSessionIds?.length) {
+            admitted.sql = `SELECT id FROM session_message_embeddings WHERE id IN (${admitted.sql}) AND session_id NOT IN (SELECT value FROM json_each(?))`;
+            admitted.params.push(JSON.stringify(options.excludedSessionIds));
+          }
           const vecRows = samsDb.query<VecHitRow, any[]>(`
             SELECT rowid, distance FROM ${vecTable}
             WHERE ${vecColumn} MATCH ? AND rowid IN (${admitted.sql}) AND k = ?

@@ -26,7 +26,7 @@ import { bindDatabaseAdmission } from '../../core/remote-admission.js';
 import { FROZEN_TOAST_PAYLOADS } from '../../core/embedding-health.js';
 import type { PluginOptionName } from './rpc.js';
 import { sessionDatabase } from './session-db.js';
-import { createSessionIndexer, indexProgress } from './session-index.js';
+import { createSessionIndexer, indexStatus } from './session-index.js';
 import type { SessionIndexRunner } from '../../session/session-index-run.js';
 
 export interface SetupOptions {
@@ -95,7 +95,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     const statusHostView: StatusHostView = {
       sessionPipeline: { host: 'v2', indexing: 'active', observation: 'Native v2 text-only background indexing; search admits reconciled homes only.' },
       sessionIndexing: { active: true, existing_indexes: 'writable', observation: 'Imported coordinates reconcile once per project; no remote writes from search.' },
-      sessionReconciliation: db=>indexProgress(db)??{state:'not yet reconciled on v2'},
+      sessionReconciliation: db=>indexStatus(db)??{state:'not yet reconciled on v2'},
       configuration: { mode: 'read-only', sources,
         ...(ignoredKeys.length ? { ignored_keys: ignoredKeys.sort(),
           ignored: `Ignored in this OpenCode home: ${ignoredKeys.join(', ')} (set only by the home's SAMS configuration).` } : {}),
@@ -107,7 +107,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
         ? 'entered:broker_may_recover' : 'cleared:broker_may_recover']),
       acquireConfiguredRoster: () => acquireConfiguredRoster(context, 2000, activation.abort.signal) });
     activation.own(`runtime:${state.dbPath}`, () => shutdownPlugin(state));
-    Object.assign(nativeRunner!,createSessionIndexer(state,activation,()=>bulk.get()));
+    const indexer=createSessionIndexer(state,activation,()=>bulk.get()); Object.assign(nativeRunner!,indexer);
     if (roots.contained) for (const db of [state.db, state.readDb, state.internalDb, state.federationDb, state.federationReadDb]) {
       if (db) bindDatabaseAdmission(db, roots.admit);
     }
@@ -120,7 +120,10 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     const work = await registerWork(context, activation, state);
     const delegation = await registerDelegation(context, activation, state);
     registerEvents(context, activation, { ...work, manager: state.sessionManager, created: delegation.created,
-      index:()=>{ nativeRunner!.start('on_demand'); } });
+      knownSession:id=>work.knownSession(id) || !!state.db!.query('SELECT 1 FROM session_index_directories WHERE session_id=? AND directory_key IS NOT NULL').get(id),
+      index:id=>indexer.changed(id) });
+    // Install the live subscriber before the first catch-up, including a recovery-flight handoff.
+    activation.schedule('session-index-startup',100,()=>{indexer.start('startup');});
     options.observe?.(activation, state);
     sink('setup-complete', { owner: activation.owner, directory: paths.project, dbPath: state.dbPath,
       sessionSource: state.sessionRuntimeUnavailable, ready: activation.ready });

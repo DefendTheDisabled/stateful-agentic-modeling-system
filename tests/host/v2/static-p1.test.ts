@@ -59,14 +59,31 @@ function samsPluginSpan(source: string) {
   if (!fn || !ts.isFunctionDeclaration(fn) || !fn.body) throw new Error('samsPlugin function/hook-object span absent');
   return source.slice(fn.getStart(ast), fn.getEnd()); // no newline normalization
 }
-/** The only admitted protected-file delta is the default-no-op caller/schema gate before remote opens. */
+// ISC16956 explicitly admits these two default-absent native eligibility blocks, not arbitrary option effects.
+const nativeExclusions = [
+  `if (options?.excludedSessionIds?.length) {
+    scopeClause += ' AND +rowid IN (SELECT id FROM session_message_embeddings WHERE session_id NOT IN (SELECT value FROM json_each(?)))';
+    ftsParams.push(JSON.stringify(options.excludedSessionIds));
+  }`,
+  'if (options?.excludedSessionIds?.length) { admitted.sql = `SELECT id FROM session_message_embeddings WHERE id IN (${admitted.sql}) AND session_id NOT IN (SELECT value FROM json_each(?))`; admitted.params.push(JSON.stringify(options.excludedSessionIds)); }',
+];
+const print = (node:ts.Node, file:ts.SourceFile) => ts.createPrinter({removeComments:true}).printNode(ts.EmitHint.Unspecified,node,file);
+const admittedExclusions = new Set(nativeExclusions.map(text=>{const file=ts.createSourceFile('gate.ts',text,ts.ScriptTarget.Latest,true);return print(file.statements[0],file);}));
+/** Admit only remote schema gates and the exact native-only narrowing option; all other effects stay visible. */
 function withoutAdmission(source: string): string {
   const ast = ts.createSourceFile('session-access.ts', source, ts.ScriptTarget.Latest, true);
   const names = new Set(['admitDatabaseFrom', 'admitRemoteDatabase']);
   const call = (node: ts.Statement) => ts.isExpressionStatement(node) && ts.isCallExpression(node.expression)
     && ts.isIdentifier(node.expression.expression) && names.has(node.expression.expression.text);
   const transformed = ts.transform(ast, [context => {
+    let nativeScope=false;
     const visit: ts.Visitor = node => {
+      if(ts.isFunctionDeclaration(node)) { const old=nativeScope; nativeScope=node.name?.text==='sessionSearchDetailed';
+        const next=ts.visitEachChild(node,visit,context); nativeScope=old; return next; }
+      if(ts.isInterfaceDeclaration(node) && node.name.text==='SessionSearchScopeOptions') return context.factory.updateInterfaceDeclaration(
+        node,node.modifiers,node.name,node.typeParameters,node.heritageClauses,node.members.filter(member=>!(ts.isPropertySignature(member)
+          && member.name.getText(ast)==='excludedSessionIds' && member.questionToken && member.type?.getText(ast)==='readonly string[]')));
+      if(nativeScope && ts.isIfStatement(node) && admittedExclusions.has(print(node,ast))) return undefined;
       if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)
         && node.moduleSpecifier.text === '../core/remote-admission.js'
         && node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)
@@ -101,6 +118,15 @@ test('BN protected-session comparator removes only actual admission calls, not c
   expect(withoutAdmission('admitDatabaseFr0m(source, path);\n' + source)).not.toBe(withoutAdmission(source));
   expect(withoutAdmission(source.replace('107', '108'))).not.toBe(withoutAdmission(source));
   expect(withoutAdmission('try { admitDatabaseFrom(source,path); unrelated(); } catch {}\n' + source)).not.toBe(withoutAdmission(source));
+});
+test('BN native eligibility exception is function-bound and exact; confusable effects remain changes',()=>{
+  const base='export async function sessionSearchDetailed() {\n  return 107;\n}';
+  for(const block of nativeExclusions) {
+    expect(withoutAdmission(base.replace('return 107;',block+' return 107;'))).toBe(withoutAdmission(base));
+    expect(withoutAdmission(base.replace('return 107;',block.replace('excludedSessionIds','excludedSessionId')+' return 107;'))).not.toBe(withoutAdmission(base));
+    expect(withoutAdmission(base.replace('return 107;',block.replace(');',' ); unrelated();')+' return 107;'))).not.toBe(withoutAdmission(base));
+    expect(withoutAdmission(('export function other() {'+block+'}'))).not.toBe(withoutAdmission('export function other() {}'));
+  }
 });
 
 test('packet b preservation: embedding-health bytes and v1 createToastAdapter span stay exact', () => {
