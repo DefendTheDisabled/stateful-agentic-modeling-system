@@ -258,8 +258,12 @@ function readRecords(db: Database): Record104[] {
   } finally { statement.finalize(); }
 }
 
+/** An entry's stored ID from its row id ('?' when the row is gone). */
+const entryRowId = (db: Database, pk: number): string =>
+  once(db).query<{ entry_id: string }, [number]>('SELECT entry_id FROM state_entries WHERE id = ?').get(pk)?.entry_id ?? '?';
+
 function queueHealth(db: Database, forms: OwnProjectForms, records: Record104[], days: StartFitSample[], sinceMs: number, nowMs: number,
-  repairOffers: boolean | 'unknown') {
+  repairOffers: boolean | 'unknown', hostDb: Database | null) {
   const build = buildQueue(db, { now: nowMs });
   const outcomes: Record<string, number> = {}, diagnoses: Record<string, number> = {}, origins: Record<string, number> = {};
   const verification: Record<Verification, number> = { valid: 0, delivered: 0, pending: 0, unverified: 0, not_computed: 0 };
@@ -377,31 +381,65 @@ function queueHealth(db: Database, forms: OwnProjectForms, records: Record104[],
   // unit (the item's write and its summary write are the item). Request work the session did as its own is counted too:
   // the review audit separates it.
   // Audit C11: only the item's correcting write and a summary-only follow-up to the item's unit are the item.
-  const offerSessions = new Map<string, { units: Set<number>; receipts: Set<number> }>();
+  const offerSessions = new Map<string, { units: Set<number>; receipts: Set<number>; receiptsAt: string[] }>();
   for (const r of records) for (const o of r.notes?.outcomes ?? []) {
     if (o.origin !== 'offer' || sqliteMs(o.at) < sinceMs || r.state_entry_id === null) continue;
-    if (!offerSessions.has(o.session)) offerSessions.set(o.session, { units: new Set(), receipts: new Set() });
+    if (!offerSessions.has(o.session)) offerSessions.set(o.session, { units: new Set(), receipts: new Set(), receiptsAt: [] });
     const s = offerSessions.get(o.session)!;
     s.units.add(r.state_entry_id);
+    s.receiptsAt.push(o.at);
     if (o.repair) s.receipts.add(o.repair.history_id);
   }
   let beyond = 0;
+  // CP-104 day-14 §4: the same writes split at each offer outcome's receipt (its recorded time, one-second precision).
+  // After the session's last receipt is later reuse, never item work. At or before a receipt holds every item-phase
+  // write, together with any earlier request work the session did as its own; with the host store, the bound narrows to
+  // the receipt's own request turn (from the latest user message with non-synthetic text up to the receipt). The item
+  // phase starts at the first optional item tool call, which these records cannot tell from request work, so it is
+  // exact only when its bound is zero.
+  const split = { later_reuse: 0, before_receipt: 0, before_receipt_in_turn: 0, turn_unknown_receipts: 0 };
+  const beforeReceipt: string[] = [];
+  const turnStart = (session: string, atMs: number): number | null => {
+    if (!hostDb) return null;
+    try {
+      return once(hostDb).query<{ t: number | null }, [string, number]>(
+        `SELECT MAX(m.time_created) AS t FROM message m WHERE m.session_id = ? AND m.time_created <= ? AND json_extract(m.data, '$.role') = 'user'
+           AND EXISTS (SELECT 1 FROM part p WHERE p.message_id = m.id AND json_extract(p.data, '$.type') = 'text'
+             AND COALESCE(json_extract(p.data, '$.synthetic'), 0) = 0)`).get(session, atMs)?.t ?? null;
+    } catch { return null; }
+  };
   for (const [session, item] of offerSessions) {
     // Audit D6: the same write boundaries the tool binds (readWrites), not entry and second.
     const statement = db.prepare<{ state_entry_id: number }, [string, string]>(
       'SELECT DISTINCT state_entry_id FROM state_history WHERE session_id = ? AND created_at >= ?');
     let touched: number[];
     try { touched = statement.all(session, sqliteText(sinceMs)).map(row => row.state_entry_id); } finally { statement.finalize(); }
-    const writes: Array<{ entry: number; ids: number[]; fields: Set<string> }> = [];
+    const writes: Array<{ entry: number; ids: number[]; fields: Set<string>; at: string; history_id: number }> = [];
     for (const entry of touched) for (const w of readWrites(db, entry, sqliteText(sinceMs))) {
-      if (w.session_id === session) writes.push({ entry, ids: w.ids, fields: new Set(w.fields.keys()) });
+      if (w.session_id === session) writes.push({ entry, ids: w.ids, fields: new Set(w.fields.keys()), at: w.at, history_id: w.history_id });
     }
+    // Each receipt's second and, from the host store, the start of its request turn (null: unknown).
+    const windows = item.receiptsAt.map(at => {
+      const ms = sqliteMs(at);
+      const start = turnStart(session, ms + 999);
+      if (start === null) split.turn_unknown_receipts++;
+      return { ms, startMs: start };
+    });
+    const lastReceiptMs = Math.max(...windows.map(w => w.ms));
     for (const w of writes) {
       const receipt = w.ids.some(id => item.receipts.has(id));
       const summaryFollowUp = item.units.has(w.entry) && [...w.fields].every(f => f === 'compact_summary' || f === 'metadata');
-      if (!receipt && !summaryFollowUp) beyond++;
+      if (receipt || summaryFollowUp) continue;
+      beyond++;
+      const ms = sqliteMs(w.at);
+      // A write in a receipt's own second may precede it, so it stays inside the item-phase bound.
+      if (ms > lastReceiptMs) { split.later_reuse++; continue; }
+      split.before_receipt++;
+      beforeReceipt.push(`${forms.name}:${entryNumber(entryRowId(db, w.entry))} ${w.at} (history ${w.history_id}, session ${session})`);
+      if (windows.some(r => ms <= r.ms && (r.startMs === null || ms + 999 >= r.startMs))) split.before_receipt_in_turn++;
     }
   }
+  const itemBound = hostDb ? split.before_receipt_in_turn : split.before_receipt;
   // (d) own-attributed writes to item units: state-manager writes without caller attribution to a unit carrying a sampled
   // stale pointer when written, other than recorded item writes — wide content changes and retirements (review figure).
   const recordedHistory = new Set([...receipts.keys()].map(key => Number(key.slice(key.lastIndexOf('#') + 1))));
@@ -444,6 +482,14 @@ function queueHealth(db: Database, forms: OwnProjectForms, records: Record104[],
       verification, verification_by_origin: byOrigin, caller_attributed_repairs: callerAttributed.slice(-EXAMPLES) },
     ownership_pointers: ownership,
     cost: { refetches_within_30_minutes: refetches, writes_beyond_item_by_offer_sessions: beyond,
+      offer_session_writes: {
+        unit: "own-attributed writes in the window by offer-origin state-manager sessions, other than each item's receipt write and summary follow-up. proxy_total (= writes_beyond_item_by_offer_sessions) includes later work in a reused session, so it does not show item causation. A receipt is an offer outcome's recorded second; its request turn starts at the session's latest earlier user message with non-synthetic text. later_reuse: after the session's last receipt. before_receipt: at or before a receipt; before_receipt_in_turn: of those, inside that receipt's turn",
+        proxy_total: beyond, later_reuse: split.later_reuse, before_receipt: split.before_receipt,
+        before_receipt_in_turn: hostDb ? split.before_receipt_in_turn : 'unknown: no host session store',
+        item_phase: itemBound === 0 ? 0 : `unknown: at most ${itemBound}; the item's first tool call is not recorded`,
+        turn_unknown_receipts: split.turn_unknown_receipts,
+        before_receipt_writes: listed(beforeReceipt),
+      },
       own_attributed_item_unit_writes: listed(ownAttributed) },
     opportunity: { state_manager_sessions: smSessions.length, sessions_with_outcomes: smSessions.filter(s => outcomeSessions.has(s)).length,
       latest_sample_has_pointers: latest ? typeof samplePointers(latest) === 'object' : 'no sample' },
@@ -470,7 +516,7 @@ export function projectConsole(db: Database, deps: { sessionDb?: Database | null
   const starts = startMetrics(db, days, sinceMs);
   const search = searchMetrics(observations.rows);
   const fetch = fetchMetrics(db, forms, observations.rows);
-  const queue = queueHealth(db, forms, records, days, sinceMs, nowMs, deps.repairOffers ?? 'unknown');
+  const queue = queueHealth(db, forms, records, days, sinceMs, nowMs, deps.repairOffers ?? 'unknown', deps.sessionDb ?? null);
   // Audit F15: a written line names a real entry of this project.
   const exists = new Map<string, boolean>();
   const own = (ref: string) => {
@@ -491,7 +537,8 @@ export function projectConsole(db: Database, deps: { sessionDb?: Database | null
       ...(search.lane.owl_searches ? [`Lane (unranked; in none of the figures above): ${search.lane.rows_delivered} rows delivered by ${search.lane.searches_delivering} of ${search.lane.owl_searches} OWL searches; selected but omitted ${search.lane.rows_omitted}`] : []),
       `F-stale: ${fetch.f_stale.requested_ids} requested IDs not current at fetch (${fetch.f_stale.roots} roots)`,
       `Queue: eligible ${queue.items.eligible}, routed ${queue.outcomes.routed}, stuck ${queue.outcomes.stuck}, offers ${queue.switches.suspended ? 'suspended' : queue.switches.repair_offers === false ? 'off' : queue.switches.repair_offers === true ? 'on' : 'unknown'}`,
-      `SAMS check: written ${funnel.written ?? 'unknown'}, forwarded ${funnel.forwarded ?? 'unknown'}, recorded ${funnel.recorded} (${funnel.state})`,
+      `SAMS check: written ${funnel.written ?? 'unknown'}, forwarded ${funnel.forwarded ?? 'unknown'}, recorded ${funnel.recorded} (${
+        funnel.coverage.written === funnel.coverage.forwarded ? funnel.state : `written ${funnel.coverage.written}, forwarded ${funnel.coverage.forwarded}`})`,
     ],
     window_days: consoleDays,
     starts, search, fetch, queue, funnel, context: contextFigures(observations.rows),

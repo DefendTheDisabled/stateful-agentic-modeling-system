@@ -14,13 +14,33 @@ export const FUNNEL_MAX_MESSAGE_BYTES = 64 * 1024;
 const FORWARD_WINDOW_MS = 7 * 24 * 3600 * 1000;
 
 export interface FunnelLine { kind: 'misled' | 'stale' | 'unfindable'; line: string; entry: string; session: string; at: number }
+type Coverage = 'complete' | 'partial' | 'unknown';
+/**
+ * CP-104 day-14 §3/§7: what each host-read figure covers, by cause, so a reviewer can tell a counted zero from an
+ * unread record. `written` is partial when a session in its population (this project's subagent sessions other than
+ * state-manager) went unread; `forwarded` when a state-manager session's opening request did.
+ */
+export interface FunnelCoverage {
+  host_store: 'read' | 'unavailable' | 'unreadable';
+  written: Coverage; forwarded: Coverage;
+  /** Records in a figure's population that were not read, by cause; all zero when both figures are complete. */
+  unread: {
+    subagent_sessions_not_in_host_store: number; subagent_sessions_over_bound: number; final_messages_clipped: number;
+    state_manager_sessions_not_in_host_store: number; state_manager_sessions_over_bound: number; opening_messages_clipped: number;
+    state_manager_requests_not_found: number;
+  };
+  /** Outside both populations, or read with nothing to count: neither makes a figure partial. */
+  not_affecting_coverage: { top_level_sessions_not_in_host_store: number; subagent_sessions_without_final_message: number };
+  bounds: { subagent_sessions: number; state_manager_openings: number; message_bytes: number };
+}
 export interface Funnel {
   state: 'complete' | 'partial' | 'unknown';
   reason?: string;
-  /** Null when the host store could not be read (unknown, not zero). */
+  /** Null when the host store could not be read (unknown, not zero). A partial figure counts what was read. */
   written: number | null; written_by_kind: Record<string, number>; sent_markers: number | null;
   forwarded: number | null; recorded: number; misled_ratings: number;
   forwarded_share_within_7_days: number | null;
+  coverage: FunnelCoverage;
   examples: { written: string[]; not_forwarded: string[] };
 }
 
@@ -60,6 +80,23 @@ export function writtenLines(text: string): { lines: Array<{ kind: FunnelLine['k
  * optionally bold or a Markdown heading. A sentence that only mentions SAMS check, or `SAMS check: sent to state-manager`, is not one.
  */
 const FORWARD_HEADING = /^\s*(?:#{1,6}\s+)?\**\s*SAMS check\b[^\n]*:\s*\**\s*$/i;
+/** A Markdown heading's text, after an optional section number (`## 3. SAMS check reports`). */
+const MARKDOWN_HEADING = /^\s*#{1,6}\s+(?:\d+(?:\.\d+)*[.)]?\s+)?(.+?)\s*$/;
+/** A line that is only bold text, with an optional colon after the closing asterisks. */
+const BOLD_LINE = /^\s*(\*\*[^*\n]+\*\*)\s*:?\s*$/;
+
+/**
+ * CP-104 day-14 §7: a SAMS check heading with or without a closing colon. Beyond the colon-ended form above, a Markdown
+ * heading or a wholly bold line whose text begins `SAMS check` (`## SAMS check reports`, `## 3. SAMS check reports
+ * (forward verbatim)`, `**SAMS check reports**`). Text after an inner colon (`## SAMS check: none`) is a statement, not a heading.
+ */
+export function isForwardHeading(row: string): boolean {
+  if (FORWARD_HEADING.test(row)) return true;
+  const marked = MARKDOWN_HEADING.exec(row)?.[1] ?? BOLD_LINE.exec(row)?.[1];
+  if (!marked) return false;
+  const text = marked.replace(/^\*\*\s*/, '').replace(/\s*\*\*$/, '').replace(/\s*:\s*$/, '');
+  return /^SAMS check\b/i.test(text) && !/:\s*\S/.test(text);
+}
 
 /**
  * The SAMS check lines an opening message forwards (CP-stm-120 M4): the report lines (`misled:`, `stale:`, `unfindable:`,
@@ -80,7 +117,7 @@ export function forwardedLines(text: string): string[] {
       continue;
     }
     if (fence || /^\s*>/.test(row)) { under = false; continue; }
-    if (FORWARD_HEADING.test(row)) { under = true; taken = 0; continue; }
+    if (isForwardHeading(row)) { under = true; taken = 0; continue; }
     if (!under) continue;
     if (LINE.test(row)) { out.push(normalizeLine(row)); taken++; continue; }
     if (row.trim() === '') { if (taken) under = false; continue; }
@@ -110,13 +147,32 @@ export function readFunnel(input: FunnelInput): Funnel {
     `SELECT COUNT(*) AS n FROM validation_findings WHERE finding_id >= 'cp104:l1:' AND finding_id < 'cp104:l1;' AND detected_at >= ?`).get(since)?.n ?? 0;
   const misled = once(db).query<{ n: number }, [string]>(
     `SELECT COUNT(*) AS n FROM retrieval_feedback WHERE useful_score < 0.1 AND created_at >= ? AND ltrim(COALESCE(feedback_reason, ''), ' -') LIKE 'misled:%'`).get(since)?.n ?? 0;
-  const empty: Funnel = { state: 'unknown', written: null, written_by_kind: {}, sent_markers: null, forwarded: null, recorded, misled_ratings: misled,
-    forwarded_share_within_7_days: null, examples: { written: [], not_forwarded: [] } };
-  if (!hostDb) return { ...empty, reason: 'no host session store in this process' };
-  let partial = false;
-  // This project's sessions in the window (the plugin records each session it served).
-  const sessions = once(db).query<{ id: string; primary_agent: string | null }, [string]>(
-    'SELECT id, primary_agent FROM sessions WHERE started_at >= ? ORDER BY started_at').all(since);
+  const unread: FunnelCoverage['unread'] = {
+    subagent_sessions_not_in_host_store: 0, subagent_sessions_over_bound: 0, final_messages_clipped: 0,
+    state_manager_sessions_not_in_host_store: 0, state_manager_sessions_over_bound: 0, opening_messages_clipped: 0,
+    state_manager_requests_not_found: 0,
+  };
+  const outside: FunnelCoverage['not_affecting_coverage'] = { top_level_sessions_not_in_host_store: 0, subagent_sessions_without_final_message: 0 };
+  const coverage = (host_store: FunnelCoverage['host_store'], written: Coverage, forwarded: Coverage): FunnelCoverage => ({
+    host_store, written, forwarded, unread, not_affecting_coverage: outside,
+    bounds: { subagent_sessions: FUNNEL_MAX_SUBAGENT_SESSIONS, state_manager_openings: FUNNEL_MAX_SM_OPENINGS, message_bytes: FUNNEL_MAX_MESSAGE_BYTES },
+  });
+  const unknown = (host: 'unavailable' | 'unreadable', reason: string): Funnel => ({ state: 'unknown', reason, written: null, written_by_kind: {},
+    sent_markers: null, forwarded: null, recorded, misled_ratings: misled, forwarded_share_within_7_days: null,
+    coverage: coverage(host, 'unknown', 'unknown'), examples: { written: [], not_forwarded: [] } });
+  if (!hostDb) return unknown('unavailable', 'no host session store in this process');
+  const failed = (what: string, error: unknown) => unknown('unreadable', `${what} unreadable: ${error instanceof Error ? error.message : String(error)}`);
+  // This project's sessions in the window (the plugin records each session it served), with SAMS's own record of each
+  // session's parent; a database without that column leaves an absent session's population unknown (counted as a subagent).
+  type SessionRow = { id: string; primary_agent: string | null; parent_session_id: string | null };
+  let sessions: SessionRow[];
+  let ownParents = true;
+  try {
+    sessions = once(db).query<SessionRow, [string]>('SELECT id, primary_agent, parent_session_id FROM sessions WHERE started_at >= ? ORDER BY started_at').all(since);
+  } catch {
+    ownParents = false;
+    sessions = once(db).query<SessionRow, [string]>('SELECT id, primary_agent, NULL AS parent_session_id FROM sessions WHERE started_at >= ? ORDER BY started_at').all(since);
+  }
   const ids = sessions.map(s => s.id);
   const parent = new Map<string, string | null>();
   try {
@@ -125,15 +181,29 @@ export function readFunnel(input: FunnelInput): Funnel {
       for (const row of once(hostDb).query<{ id: string; parent_id: string | null }, string[]>(
         `SELECT id, parent_id FROM session WHERE id IN (${chunk.map(() => '?').join(',')})`).all(...chunk)) parent.set(row.id, row.parent_id);
     }
-  } catch (error) { return { ...empty, reason: `host session table unreadable: ${error instanceof Error ? error.message : String(error)}` }; }
+  } catch (error) { return failed('host session table', error); }
   const isSm = (agent: string | null) => !!agent && /state[-_]manager/i.test(agent);
+  // CP-104 day-14 §3: a session this host store lacks (another OpenCode store served it) is unread only for the
+  // population SAMS's own record places it in: state-manager → forwarded; a child session → written. A top-level session
+  // other than state-manager writes no block and forwards nothing, so its absence leaves both figures complete.
+  for (const s of sessions) {
+    if (parent.has(s.id)) continue;
+    if (isSm(s.primary_agent)) unread.state_manager_sessions_not_in_host_store++;
+    else if (!ownParents || s.parent_session_id) unread.subagent_sessions_not_in_host_store++;
+    else outside.top_level_sessions_not_in_host_store++;
+  }
   let subagents = sessions.filter(s => parent.get(s.id) && !isSm(s.primary_agent));
-  let managers = sessions.filter(s => isSm(s.primary_agent));
-  if (subagents.length > FUNNEL_MAX_SUBAGENT_SESSIONS) { subagents = subagents.slice(-FUNNEL_MAX_SUBAGENT_SESSIONS); partial = true; }
-  if (managers.length > FUNNEL_MAX_SM_OPENINGS) { managers = managers.slice(-FUNNEL_MAX_SM_OPENINGS); partial = true; }
-  if (sessions.some(s => !parent.has(s.id))) partial = true;
+  let managers = sessions.filter(s => isSm(s.primary_agent) && parent.has(s.id));
+  if (subagents.length > FUNNEL_MAX_SUBAGENT_SESSIONS) {
+    unread.subagent_sessions_over_bound = subagents.length - FUNNEL_MAX_SUBAGENT_SESSIONS;
+    subagents = subagents.slice(-FUNNEL_MAX_SUBAGENT_SESSIONS);
+  }
+  if (managers.length > FUNNEL_MAX_SM_OPENINGS) {
+    unread.state_manager_sessions_over_bound = managers.length - FUNNEL_MAX_SM_OPENINGS;
+    managers = managers.slice(-FUNNEL_MAX_SM_OPENINGS);
+  }
 
-  const messageText = (session: string, order: 'first-user' | 'last-assistant'): { text: string; at: number } | null => {
+  const messageText = (session: string, order: 'first-user' | 'last-assistant'): { text: string; at: number; clipped: boolean } | null => {
     // CP-stm-120 M4: the opening request is the first user message with text that is not synthetic; a synthetic-only
     // message before it (a SAMS start notice) is not the request.
     const message = once(hostDb).query<{ id: string; time_created: number }, [string]>(order === 'first-user'
@@ -154,13 +224,14 @@ export function readFunnel(input: FunnelInput): Funnel {
     const span = hostDb.prepare<{ b: Uint8Array | null }, [number, number, string]>(`SELECT substr(${TEXT}, ?, ?) AS b FROM part WHERE id = ?`);
     const pieces: string[] = [];
     let remaining = FUNNEL_MAX_MESSAGE_BYTES;
+    let clipped = false;
     try {
       for (const part of lengths) {
         const n = part.n ?? 0;
         const room = remaining - (pieces.length ? 1 : 0); // a newline joins parts
-        if (room <= 0) { partial = true; break; }
+        if (room <= 0) { clipped = true; break; }
         const take = Math.min(n, room);
-        if (take < n) partial = true;
+        if (take < n) clipped = true;
         if (take === 0) { pieces.push(''); continue; }
         const row = span.get(fromEnd ? n - take + 1 : 1, take, part.id);
         let piece = row?.b ? Buffer.from(row.b).toString('utf8') : '';
@@ -172,8 +243,8 @@ export function readFunnel(input: FunnelInput): Funnel {
       }
     } finally { span.finalize(); }
     let text = (fromEnd ? pieces.reverse() : pieces).join('\n');
-    if (Buffer.byteLength(text, 'utf8') > FUNNEL_MAX_MESSAGE_BYTES) { text = clipUtf8(text, FUNNEL_MAX_MESSAGE_BYTES, fromEnd); partial = true; }
-    return { text, at: message.time_created };
+    if (Buffer.byteLength(text, 'utf8') > FUNNEL_MAX_MESSAGE_BYTES) { text = clipUtf8(text, FUNNEL_MAX_MESSAGE_BYTES, fromEnd); clipped = true; }
+    return { text, at: message.time_created, clipped };
   };
 
   const written: FunnelLine[] = [];
@@ -181,34 +252,49 @@ export function readFunnel(input: FunnelInput): Funnel {
   try {
     for (const session of subagents) {
       const message = messageText(session.id, 'last-assistant');
-      if (!message) continue;
+      // Read, with nothing to count: a subagent session that never produced a final message wrote no block.
+      if (!message) { outside.subagent_sessions_without_final_message++; continue; }
+      if (message.clipped) unread.final_messages_clipped++;
       const found = writtenLines(message.text);
       if (found.sent) sentMarkers++;
       for (const line of found.lines) if (input.ownEntry(line.entry)) written.push({ ...line, session: session.id, at: message.at });
     }
-  } catch (error) { return { ...empty, reason: `host messages unreadable: ${error instanceof Error ? error.message : String(error)}` }; }
+  } catch (error) { return failed('host messages', error); }
   const forwarded: Array<{ line: string; at: number }> = [];
-  let requestsNotFound = 0;
   try {
     for (const session of managers) {
       const message = messageText(session.id, 'first-user');
       // CP-stm-120 M4: a state-manager session whose request cannot be found leaves the forwarded count incomplete.
-      if (!message) { requestsNotFound++; partial = true; continue; }
+      if (!message) { unread.state_manager_requests_not_found++; continue; }
+      if (message.clipped) unread.opening_messages_clipped++;
       for (const line of forwardedLines(message.text)) forwarded.push({ line, at: message.at });
     }
-  } catch (error) { return { ...empty, reason: `host messages unreadable: ${error instanceof Error ? error.message : String(error)}` }; }
+  } catch (error) { return failed('host messages', error); }
 
+  const writtenCoverage: Coverage = unread.subagent_sessions_not_in_host_store || unread.subagent_sessions_over_bound
+    || unread.final_messages_clipped ? 'partial' : 'complete';
+  const forwardedCoverage: Coverage = unread.state_manager_sessions_not_in_host_store || unread.state_manager_sessions_over_bound
+    || unread.opening_messages_clipped || unread.state_manager_requests_not_found ? 'partial' : 'complete';
+  const partial = writtenCoverage === 'partial' || forwardedCoverage === 'partial';
+  const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+  const causes = [
+    unread.subagent_sessions_not_in_host_store && `written: ${plural(unread.subagent_sessions_not_in_host_store, 'subagent session')} not in this host store`,
+    unread.subagent_sessions_over_bound && `written: ${plural(unread.subagent_sessions_over_bound, 'subagent session')} beyond the ${FUNNEL_MAX_SUBAGENT_SESSIONS}-session bound`,
+    unread.final_messages_clipped && `written: ${plural(unread.final_messages_clipped, 'final message')} clipped to ${FUNNEL_MAX_MESSAGE_BYTES} bytes`,
+    unread.state_manager_sessions_not_in_host_store && `forwarded: ${plural(unread.state_manager_sessions_not_in_host_store, 'state-manager session')} not in this host store`,
+    unread.state_manager_sessions_over_bound && `forwarded: ${plural(unread.state_manager_sessions_over_bound, 'state-manager session')} beyond the ${FUNNEL_MAX_SM_OPENINGS}-session bound`,
+    unread.opening_messages_clipped && `forwarded: ${plural(unread.opening_messages_clipped, 'opening request')} clipped to ${FUNNEL_MAX_MESSAGE_BYTES} bytes`,
+    unread.state_manager_requests_not_found && `forwarded: ${plural(unread.state_manager_requests_not_found, 'state-manager session')} without a findable request`,
+  ].filter(Boolean);
   const relayable = written.filter(line => line.kind !== 'misled');
   const matched = relayable.filter(line => forwarded.some(f => f.line === line.line && f.at >= line.at && f.at - line.at <= FORWARD_WINDOW_MS));
   const byKind: Record<string, number> = {};
   for (const line of written) byKind[line.kind] = (byKind[line.kind] ?? 0) + 1;
-  const reason = requestsNotFound
-    ? `bounded or incomplete host reads; ${requestsNotFound} state-manager session${requestsNotFound === 1 ? '' : 's'} without a findable request`
-    : 'bounded or incomplete host reads';
   return {
-    state: partial ? 'partial' : 'complete', ...(partial ? { reason } : {}),
+    state: partial ? 'partial' : 'complete', ...(partial ? { reason: causes.join('; ') } : {}),
     written: written.length, written_by_kind: byKind, sent_markers: sentMarkers, forwarded: forwarded.length, recorded, misled_ratings: misled,
     forwarded_share_within_7_days: relayable.length ? matched.length / relayable.length : null,
+    coverage: coverage('read', writtenCoverage, forwardedCoverage),
     examples: { written: written.slice(-5).map(l => l.line), not_forwarded: relayable.filter(l => !matched.includes(l)).slice(-5).map(l => l.line) },
   };
 }
