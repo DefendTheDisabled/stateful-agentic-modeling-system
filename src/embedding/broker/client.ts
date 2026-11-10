@@ -2517,15 +2517,25 @@ export class BrokerClient {
     // continuation. Do not install a new waiter on an already-dropped channel.
     if (connection.phase === 'closed') return { kind: connection.closedArrival };
     const arrival = new Promise<ResponseArrival>((resolve) => {
-      const timer = setTimeout(() => {
-        connection.waiters.delete(requestId);
-        // §4.7: on expiry the client returns null and emits its typed event. **It does not
-        // cancel** — a native ONNX dispatch is not cancellable and a timer claiming to
-        // cancel one is the fiction DD-20 rejects.
-        resolve({ kind: 'error', reason: 'timeout' });
+      const waiter: Waiter = { resolve, timer: null };
+      waiter.timer = setTimeout(() => {
+        waiter.timer = null;
+        // CP-stm-108 (ISC 16072): an overdue timer can run before the read of a reply that arrived while this
+        // process's event loop was held by other work. Re-arm for the next turn's timers, which run after the I/O
+        // poll reads a reply already in the pipe (Bun runs setImmediate before that read: measured, insufficient).
+        // The expiry stands only if this exact waiter is still outstanding.
+        const recheck = setTimeout(() => {
+          if (connection.waiters.get(requestId) !== waiter) return;
+          connection.waiters.delete(requestId);
+          // §4.7: on expiry the client returns null and emits its typed event. **It does not
+          // cancel** — a native ONNX dispatch is not cancellable and a timer claiming to
+          // cancel one is the fiction DD-20 rejects.
+          resolve({ kind: 'error', reason: 'timeout' });
+        }, 0);
+        (recheck as unknown as { unref?: () => void }).unref?.();
       }, localWaitMs);
-      (timer as unknown as { unref?: () => void }).unref?.();
-      connection.waiters.set(requestId, { resolve, timer });
+      (waiter.timer as unknown as { unref?: () => void }).unref?.();
+      connection.waiters.set(requestId, waiter);
     });
 
     try {
