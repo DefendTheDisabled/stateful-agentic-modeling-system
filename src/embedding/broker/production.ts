@@ -74,7 +74,7 @@
  * already echoes on every response header.
  */
 
-// Edited by: Partner-GPT 2026-11-10T10:55-06:00 — memoize unchanged closure hashes, not the other profile or sharing checks.
+// Edited by: Partner-GPT 2026-11-10T11:55-06:00 — keep the memo behind original structural/dependency checks and inside the original I/O refusal boundary.
 import { connect as netConnect, Socket } from 'node:net';
 import { realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -266,7 +266,7 @@ export interface ProductionBrokerOptions {
 function reconstructExpectedProfile(
   binding: ProfileBinding,
   modelsRoot: string,
-  memo?: { modelArtifactManifest: string; tokenizerArtifactManifest: string },
+  memo?: () => { modelArtifactManifest: string; tokenizerArtifactManifest: string } | undefined,
 ): { readonly ok: true; readonly profile: ComparedCore } | { readonly ok: false; readonly reason: BrokerCompositionRefusal } {
   const os = osNameFor();
   if (os === null) return { ok: false, reason: 'unsupported_platform' };
@@ -295,8 +295,9 @@ function reconstructExpectedProfile(
   let modelArtifactManifest: string;
   let tokenizerArtifactManifest: string;
   try {
-    modelArtifactManifest = memo?.modelArtifactManifest ?? closureDigest(artifactBase, modelClosureFor(binding));
-    tokenizerArtifactManifest = memo?.tokenizerArtifactManifest ?? closureDigest(artifactBase, TOKENIZER_CLOSURE);
+    const cached = memo?.();
+    modelArtifactManifest = cached?.modelArtifactManifest ?? closureDigest(artifactBase, modelClosureFor(binding));
+    tokenizerArtifactManifest = cached?.tokenizerArtifactManifest ?? closureDigest(artifactBase, TOKENIZER_CLOSURE);
   } catch {
     return { ok: false, reason: 'model_artifacts_absent' };
   }
@@ -462,16 +463,14 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
   }
 
   let closureKey: string | undefined;
-  if (options.realmShared) {
-    try {
-      const base = join(modelsRoot, ...EMBEDDING_MODEL_ID.split('/'));
-      closureKey = JSON.stringify([...modelClosureFor(binding), ...TOKENIZER_CLOSURE].map(relative => {
-        const path = realpathSync(join(base, relative)), stat = statSync(path, { bigint: true });
-        return [path, stat.size.toString(), stat.mtimeMs.toString(), stat.mtimeNs.toString(), stat.ino.toString(), stat.ctimeNs.toString()];
-      }));
-    } catch { return { ok: false, reason: 'model_artifacts_absent' }; }
-  }
-  const built = reconstructExpectedProfile(binding, modelsRoot, closureKey === undefined ? undefined : readEmbeddingClosureMemo(closureKey));
+  const built = reconstructExpectedProfile(binding, modelsRoot, !options.realmShared ? undefined : () => {
+    const base = join(modelsRoot, ...EMBEDDING_MODEL_ID.split('/'));
+    closureKey = JSON.stringify([...modelClosureFor(binding), ...TOKENIZER_CLOSURE].map(relative => {
+      const path = realpathSync(join(base, relative)), stat = statSync(path, { bigint: true });
+      return [path, stat.size.toString(), stat.mtimeMs.toString(), stat.mtimeNs.toString(), stat.ino.toString(), stat.ctimeNs.toString()];
+    }));
+    return readEmbeddingClosureMemo(closureKey);
+  });
   if (!built.ok) return { ok: false, reason: built.reason };
 
   return composeRuntimeBroker(options, binding, modelsRoot, built.profile, runtime, closureKey);

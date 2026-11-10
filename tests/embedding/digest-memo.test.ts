@@ -80,6 +80,12 @@ describe('CP-stm-107 e — unchanged closures hash once in the existing service 
     const other = cache(), a = composeProductionBroker(options(other.root, false)), b = composeProductionBroker(options(other.root, false));
     expect(a.ok && b.ok && a.composition.client !== b.composition.client).toBe(true); expect(realm[SLOT]).toBe(slot); expect(hashes).toHaveBeenCalledTimes(6);
   });
+  test('dependency refusal still precedes a simultaneously missing model, before hash or memo I/O', () => {
+    const c = cache(), hashes = counted(); rmSync(c.model);
+    const versions = spyOn(profile, 'readDependencyVersion').mockReturnValue(null); restores.push(() => versions.mockRestore());
+    expect(composeProductionBroker(options(c.root))).toMatchObject({ ok: false, reason: 'dependency_manifest_unreadable' }); expect(hashes).toHaveBeenCalledTimes(0);
+    expect(realm[SLOT]).toBeUndefined();
+  });
   test('accessor memo keys are not invoked and frozen older slots remain correct without a refresh', () => {
     const c = cache(), hashes = counted(), first = compose(c.root), slot = realm[SLOT]; let reads = 0;
     Object.defineProperty(slot, 'closureKey', { configurable: true, get() { reads++; throw Error('foreign memo getter'); } });
