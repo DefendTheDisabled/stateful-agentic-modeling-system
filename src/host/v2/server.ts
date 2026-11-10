@@ -1,7 +1,6 @@
 import type { Context, Plugin } from '@sams/opencode-v2';
 import type { EmbeddingProvider } from '../../types.js';
 import { initializePlugin, shutdownPlugin, type SAMSPluginState } from '../../plugin/index.js';
-import { closeCachedTargetDbs } from '../../core/federation.js';
 import { Activation } from './activation.js';
 import { capabilities, INDEXING_INACTIVE } from './capabilities.js';
 import { resolveConfig, type ConfigSource } from '../../plugin/config.js';
@@ -39,9 +38,9 @@ export async function setup(context: Context, options: SetupOptions = {}) {
   const activation = new Activation(`${paths.project}#${context.location.workspaceID ?? ''}`, (event, detail) => sink(event, detail));
   try {
     const host = capabilities(activation, config => { sink = debugSink(paths.config, config.debug || config.debug_verbose); });
-    // P1-W2 observes actual cache sharing in both packet layouts. Until that observation,
-    // cache close follows the module's ordinary scope; no realm reset is introduced here.
-    host.releaseTargetCache = closeCachedTargetDbs;
+    // Cross-project write targets now close with their last call-scoped holder. Cleanup drains this activation's
+    // calls before shutdown; a module-wide close here would instead invalidate a peer Location's live hold.
+    host.releaseTargetCache = () => {};
     const outage = await registerOutage(context, activation);
     const pluginOptions = context.options ?? {};
     const roots = projectRootsPolicy(pluginOptions);

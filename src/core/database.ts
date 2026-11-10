@@ -12,7 +12,7 @@
  * Uses bun:sqlite, NOT better-sqlite3 (HM-01-001).
  */
 
-import { Database } from 'bun:sqlite';
+import { Database, type Statement } from 'bun:sqlite';
 import { samsDebug } from './debug.js';
 import {
   BUSY_TIMEOUT,
@@ -21,6 +21,26 @@ import {
   JOURNAL_SIZE_LIMIT,
   PAGE_SIZE,
 } from '../constants.js';
+
+/** A connection whose close() finalizes every statement prepared on it, directly or through `query`, before closing.
+ * Bun's own close() finalizes only the first 20 distinct `query` texts it caches; any other statement is finalized by
+ * garbage collection alone, and until then the closed connection keeps its file open (on Windows, renaming, moving or
+ * restoring it fails EBUSY). Use it for a connection to another project's database that closes while this process runs
+ * (search leases, cross-project write targets), so the connection owns its statements' lifetime rather than each caller.
+ * The statements are kept until close, so it suits connections that live for a call, not for the process. */
+export class FinalizingDatabase extends Database {
+  readonly #statements: Statement[] = [];
+  // Bun's query() prepares through this method (with an extra flags argument), so its statements are recorded too.
+  override prepare(...args: unknown[]): any {
+    const statement = (super.prepare as (...a: unknown[]) => Statement).apply(this, args);
+    this.#statements.push(statement);
+    return statement;
+  }
+  override close(throwOnError?: boolean): void {
+    for (const statement of this.#statements.splice(0)) if (!(statement as { isFinalized?: boolean }).isFinalized) statement.finalize();
+    super.close(throwOnError);
+  }
+}
 
 /**
  * Set PRAGMAs that apply to EVERY connection open (§3.1, Appendix A).

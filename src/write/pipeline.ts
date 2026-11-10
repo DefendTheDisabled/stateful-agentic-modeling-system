@@ -397,7 +397,8 @@ export async function processWritePipeline(
         $preserve_until, $tags, $triggers, $content_hash, $embedding_status, $metadata
       )`
     );
-    insertStmt.run({
+    // Finalized at once: an unfinalized statement keeps a closed connection's file open until garbage collection.
+    try { insertStmt.run({
       $entry_id: entryId,
       $type: input.type,
       $section: section,
@@ -424,7 +425,7 @@ export async function processWritePipeline(
       $content_hash: contentHash,
       $embedding_status: embeddingStatus,
       $metadata: JSON.stringify(metadata),
-    });
+    }); } finally { insertStmt.finalize(); }
 
     const idRow = db.query<{ id: number }, []>('SELECT last_insert_rowid() as id').get();
     if (!idRow) {
