@@ -373,20 +373,85 @@ test('P7 incomplete import withholds in background without retiring history; com
   expect(f.db.query('SELECT * FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(f.family.lead,id)).toEqual(prov);
 });
 
-test('P7 contradictory session is excluded before ranking without deleting history; resolution re-admits it',async()=>{
-  const f=fixture(); for(const s of ['safe','moved']) {seedSession(f.host,s);seedMessage(f.host,s,1,'user',{text:'SHARED_TOKEN'},s+'-u');f.old(s,0,'SHARED_TOKEN','user');}
-  const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
-  const before=f.db.query('SELECT * FROM session_message_embeddings ORDER BY id').all(),provenance=f.db.query('SELECT * FROM vector_provenance ORDER BY pid').all();
-  f.host.query('UPDATE session_v2 SET directory=? WHERE id=?').run('C:/unrelated','moved');runner.changed('moved');await runner.whenIdle();
-  expect(indexProgress(f.db)).toMatchObject({state:'reconciled',excluded:{moved:'contradictory'}});
-  const page=await searchIndexedSessions(f.state,f.host,{query:'SHARED_TOKEN',limit:1});
-  expect(page.results.map(r=>r.session_id)).toEqual(['safe']);
-  expect(page.withheld_sessions).toEqual([{project:'p7',sessions:1,reasons:{contradictory:1}}]);
-  await expect(searchIndexedSessions(f.state,f.host,{session_id:'moved',query:'SHARED_TOKEN'})).rejects.toThrow('session moved withheld: contradictory');
+test('P7 a move alone preserves certified prefix reads, refuses foreign writes and re-evaluates known foreign changes', async () => {
+  const f = fixture();
+  for (const s of ['safe', 'moved']) {
+    seedSession(f.host, s); seedMessage(f.host, s, 1, 'user', { text: 'SHARED_TOKEN' }, s + '-u');
+    f.old(s, 0, 'SHARED_TOKEN', 'user');
+    f.host.query('INSERT INTO event_sequence VALUES (?,10)').run(s);
+    f.host.query('INSERT INTO _acf_session_history VALUES (?,?,?)').run(s, 'life', -1);
+  }
+  const runner = createSessionIndexer(f.state, f.activation, () => f.host);
+  runner.start('startup'); await runner.whenIdle();
+  const before = f.db.query('SELECT * FROM session_message_embeddings ORDER BY id').all();
+  const provenance = f.db.query('SELECT * FROM vector_provenance ORDER BY pid').all();
+  const epoch = indexProgress(f.db)!.epoch, indexed: string[] = [];
+  const context = { location: { directory: f.state.projectPath }, event: { subscribe: async function* () {} } } as unknown as Context;
+  const events = registerEvents(context, f.activation, {
+    history: { markStale() { throw new Error('foreign history effect'); }, noteRefresh() {} }, manager: {} as any,
+    created() { throw new Error('foreign create effect'); }, async refresh() { throw new Error('foreign refresh effect'); },
+    knownSession: id => id === 'moved', index: id => { indexed.push(id); runner.changed(id); },
+  });
+  const foreign = (type: string, sessionID = 'moved') => events.handle({ type,
+    data: { sessionID, ...(type === 'session.moved' ? { location: { directory: 'C:/unrelated' } } : {}) },
+    location: { directory: 'C:/unrelated' } });
+  f.host.query('UPDATE session_v2 SET directory=? WHERE id=?').run('C:/unrelated', 'moved');
+  await foreign('session.moved'); await runner.whenIdle();
+  expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled', epoch, excluded: {} });
+  expect((await searchIndexedSessions(f.state, f.host, { session_id: 'moved', query: 'SHARED_TOKEN' })).results[0]).toMatchObject({ message_index: 0 });
+  seedMessage(f.host, 'moved', 11, 'user', { text: 'FOREIGN_APPEND' }, 'moved-later');
+  f.host.exec("UPDATE event_sequence SET seq=11 WHERE aggregate_id='moved'");
+  await foreign('session.inbox.delivered'); await foreign('session.inbox.delivered', 'unknown'); await runner.whenIdle();
+  expect(indexProgress(f.db)).toMatchObject({ epoch, excluded: {} });
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'FOREIGN_APPEND' })).results).toHaveLength(0);
   expect(f.db.query('SELECT * FROM session_message_embeddings ORDER BY id').all()).toEqual(before);
   expect(f.db.query('SELECT * FROM vector_provenance ORDER BY pid').all()).toEqual(provenance);
-  f.host.query('UPDATE session_v2 SET directory=? WHERE id=?').run(f.state.projectPath,'moved');runner.changed('moved');await runner.whenIdle();
-  expect(indexProgress(f.db)!.excluded).toEqual({});expect((await searchIndexedSessions(f.state,f.host,{query:'SHARED_TOKEN'})).results).toHaveLength(2);
+  f.host.query('UPDATE session_message SET data=? WHERE id=?').run(JSON.stringify({ text: 'FOREIGN_EDIT' }), 'moved-u');
+  f.host.exec("INSERT INTO _acf_message_update VALUES ('moved-u','moved',12);UPDATE event_sequence SET seq=12 WHERE aggregate_id='moved'");
+  await foreign('session.text.ended'); await runner.whenIdle(); await events.done;
+  expect(indexed).toEqual(['moved', 'moved', 'moved']);
+  expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled', excluded: { moved: 'contradictory' } });
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'SHARED_TOKEN', limit: 1 })).results.map(r => r.session_id)).toEqual(['safe']);
+  await expect(searchIndexedSessions(f.state, f.host, { session_id: 'moved', query: 'SHARED_TOKEN' })).rejects.toThrow('session moved withheld: contradictory');
+  expect(f.db.query('SELECT * FROM session_message_embeddings ORDER BY id').all()).toEqual(before);
+  f.host.query('UPDATE session_v2 SET directory=? WHERE id=?').run(f.state.projectPath, 'moved');
+  runner.changed('moved'); await runner.whenIdle();
+  expect(indexProgress(f.db)!.excluded).toEqual({});
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'FOREIGN_EDIT' })).results).toHaveLength(1);
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'FOREIGN_APPEND' })).results).toHaveLength(1);
+  f.host.query('UPDATE session_v2 SET directory=? WHERE id=?').run('C:/unrelated', 'moved');
+  await foreign('session.moved'); await runner.whenIdle();
+  f.host.exec("DELETE FROM session_message WHERE session_id='moved';DELETE FROM session_v2 WHERE id='moved'");
+  await foreign('session.deleted'); await runner.whenIdle();
+  expect(f.db.query("SELECT count(*) n FROM session_message_embeddings WHERE session_id='moved'").get()).toEqual({ n: 0 });
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'FOREIGN_EDIT' })).results).toHaveLength(0);
+});
+
+for (const unsafe of ['staged', 'removed', 'copy']) test('P7 a moved session cannot republish an unsafe old prefix: ' + unsafe, async () => {
+  const f = fixture(); seedSession(f.host, 's');
+  for (const [i, text] of ['UNSAFE_PREFIX', 'KEPT_SUFFIX'].entries()) {
+    seedMessage(f.host, 's', i + 1, 'user', { text }, 'u' + i); f.old('s', i, text, 'user');
+  }
+  f.host.exec("INSERT INTO event_sequence VALUES ('s',10);INSERT INTO _acf_session_history VALUES ('s','life',-1)");
+  const runner = createSessionIndexer(f.state, f.activation, () => f.host);
+  runner.start('startup'); await runner.whenIdle();
+  if (unsafe === 'staged') {
+    const progress = indexProgress(f.db)!;
+    progress.excluded!.s = 'coordinate reconciliation in progress'; progress.epoch = crypto.randomUUID();
+    f.db.query('UPDATE project_meta SET value=? WHERE key=?').run(JSON.stringify(progress), P7_KEY);
+    f.db.exec('UPDATE session_message_embeddings SET message_index=-id');
+  } else if (unsafe === 'removed') {
+    f.host.exec("DELETE FROM session_message WHERE id='u0';UPDATE _acf_session_history SET removed_seq=11 WHERE session_id='s';UPDATE event_sequence SET seq=11 WHERE aggregate_id='s'");
+  } else {
+    f.host.query('UPDATE session_message SET data=? WHERE id=?').run(JSON.stringify({ text: 'UNSAFE_PREFIX', metadata: { acf: { copyOf: '' } } }), 'u0');
+    f.host.exec("INSERT INTO _acf_message_update VALUES ('u0','s',11);UPDATE event_sequence SET seq=11 WHERE aggregate_id='s'");
+  }
+  const retained = f.db.query('SELECT * FROM session_message_embeddings ORDER BY id').all();
+  f.host.query('UPDATE session_v2 SET directory=? WHERE id=?').run('C:/unrelated', 's');
+  runner.changed('s'); await runner.whenIdle();
+  expect(indexProgress(f.db)!.excluded!.s).toBeDefined();
+  await expect(searchIndexedSessions(f.state, f.host, { session_id: 's', query: 'UNSAFE_PREFIX' })).rejects.toThrow('withheld');
+  expect(f.db.query('SELECT * FROM session_message_embeddings ORDER BY id').all()).toEqual(retained);
 });
 
 test('P7 coordinate-only repair does not run its own vector-currency audit',async()=>{
@@ -858,4 +923,39 @@ for(const absent of [true,false])test('P7 retirement reuses S5 row caps and yiel
   expect(yielded).toEqual(batches.map((_,i)=>i+1));
   expect(count()).toBe(absent?0:1);
   expect(indexProgress(f.db)![absent?'absent_session_chunks':'retired_chunks']).toBe(200);
+  if(absent){
+    expect(f.db.query('SELECT value FROM project_meta WHERE key=?').get('session_v2_cursor:s')).toBeNull();
+    seedSession(f.host,'s');seedMessage(f.host,'s',300,'user',{text:'RECREATED_AFTER_ABSENCE'},'recreated');
+    f.host.exec("UPDATE _acf_session_history SET generation='recreated' WHERE session_id='s';UPDATE event_sequence SET seq=300 WHERE aggregate_id='s'");
+    runner.changed('s');await runner.whenIdle();
+    expect((await searchIndexedSessions(f.state,f.host,{query:'RECREATED_AFTER_ABSENCE'})).results[0]).toMatchObject({message_index:0});
+  }
+});
+
+test('P7 a normal live delta drains without rewriting unchanged home progress', async () => {
+  const f = fixture(); seedSession(f.host, 's');
+  seedMessage(f.host, 's', 1, 'user', { text: 'LIVE_BASE' }, 'u'); f.old('s', 0, 'LIVE_BASE', 'user');
+  f.host.exec("INSERT INTO event_sequence VALUES ('s',10);INSERT INTO _acf_session_history VALUES ('s','life',-1)");
+  const runner = createSessionIndexer(f.state, f.activation, () => f.host);
+  runner.start('startup'); await runner.whenIdle();
+  const query = f.db.query.bind(f.db); let homeWrites = 0, cursorWrites = 0;
+  f.db.query = ((sql: string) => {
+    const statement = query(sql);
+    if (!sql.includes('INSERT INTO project_meta')) return statement;
+    return new Proxy(statement, { get(t, p) {
+      if (p === 'run') return (...args: any[]) => {
+        if (args[0] === P7_KEY) homeWrites++;
+        if (args[0] === 'session_v2_cursor:s') cursorWrites++;
+        return (t.run as any)(...args);
+      };
+      const value = Reflect.get(t, p); return typeof value === 'function' ? value.bind(t) : value;
+    } });
+  }) as typeof f.db.query;
+  cleanups.push(async () => { f.db.query = query as typeof f.db.query; });
+  seedMessage(f.host, 's', 11, 'user', { text: 'LIVE_APPEND' }, 'later');
+  f.host.exec("UPDATE event_sequence SET seq=11 WHERE aggregate_id='s'");
+  runner.changed('s'); await runner.whenIdle();
+  expect(homeWrites).toBe(0); expect(cursorWrites).toBeGreaterThan(0);
+  expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled', excluded: {} });
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'LIVE_APPEND' })).results[0]).toMatchObject({ message_index: 1 });
 });

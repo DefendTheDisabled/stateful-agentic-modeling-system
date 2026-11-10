@@ -36,12 +36,20 @@ export function registerEvents(context: Context, activation: Activation, effects
       ? { directory: placement.directory, ...(typeof placement.workspaceID === 'string' ? { workspaceID: placement.workspaceID } : {}) }
       : undefined;
     const deletion = event.type === 'session.deleted';
-    // A contradictory location is never excused by cached ownership. Native HTTP deletion
-    // may be location-less AFTER deleting Session.Info; permit only already-owned local cleanup.
-    if (deletion && location && (!ref || ref.directory !== context.location.directory || ref.workspaceID !== context.location.workspaceID)) return;
-    const owned = deletion && !ref ? effects.knownSession?.(data.sessionID) === true : await ownsSession(context, data.sessionID, ref);
+    // A contradictory location never grants foreign lifecycle effects. Native HTTP deletion
+    // may be location-less AFTER deleting Session.Info; permit already-owned local lifecycle cleanup.
+    // The index-only branch below separately proves its stored-source write/absence authority.
+    const foreignDeletion = deletion && location
+      && (!ref || ref.directory !== context.location.directory || ref.workspaceID !== context.location.workspaceID);
+    const owned = foreignDeletion ? false
+      : deletion && !ref ? effects.knownSession?.(data.sessionID) === true : await ownsSession(context, data.sessionID, ref);
     if (!activation.admitting) return;
-    if (!owned) { if(event.type==='session.moved' && effects.knownSession?.(data.sessionID)) effects.index?.(data.sessionID); return; }
+    if (!owned) {
+      // A known-own published prefix may still exist after a move. Re-evaluate its safety,
+      // without running foreign history/lifecycle effects or granting foreign write admission.
+      if (indexed.has(String(event.type)) && effects.knownSession?.(data.sessionID)) effects.index?.(data.sessionID);
+      return;
+    }
     if (indexed.has(String(event.type))) effects.index?.(data.sessionID);
     const accepted = input as SessionEvent;
     switch (accepted.type) {

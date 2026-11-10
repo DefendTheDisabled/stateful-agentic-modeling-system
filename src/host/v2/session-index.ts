@@ -325,9 +325,20 @@ export function createSessionIndexer(
         const initialAdmission = admitSession(db, host, session.id, ownership, source.facts(session.id));
         if (!initialAdmission.ok) {
           const reason = initialAdmission.detail ?? initialAdmission.reason;
-          if (!count(id)) {
+          const indexed = count(id);
+          if (!indexed) {
             if (progress.excluded![id]) await publish(pass, id);
             continue;
+          }
+          // CP-094: a move alone does not withdraw an own certificate or its published history.
+          // Refuse foreign writes; keep only the old prefix while no old-row change/reset is known.
+          if (initialAdmission.reason === 'contradictory' && nativeEra && positionsKnown && cursor.signature
+            && cursor.count === indexed && !progress.excluded![id] && revision.life === cursor.revision.life
+            && revision.removed <= cursor.revision.event && revision.event >= cursor.revision.event
+            && !source.shifted(id, cursor.revision.event, cursor.lastPublicSeq!)
+            && source.updated(id, cursor.revision.event, cursor.lastPublicSeq!).length === 0) {
+            await slice.maybeYield();
+            continue; // Do not advance the cursor over unadmitted foreign content.
           }
           await publish(pass, id, reason);
           continue;
@@ -368,7 +379,7 @@ export function createSessionIndexer(
       }
     }
     slice.finish();
-    if (full || !initiallyReady || pass.publicationDirty || pass.needsDrain)
+    if (full || !initiallyReady || pass.publicationDirty)
       await tx(slice, () => {
         delete progress.error;
         progress.state = 'reconciled';
@@ -435,9 +446,10 @@ export function createSessionIndexer(
     }
     await tx(slice, () => {
       absent();
-      if (!count(id)) deleteCatalogRow(db, id);
-      cursor.count = 0;
-      save(db, CURSOR + id, cursor);
+      if (!count(id)) {
+        deleteCatalogRow(db, id);
+        db.query('DELETE FROM project_meta WHERE key=?').run(CURSOR + id);
+      }
     });
     await publish(pass, id);
   }
