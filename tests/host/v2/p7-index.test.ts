@@ -446,9 +446,12 @@ test('P7 absent history from an unestablished store is withheld, not deleted; im
   f.host.query('INSERT INTO session VALUES (?,?,?)').run('unseen',f.state.projectPath,1000);
   await f.activation.cleanup(); // Host schema replacement/restore requires a new activation, not live DDL reuse.
   const next=new Activation(f.root+'-reopened');cleanups.push(()=>next.cleanup());
+  const backupBefore = Number(f.db.query<{value:string},[]>('SELECT value FROM project_meta WHERE key=\'backup_change_counter\'').get()!.value);
   const reopened=createSessionIndexer(f.state,next,()=>f.host);reopened.start('startup');await reopened.whenIdle();
   expect(f.db.query('SELECT 1 FROM session_message_embeddings WHERE id=?').get(id)).toBeNull();
   expect(indexProgress(f.db)).toMatchObject({absent_session_chunks:1,excluded:{}});
+  expect(f.db.query('SELECT 1 FROM session_index_directories WHERE session_id=?').get('unseen')).toBeNull();
+  expect(Number(f.db.query<{value:string},[]>('SELECT value FROM project_meta WHERE key=\'backup_change_counter\'').get()!.value)).toBe(backupBefore + 1);
 });
 
 test('P7 partial-chunk reuse feeds only the changed/missing remainder through the normal fake 8B drain',async()=>{

@@ -4,7 +4,7 @@ import type { SAMSPluginState } from '../../plugin/index.js';
 import type { Activation } from './activation.js';
 import type { SessionIndexRunner } from '../../session/session-index-run.js';
 import { IndexSource, type IndexMessage } from './session-index-source.js';
-import { SessionOwnership, admitSession, bindSessionSource, recordCustody } from '../../session/session-directory.js';
+import { SessionOwnership, admitSession, bindSessionSource, deleteCatalogRow, recordCustody } from '../../session/session-directory.js';
 import { federationTenureExpected } from '../../plugin/federation-selection.js';
 import { createSliceController, createBusyBackoff, type SliceController } from '../../session/background-slice.js';
 import { tryBeginImmediate } from '../../core/short-busy.js';
@@ -13,9 +13,9 @@ import {
   chunkMessage,
   indexNormalizedSessionMessage,
   insertFtsRow,
+  deleteSessionIndexRow,
   embedPendingChunks,
 } from '../../session/session-embeddings.js';
-import { removeSpaceFamilyVectors } from '../../embedding/space-families.js';
 import { nudgeDrains } from '../../write/embedding-route.js';
 
 export const P7_KEY = 'session_v2_index';
@@ -105,14 +105,6 @@ const chunks = (db: Database, id: string) =>
   FROM session_message_embeddings e LEFT JOIN session_content_fts f ON f.rowid=e.id WHERE e.session_id=? ORDER BY e.id`,
     )
     .all(id);
-
-function remove(db: Database, id: number, vec: boolean) {
-  removeSpaceFamilyVectors(db, 'sessions', [id]);
-  db.query("DELETE FROM vector_provenance WHERE vec_table='vec_session_messages' AND vec_rowid=?").run(id);
-  if (vec) db.query('DELETE FROM vec_session_messages WHERE rowid=?').run(id);
-  db.query('DELETE FROM session_content_fts WHERE rowid=?').run(id);
-  db.query('DELETE FROM session_message_embeddings WHERE id=?').run(id);
-}
 
 interface Cursor {
   generation: string;
@@ -322,7 +314,7 @@ export function createSessionIndexer(
             await tx(slice, () => {
               absent();
               do {
-                remove(db, gone[at++].id, state.vecAvailable);
+                deleteSessionIndexRow(db, gone[at++].id, state.vecAvailable);
                 progress.absent_session_chunks = (progress.absent_session_chunks ?? 0) + 1;
               } while (at < gone.length && !slice.shouldYield());
               save(db, CURSOR + id, cursor);
@@ -332,7 +324,7 @@ export function createSessionIndexer(
           }
           await tx(slice, () => {
             absent();
-            if (!count(id)) db.query('DELETE FROM session_index_directories WHERE session_id=?').run(id);
+            if (!count(id)) deleteCatalogRow(db, id);
             cursor.count = 0;
             save(db, CURSOR + id, cursor);
           });
@@ -390,15 +382,13 @@ export function createSessionIndexer(
           await slice.maybeYield();
           slice.throwIfAborted();
         }
-        const finishSession = async (certify: boolean, first?: Chunk) => tx(slice, () => {
+        const finishSession = async (certify: boolean) => tx(slice, () => {
           const now = source.revision(id);
           const reset = now.life !== revision.life || now.removed > revision.event
             || now.event < revision.event || source.shifted(id, revision.event);
           if (reset) dirty.add(id);
           else {
             const admission = admitted();
-            if (first && (admission.certify || admission.retag))
-              insertFtsRow(db, first.id, id, first.message_index, first.chunk_index, first.content!);
             if (certify) {
               recordCustody(db, id, admission, sourceKey);
               if (initialAdmission.certify) {
@@ -427,7 +417,7 @@ export function createSessionIndexer(
                     'SELECT id FROM session_message_embeddings WHERE session_id=? AND message_index=?',
                   )
                   .all(id, m.position))
-                  remove(db, r.id, state.vecAvailable);
+                  deleteSessionIndexRow(db, r.id, state.vecAvailable);
               }
               const out = indexNormalizedSessionMessage({
                 samsDb: db,
@@ -516,7 +506,7 @@ export function createSessionIndexer(
               }
               for (const [i, prior] of hits.entries()) {
                 if (!prior) continue;
-                if (fresh[i]) remove(db, fresh[i], state.vecAvailable);
+                if (fresh[i]) deleteSessionIndexRow(db, fresh[i], state.vecAvailable);
                 db.query('UPDATE session_message_embeddings SET message_index=?,chunk_index=? WHERE id=?').run(
                   m.position,
                   i,
@@ -539,7 +529,7 @@ export function createSessionIndexer(
               admitted();
               do {
                 const r = retired[at++];
-                remove(db, r.id, state.vecAvailable);
+                deleteSessionIndexRow(db, r.id, state.vecAvailable);
                 progress.retired_chunks++;
                 if (!r.content || !readable.includes(r.content.replace(/\s+/g, ' ')))
                   progress.no_readable_text_match++;
@@ -550,7 +540,7 @@ export function createSessionIndexer(
             await slice.maybeYield();
           }
         }
-        await finishSession(desired.some(m => m.texts.length > 0), old.find(r => stable.has(r.id)));
+        await finishSession(desired.some(m => m.texts.length > 0));
         needsDrain ||= !exact;
         await slice.maybeYield();
       } catch (error) {
