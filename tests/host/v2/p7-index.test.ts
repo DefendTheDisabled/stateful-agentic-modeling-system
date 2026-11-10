@@ -22,6 +22,8 @@ import { createEmbeddingRecoveryRuntime } from '../../../src/lifecycle/embedding
 import { bindEmbeddingRecovery } from '../../../src/lifecycle/embedding-recovery.js';
 import { chunkMessage } from '../../../src/session/session-embeddings.js';
 import { ProvenanceMockEmbeddingProvider, GPU_ATTR, unit } from '../../fixtures/cp106-writer-fixture.js';
+import { registerEvents } from '../../../src/host/v2/events.js';
+import type { Context } from '@sams/opencode-v2';
 
 const cleanups:Array<()=>Promise<void>>=[];
 afterEach(async()=>{ for (const close of cleanups.splice(0).reverse()) await close(); });
@@ -214,7 +216,7 @@ test('P7 tail compaction keeps correct rows in place while unrelated tool update
   let armed=false,updated=false;
   const runner=createSessionIndexer(f.state,f.activation,()=>f.host,{onSlice:()=>{if(armed&&!updated){updated=true;
     f.host.query('UPDATE session_message SET data=? WHERE id=?').run(JSON.stringify({...assistant('PREFIX_ASSISTANT'),content:[{type:'text',text:'PREFIX_ASSISTANT'},{type:'tool',state:{output:'UNRELATED_UPDATE'}}]}),'a');
-    f.host.exec("INSERT OR REPLACE INTO _acf_message_update VALUES ('a','s',21);UPDATE event_sequence SET seq=21 WHERE aggregate_id='s'");}}});
+    f.host.exec("INSERT OR REPLACE INTO _acf_message_update VALUES ('a','s',21);UPDATE event_sequence SET seq=21 WHERE aggregate_id='s'");runner.changed('s');}}});
   runner.start('startup');await runner.whenIdle();const epoch=indexProgress(f.db)!.epoch;
   let fullReads=0;const page=IndexSource.prototype.page;
   IndexSource.prototype.page=function(this:IndexSource,...args:Parameters<typeof page>){if(args[1]===-1)fullReads++;return page.apply(this,args);};
@@ -254,7 +256,7 @@ test('P7 a raced second append retries as delta after partial progress, not a wh
   let armed=false,raced=false;
   const runner=createSessionIndexer(f.state,f.activation,()=>f.host,{onSlice:()=>{if(armed&&!raced){raced=true;
     f.host.query('UPDATE session_message SET data=? WHERE id=?').run(JSON.stringify({text:'AFTER_RACE'}),'u3');
-    f.host.exec("INSERT INTO _acf_message_update VALUES ('u3','s',4);UPDATE event_sequence SET seq=4 WHERE aggregate_id='s'");}}});
+    f.host.exec("INSERT INTO _acf_message_update VALUES ('u3','s',4);UPDATE event_sequence SET seq=4 WHERE aggregate_id='s'");runner.changed('s');}}});
   runner.start('startup');await runner.whenIdle();const epoch=indexProgress(f.db)!.epoch;
   seedMessage(f.host,'s',2,'user',{text:'FIRST'},'u2');seedMessage(f.host,'s',3,'user',{text:'BEFORE_RACE'},'u3');
   f.host.exec("UPDATE event_sequence SET seq=3 WHERE aggregate_id='s'");armed=true;runner.changed('s');await runner.whenIdle();
@@ -475,4 +477,169 @@ test('P7 first-run readiness gate precedes ranking, never empty success; restore
   f.db.exec('DELETE FROM session_content_fts; DELETE FROM session_message_embeddings');
   runner.start('on_demand'); await runner.whenIdle();
   expect((await searchIndexedSessions(f.state,f.host,{query:'LIVE_NEW'})).results).toHaveLength(1);
+});
+
+test('P7 captures the watermark before reading: a late earlier-row update is found on the next pass', async () => {
+  const f = fixture();
+  seedSession(f.host, 's');
+  seedMessage(f.host, 's', 1, 'user', { text: 'BEFORE_CAPTURED_UPDATE' }, 'u');
+  f.host.exec("INSERT INTO event_sequence VALUES ('s',1); INSERT INTO _acf_session_history VALUES ('s','life',-1)");
+  const saved: number[] = [], query = f.db.query.bind(f.db);
+  f.db.query = ((sql: string) => {
+    const statement = query(sql);
+    if (!sql.includes('INSERT INTO project_meta')) return statement;
+    return new Proxy(statement, { get(t, p) {
+      if (p === 'run') return (...args: any[]) => {
+        if (args[0] === 'session_v2_cursor:s') {
+          const c = JSON.parse(args[1]);
+          if (c.signature) saved.push(c.revision.event);
+        }
+        return (t.run as any)(...args);
+      };
+      const v = Reflect.get(t, p); return typeof v === 'function' ? v.bind(t) : v;
+    } });
+  }) as typeof f.db.query;
+  let changed = false;
+  const runner = createSessionIndexer(f.state, f.activation, () => f.host, { onSlice: () => {
+    if (changed) return;
+    changed = true;
+    f.host.query('UPDATE session_message SET data=? WHERE id=?').run(JSON.stringify({ text: 'AFTER_CAPTURED_UPDATE' }), 'u');
+    f.host.exec("INSERT INTO _acf_message_update VALUES ('u','s',2); UPDATE event_sequence SET seq=2 WHERE aggregate_id='s'");
+    runner.changed('s'); // Same notification as Core's committed public event; SQL remains the source.
+  } });
+  runner.start('startup'); await runner.whenIdle(); f.db.query = query as typeof f.db.query;
+  expect(changed).toBe(true);
+  expect(saved[0]).toBe(1); // Advancing this to the end revision (2) loses the earlier-row update.
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'AFTER_CAPTURED_UPDATE' })).results).toHaveLength(1);
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'BEFORE_CAPTURED_UPDATE' })).results).toHaveLength(0);
+});
+
+test('P7 public handover event is an indexing trigger; token updates remain noise', async () => {
+  const f = fixture(), indexed: string[] = [];
+  const context = {
+    location: { directory: f.state.projectPath },
+    event: { subscribe: async function* () {} },
+  } as unknown as Context;
+  const events = registerEvents(context, f.activation, {
+    history: { markStale() {}, noteRefresh() {} }, manager: {} as any,
+    created() {}, async refresh() {}, index: id => indexed.push(id),
+  });
+  for (const type of ['session.context.handover', 'session.text.delta'])
+    await events.handle({ type, data: { sessionID: 's' }, location: { directory: f.state.projectPath } });
+  await events.done;
+  expect(indexed).toEqual(['s']);
+});
+
+test('P7 checks one reset at session end and keeps it withheld through the queued full pass', async () => {
+  const f = fixture(); seedSession(f.host, 's');
+  for (const [i, text] of ['REMOVED_PREFIX', 'KEEP_SUFFIX'].entries())
+    seedMessage(f.host, 's', i + 1, 'user', { text }, 'u' + i);
+  f.host.exec("INSERT INTO event_sequence VALUES ('s',2); INSERT INTO _acf_session_history VALUES ('s','life',-1)");
+  let armed = false, changed = false, sawWithheld = false;
+  const runner = createSessionIndexer(f.state, f.activation, () => f.host, { onSlice: () => {
+    if (!armed || changed) return;
+    changed = true;
+    f.host.query('UPDATE session_message SET data=? WHERE id=?').run(
+      JSON.stringify({ text: 'REMOVED_PREFIX', metadata: { acf: { copyOf: 'prior' } } }), 'u0');
+    f.host.exec("INSERT INTO _acf_message_update VALUES ('u0','s',4); UPDATE event_sequence SET seq=4 WHERE aggregate_id='s'");
+    runner.changed('s');
+  } });
+  runner.start('startup'); await runner.whenIdle();
+  const page = IndexSource.prototype.page;
+  IndexSource.prototype.page = function (...args) {
+    if (armed && args[1] === -1)
+      sawWithheld ||= indexProgress(f.db)?.excluded?.s === 'native projection reset; retry';
+    return page.apply(this, args);
+  };
+  try {
+    seedMessage(f.host, 's', 3, 'user', { text: 'LATE_TAIL' }, 'u2');
+    f.host.exec("UPDATE event_sequence SET seq=3 WHERE aggregate_id='s'");
+    armed = true; runner.changed('s'); await runner.whenIdle();
+  } finally { IndexSource.prototype.page = page; }
+  expect(changed).toBe(true); expect(sawWithheld).toBe(true);
+  expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled', excluded: {} });
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'KEEP_SUFFIX' })).results[0]).toMatchObject({ message_index: 0 });
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'LATE_TAIL' })).results[0]).toMatchObject({ message_index: 1 });
+});
+
+test('P7 absence retirement rechecks custody after each yield; a newer producer wins', async () => {
+  const f = fixture(); seedSession(f.host, 's');
+  for (let i = 0; i < 3; i++) {
+    seedMessage(f.host, 's', i + 1, 'assistant', assistant('ORIGINAL_' + i), 'a' + i);
+    f.old('s', i, 'ORIGINAL_' + i);
+  }
+  let armed = false, replaced = false;
+  const replacementSource = directoryKey(join(f.root, 'other-store.db'))!;
+  const runner = createSessionIndexer(f.state, f.activation, () => f.host, { slice: { budgetMs: 0, sleep: async () => {
+    if (armed && !replaced && indexProgress(f.db)?.absent_session_chunks === 1) {
+      replaced = true;
+      indexNormalizedSessionMessage({ samsDb: f.db, sessionId: 's', messageIndex: 10, role: 'user',
+        fullText: 'NEWER_PRODUCER', embeddingProvider: null, vecAvailable: true, mode: 'insert-ignore' });
+      retagSessionSource(f.db, 's', replacementSource);
+    }
+    await Bun.sleep(0);
+  } } });
+  runner.start('startup'); await runner.whenIdle();
+  f.host.exec("DELETE FROM session_message WHERE session_id='s'; DELETE FROM session_v2 WHERE id='s'");
+  armed = true; runner.changed('s'); await runner.whenIdle();
+  expect(replaced).toBe(true);
+  expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled', absent_session_chunks: 1,
+    excluded: { s: expect.stringContaining('custody changed') } });
+  expect(f.db.query('SELECT source_key FROM session_index_directories WHERE session_id=?').get('s')).toEqual({ source_key: replacementSource });
+  expect(f.db.query('SELECT content FROM session_content_fts WHERE content=?').all('NEWER_PRODUCER')).toHaveLength(1);
+  expect(f.db.query('SELECT count(*) n FROM session_message_embeddings WHERE session_id=?').get('s')).toEqual({ n: 3 });
+});
+
+test('P7 retirement counts represent committed removals, not a rolled-back transaction', async () => {
+  const f = fixture(); seedSession(f.host, 's');
+  seedMessage(f.host, 's', 1, 'assistant', assistant('KEEP'), 'a');
+  f.old('s', 4, 'KEEP'); const retired = f.old('s', 5, 'DROP')[0];
+  const exec = f.db.exec.bind(f.db); let injected = false;
+  f.db.exec = ((sql: string) => {
+    if (!injected && sql === 'COMMIT' && indexProgress(f.db)?.retired_chunks === 1) {
+      injected = true; throw new Error('synthetic precommit failure');
+    }
+    return exec(sql);
+  }) as typeof f.db.exec;
+  const runner = createSessionIndexer(f.state, f.activation, () => f.host);
+  runner.start('startup'); await runner.whenIdle(); f.db.exec = exec as typeof f.db.exec;
+  expect(injected).toBe(true);
+  expect(f.db.query('SELECT 1 FROM session_message_embeddings WHERE id=?').get(retired)).not.toBeNull();
+  expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled', retired_chunks: 0, no_readable_text_match: 0,
+    excluded: { s: expect.stringContaining('synthetic precommit failure') } });
+  runner.start('startup'); await runner.whenIdle();
+  expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled', retired_chunks: 1, no_readable_text_match: 1, excluded: {} });
+});
+
+test('P7 a failed withholding publication retains both reasons until a later write succeeds', async () => {
+  const f = fixture();
+  for (const id of ['a', 'b', 'good']) {
+    seedSession(f.host, id); f.old(id, 4, 'RETAINED_' + id);
+    seedMessage(f.host, id, 1, id === 'good' ? 'assistant' : 'user',
+      id === 'good' ? assistant('GOOD') : { text: 42 }, id + '-message');
+  }
+  const query = f.db.query.bind(f.db); let injected = false;
+  f.db.query = ((sql: string) => {
+    const statement = query(sql);
+    if (!sql.includes('INSERT INTO project_meta')) return statement;
+    return new Proxy(statement, { get(t, p) {
+      if (p === 'run') return (...args: any[]) => {
+        if (!injected && args[0] === P7_KEY) {
+          const value = JSON.parse(args[1]);
+          if (value.excluded?.a && !value.excluded?.b) {
+            injected = true; throw new Error('synthetic publication failure');
+          }
+        }
+        return (t.run as any)(...args);
+      };
+      const value = Reflect.get(t, p); return typeof value === 'function' ? value.bind(t) : value;
+    } });
+  }) as typeof f.db.query;
+  const runner = createSessionIndexer(f.state, f.activation, () => f.host);
+  runner.start('startup'); await runner.whenIdle(); f.db.query = query as typeof f.db.query;
+  expect(injected).toBe(true);
+  expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled', excluded: {
+    a: 'Error: session text unavailable: a-message', b: 'Error: session text unavailable: b-message',
+  } });
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'GOOD' })).results).toHaveLength(1);
 });

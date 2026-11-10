@@ -5,7 +5,7 @@ import { ownsSession } from './identity.js';
 import { record } from './normalize.js';
 
 const handled = new Set(['session.created', 'session.compaction.ended', 'session.revert.committed', 'session.forked', 'session.deleted', 'session.moved', 'session.instructions.refreshed']);
-const indexed = new Set([...handled,'session.inbox.delivered','session.synthetic','session.text.ended','session.step.ended','session.step.failed','session.message.content.updated']);
+const indexed = new Set([...handled,'session.inbox.delivered','session.synthetic','session.text.ended','session.step.ended','session.step.failed','session.message.content.updated','session.context.handover']);
 
 export interface EventEffects {
   history: { markStale(sessionID: string): void; forget?(sessionID: string): void; noteRefresh(sessionID: string, created: number): void };

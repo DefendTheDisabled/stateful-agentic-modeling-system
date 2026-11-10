@@ -131,11 +131,9 @@ interface Cursor {
   publicCount?: number;
   lastPublicSeq?: number;
   revision: ReturnType<IndexSource['revision']>;
-  staged?: boolean;
 }
 
 const CURSOR = 'session_v2_cursor:';
-class RetrySession extends Error {}
 
 export function createSessionIndexer(
   state: SAMSPluginState,
@@ -271,16 +269,17 @@ export function createSessionIndexer(
     }
     for (const id of dirty) targets.set(id, source.facts(id));
     dirty.clear();
-    const publish = async (id: string, reason?: string) =>
-      tx(slice, () => {
-        const before = progress.excluded![id];
-        if (before === reason) return;
-        publicationDirty = true;
-        if (reason) progress.excluded![id] = reason;
-        else delete progress.excluded![id];
-        if (before !== reason) progress.epoch = crypto.randomUUID();
-        save(db, P7_KEY, progress);
-      });
+    const exclude = (id: string, reason?: string) => {
+      if (progress.excluded![id] === reason) return false;
+      publicationDirty = true;
+      if (reason) progress.excluded![id] = reason;
+      else delete progress.excluded![id];
+      progress.epoch = crypto.randomUUID();
+      return true;
+    };
+    const publish = async (id: string, reason?: string) => {
+      if (exclude(id, reason)) await tx(slice, () => save(db, P7_KEY, progress));
+    };
     for (const [id, session] of targets) {
       let cursor: Cursor;
       try {
@@ -310,21 +309,27 @@ export function createSessionIndexer(
             continue;
           }
           const legacy = source.legacyFacts(id);
-          if (!nativeEra && (!legacy || !admitSession(db, host, id, ownership, legacy).ok)) {
+          const producer = db
+            .query<{ source_key: string | null }, [string]>(
+              'SELECT source_key FROM session_index_directories WHERE session_id=? AND directory_key IS NOT NULL',
+            )
+            .get(id)?.source_key;
+          if (!producer || (nativeEra ? producer !== sourceKey : !legacy || !admitSession(db, host, id, ownership, legacy).ok)) {
             await publish(id, 'absence is not established in the producing/imported store');
             continue;
           }
+          const absent = () => {
+            if (
+              source.facts(id)
+              || !db.query('SELECT 1 FROM session_index_directories WHERE session_id=? AND source_key=? AND directory_key IS NOT NULL').get(id, producer)
+              || (!nativeEra && !admitSession(db, host, id, ownership, source.legacyFacts(id)).ok)
+            )
+              throw new Error('native session absence/custody changed');
+          };
           await publish(id, 'no native-readable session');
           for (let at = 0; at < gone.length; ) {
             await tx(slice, () => {
-              if (
-                source.facts(id)
-                || !db
-                  .query('SELECT 1 FROM session_index_directories WHERE session_id=? AND directory_key IS NOT NULL')
-                  .get(id)
-                || (!nativeEra && !admitSession(db, host, id, ownership, source.legacyFacts(id)).ok)
-              )
-                throw new Error('native session absence/custody changed');
+              absent();
               do {
                 remove(db, gone[at++].id, state.vecAvailable);
                 progress.absent_session_chunks = (progress.absent_session_chunks ?? 0) + 1;
@@ -335,13 +340,16 @@ export function createSessionIndexer(
             await slice.maybeYield();
           }
           await tx(slice, () => {
-            if (source.facts(id)) throw new Error('native session revived');
+            absent();
+            if (!count(id)) db.query('DELETE FROM session_index_directories WHERE session_id=?').run(id);
             cursor.count = 0;
             save(db, CURSOR + id, cursor);
           });
           await publish(id);
           continue;
         }
+        // Core commits appends and changed-ID stamps above this pre-read watermark.
+        const revision = source.revision(id);
         const signature = source.signature(session.id);
         const positionsKnown = typeof cursor.publicCount === 'number' && typeof cursor.lastPublicSeq === 'number';
         if (positionsKnown && cursor.signature === signature && cursor.count === count(id) && !progress.excluded![id]) {
@@ -363,25 +371,11 @@ export function createSessionIndexer(
           if (!admission.ok) throw new Error('native session lost custody');
           return admission;
         };
-        const revision = source.revision(id);
-        const checked = () => {
-          const admission = admitted(),
-            now = source.revision(id);
-          if (
-            now.life !== revision.life
-            || now.removed > revision.event
-            || now.event < revision.event
-            || source.shifted(id, revision.event)
-          )
-            throw new RetrySession('native projection reset; retry');
-          return admission;
-        };
         const messages: IndexMessage[] = [];
         const delta =
           positionsKnown
           && !!cursor.signature
           && cursor.count === count(id)
-          && !cursor.staged
           && !progress.excluded![id]
           && revision.life === cursor.revision.life
           && revision.removed <= cursor.revision.event
@@ -405,28 +399,38 @@ export function createSessionIndexer(
           await slice.maybeYield();
           slice.throwIfAborted();
         }
-        checked();
+        const finishSession = async (certify: boolean, first?: Chunk) => tx(slice, () => {
+          const now = source.revision(id);
+          const reset = now.life !== revision.life || now.removed > revision.event
+            || now.event < revision.event || source.shifted(id, revision.event);
+          if (reset) dirty.add(id);
+          else {
+            const admission = admitted();
+            if (first && (admission.certify || admission.retag))
+              insertFtsRow(db, first.id, id, first.message_index, first.chunk_index, first.content!);
+            if (certify) recordCustody(db, id, admission, sourceKey);
+          }
+          if (exclude(id, reset ? 'native projection reset; retry' : undefined)) save(db, P7_KEY, progress);
+          cursor.signature = signature;
+          cursor.revision = revision;
+          cursor.count = count(id);
+          cursor.publicCount = publicCount;
+          cursor.lastPublicSeq = lastPublicSeq;
+          save(db, CURSOR + id, cursor);
+        });
         if (delta) {
           for (const m of messages) {
             if (m.role === 'assistant' && !m.completed) continue;
             await tx(slice, () => {
-              const admission = checked(),
-                fresh = source.page(id, m.seq - 1, m.position, 1, m.seq)[0];
-              if (
-                !fresh
-                || fresh.id !== m.id
-                || fresh.role !== m.role
-                || fresh.text !== m.text
-                || (fresh.role === 'assistant' && !fresh.completed)
-              )
-                throw new RetrySession('native message changed; retry');
-              if (!m.text)
+              if (!m.text) {
+                admitted();
                 for (const r of db
                   .query<{ id: number }, [string, number]>(
                     'SELECT id FROM session_message_embeddings WHERE session_id=? AND message_index=?',
                   )
                   .all(id, m.position))
                   remove(db, r.id, state.vecAvailable);
+              }
               const out = indexNormalizedSessionMessage({
                 samsDb: db,
                 sessionId: id,
@@ -437,7 +441,7 @@ export function createSessionIndexer(
                 vecAvailable: state.vecAvailable,
                 mode: 'replace-if-changed',
                 manageTransaction: false,
-                custody: { admit: () => admission, sourceKey },
+                custody: { admit: admitted, sourceKey },
               });
               needsDrain ||= out.changed || out.embeddedQueued;
               cursor.count = count(id);
@@ -448,15 +452,7 @@ export function createSessionIndexer(
             options.onSlice?.();
             await slice.maybeYield();
           }
-          cursor.signature = signature;
-          cursor.revision = revision;
-          cursor.count = count(id);
-          cursor.publicCount = publicCount;
-          cursor.lastPublicSeq = lastPublicSeq;
-          await tx(slice, () => {
-            admitted();
-            save(db, CURSOR + id, cursor);
-          });
+          await finishSession(false);
           continue;
         }
         const old = chunks(db, session.id),
@@ -476,15 +472,10 @@ export function createSessionIndexer(
           // Correct rows remain in place. Only a genuine move/removal earns private coordinates and exclusion.
           if (moving.length) {
             await publish(id, 'coordinate reconciliation in progress');
-            cursor.staged = true;
-            await tx(slice, () => {
-              checked();
-              save(db, CURSOR + id, cursor);
-            });
           }
           for (let at = 0; at < moving.length; ) {
             await tx(slice, () => {
-              checked();
+              admitted();
               do {
                 const r = moving[at++];
                 db.query('UPDATE session_message_embeddings SET message_index=? WHERE id=?').run(-r.id, r.id);
@@ -505,15 +496,6 @@ export function createSessionIndexer(
             const texts = chunkMessage(m.text);
             if (texts.every((_, i) => stable.has(byPosition.get(`${m.position}:${i}`)?.id ?? -1))) continue;
             await tx(slice, () => {
-              const admission = checked();
-              const freshMessage = source.page(id, m.seq - 1, m.position, 1, m.seq)[0];
-              if (
-                !freshMessage
-                || freshMessage.id !== m.id
-                || freshMessage.text !== m.text
-                || freshMessage.role !== m.role
-              )
-                throw new RetrySession('native message changed during repair; retry');
               // Normalize the WHOLE message once: chunkMessage is not idempotent on its overlap output.
               // A private position avoids the legacy partial-message INSERT OR IGNORE rule;
               // no fresh private row escapes THIS transaction.
@@ -530,7 +512,7 @@ export function createSessionIndexer(
                 vecAvailable: state.vecAvailable,
                 mode: 'insert-ignore',
                 manageTransaction: false,
-                custody: { admit: () => admission, sourceKey },
+                custody: { admit: admitted, sourceKey },
               });
               if (out.rowIds.length !== texts.length) throw new Error('normalized message sink changed shape');
               for (const freshId of out.rowIds) {
@@ -578,7 +560,7 @@ export function createSessionIndexer(
             .replace(/\s+/g, ' ');
           for (let at = 0; at < retired.length; ) {
             await tx(slice, () => {
-              checked();
+              admitted();
               do {
                 const r = retired[at++];
                 remove(db, r.id, state.vecAvailable);
@@ -592,31 +574,21 @@ export function createSessionIndexer(
             await slice.maybeYield();
           }
         }
-        await tx(slice, () => {
-          const admission = checked();
-          const first = old.find(r => stable.has(r.id));
-          if (first && (admission.certify || admission.retag))
-            insertFtsRow(db, first.id, id, first.message_index, first.chunk_index, first.content!);
-          if (desired.length) recordCustody(db, session.id, admission, sourceKey);
-          cursor.signature = signature;
-          cursor.count = count(id);
-          cursor.revision = revision;
-          cursor.publicCount = publicCount;
-          cursor.lastPublicSeq = lastPublicSeq;
-          delete cursor.staged;
-          save(db, CURSOR + id, cursor);
-        });
-        await publish(id);
+        await finishSession(desired.length > 0, old.find(r => stable.has(r.id)));
         needsDrain ||= !exact;
-        if (source.signature(id) !== signature) dirty.add(id);
         await slice.maybeYield();
       } catch (error) {
         if (signal.aborted) throw error;
-        if (error instanceof RetrySession) {
-          dirty.add(id);
-          if (cursor.staged || progress.excluded![id]) await publish(id, String(error));
-          await slice.backoff(25);
-        } else await publish(id, String(error));
+        // A rolled-back write must not leak its in-memory retirement counts into later publication.
+        const committed = indexProgress(db);
+        if (!committed) throw error;
+        for (const key of ['retired_chunks', 'no_readable_text_match', 'absent_session_chunks'] as const)
+          progress[key] = committed[key] ?? 0;
+        try {
+          await publish(id, String(error));
+        } catch {
+          // No row move follows a failed exclusion. Final publication retries this desired reason.
+        }
       }
     }
     slice.finish();
