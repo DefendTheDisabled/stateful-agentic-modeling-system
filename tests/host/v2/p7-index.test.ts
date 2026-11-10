@@ -67,7 +67,7 @@ for(const retained of [true,false])test('P7 overlap chunks survive whole-message
   seedSession(f.host,'s');seedMessage(f.host,'s',1,'assistant',assistant(text),'a');
   const ids=retained?f.old('s',4,text):[];f.state.backgroundEmbeddingProvider=new ProvenanceMockEmbeddingProvider();
   const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
-  expect(indexProgress(f.db)).toMatchObject({state:'reconciled',pending:[],initial:{desired_chunks:expected.length,delta_8b:retained?0:expected.length}});
+  expect(indexProgress(f.db)).toMatchObject({state:'reconciled',excluded:{}});
   const rows=f.db.query<{id:number;message_index:number;chunk_index:number;content:string},[]>('SELECT e.id,e.message_index,e.chunk_index,f.content FROM session_message_embeddings e JOIN session_content_fts f ON f.rowid=e.id ORDER BY e.chunk_index').all();
   expect(rows.map(r=>r.content)).toEqual(expected);expect(rows.every(r=>r.message_index===0)).toBe(true);
   if(retained)expect(rows.map(r=>r.id)).toEqual(ids);
@@ -127,7 +127,7 @@ test('P7 rowid permutation retains exact 8B vector/provenance; retires unreadabl
   seedMessage(f.host,'s',4,'assistant',{...assistant('REFUSED_SECRET'),finish:'content-filter'},'refused');
   const runner=createSessionIndexer(f.state,f.activation,()=>f.host,{slice:{budgetMs:0}});
   expect(runner.start('startup')).toBe('background_started'); await runner.whenIdle();
-  expect(indexProgress(f.db)).toMatchObject({state:'reconciled',reused_8b:2,delta_8b:1,retired_chunks:1,no_readable_text_match:1});
+  expect(indexProgress(f.db)).toMatchObject({state:'reconciled',retired_chunks:1,no_readable_text_match:1});
   expect(f.db.query('SELECT message_index FROM session_message_embeddings WHERE id=?').get(reply)).toEqual({message_index:2});
   expect(f.db.query('SELECT * FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(f.family.lead,reply)).toEqual(provenance);
   expect(f.db.query<{vector:Uint8Array},[number]>(`SELECT ${f.family.vectorColumn} vector FROM ${f.family.lead} WHERE rowid=?`).get(reply)!.vector).toEqual(vector);
@@ -136,10 +136,10 @@ test('P7 rowid permutation retains exact 8B vector/provenance; retires unreadabl
   const hits=await searchIndexedSessions(f.state,f.host,{query:'ANSWER'});
   expect(hits.results).toHaveLength(1); expect(hits.results[0].message_index).toBe(2);
   const before=f.db.query('SELECT * FROM session_message_embeddings ORDER BY id').all();
-  const initial=indexProgress(f.db)!.initial;
+  const progress=indexProgress(f.db);
   runner.start('on_demand'); await runner.whenIdle();
   expect(f.db.query('SELECT * FROM session_message_embeddings ORDER BY id').all()).toEqual(before);
-  expect(indexProgress(f.db)!.initial).toEqual(initial);
+  expect(indexProgress(f.db)).toEqual(progress);
   expect(f.db.query('PRAGMA quick_check').get()).toEqual({quick_check:'ok'});
 });
 
@@ -150,7 +150,7 @@ test('P7 exact prepared-input evidence discriminates whitespace/hash lookalikes 
     if(fault==='physical') f.db.query(`DELETE FROM ${f.family.lead} WHERE rowid=?`).run(id);
     seedMessage(f.host,'s',1,'user',{text:fault==='whitespace'?'WORD\n\nWORD2':'WORD\nWORD2'},'u');
     const runner=createSessionIndexer(f.state,f.activation,()=>f.host); runner.start('startup'); await runner.whenIdle();
-    expect(indexProgress(f.db)).toMatchObject({state:'reconciled',reused_8b:0,delta_8b:1});
+    expect(indexProgress(f.db)).toMatchObject({state:'reconciled'});
     expect(f.db.query('SELECT 1 FROM session_message_embeddings WHERE id=?').get(id)===null).toBe(fault==='whitespace');
     expect(f.db.query('SELECT 1 FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(f.family.lead,id)).toBeNull();
   }
@@ -257,7 +257,7 @@ test('P7 a raced second append retries as delta after partial progress, not a wh
   runner.start('startup');await runner.whenIdle();const epoch=indexProgress(f.db)!.epoch;
   seedMessage(f.host,'s',2,'user',{text:'FIRST'},'u2');seedMessage(f.host,'s',3,'user',{text:'BEFORE_RACE'},'u3');
   f.host.exec("UPDATE event_sequence SET seq=3 WHERE aggregate_id='s'");armed=true;runner.changed('s');await runner.whenIdle();
-  expect(raced).toBe(true);expect(indexProgress(f.db)).toMatchObject({epoch,excluded:{},pending:[]});
+  expect(raced).toBe(true);expect(indexProgress(f.db)).toMatchObject({epoch,excluded:{}});
   expect((await searchIndexedSessions(f.state,f.host,{query:'AFTER_RACE'})).results[0]).toMatchObject({message_index:2});
   expect((await searchIndexedSessions(f.state,f.host,{query:'BEFORE_RACE'})).results).toHaveLength(0);
 });
@@ -308,19 +308,22 @@ test('P7 cannot-verify vector evidence is withholding, not evidence of staleness
   expect(indexProgress(f.db)?.excluded?.s?.includes('vector evidence unavailable')).toBe(true);
   expect(f.db.query('SELECT * FROM vector_provenance ORDER BY pid').all()).toEqual(provenance);
   expect(f.db.query('SELECT message_index FROM session_message_embeddings WHERE id=?').get(id)).toEqual({message_index:4});
-  await expect(searchIndexedSessions(f.state,f.host,{query:'PRESERVE'})).rejects.toThrow('not yet reconciled on v2');
+  expect(indexProgress(f.db)?.state).toBe('reconciled');
+  await expect(searchIndexedSessions(f.state,f.host,{session_id:'s',query:'PRESERVE'})).rejects.toThrow('withheld');
   f.db.query=query as typeof f.db.query;
 });
 
-test('P7 first-open home stays unavailable until transient reconciliation holds settle',async()=>{
+test('P7 first full pass publishes good sessions and withholds a failed session with its reason',async()=>{
   const f=fixture();for(const id of ['a','b']){seedSession(f.host,id);seedMessage(f.host,id,1,'assistant',assistant('FIRST_'+id),id+'-a');f.old(id,4,'FIRST_'+id);}
   const b=f.db.query<{id:number},[]>('SELECT id FROM session_message_embeddings WHERE session_id=\'b\'').get()!.id,query=f.db.query.bind(f.db);
   f.db.query=((sql:string)=>{const statement=query(sql);if(sql.includes(f.family.lead+'_rowids'))return new Proxy(statement,{get(t,p){if(p==='get')return(...args:any[])=>{if(args[0]===b)throw new Error('unavailable evidence');return(t.get as any)(...args);};const v=Reflect.get(t,p);return typeof v==='function'?v.bind(t):v;}});return statement;}) as typeof f.db.query;
   const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
-  expect(indexProgress(f.db)).toMatchObject({state:'reconciling',pending:['b']});
-  await expect(searchIndexedSessions(f.state,f.host,{query:'FIRST_a'})).rejects.toThrow('not yet reconciled on v2');
+  expect(indexProgress(f.db)).toMatchObject({state:'reconciled',excluded:{b:expect.stringContaining('vector evidence unavailable')}});
+  expect((await searchIndexedSessions(f.state,f.host,{query:'FIRST_a'})).results).toHaveLength(1);
+  await expect(searchIndexedSessions(f.state,f.host,{session_id:'b',query:'FIRST_b'})).rejects.toThrow('withheld');
+  expect(indexStatus(f.db)).toMatchObject({withheld_sessions:1,withheld_reasons:{'Error: vector evidence unavailable; retained rows were not discarded':1}});
   f.db.query=query as typeof f.db.query;runner.changed('b');await runner.whenIdle();
-  expect(indexProgress(f.db)).toMatchObject({state:'reconciled',pending:[],excluded:{}});
+  expect(indexProgress(f.db)).toMatchObject({state:'reconciled',excluded:{}});
   expect((await searchIndexedSessions(f.state,f.host,{query:'FIRST_a'})).results).toHaveLength(1);
 });
 
@@ -379,14 +382,16 @@ test('P7 different-address fallback is witnessed; clearing the marker also inval
   expect((await searchIndexedSessions(f.state,f.host,{query:'FALLBACK_TEXT'})).results).toHaveLength(0);
 });
 
-test('P7 row-less scope noise is not an exclusion; retained policy holds still permit an honest initial summary',async()=>{
+test('P7 row-less scope noise is not an exclusion; retained holds are disclosed without a stats freeze',async()=>{
   const f=fixture();
   for(const id of ['safe','moved']) {seedSession(f.host,id);seedMessage(f.host,id,1,'assistant',assistant('SCOPE_'+id),id+'-a');f.old(id,0,'SCOPE_'+id);}
   seedSession(f.host,'noise');certifySession(f.db,'noise',directoryKey(f.state.projectPath)!,directoryKey(join(f.root,'v1.db'))!);
   f.host.query('UPDATE session_v2 SET directory=? WHERE id IN (?,?)').run('C:/not-this-project','moved','noise');
   const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
-  expect(indexProgress(f.db)).toMatchObject({excluded:{moved:'contradictory'},pending:[],ignored_candidates:{contradictory:1},initial:{held_chunks:1}});
-  expect(indexStatus(f.db)).toMatchObject({coordinate_coverage:'settled_with_exclusions',pending_sessions:0,withheld_sessions:1});
+  expect(indexProgress(f.db)).toMatchObject({state:'reconciled',excluded:{moved:'contradictory'}});
+  expect(indexStatus(f.db)).toMatchObject({coordinate_coverage:'withheld_sessions',withheld_sessions:1});
+  expect(indexStatus(f.db)).not.toHaveProperty('pending_sessions');
+  expect(indexProgress(f.db)).not.toHaveProperty('initial');
   expect(f.db.query('SELECT count(*) n FROM session_message_embeddings WHERE session_id=?').get('moved')).toEqual({n:1});
 });
 
@@ -401,7 +406,7 @@ test('P7 duplicate chunks prefer current 8B without cross-row copying; rowid ord
     const provenance=f.db.query('SELECT * FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(f.family.lead,expected);
     const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
     expect(f.db.query('SELECT id FROM session_message_embeddings WHERE session_id=?').all('s')).toEqual([{id:expected}]);
-    const delta=scenario==='both-stale'?1:0;expect(indexProgress(f.db)!.initial!.delta_8b).toBe(delta);
+    const delta=scenario==='both-stale'?1:0;
     if(!delta)expect(f.db.query('SELECT * FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(f.family.lead,expected)).toEqual(provenance);
     const provider=fake8b(),nomic=new ProvenanceMockEmbeddingProvider();
     const runtime=createEmbeddingRecoveryRuntime({db:f.db,dbPath:f.state.dbPath,owner:f.activation.owner,provider:nomic,vecAvailable:true,
@@ -433,7 +438,7 @@ test('P7 absent history from an unestablished store is withheld, not deleted; im
 test('P7 partial-chunk reuse feeds only the changed/missing remainder through the normal fake 8B drain',async()=>{
   const f=fixture(); seedSession(f.host,'s');
   const original=longText('reuse',10_000),changed=original.replace('paragraph 12:','paragraph TWELVE:');
-  const old=f.old('s',0,original),desired=chunkMessage(changed);
+  const old=f.old('s',0,original),desired=chunkMessage(changed.trim());
   expect(chunkMessage(original).filter(text=>desired.includes(text)).length).toBeGreaterThan(0);
   const provider=fake8b(),nomic=new ProvenanceMockEmbeddingProvider(); f.state.backgroundEmbeddingProvider=nomic;
   seedMessage(f.host,'s',1,'assistant',assistant(changed),'a');
@@ -444,12 +449,12 @@ test('P7 partial-chunk reuse feeds only the changed/missing remainder through th
   const unbind=bindEmbeddingRecovery(f.db,runtime); f.activation.own('fake-recovery',()=>{runtime.dispose();unbind();});
   runner.start('startup'); await runner.whenIdle();
   await runtime.resume('startup'); await runtime.whenIdle();
-  expect(indexProgress(f.db)!.state).toBe('reconciled'); const p=indexProgress(f.db)!.initial!;
-  expect(p.reused_8b).toBeGreaterThan(0); expect(p.delta_8b).toBeGreaterThan(0);
-  expect(p.reused_8b+p.delta_8b).toBe(desired.length);
-  expect(provider.calls.flat().length).toBe(p.delta_8b);
+  expect(indexProgress(f.db)!.state).toBe('reconciled');
+  const reused=desired.filter(text=>chunkMessage(original).includes(text)).length,delta=desired.length-reused;
+  expect(reused).toBeGreaterThan(0);expect(delta).toBeGreaterThan(0);
+  expect(provider.calls.flat().length).toBe(delta);
   expect(f.db.query<{n:number},[]>(`SELECT count(*) n FROM ${f.family.lead}`).get()!.n).toBe(desired.length);
-  expect(f.db.query<{n:number},[]>('SELECT count(*) n FROM session_message_embeddings WHERE id IN ('+old.join(',')+')').get()!.n).toBe(p.reused_8b);
+  expect(f.db.query<{n:number},[]>('SELECT count(*) n FROM session_message_embeddings WHERE id IN ('+old.join(',')+')').get()!.n).toBe(reused);
 });
 
 test('P7 first-run readiness gate precedes ranking, never empty success; restore/late native session catches up',async()=>{

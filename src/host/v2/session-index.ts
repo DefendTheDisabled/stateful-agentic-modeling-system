@@ -27,34 +27,12 @@ export interface IndexProgress {
   state: 'reconciling' | 'reconciled' | 'unavailable';
   source: string;
   epoch: string;
-  after: string;
-  sessions: number;
-  prior_chunks: number;
-  desired_chunks: number;
-  reused_8b: number;
-  delta_8b: number;
   retired_chunks: number;
   no_readable_text_match: number;
-  work_ms: number;
-  longest_slice_ms?: number;
+  absent_session_chunks: number;
   error?: string;
-  initial?: {
-    prior_chunks: number;
-    desired_chunks: number;
-    reused_8b: number;
-    delta_8b: number;
-    retired_chunks: number;
-    no_readable_text_match: number;
-    work_ms: number;
-    held_chunks?: number;
-  };
   generation?: string;
-  initial_pid_max?: number;
   excluded?: Record<string, string>;
-  pending?: string[];
-  ignored_candidates?: Record<string, number>;
-  absent_session_chunks?: number;
-  counter_basis?: string;
 }
 
 export function indexProgress(db: Database): IndexProgress | null {
@@ -72,7 +50,6 @@ export function indexProgress(db: Database): IndexProgress | null {
     )
       return null;
     p.excluded = { ...p.excluded };
-    const pending = new Set<string>(p.pending ?? []);
     // An address is not a generation. This witnesses other-store writers only;
     // same-path fallback needs the runbook reset.
     if (p.state === 'reconciled')
@@ -84,9 +61,7 @@ export function indexProgress(db: Database): IndexProgress | null {
         .all(p.source))
         if (!p.excluded[r.session_id]) {
           p.excluded[r.session_id] = 'recorded index source is not this v2 store; reopen to reconcile';
-          pending.add(r.session_id);
         }
-    p.pending = [...pending].filter(id => p.excluded[id]);
     return p;
   } catch {
     return null;
@@ -96,16 +71,14 @@ export function indexProgress(db: Database): IndexProgress | null {
 export function indexStatus(db: Database) {
   const p = indexProgress(db);
   if (!p) return null;
-  const { excluded, pending, ...rest } = p,
+  const { excluded, ...rest } = p,
     reasons: Record<string, number> = {};
   for (const reason of Object.values(excluded ?? {})) reasons[reason] = (reasons[reason] ?? 0) + 1;
-  const n = Object.keys(excluded ?? {}).length,
-    deferred = pending?.length ?? 0;
+  const n = Object.keys(excluded ?? {}).length;
   return {
     ...rest,
     coordinate_coverage:
-      p.state === 'reconciled' ? (deferred ? 'partial' : n ? 'settled_with_exclusions' : 'complete') : 'unavailable',
-    pending_sessions: deferred,
+      p.state === 'reconciled' ? (n ? 'withheld_sessions' : 'complete') : 'unavailable',
     withheld_sessions: n,
     withheld_reasons: reasons,
   };
@@ -203,17 +176,6 @@ interface Cursor {
   lastPublicSeq?: number;
   revision: ReturnType<IndexSource['revision']>;
   staged?: boolean;
-  prior?: number;
-  retired?: number;
-  unmatched?: number;
-  stats?: {
-    prior_chunks: number;
-    desired_chunks: number;
-    reused_8b: number;
-    delta_8b: number;
-    retired_chunks: number;
-    no_readable_text_match: number;
-  };
 }
 
 const CURSOR = 'session_v2_cursor:';
@@ -274,15 +236,9 @@ export function createSessionIndexer(
           version: 1,
           source: sourceKey,
           epoch: crypto.randomUUID(),
-          after: '',
-          sessions: 0,
-          prior_chunks: 0,
-          desired_chunks: 0,
-          reused_8b: 0,
-          delta_8b: 0,
           retired_chunks: 0,
           no_readable_text_match: 0,
-          work_ms: 0,
+          absent_session_chunks: 0,
         } as IndexProgress);
       await tx(slice, () => {
         p.state = 'unavailable';
@@ -315,24 +271,12 @@ export function createSessionIndexer(
             state: 'reconciling',
             source: sourceKey,
             epoch: previous?.source === sourceKey ? previous.epoch : crypto.randomUUID(),
-            after: '',
-            sessions: 0,
-            prior_chunks: 0,
-            desired_chunks: 0,
-            reused_8b: 0,
-            delta_8b: 0,
             retired_chunks: 0,
             no_readable_text_match: 0,
-            work_ms: 0,
+            absent_session_chunks: 0,
           };
     progress.generation ??= crypto.randomUUID();
     progress.excluded = { ...progress.excluded };
-    progress.pending ??= [];
-    progress.counter_basis =
-      "prior/desired/reuse/delta cover reconciled sessions; delta is initial deficit, not current queue. held_chunks is retained excluded history. retired_chunks counts committed removals including replacements/retries; no_readable_text_match counts retired rows whose whitespace-flattened text is absent from this session's scoped v2 text, not origin-specific or semantic loss";
-    progress.initial_pid_max ??= db
-      .query<{ n: number }, []>('SELECT coalesce(max(pid),0) n FROM vector_provenance')
-      .get()!.n;
     const initiallyReady = previous?.source === sourceKey && previous.state === 'reconciled';
     if (!initiallyReady)
       await tx(slice, () => {
@@ -345,7 +289,6 @@ export function createSessionIndexer(
     scan = false;
     cleanupOnly = false;
     let publicationDirty = false;
-    if (full) progress.ignored_candidates = {};
     const targets = new Map<string, ReturnType<IndexSource['facts']>>();
     if (full) {
       const own = db
@@ -372,15 +315,13 @@ export function createSessionIndexer(
     }
     for (const id of dirty) targets.set(id, source.facts(id));
     dirty.clear();
-    const publish = async (id: string, reason?: string, pending = true) =>
+    const publish = async (id: string, reason?: string) =>
       tx(slice, () => {
         const before = progress.excluded![id];
-        if (before === reason && progress.pending!.includes(id) === !!(reason && pending)) return;
+        if (before === reason) return;
         publicationDirty = true;
         if (reason) progress.excluded![id] = reason;
         else delete progress.excluded![id];
-        progress.pending = progress.pending!.filter(v => v !== id);
-        if (reason && pending) progress.pending.push(id);
         if (before !== reason) progress.epoch = crypto.randomUUID();
         save(db, P7_KEY, progress);
       });
@@ -414,10 +355,9 @@ export function createSessionIndexer(
           }
           const legacy = source.legacyFacts(id);
           if (!nativeEra && (!legacy || !admitSession(db, host, id, ownership, legacy).ok)) {
-            await publish(id, 'absence is not established in the producing/imported store', false);
+            await publish(id, 'absence is not established in the producing/imported store');
             continue;
           }
-          cursor.prior ??= gone.length;
           await publish(id, 'no native-readable session');
           for (let at = 0; at < gone.length; ) {
             await tx(slice, () => {
@@ -431,7 +371,6 @@ export function createSessionIndexer(
                 throw new Error('native session absence/custody changed');
               do {
                 remove(db, gone[at++].id, state.vecAvailable);
-                cursor.retired = (cursor.retired ?? 0) + 1;
                 progress.absent_session_chunks = (progress.absent_session_chunks ?? 0) + 1;
               } while (at < gone.length && !slice.shouldYield());
               save(db, CURSOR + id, cursor);
@@ -441,14 +380,6 @@ export function createSessionIndexer(
           }
           await tx(slice, () => {
             if (source.facts(id)) throw new Error('native session revived');
-            cursor.stats ??= {
-              prior_chunks: cursor.prior!,
-              desired_chunks: 0,
-              reused_8b: 0,
-              delta_8b: 0,
-              retired_chunks: cursor.retired ?? 0,
-              no_readable_text_match: 0,
-            };
             cursor.count = 0;
             save(db, CURSOR + id, cursor);
           });
@@ -465,15 +396,10 @@ export function createSessionIndexer(
         if (!initialAdmission.ok) {
           const reason = initialAdmission.detail ?? initialAdmission.reason;
           if (!count(id)) {
-            if (full) progress.ignored_candidates![reason] = (progress.ignored_candidates![reason] ?? 0) + 1;
             if (progress.excluded![id]) await publish(id);
             continue;
           }
-          await publish(
-            id,
-            reason,
-            initialAdmission.reason === 'no_source' || initialAdmission.detail === 'evidence_unavailable',
-          );
+          await publish(id, reason);
           continue;
         }
         const admitted = () => {
@@ -581,7 +507,7 @@ export function createSessionIndexer(
           desired = messages.flatMap(m =>
             chunkMessage(m.text).map((text, i) => ({ position: m.position, i, role: m.role, text })),
           );
-        const evidence = new Map(old.map(r => [r.id, reusable(db, r, progress.initial_pid_max)]));
+        const evidence = new Map(old.map(r => [r.id, reusable(db, r)]));
         const byPosition = new Map(old.map(r => [`${r.message_index}:${r.chunk_index}`, r]));
         const stable = new Set(
           desired.flatMap(d => {
@@ -591,9 +517,6 @@ export function createSessionIndexer(
         );
         const moving = old.filter(r => !stable.has(r.id)),
           exact = old.length === desired.length && stable.size === old.length;
-        let reuse8 = old.filter(r => stable.has(r.id) && evidence.get(r.id)!.qwen).length,
-          new8 = stable.size - reuse8;
-        cursor.prior ??= old.length;
         if (!exact) {
           // Correct rows remain in place. Only a genuine move/removal earns private coordinates and exclusion.
           if (moving.length) {
@@ -677,7 +600,7 @@ export function createSessionIndexer(
                   const actual = chunkById(db, r.id, session.id);
                   if (!actual || actual.content !== r.content || actual.content_hash !== fresh.content_hash) continue;
                   prior = r;
-                  reuse = reusable(db, actual, progress.initial_pid_max);
+                  reuse = reusable(db, actual);
                   break;
                 }
                 if (!prior) {
@@ -687,7 +610,6 @@ export function createSessionIndexer(
                     fresh.id,
                   );
                   insertFtsRow(db, fresh.id, session.id, m.position, i, fresh.content!);
-                  new8++;
                   continue;
                 }
                 remove(db, fresh.id, state.vecAvailable);
@@ -702,8 +624,6 @@ export function createSessionIndexer(
                   if (state.vecAvailable) vectorFamily(table)!.deleteVector(db, prior.id);
                 }
                 retained.add(prior.id);
-                if (reuse.qwen) reuse8++;
-                else new8++;
               }
             });
             options.onSlice?.();
@@ -721,11 +641,11 @@ export function createSessionIndexer(
                 const r = retired[at++];
                 remove(db, r.id, state.vecAvailable);
                 progress.retired_chunks++;
-                cursor.retired = (cursor.retired ?? 0) + 1;
                 if (!r.content || !readable.includes(r.content.replace(/\s+/g, ' ')))
-                  cursor.unmatched = (cursor.unmatched ?? 0) + 1;
+                  progress.no_readable_text_match++;
               } while (at < retired.length && !slice.shouldYield());
               save(db, CURSOR + id, cursor);
+              save(db, P7_KEY, progress);
             });
             await slice.maybeYield();
           }
@@ -748,18 +668,10 @@ export function createSessionIndexer(
           cursor.publicCount = publicCount;
           cursor.lastPublicSeq = lastPublicSeq;
           delete cursor.staged;
-          cursor.stats ??= {
-            prior_chunks: cursor.prior!,
-            desired_chunks: desired.length,
-            reused_8b: reuse8,
-            delta_8b: new8,
-            retired_chunks: cursor.retired ?? 0,
-            no_readable_text_match: cursor.unmatched ?? 0,
-          };
           save(db, CURSOR + id, cursor);
         });
         await publish(id);
-        needsDrain ||= new8 > 0;
+        needsDrain ||= !exact;
         if (source.signature(id) !== signature) dirty.add(id);
         await slice.maybeYield();
       } catch (error) {
@@ -771,39 +683,11 @@ export function createSessionIndexer(
         } else await publish(id, String(error));
       }
     }
-    const stats = slice.finish();
-    progress.work_ms += stats.workMs;
-    progress.longest_slice_ms = Math.max(progress.longest_slice_ms ?? 0, stats.longestSliceMs);
+    slice.finish();
     if (full || !initiallyReady || publicationDirty || needsDrain)
       await tx(slice, () => {
-        progress.after = '';
         delete progress.error;
-        if (!progress.initial && !progress.pending!.length) {
-          const total = {
-            prior_chunks: 0,
-            desired_chunks: 0,
-            reused_8b: 0,
-            delta_8b: 0,
-            retired_chunks: 0,
-            no_readable_text_match: 0,
-            work_ms: progress.work_ms,
-            held_chunks: db
-              .query<{ n: number }, [string]>(
-                'SELECT count(*) n FROM session_message_embeddings WHERE session_id IN (SELECT value FROM json_each(?))',
-              )
-              .get(JSON.stringify(Object.keys(progress.excluded!)))!.n,
-          };
-          for (const r of db
-            .query<{ value: string }, []>("SELECT value FROM project_meta WHERE key GLOB 'session_v2_cursor:*'")
-            .all()) {
-            const c = JSON.parse(r.value) as Cursor;
-            if (c.generation === progress.generation && c.stats)
-              for (const k of Object.keys(c.stats) as (keyof typeof c.stats)[]) total[k] += c.stats[k];
-          }
-          progress.initial = total;
-          Object.assign(progress, total);
-        }
-        progress.state = progress.initial ? 'reconciled' : 'reconciling';
+        progress.state = 'reconciled';
         save(db, P7_KEY, progress);
       });
     if (needsDrain) nudgeDrains(db);
@@ -886,15 +770,9 @@ export function createSessionIndexer(
               state: 'unavailable',
               source: '',
               epoch: crypto.randomUUID(),
-              after: '',
-              sessions: 0,
-              prior_chunks: 0,
-              desired_chunks: 0,
-              reused_8b: 0,
-              delta_8b: 0,
               retired_chunks: 0,
               no_readable_text_match: 0,
-              work_ms: 0,
+              absent_session_chunks: 0,
             } as IndexProgress);
           p.state = 'unavailable';
           p.epoch = crypto.randomUUID();
