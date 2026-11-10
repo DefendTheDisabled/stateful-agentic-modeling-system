@@ -959,3 +959,45 @@ test('P7 a normal live delta drains without rewriting unchanged home progress', 
   expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled', excluded: {} });
   expect((await searchIndexedSessions(f.state, f.host, { query: 'LIVE_APPEND' })).results[0]).toMatchObject({ message_index: 1 });
 });
+
+for (const interrupted of ['absence', 'reconcile-retirement']) test('P7 interrupted imported retirement retains its producing-store era: ' + interrupted, async () => {
+  const f = fixture();
+  f.host.exec(`CREATE TABLE session(id TEXT,directory TEXT,time_created INTEGER);
+    CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT);
+    CREATE TABLE part(id TEXT,message_id TEXT,session_id TEXT,data TEXT);
+    CREATE TABLE kv(key TEXT,value TEXT);INSERT INTO kv VALUES ('migration.v1-v2','{"phase":"completed"}');`);
+  f.host.query('INSERT INTO session VALUES (?,?,?)').run('s', f.state.projectPath, 1000);
+  if (interrupted === 'reconcile-retirement') {
+    seedSession(f.host, 's'); seedMessage(f.host, 's', 1, 'assistant', assistant('RETAINED_EXACT'), 'a');
+    f.old('s', 0, 'RETAINED_EXACT'); // Exact stable row: no sink takes custody before retirement.
+  }
+  for (let i = 0; i < 33; i++) f.old('s', i + 1, 'INTERRUPTED_RETIRE_' + i);
+  let aborted = false;
+  const runner = createSessionIndexer(f.state, f.activation, () => f.host, { slice: {
+    budgetMs: 1_000_000_000,
+    sleep: async () => {
+      const p = indexProgress(f.db);
+      if (!aborted && (p?.retired_chunks ?? 0) + (p?.absent_session_chunks ?? 0) > 0) {
+        aborted = true; f.activation.abort.abort();
+      }
+      await Bun.sleep(0);
+    },
+  } });
+  runner.start('startup'); await runner.whenIdle();
+  expect(aborted).toBe(true);
+  const left = f.db.query<{ n: number }, []>('SELECT count(*) n FROM session_message_embeddings').get()!.n;
+  expect(left).toBeGreaterThan(0); expect(left).toBeLessThan(interrupted === 'absence' ? 33 : 34);
+  expect(f.db.query('SELECT source_key FROM session_index_directories WHERE session_id=?').get('s'))
+    .toEqual({ source_key: directoryKey(join(f.root, 'v1.db')) });
+  await f.activation.cleanup();
+  f.host.exec("DELETE FROM session_message WHERE session_id='s';DELETE FROM session_v2 WHERE id='s'");
+  const next = new Activation(f.root);
+  cleanups.push(async () => { await next.cleanup(); });
+  const resumed = createSessionIndexer(f.state, next, () => f.host);
+  resumed.start('startup'); await resumed.whenIdle();
+  expect(f.db.query('SELECT count(*) n FROM session_message_embeddings').get()).toEqual({ n: 0 });
+  expect(f.db.query('SELECT 1 FROM session_index_directories WHERE session_id=?').get('s')).toBeNull();
+  const progress = indexProgress(f.db)!;
+  expect(progress).toMatchObject({ state: 'reconciled', excluded: {} });
+  expect(progress.retired_chunks + progress.absent_session_chunks).toBe(interrupted === 'absence' ? 33 : 34);
+});

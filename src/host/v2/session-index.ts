@@ -439,7 +439,6 @@ export function createSessionIndexer(
           deleted++;
         } while (at < gone.length && deleted < ORPHAN_CLEANUP_TX_MAX_ROWS
           && performance.now() - started < ORPHAN_CLEANUP_TX_BUDGET_MS && !slice.shouldYield());
-        save(db, CURSOR + id, cursor);
         save(db, P7_KEY, progress);
       });
       await slice.yield();
@@ -607,7 +606,6 @@ export function createSessionIndexer(
             deleted++;
           } while (at < retired.length && deleted < ORPHAN_CLEANUP_TX_MAX_ROWS
             && performance.now() - started < ORPHAN_CLEANUP_TX_BUDGET_MS && !slice.shouldYield());
-          save(db, CURSOR + id, cursor);
           save(db, P7_KEY, progress);
         });
         await slice.yield();
