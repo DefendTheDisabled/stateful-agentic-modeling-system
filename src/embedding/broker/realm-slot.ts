@@ -1,4 +1,5 @@
 /** CP-stm-079 C-A1: one composition per JavaScript realm, across module reloads. */
+// Edited by: Partner-GPT 2026-11-10T10:55-06:00 — optional metadata hash memo preserves slot/client identity.
 import { comparedCoresEqual, hasExactComparedCoreKeys, type ComparedCore } from './execution-profile.js';
 import type { BrokerComposition } from './production.js';
 
@@ -12,6 +13,8 @@ export interface EmbeddingBrokerSlot {
   readonly expectedProfile: ComparedCore;
   readonly options: { readonly idleShutdownMs: number; readonly userAuthorizedGpu: boolean | undefined };
   readonly composition: BrokerComposition;
+  /** CP-stm-107 e: metadata fingerprint for this slot's already-computed closure digests. */
+  closureKey?: string;
 }
 
 export type BrokerSlotLookup =
@@ -69,6 +72,19 @@ export function lookupEmbeddingBrokerSlot(protocolVersion: string, runtimeDirect
     // Malformed getters/proxies/cyclic profiles are conflicts, never replacements or exceptions.
     return { kind: 'conflict', diagnostic: 'invalid_slot' };
   }
+}
+
+/** Hash memo only: callers still reconstruct and compare every other profile fact. */
+export function readEmbeddingClosureMemo(key: string): { modelArtifactManifest: string; tokenizerArtifactManifest: string } | undefined {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(realm, SLOT), slot = descriptor && 'value' in descriptor ? descriptor.value : undefined;
+    if (!validSlot(slot) || Object.getOwnPropertyDescriptor(slot, 'closureKey')?.value !== key) return;
+    const profile = slot.expectedProfile;
+    if ('tokenizerArtifactManifest' in profile && typeof profile.modelArtifactManifest === 'string' && typeof profile.tokenizerArtifactManifest === 'string'
+      && /^sha256:[0-9a-f]{64}$/.test(profile.modelArtifactManifest)
+      && /^sha256:[0-9a-f]{64}$/.test(profile.tokenizerArtifactManifest)) return profile;
+  } catch { /* A foreign/accessor slot never becomes a memo hit. */ }
+  return undefined;
 }
 
 /** Synchronous first-composer installation. Nothing is installed on composition refusal. */

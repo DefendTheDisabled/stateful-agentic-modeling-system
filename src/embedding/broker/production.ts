@@ -74,7 +74,9 @@
  * already echoes on every response header.
  */
 
+// Edited by: Partner-GPT 2026-11-10T10:55-06:00 — memoize unchanged closure hashes, not the other profile or sharing checks.
 import { connect as netConnect, Socket } from 'node:net';
+import { realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { QUERY_PREFIX, DOCUMENT_PREFIX } from '../text-preparation.js';
 import { buildHasNomicGpu } from '../mode.js';
@@ -119,7 +121,7 @@ import {
 import { createBrokerProviders, type BrokerProviderPair } from './provider.js';
 import { linuxStartupDetail, type BrokerStartupDetail } from './custody-backend.js';
 import { PROTOCOL_VERSION } from './protocol.js';
-import { installEmbeddingBrokerSlot, lookupEmbeddingBrokerSlot } from './realm-slot.js';
+import { installEmbeddingBrokerSlot, lookupEmbeddingBrokerSlot, readEmbeddingClosureMemo } from './realm-slot.js';
 
 /* ------------------------------------------------------------------------- */
 /* The worker's profile facts, restated                                       */
@@ -264,6 +266,7 @@ export interface ProductionBrokerOptions {
 function reconstructExpectedProfile(
   binding: ProfileBinding,
   modelsRoot: string,
+  memo?: { modelArtifactManifest: string; tokenizerArtifactManifest: string },
 ): { readonly ok: true; readonly profile: ComparedCore } | { readonly ok: false; readonly reason: BrokerCompositionRefusal } {
   const os = osNameFor();
   if (os === null) return { ok: false, reason: 'unsupported_platform' };
@@ -292,8 +295,8 @@ function reconstructExpectedProfile(
   let modelArtifactManifest: string;
   let tokenizerArtifactManifest: string;
   try {
-    modelArtifactManifest = closureDigest(artifactBase, modelClosureFor(binding));
-    tokenizerArtifactManifest = closureDigest(artifactBase, TOKENIZER_CLOSURE);
+    modelArtifactManifest = memo?.modelArtifactManifest ?? closureDigest(artifactBase, modelClosureFor(binding));
+    tokenizerArtifactManifest = memo?.tokenizerArtifactManifest ?? closureDigest(artifactBase, TOKENIZER_CLOSURE);
   } catch {
     return { ok: false, reason: 'model_artifacts_absent' };
   }
@@ -458,10 +461,20 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
     throw error;
   }
 
-  const built = reconstructExpectedProfile(binding, modelsRoot);
+  let closureKey: string | undefined;
+  if (options.realmShared) {
+    try {
+      const base = join(modelsRoot, ...EMBEDDING_MODEL_ID.split('/'));
+      closureKey = JSON.stringify([...modelClosureFor(binding), ...TOKENIZER_CLOSURE].map(relative => {
+        const path = realpathSync(join(base, relative)), stat = statSync(path, { bigint: true });
+        return [path, stat.size.toString(), stat.mtimeMs.toString(), stat.mtimeNs.toString(), stat.ino.toString(), stat.ctimeNs.toString()];
+      }));
+    } catch { return { ok: false, reason: 'model_artifacts_absent' }; }
+  }
+  const built = reconstructExpectedProfile(binding, modelsRoot, closureKey === undefined ? undefined : readEmbeddingClosureMemo(closureKey));
   if (!built.ok) return { ok: false, reason: built.reason };
 
-  return composeRuntimeBroker(options, binding, modelsRoot, built.profile, runtime);
+  return composeRuntimeBroker(options, binding, modelsRoot, built.profile, runtime, closureKey);
 }
 
 /** Structural checks above are not repeated/lifetime-reclassified by this retry
@@ -469,7 +482,7 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
  * so concurrent project/module-copy calls borrow one existing same-version client.
  */
 function composeRuntimeBroker(options: ProductionBrokerOptions, binding: ProfileBinding, modelsRoot: string,
-  profile: ComparedCore, resolvedRuntime: ResolvedRuntimeDirectory): BrokerCompositionResult {
+  profile: ComparedCore, resolvedRuntime: ResolvedRuntimeDirectory, closureKey?: string): BrokerCompositionResult {
   const built = { profile };
 
   // The broker owns this derivation (§4.3). Two instances deriving different values fork the
@@ -486,11 +499,11 @@ function composeRuntimeBroker(options: ProductionBrokerOptions, binding: Profile
     } catch (error) {
       return { ok: false, startupDetail: linuxStartupDetail('linux_runtime_directory_unavailable',
           qualification?.linuxRuntimeQualificationRetryable(error) ?? true),
-        retry: () => composeRuntimeBroker(options, binding, modelsRoot, profile, resolvedRuntime) };
+        retry: () => composeRuntimeBroker(options, binding, modelsRoot, profile, resolvedRuntime, closureKey) };
     }
   }
 
-  // All semantic facts are reconstructed BEFORE the sharing gate, exactly as before.
+  // All semantic facts precede the sharing gate; only unchanged closure bytes reuse their hashes.
   // Do not follow across bindings here: reusing a client's semantics requires full equality.
   if (options.realmShared) {
     const slot = lookupEmbeddingBrokerSlot(PROTOCOL_VERSION, runtime.path, built.profile);
@@ -498,6 +511,8 @@ function composeRuntimeBroker(options: ProductionBrokerOptions, binding: Profile
       return { ok: false, conflict: 'realm_composition_conflict', diagnostic: slot.diagnostic };
     }
     if (slot.kind === 'compatible') {
+      try { if (closureKey !== undefined) Object.defineProperty(slot.slot, 'closureKey', { value: closureKey, writable: true, configurable: true }); }
+      catch { /* A frozen older slot remains correct, without memo refresh. */ }
       if (slot.slot.options.idleShutdownMs !== options.idleShutdownMs
         || slot.slot.options.userAuthorizedGpu !== options.userAuthorizedGpu) {
         samsDebug.info('embedding-broker', 'realm policy differs — first composer retained', {
@@ -575,6 +590,7 @@ function composeRuntimeBroker(options: ProductionBrokerOptions, binding: Profile
       expectedProfile: built.profile,
       options: { idleShutdownMs: options.idleShutdownMs, userAuthorizedGpu: options.userAuthorizedGpu },
       composition,
+      closureKey,
     });
   }
   return { ok: true, composition };
