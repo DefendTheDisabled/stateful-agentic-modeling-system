@@ -1519,7 +1519,7 @@ export class BrokerClient {
     // maps all nine onto one realm condition, so a tenth would cost a compile error at that
     // exhaustive switch and buy a distinction no consumer can act on.
     const proven = result.status === 'not_ready' || result.status === 'endpoint_busy'
-      || result.status === 'proven_peer_closed';
+      || result.status === 'proven_peer_closed' || result.status === 'protocol_incompatible';
     return refused(proven ? 'unavailable' : 'unreachable');
   }
 
@@ -1790,7 +1790,7 @@ export class BrokerClient {
   /** A status that proves a peer was alive, independently of whether it was ready. */
   private provesLivePeer(result: DiscoveryResult): boolean {
     return result.status === 'endpoint_busy' || result.status === 'not_ready'
-      || result.status === 'proven_peer_closed';
+      || result.status === 'proven_peer_closed' || result.status === 'protocol_incompatible';
   }
 
   private stillStarting(result: DiscoveryResult, observedLivePeer: boolean): boolean {
@@ -2393,19 +2393,19 @@ export class BrokerClient {
    */
   private onHealth(connection: LiveConnection, json: string): void {
     const parsed = parseHealthObject(json);
-    if (!parsed.ok) { this.failHandshake(connection, 'proof_failed', 'malformed health'); return; }
+    if (!parsed.ok) {
+      if ('incompatibleProtocol' in parsed) {
+        this.settle(connection, { status: 'protocol_incompatible', detail: 'protocolVersion mismatch' });
+        recordReason(connection.attempt, 'refused_profile');
+        this.drop(connection, 'lost');
+      } else this.failHandshake(connection, 'proof_failed', 'malformed health');
+      return;
+    }
     const health = parsed.value;
 
     this.observedBuildIdentity = health.buildIdentity;
     connection.health = health;
     connection.pendingToken = null;
-
-    if (health.protocolVersion !== PROTOCOL_VERSION) {
-      this.settle(connection, { status: 'proof_failed', detail: 'protocolVersion mismatch' });
-      recordReason(connection.attempt, 'refused_profile');
-      this.drop(connection, 'lost');
-      return;
-    }
 
     if (health.state !== 'ready' || health.executionProfile === null) {
       // Proven and reachable but not serving. §4.11.4: a mutually proven responsive endpoint

@@ -371,6 +371,9 @@ export function createElectionLiveness(deps: {
       if (outcome.status === 'proven_peer_closed') {
         return { liveness: 'alive', detail: 'peer closed after server proof' };
       }
+      if (outcome.status === 'protocol_incompatible') {
+        return { liveness: 'alive', detail: 'authenticated peer uses another protocol' };
+      }
       return fromTree(runtimeDirectory, `probe ${outcome.status}: ${outcome.detail}`);
     },
   };
@@ -539,8 +542,8 @@ export interface SupervisorSpawnConfig {
  * Rev 37's gated start replaced suspension for the **worker** only, because `worker.ts`
  * speaks its protocol over inherited stdio and the custody spawn provides none (§21.2). The
  * supervisor has no such constraint: it talks over a named pipe it binds itself, so
- * `spawnCustodiedSupervisor`'s proven `CREATE_SUSPENDED` → assign → transfer → resume
- * transaction applies here untouched. Using `Bun.spawn` here instead would discard a landed,
+ * `spawnCustodiedSupervisor`'s create-in-job suspended → readback → resume → transfer
+ * transaction applies here (CP-107 M2). Using `Bun.spawn` here instead would discard a landed,
  * tested custody path to solve a problem this process does not have.
  *
  * ## Why it THROWS rather than returning a result

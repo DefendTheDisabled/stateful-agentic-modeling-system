@@ -757,10 +757,16 @@ export function parseHandshakeClientProof(json: string): ParseResult<HandshakeCl
   return { ok: true, value: { proof_c: proofC, pid, startTime } };
 }
 
-export function parseHealthObject(json: string): ParseResult<HealthObject> {
+export function parseHealthObject(json: string): ParseResult<HealthObject>
+  | { readonly ok: false; readonly reason: 'invalid_request'; readonly detail: string; readonly incompatibleProtocol: string } {
   const obj = parseStrictObject(json);
   if (!obj.ok) return obj;
   const o = obj.value;
+  // Read only the envelope before interpreting this version's body. Callers may
+  // trust this refusal ONLY after server proof; a future body need not match ours.
+  if (typeof o.protocolVersion === 'string' && o.protocolVersion.length > 0 && o.protocolVersion !== PROTOCOL_VERSION) {
+    return { ok: false, reason: 'invalid_request', detail: 'protocolVersion mismatch', incompatibleProtocol: o.protocolVersion };
+  }
   const keyError = exactKeys(o, HEALTH_OBJECT_KEYS);
   if (keyError !== null) return reject(keyError);
 

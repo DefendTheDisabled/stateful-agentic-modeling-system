@@ -329,7 +329,7 @@ describe('CP-063 §9.1 — custody backend contract and platform scope', () => {
     expect(admitted.ok).toBe(true);
   });
 
-  test.if(IS_WINDOWS)('probeSupport passes on a host above the Windows 8 nested-job floor', async () => {
+  test.if(IS_WINDOWS)('probeSupport passes on a host above the Windows 10 atomic-job floor', async () => {
     const r = await backend.probeSupport();
     expect(r.ok).toBe(true);
   });

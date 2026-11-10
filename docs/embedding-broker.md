@@ -1,12 +1,42 @@
 # Embedding broker launch and recovery
 Author: Partner-GPT 2026-10-20T19:42-05:00
-Edited by: Partner-GPT 2026-10-21T17:35-05:00 — audit follow-up: lazy success-only native bindings, definitive versus transient qualification, explicit filesystem/publication limits and Windows worker-start hardenings; missing-model advice remains documentary.
+Edited by: Partner-GPT 2026-11-09T15:00-06:00 — CP-stm-107 M2/M3 common-line custody and authenticated protocol-skew safety; no deployment claim.
 
 This document covers CP-stm-093 Parts A1/A2 and the **candidate Part-B Linux CPU broker**.
 Built code is not field or publication acceptance. Linux GPU support (Part C) and automatic
 cold-install model supply (CP-stm-097 Part B) have separate gates. The broker computes
 embeddings; project database authority stays with the plugin. Existing queue, public
 protocol, profile and availability contracts remain in force.
+
+## Common-line broker safety (CP-stm-107 M2/M3)
+
+Windows supervisor creation uses `STARTUPINFOEXW` / `PROC_THREAD_ATTRIBUTE_JOB_LIST`
+to enter the armed outer job atomically, still suspended. Membership is read back
+on the returned process handle. The client resumes the child **before** duplicating
+the job handle into it, then closes its own job handle last. A client death before
+transfer closes the last job handle and kills the child; a surviving post-transfer
+child is running and can execute its ordinary idle retirement. There is no new sweeper,
+breakaway flag, first-connection timer or change to the worker's inner-job topology.
+This launch path requires Windows 10 / Server 2016 or later and fails closed below it.
+The development FFI backend's separate publication qualification remains unchanged.
+
+A peer whose server possession proof verified but whose health envelope names another
+protocol is `protocol_incompatible`, not `proof_failed`. Discovery refuses it without a
+reconnect; monitor triage and either under-lock re-probe forbid termination and successor
+election. Election treats that authenticated response as life without consulting a possibly
+contradictory tree reading. No request text or vector is admitted. The public per-call
+availability reason remains `refused_profile`; the internal outcome distinguishes protocol
+incompatibility. An unauthenticated version claim or bad proof remains suspicious and
+repair-eligible. Current-version health stays strictly parsed; a foreign-version body is
+not interpreted as this build's schema. This corrects classification without a wire-version bump.
+
+Both serving lines must carry the protection for health-envelope protocol skew: a patched
+client cannot stop an older unpatched client from repairing a newer daemon. This assumes
+compatible framing, possession-proof flights and pre-handshake busy frames. Post-proof
+framing faults, version-skewed busy frames, and missing/non-string health version fields
+retain the existing suspicious/repairable classification. A future framing or protocol
+change needs its own compatibility policy for those cases before mixed-generation sharing.
+These are component changes, not a shared-live-realm qualification or deployment receipt.
 
 ## Truthful repair outcome (A1)
 
