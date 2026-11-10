@@ -8,7 +8,7 @@ const root = resolve(process.argv[2]!);
 assert.match(root.replaceAll('\\', '/'), /^C:\/ai-work\/testing\/_test-runs\/broker-safety-[^/]+$/iu);
 mkdirSync(root, { recursive: false });
 writeFileSync(join(root, 'OWNER.json'), JSON.stringify({ owner: 'ses_e3df79c5dffeva6KvTkHZJWdOT', pid: process.pid, purpose: 'model-free in-memory mutation controls', bun: Bun.version }));
-process.env.TEMP = root; process.env.TMP = root; process.env.TMPDIR = root;
+// Keep the harness-selected temp namespace; never mutate the controller's protected environment.
 const rows = [];
 for (const id of ['control', 'envelope', 'classification', 'triage', 'first-probe', 'second-probe', 'liveness', 'm2-control', 'm2-no-job', 'm2-late-resume']) {
   const run = publishRunMarker(createOwnedRunRoot());

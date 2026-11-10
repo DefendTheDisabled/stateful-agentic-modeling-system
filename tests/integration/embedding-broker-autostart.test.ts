@@ -3,6 +3,7 @@
  *
  * Authored: Partner-Opus 2026-09-02 (CP-063 Rev 37 + the Principal's Rev-38 element-(e)
  * decision, Stage-A pass 10).
+ * Edited by: Partner-GPT 2026-11-10T02:05-06:00 — inject parsed join policy in boundary tests; preserve T30's protected-environment guard.
  *
  * ## What this file establishes, and the boundary it must not be read past
  *
@@ -37,12 +38,13 @@
  *   bun run test -- tests/integration/embedding-broker-autostart.test.ts
  */
 
-import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { createServer, connect, type Server, type Socket } from 'node:net';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { brokerJoinOnly } from '../../src/embedding/broker/runtime-root.js';
+import * as runtimeRoots from '../../src/embedding/broker/runtime-root.js';
 import { GpuRecoveryPump } from '../../src/core/embedding-health.js';
 
 import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
@@ -104,10 +106,19 @@ const BOUND: FailureBoundConfig = { threshold: 3, windowMs: 600_000, cooldownMs:
 let root: string;
 const openSockets: Socket[] = [];
 const openServers: Server[] = [];
-const originalJoinOnly = process.env.SAMS_BROKER_JOIN_ONLY;
+const parseJoinOnly = brokerJoinOnly;
+let restoreJoinOnly: (() => void) | undefined;
+// These cases exercise the client boundary with the real parser's result. Actual
+// environment delivery is covered by the isolated root/consumer fixtures; do not
+// mutate a protected process-wide setting between clients in this test process.
+function injectJoinOnly(value: string): void {
+  restoreJoinOnly?.();
+  const spy = spyOn(runtimeRoots, 'brokerJoinOnly').mockImplementation(() => parseJoinOnly({ SAMS_BROKER_JOIN_ONLY: value }));
+  restoreJoinOnly = () => spy.mockRestore();
+}
 afterEach(() => {
-  if (originalJoinOnly === undefined) delete process.env.SAMS_BROKER_JOIN_ONLY;
-  else process.env.SAMS_BROKER_JOIN_ONLY = originalJoinOnly;
+  restoreJoinOnly?.();
+  restoreJoinOnly = undefined;
 });
 
 beforeAll(() => { root = mkdtempSync(join(tmpdir(), 'cp063-autostart-')); });
@@ -347,7 +358,7 @@ describe('CP-stm-107 S04 join-only — one client boundary for every space', () 
   });
 
   test('a: joins an authenticated live fixture and produces a vector without election or repair', async () => {
-    process.env.SAMS_BROKER_JOIN_ONLY = '1';
+    injectJoinOnly('1');
     const dir = freshDir('join-only-live'), pair = publishGeneration(dir);
     const peer = await startSupervisorStandIn(pair.endpoint, pair.token);
     const r = rig(dir, async () => ({ status: 'blocked', reason: 'election_bound' }), {}, {
@@ -361,7 +372,7 @@ describe('CP-stm-107 S04 join-only — one client boundary for every space', () 
   });
 
   test('b: absent broker reports its typed reason and never reaches the spawn/election seam', async () => {
-    process.env.SAMS_BROKER_JOIN_ONLY = '1';
+    injectJoinOnly('1');
     const r = rig(freshDir('join-only-absent'), async () => ({ status: 'blocked', reason: 'election_bound' }));
     expect(await r.client.embed(QUERY)).toEqual([null]);
     expect(r.events.map(e => e.reason)).toEqual(['broker_absent_join_only']);
@@ -369,7 +380,7 @@ describe('CP-stm-107 S04 join-only — one client boundary for every space', () 
   });
 
   test('c: unhealthy authenticated peer is not repaired or killed and remains listening', async () => {
-    process.env.SAMS_BROKER_JOIN_ONLY = '1';
+    injectJoinOnly('1');
     const dir = freshDir('join-only-unhealthy'), pair = publishGeneration(dir);
     const peer = await startSupervisorStandIn(pair.endpoint, pair.token, 'draining');
     const r = rig(dir, async () => ({ status: 'blocked', reason: 'election_bound' }), {}, {
@@ -385,7 +396,7 @@ describe('CP-stm-107 S04 join-only — one client boundary for every space', () 
   });
 
   test('suspicious unproven peer also cannot enter repair', async () => {
-    process.env.SAMS_BROKER_JOIN_ONLY = '1';
+    injectJoinOnly('1');
     const dir = freshDir('join-only-suspicious'), pair = publishGeneration(dir);
     const peer = await startSquatter(pair.endpoint);
     const r = rig(dir, async () => ({ status: 'blocked', reason: 'election_bound' }), {}, {
@@ -397,7 +408,7 @@ describe('CP-stm-107 S04 join-only — one client boundary for every space', () 
   });
 
   test('profile-skewed healthy peer retains refused_profile without election or repair', async () => {
-    process.env.SAMS_BROKER_JOIN_ONLY = '1';
+    injectJoinOnly('1');
     const dir = freshDir('join-only-profile-skew'), pair = publishGeneration(dir);
     const peer = await startSupervisorStandIn(pair.endpoint, pair.token, 'ready', { ...PROFILE, modelArtifactManifest: 'sha256:cc' });
     const r = rig(dir, async () => ({ status: 'blocked', reason: 'election_bound' }), {}, {
@@ -410,7 +421,7 @@ describe('CP-stm-107 S04 join-only — one client boundary for every space', () 
   });
 
   test('d: ordinary recovery pump retries absence and joins when a fixture broker appears', async () => {
-    process.env.SAMS_BROKER_JOIN_ONLY = '1';
+    injectJoinOnly('1');
     const dir = freshDir('join-only-recovery');
     const r = rig(dir, async () => ({ status: 'blocked', reason: 'election_bound' }));
     let now = 0, pending = true, attempts = 0, timer: (() => void) | null = null;
@@ -435,7 +446,7 @@ describe('CP-stm-107 S04 join-only — one client boundary for every space', () 
   });
 
   test('invalid setting refuses before preflight, discovery, election or repair', async () => {
-    process.env.SAMS_BROKER_JOIN_ONLY = 'true';
+    injectJoinOnly('true');
     const dir = freshDir('join-only-invalid'), pair = publishGeneration(dir);
     await startSupervisorStandIn(pair.endpoint, pair.token);
     let preflight = 0;
@@ -449,7 +460,7 @@ describe('CP-stm-107 S04 join-only — one client boundary for every space', () 
   });
 
   test('empty setting preserves election and repair rather than enabling join-only', async () => {
-    process.env.SAMS_BROKER_JOIN_ONLY = '';
+    injectJoinOnly('');
     const r = rig(freshDir('join-only-empty'), async () => ({ status: 'blocked', reason: 'election_bound' }));
     await r.client.embed(QUERY); expect(r.elections).toHaveLength(1);
     const dir = freshDir('join-only-empty-repair'); publishGeneration(dir);
