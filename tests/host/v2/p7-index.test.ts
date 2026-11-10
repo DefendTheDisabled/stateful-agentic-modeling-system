@@ -960,19 +960,38 @@ test('P7 a normal live delta drains without rewriting unchanged home progress', 
   expect((await searchIndexedSessions(f.state, f.host, { query: 'LIVE_APPEND' })).results[0]).toMatchObject({ message_index: 1 });
 });
 
-for (const interrupted of ['absence', 'reconcile-retirement']) test('P7 interrupted imported retirement retains its producing-store era: ' + interrupted, async () => {
+for (const interrupted of ['absence', 'reconcile-retirement', 'reset-before-adoption']) test('P7 interrupted imported retirement retains its producing-store era: ' + interrupted, async () => {
   const f = fixture();
   f.host.exec(`CREATE TABLE session(id TEXT,directory TEXT,time_created INTEGER);
     CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT);
     CREATE TABLE part(id TEXT,message_id TEXT,session_id TEXT,data TEXT);
     CREATE TABLE kv(key TEXT,value TEXT);INSERT INTO kv VALUES ('migration.v1-v2','{"phase":"completed"}');`);
   f.host.query('INSERT INTO session VALUES (?,?,?)').run('s', f.state.projectPath, 1000);
-  if (interrupted === 'reconcile-retirement') {
+  if (interrupted !== 'absence') {
     seedSession(f.host, 's'); seedMessage(f.host, 's', 1, 'assistant', assistant('RETAINED_EXACT'), 'a');
     f.old('s', 0, 'RETAINED_EXACT'); // Exact stable row: no sink takes custody before retirement.
   }
-  for (let i = 0; i < 33; i++) f.old('s', i + 1, 'INTERRUPTED_RETIRE_' + i);
+  if (interrupted !== 'reset-before-adoption')
+    for (let i = 0; i < 33; i++) f.old('s', i + 1, 'INTERRUPTED_RETIRE_' + i);
   let aborted = false;
+  const page = IndexSource.prototype.page;
+  if (interrupted === 'reset-before-adoption') {
+    f.host.exec("INSERT INTO event_sequence VALUES ('s',1);INSERT INTO _acf_session_history VALUES ('s','life',-1)");
+    let reset = false;
+    IndexSource.prototype.page = function (...args) {
+      const out = page.apply(this, args);
+      if (args[0] === 's' && args[1] === -1) {
+        if (!reset) {
+          reset = true;
+          f.host.query('UPDATE session_message SET data=? WHERE id=?').run(
+            JSON.stringify({ ...assistant('RETAINED_EXACT'), metadata: { acf: { copyOf: 'prior' } } }), 'a');
+          f.host.exec("INSERT INTO _acf_message_update VALUES ('a','s',2);UPDATE event_sequence SET seq=2 WHERE aggregate_id='s'");
+        } else { aborted = true; f.activation.abort.abort(); }
+      }
+      return out;
+    };
+    cleanups.push(async () => { IndexSource.prototype.page = page; });
+  }
   const runner = createSessionIndexer(f.state, f.activation, () => f.host, { slice: {
     budgetMs: 1_000_000_000,
     sleep: async () => {
@@ -984,9 +1003,12 @@ for (const interrupted of ['absence', 'reconcile-retirement']) test('P7 interrup
     },
   } });
   runner.start('startup'); await runner.whenIdle();
+  IndexSource.prototype.page = page;
   expect(aborted).toBe(true);
   const left = f.db.query<{ n: number }, []>('SELECT count(*) n FROM session_message_embeddings').get()!.n;
-  expect(left).toBeGreaterThan(0); expect(left).toBeLessThan(interrupted === 'absence' ? 33 : 34);
+  expect(left).toBeGreaterThan(0);
+  if (interrupted === 'reset-before-adoption') expect(left).toBe(1);
+  else expect(left).toBeLessThan(interrupted === 'absence' ? 33 : 34);
   expect(f.db.query('SELECT source_key FROM session_index_directories WHERE session_id=?').get('s'))
     .toEqual({ source_key: directoryKey(join(f.root, 'v1.db')) });
   await f.activation.cleanup();
@@ -999,5 +1021,6 @@ for (const interrupted of ['absence', 'reconcile-retirement']) test('P7 interrup
   expect(f.db.query('SELECT 1 FROM session_index_directories WHERE session_id=?').get('s')).toBeNull();
   const progress = indexProgress(f.db)!;
   expect(progress).toMatchObject({ state: 'reconciled', excluded: {} });
-  expect(progress.retired_chunks + progress.absent_session_chunks).toBe(interrupted === 'absence' ? 33 : 34);
+  expect(progress.retired_chunks + progress.absent_session_chunks).toBe(
+    interrupted === 'reset-before-adoption' ? 1 : interrupted === 'absence' ? 33 : 34);
 });

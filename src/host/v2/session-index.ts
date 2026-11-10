@@ -633,12 +633,14 @@ export function createSessionIndexer(
         }
       }
       if (exclude(pass, id, reset ? 'native projection reset; retry' : undefined)) save(db, P7_KEY, progress);
-      cursor.signature = signature;
-      cursor.revision = revision;
-      cursor.count = count(id);
-      cursor.publicCount = changes.publicCount;
-      cursor.lastPublicSeq = changes.lastPublicSeq;
-      save(db, CURSOR + id, cursor);
+      if (!reset) {
+        cursor.signature = signature;
+        cursor.revision = revision;
+        cursor.count = count(id);
+        cursor.publicCount = changes.publicCount;
+        cursor.lastPublicSeq = changes.lastPublicSeq;
+        save(db, CURSOR + id, cursor);
+      }
     });
   }
 
