@@ -99,7 +99,7 @@ test('a served OWL call records timing and its corpus use: cold, trusted, revali
   const db = await eightHome();
   const search = nativeTool(db, eightQuery(30));
   const first = await search({ query: 'quillon ledger', max_results: 10 });
-  expect(first.version).toBe(4);
+  expect(first.version).toBe(5); // CP-stm-125 v5 is additive over v4
   expect(first.payload.regime).toBe('owl');
   const t1 = first.payload.timing;
   expect(t1.query_vector_ms).toBeGreaterThanOrEqual(25); // the provider's 30 ms wait, measured, not inferred

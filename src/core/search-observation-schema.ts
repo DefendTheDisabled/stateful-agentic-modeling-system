@@ -33,8 +33,15 @@ import type { Database } from 'bun:sqlite';
  * target whose ranking pass used OWL's retained corpus ({ state: 'uncached' } when retention is off). `timing` is null
  * when ranking threw and absent when the caller did not measure. Every version-3 key keeps its meaning; a version-3 reader reads version 4.
  * From version 4 an OWL page may show a lane row's span as an excerpt and step down its lowest ranked rows for it.
+ * 5 (CP-stm-125, JSON payload only; no DDL; additive): on a cross-project OWL call each target that ran OWL's phase 1 adds
+ * `owl_corpus_phase1`, phase 1's corpus use in `owl_corpus`'s five-key form ({ state: 'uncached' } when phase 1 built its
+ * row models without the corpus). Phase 1 runs first: a cold, rebuilt or revalidated corpus shows there, and the ranking
+ * pass's `owl_corpus` then usually reads 'trusted'. `owl_corpus` keeps its meaning (the ranking pass). In version 4 the
+ * phase-1 key is never written, so its absence there says nothing; from version 5 absence means phase 1 built no row
+ * models for the target (a local call, a pass without a query vector, or a failed pass). Every version-4 key keeps its
+ * meaning; a reader of version-4 keys reads version 5 unless it requires the version to be exactly 4.
  */
-export const SEARCH_OBSERVATION_PAYLOAD_VERSION = 4;
+export const SEARCH_OBSERVATION_PAYLOAD_VERSION = 5;
 export const SEARCH_OBSERVATION_SIZE_ESTIMATE = 'design §3: 4–8 KiB/search at N≈8, excluding fetch, SQLite page/index overhead and backup copies';
 
 const DDL = [

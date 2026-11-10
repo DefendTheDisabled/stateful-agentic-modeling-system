@@ -422,6 +422,13 @@ function rekey(memo: Memo, key: NonNullable<ReturnType<typeof keyOf>>): void {
   }
 }
 
+/** CP-stm-125 S1: whether coverage() maintains a memo for this table and so can list its ineligible rowids. Otherwise
+ * coverage() always answers with the two-pass reference counts and a null list; a caller that needs only the list (a KNN
+ * cut, eligibleCutSql) can skip it. Same check as coverage() makes, so the two never disagree. */
+export function coverageListsIneligible(db: Database, table: string): boolean {
+  return scoped(db, () => supported(db, table));
+}
+
 /** Exact coverage for `ids`, an unscoped eligibleRowidsSql for this table, in one snapshot of the caller's view. */
 export function coverage(db: Database, table: string, ids: { sql: string; params: unknown[] }): Coverage {
   return scoped(db, () => coverageIn(db, table, ids));
