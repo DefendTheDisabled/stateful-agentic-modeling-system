@@ -2,6 +2,7 @@
  * CP-063 Stage A — the `execution_profile` parity guard.
  *
  * Authored: Partner-Opus 2026-09-02 (CP-063 Rev 32, Stage-A ordering step 3/4).
+ * Edited by: Partner-GPT 2026-11-10T10:29-06:00 — bound closure hashing without changing its bytes or manifest format.
  * Frozen by: CP-063 §3.5.1.
  *
  * ## CLIENT-SAFE BY CONSTRUCTION — the constraint that shapes this file
@@ -41,7 +42,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, posix, sep } from 'node:path';
 import { isLlamaComparedCore, type LlamaComparedCore } from './llama-profile.js';
 import type { BindingId, Dtype, ExecutionProvider } from './binding-admissions.js';
@@ -699,12 +700,19 @@ function compareUtf8Bytes(a: string, b: string): number {
  * part of the identity.
  */
 export function closureDigest(baseDirectory: string, relativePaths: readonly string[]): string {
+  // Bound transient memory independently of ONNX size; reuse the buffer across files.
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
   const lines = [...relativePaths]
     .map((p) => p.split(sep).join(posix.sep))
     .sort(compareUtf8Bytes)
     .map((rel) => {
       const abs = join(baseDirectory, rel.split(posix.sep).join(sep));
-      const hash = createHash('sha256').update(readFileSync(abs)).digest('hex');
+      const digest = createHash('sha256'), fd = openSync(abs, 'r');
+      try {
+        let length: number;
+        while ((length = readSync(fd, buffer, 0, buffer.length, null)) > 0) digest.update(buffer.subarray(0, length));
+      } finally { closeSync(fd); }
+      const hash = digest.digest('hex');
       return `${rel}:${hash}`;
     });
   return `sha256:${createHash('sha256').update(lines.join('\n'), 'utf8').digest('hex')}`;
