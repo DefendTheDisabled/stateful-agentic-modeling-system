@@ -95,25 +95,16 @@ interface Chunk {
   message_index: number;
   chunk_index: number;
   role: string;
-  content_hash: string;
   content: string | null;
 }
 
 const chunks = (db: Database, id: string) =>
   db
     .query<Chunk, [string]>(
-      `SELECT e.id,e.message_index,e.chunk_index,e.role,e.content_hash,f.content
+      `SELECT e.id,e.message_index,e.chunk_index,e.role,f.content
   FROM session_message_embeddings e LEFT JOIN session_content_fts f ON f.rowid=e.id WHERE e.session_id=? ORDER BY e.id`,
     )
     .all(id);
-
-const chunkById = (db: Database, id: number, session: string) =>
-  db
-    .query<Chunk, [number, string]>(
-      `SELECT e.id,e.message_index,e.chunk_index,e.role,e.content_hash,f.content
-  FROM session_message_embeddings e LEFT JOIN session_content_fts f ON f.rowid=e.id WHERE e.id=? AND e.session_id=?`,
-    )
-    .get(id, session);
 
 function remove(db: Database, id: number, vec: boolean) {
   removeSpaceFamilyVectors(db, 'sessions', [id]);
@@ -408,7 +399,14 @@ export function createSessionIndexer(
             const admission = admitted();
             if (first && (admission.certify || admission.retag))
               insertFtsRow(db, first.id, id, first.message_index, first.chunk_index, first.content!);
-            if (certify) recordCustody(db, id, admission, sourceKey);
+            if (certify) {
+              recordCustody(db, id, admission, sourceKey);
+              if (initialAdmission.certify) {
+                db.query(`INSERT INTO vector_coverage_log(vec_table,vec_rowid)
+                  SELECT 'vec_session_messages',id FROM session_message_embeddings WHERE session_id=?`).run(id);
+                needsDrain = true;
+              }
+            }
           }
           if (exclude(id, reset ? 'native projection reset; retry' : undefined)) save(db, P7_KEY, progress);
           cursor.signature = signature;
@@ -455,19 +453,22 @@ export function createSessionIndexer(
           await finishSession(false);
           continue;
         }
-        const old = chunks(db, session.id),
-          desired = messages.flatMap(m =>
-            chunkMessage(m.text).map((text, i) => ({ position: m.position, i, role: m.role, text })),
-          );
+        const old = chunks(db, session.id);
+        const desired = messages.map(message => ({ message, texts: chunkMessage(message.text) }));
         const byPosition = new Map(old.map(r => [`${r.message_index}:${r.chunk_index}`, r]));
-        const stable = new Set(
-          desired.flatMap(d => {
-            const r = byPosition.get(`${d.position}:${d.i}`);
-            return r?.role === d.role && r.content === d.text ? [r.id] : [];
-          }),
-        );
+        const rowCounts = new Map<number, number>();
+        for (const row of old) rowCounts.set(row.message_index, (rowCounts.get(row.message_index) ?? 0) + 1);
+        const stable = new Set<number>();
+        for (const { message: m, texts } of desired) {
+          if ((rowCounts.get(m.position) ?? 0) !== texts.length) continue;
+          if (texts.every((text, i) => {
+            const row = byPosition.get(`${m.position}:${i}`);
+            return row?.role === m.role && row.content === text;
+          }))
+            for (let i = 0; i < texts.length; i++) stable.add(byPosition.get(`${m.position}:${i}`)!.id);
+        }
         const moving = old.filter(r => !stable.has(r.id)),
-          exact = old.length === desired.length && stable.size === old.length;
+          exact = old.length === desired.reduce((n, m) => n + m.texts.length, 0) && stable.size === old.length;
         if (!exact) {
           // Correct rows remain in place. Only a genuine move/removal earns private coordinates and exclusion.
           if (moving.length) {
@@ -492,55 +493,30 @@ export function createSessionIndexer(
               pool.set(key, group);
             }
           const retained = new Set(stable);
-          for (const m of messages) {
-            const texts = chunkMessage(m.text);
+          for (const { message: m, texts } of desired) {
             if (texts.every((_, i) => stable.has(byPosition.get(`${m.position}:${i}`)?.id ?? -1))) continue;
+            const hits = texts.map(text => pool.get(JSON.stringify([m.role, text]))?.shift());
             await tx(slice, () => {
-              // Normalize the WHOLE message once: chunkMessage is not idempotent on its overlap output.
-              // A private position avoids the legacy partial-message INSERT OR IGNORE rule;
-              // no fresh private row escapes THIS transaction.
-              const temporary = db
-                .query<{ n: number }, []>('SELECT -coalesce(max(id),0)-1 n FROM session_message_embeddings')
-                .get()!.n;
-              const out = indexNormalizedSessionMessage({
-                samsDb: db,
-                sessionId: session.id,
-                messageIndex: temporary,
-                role: m.role,
-                fullText: m.text,
-                embeddingProvider: state.backgroundEmbeddingProvider,
-                vecAvailable: state.vecAvailable,
-                mode: 'insert-ignore',
-                manageTransaction: false,
-                custody: { admit: admitted, sourceKey },
-              });
-              if (out.rowIds.length !== texts.length) throw new Error('normalized message sink changed shape');
-              for (const freshId of out.rowIds) {
-                const fresh = chunkById(db, freshId, session.id)!,
-                  i = fresh.chunk_index;
-                if (stable.has(byPosition.get(`${m.position}:${i}`)?.id ?? -1)) {
-                  remove(db, fresh.id, state.vecAvailable);
-                  continue;
-                }
-                const candidates = pool.get(JSON.stringify([fresh.role, fresh.content])) ?? [];
-                let prior: Chunk | undefined;
-                while (candidates.length) {
-                  const r = candidates.shift()!;
-                  const actual = chunkById(db, r.id, session.id);
-                  if (!actual || actual.content !== r.content || actual.content_hash !== fresh.content_hash) continue;
-                  prior = r;
-                  break;
-                }
-                if (!prior) {
-                  db.query('UPDATE session_message_embeddings SET message_index=?,chunk_index=? WHERE id=?').run(
-                    m.position,
-                    i,
-                    fresh.id,
-                  );
-                  insertFtsRow(db, fresh.id, session.id, m.position, i, fresh.content!);
-                  continue;
-                }
-                remove(db, fresh.id, state.vecAvailable);
+              let fresh: number[] = [];
+              if (hits.every(Boolean)) admitted();
+              else {
+                fresh = indexNormalizedSessionMessage({
+                  samsDb: db,
+                  sessionId: session.id,
+                  messageIndex: m.position,
+                  role: m.role,
+                  fullText: m.text,
+                  embeddingProvider: state.backgroundEmbeddingProvider,
+                  vecAvailable: state.vecAvailable,
+                  mode: 'insert-ignore',
+                  manageTransaction: false,
+                  custody: { admit: admitted, sourceKey },
+                }).rowIds;
+                if (fresh.length !== texts.length) throw new Error('normalized message sink changed shape');
+              }
+              for (const [i, prior] of hits.entries()) {
+                if (!prior) continue;
+                if (fresh[i]) remove(db, fresh[i], state.vecAvailable);
                 db.query('UPDATE session_message_embeddings SET message_index=?,chunk_index=? WHERE id=?').run(
                   m.position,
                   i,
@@ -574,7 +550,7 @@ export function createSessionIndexer(
             await slice.maybeYield();
           }
         }
-        await finishSession(desired.length > 0, old.find(r => stable.has(r.id)));
+        await finishSession(desired.some(m => m.texts.length > 0), old.find(r => stable.has(r.id)));
         needsDrain ||= !exact;
         await slice.maybeYield();
       } catch (error) {

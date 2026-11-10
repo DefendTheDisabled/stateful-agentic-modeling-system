@@ -68,12 +68,21 @@ for(const retained of [true,false])test('P7 overlap chunks survive whole-message
   expect(expected.some(c=>chunkMessage(c).length>1)).toBe(true); // Confirms this is the non-idempotent shape, not the old uniform-paragraph fixture.
   seedSession(f.host,'s');seedMessage(f.host,'s',1,'assistant',assistant(text),'a');
   const ids=retained?f.old('s',4,text):[];f.state.backgroundEmbeddingProvider=new ProvenanceMockEmbeddingProvider();
+  const query = f.db.query.bind(f.db); let metadataInserts = 0;
+  f.db.query = ((sql: string) => {
+    if (/^\s*INSERT(?:\s+OR\s+IGNORE)?\s+INTO\s+session_message_embeddings\b/i.test(sql)) metadataInserts++;
+    return query(sql);
+  }) as typeof f.db.query;
   const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
+  f.db.query = query as typeof f.db.query;
   expect(indexProgress(f.db)).toMatchObject({state:'reconciled',excluded:{}});
   const rows=f.db.query<{id:number;message_index:number;chunk_index:number;content:string},[]>('SELECT e.id,e.message_index,e.chunk_index,f.content FROM session_message_embeddings e JOIN session_content_fts f ON f.rowid=e.id ORDER BY e.chunk_index').all();
   expect(rows.map(r=>r.content)).toEqual(expected);expect(rows.every(r=>r.message_index===0)).toBe(true);
-  if(retained)expect(rows.map(r=>r.id)).toEqual(ids);
-  else expect(f.db.query<{n:number},[]>("SELECT count(*) n FROM session_message_embeddings WHERE embedding_status='pending'").get()!.n).toBe(expected.length);
+  if(retained) { expect(rows.map(r=>r.id)).toEqual(ids); expect(metadataInserts).toBe(0); }
+  else {
+    expect(metadataInserts).toBeGreaterThan(0); // Same instrumentation sees the genuinely unmatched whole-message sink.
+    expect(f.db.query<{n:number},[]>("SELECT count(*) n FROM session_message_embeddings WHERE embedding_status='pending'").get()!.n).toBe(expected.length);
+  }
 });
 
 test('P7 SQL reader equals F10 positions; parts override inline, notices consume positions but never index',()=>{
@@ -642,4 +651,39 @@ test('P7 a failed withholding publication retains both reasons until a later wri
     a: 'Error: session text unavailable: a-message', b: 'Error: session text unavailable: b-message',
   } });
   expect((await searchIndexedSessions(f.state, f.host, { query: 'GOOD' })).results).toHaveLength(1);
+});
+
+for (const [oldPosition, append] of [[0, false], [4, false], [0, true]] as const)
+test('P7 new admission nudges a warm drain for complete rows missing 8B at ' + oldPosition + (append ? ' plus a new row' : ''), async () => {
+  const f = fixture(); seedSession(f.host, 's');
+  seedMessage(f.host, 's', 1, 'assistant', assistant('MISSING_ACTIVE_VECTOR'), 'a');
+  if (append) seedMessage(f.host, 's', 2, 'assistant', assistant('ALSO_NEW_TEXT'), 'b');
+  const id = f.old('s', oldPosition, 'MISSING_ACTIVE_VECTOR')[0];
+  f.db.query(`DELETE FROM ${f.family.lead} WHERE rowid=?`).run(id);
+  f.db.query('DELETE FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').run(f.family.lead, id);
+  f.db.query('UPDATE session_index_directories SET directory_key=NULL WHERE session_id=?').run('s');
+  const provider = fake8b(), nomic = new ProvenanceMockEmbeddingProvider();
+  f.state.backgroundEmbeddingProvider = nomic;
+  const runner = createSessionIndexer(f.state, f.activation, () => f.host);
+  const nudges: Promise<unknown>[] = [];
+  const runtime = createEmbeddingRecoveryRuntime({ db: f.db, dbPath: f.state.dbPath, owner: f.activation.owner,
+    provider: nomic, vecAvailable: true, signal: f.activation.abort.signal, watcher: () => null,
+    sessionRunner: runner, spaceResolver: resolverFor(provider),
+    runOwned: (kind, work) => f.activation.run(kind, work), schedule: f.activation.schedule.bind(f.activation) });
+  // Observe work discovery, not the existing scheduler: deliver its post-commit callback deterministically.
+  runtime.nudge = () => { nudges.push(runtime.resume('nudge')); };
+  const unbind = bindEmbeddingRecovery(f.db, runtime);
+  f.activation.own('warm-admission-recovery', () => { runtime.dispose(); unbind(); });
+  await runtime.resume('startup'); await runtime.whenIdle(); // Full zero count while the old rows are not yet admitted own.
+  expect(provider.calls.flat()).toHaveLength(0);
+  runner.start('startup'); await runner.whenIdle();
+  await Promise.all(nudges); await runtime.whenIdle();
+  expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled', excluded: {} });
+  expect(f.db.query('SELECT id,message_index FROM session_message_embeddings WHERE session_id=? AND message_index=0').all('s'))
+    .toEqual([{ id, message_index: 0 }]);
+  expect(nudges.length).toBeGreaterThan(0);
+  const nudged = provider.calls.flat().length;
+  await runtime.resume('maintenance'); await runtime.whenIdle(); // Positive control: the same existing drain can fill it.
+  expect(provider.calls.flat()).toHaveLength(append ? 2 : 1); // Never blanket refill an already-current vector.
+  expect(nudged).toBe(append ? 2 : 1); // An extra explicit full resume must not be what made the new admission visible.
 });
