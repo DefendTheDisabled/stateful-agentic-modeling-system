@@ -51,7 +51,7 @@ export const TOASTS = Object.freeze({
   } as const),
 });
 export type OutageSelector = keyof typeof TOASTS;
-export const PLUGIN_OPTION_NAMES = ['projectRoots', 'federationRoot', 'stateManager'] as const;
+export const PLUGIN_OPTION_NAMES = ['projectRoots', 'projectRootsExclude', 'federationRoot', 'stateManager'] as const;
 export type PluginOptionName = (typeof PLUGIN_OPTION_NAMES)[number];
 export interface Toast { readonly title: string; readonly message: string; readonly variant: 'info' | 'warning'; readonly duration: number }
 export interface Outage {

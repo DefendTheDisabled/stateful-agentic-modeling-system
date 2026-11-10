@@ -22,24 +22,28 @@ function canonical(path: string): string {
 }
 
 export function projectRootsPolicy(options: Record<string, unknown> = {}) {
-  const contained = Object.hasOwn(options, 'projectRoots');
-  const values = options.projectRoots;
-  let invalid = contained && (!Array.isArray(values) || !values.every(absolute));
-  let roots: string[] = [];
-  if (contained && !invalid) {
-    try { roots = (values as string[]).map(canonical); } catch { invalid = true; }
-  }
+  const keys = ['projectRoots', 'projectRootsExclude'] as const;
+  const contained = keys.some(key => Object.hasOwn(options, key));
+  const invalidOptions: Array<(typeof keys)[number]> = [];
+  const [roots, exclusions] = keys.map(key => {
+    if (!Object.hasOwn(options, key)) return undefined;
+    const values = options[key];
+    if (!Array.isArray(values) || !values.every(absolute)) { invalidOptions.push(key); return []; }
+    try { return (values as string[]).map(canonical); }
+    catch { invalidOptions.push(key); return []; }
+  });
   const allows = (path: string): boolean => {
-    if (!contained) return true; // normal default: no probe and no new restriction
-    if (invalid || roots.length === 0) return false;
+    if (invalidOptions.length || roots?.length === 0) return false;
+    if (!contained || roots === undefined && !exclusions?.length) return true; // unrestricted: no target probe
     try {
       const target = canonical(path);
-      return roots.some(root => { const suffix = relative(root, target);
-        return suffix === '' || suffix !== '..' && !suffix.startsWith('..\\') && !suffix.startsWith('../') && !isAbsolute(suffix); });
+      const matches = (root: string) => { const suffix = relative(root, target);
+        return suffix === '' || suffix !== '..' && !suffix.startsWith('..\\') && !suffix.startsWith('../') && !isAbsolute(suffix); };
+      return !(exclusions ?? []).some(matches) && (roots === undefined || roots.some(matches));
     } catch { return false; }
   };
-  return { contained, invalid, allows, admit(path: string): void {
-    if (!allows(path)) throw new SAMSError('OUTSIDE_PROJECT_ROOTS', "SAMS will not access storage outside this OpenCode home's projectRoots.");
+  return { contained, invalid: invalidOptions.length > 0, invalidOptions, allows, admit(path: string): void {
+    if (!allows(path)) throw new SAMSError('OUTSIDE_PROJECT_ROOTS', "SAMS will not access storage outside this OpenCode home's projectRoots or under its projectRootsExclude.");
   } };
 }
 

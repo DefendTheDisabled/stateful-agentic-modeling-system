@@ -45,12 +45,11 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     const outage = await registerOutage(context, activation);
     const pluginOptions = context.options ?? {};
     const roots = projectRootsPolicy(pluginOptions);
-    const invalidOptions: PluginOptionName[] = roots.invalid ? ['projectRoots'] : [];
+    const invalidOptions: PluginOptionName[] = [...roots.invalidOptions];
     let federationRoot: string | false = false;
     if (roots.contained || Object.hasOwn(pluginOptions, 'federationRoot')) {
       try {
         federationRoot = containedFederationRoot(pluginOptions);
-        if (roots.contained && !roots.invalid && federationRoot !== false && !roots.allows(federationRoot)) invalidOptions.push('federationRoot');
       } catch { invalidOptions.push('federationRoot'); }
     }
     try { validateStateManagerOverrides(pluginOptions.stateManager); } catch { invalidOptions.push('stateManager'); }
