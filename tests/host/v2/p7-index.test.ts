@@ -747,3 +747,60 @@ test('P7 new admission nudges a warm drain for complete rows missing 8B at ' + o
   expect(provider.calls.flat()).toHaveLength(append ? 2 : 1); // Never blanket refill an already-current vector.
   expect(nudged).toBe(append ? 2 : 1); // An extra explicit full resume must not be what made the new admission visible.
 });
+
+test('P7 same-activation retry hands off retained vector work after an earlier sink already committed new custody', async () => {
+  const f = fixture(); seedSession(f.host, 's');
+  for (const [i, text] of ['RETRY_MISSING_ACTIVE', 'RETRY_SECOND_RETAINED', 'RETRY_NEW_TEXT'].entries())
+    seedMessage(f.host, 's', i + 1, 'assistant', assistant(text), 'a' + i);
+  const missing = f.old('s', 0, 'RETRY_MISSING_ACTIVE')[0];
+  const second = f.old('s', 1, 'RETRY_SECOND_RETAINED')[0];
+  f.db.query(`DELETE FROM ${f.family.lead} WHERE rowid=?`).run(missing);
+  f.db.query('DELETE FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').run(f.family.lead, missing);
+  f.db.query('UPDATE session_index_directories SET directory_key=NULL WHERE session_id=?').run('s');
+  const provider = fake8b(), nomic = new ProvenanceMockEmbeddingProvider();
+  f.state.backgroundEmbeddingProvider = nomic;
+  const runner = createSessionIndexer(f.state, f.activation, () => f.host);
+  const nudges: Promise<unknown>[] = [];
+  const runtime = createEmbeddingRecoveryRuntime({ db: f.db, dbPath: f.state.dbPath, owner: f.activation.owner,
+    provider: nomic, vecAvailable: true, signal: f.activation.abort.signal, watcher: () => null,
+    sessionRunner: runner, spaceResolver: resolverFor(provider),
+    runOwned: (kind, work) => f.activation.run(kind, work), schedule: f.activation.schedule.bind(f.activation) });
+  runtime.nudge = () => { nudges.push(runtime.resume('nudge')); };
+  const unbind = bindEmbeddingRecovery(f.db, runtime);
+  f.activation.own('retry-admission-recovery', () => { runtime.dispose(); unbind(); });
+  await runtime.resume('startup'); await runtime.whenIdle();
+  expect(provider.calls.flat()).toHaveLength(0); // Tracker is warm while these rows are still non-own.
+  expect(f.db.query('SELECT count(*) n FROM ' + f.family.lead).get()).toEqual({ n: 0 });
+  // The actual post-warm state has no active vectors: two retained rows plus the later new text are owed.
+  const query = f.db.query.bind(f.db); let injected = false;
+  f.db.query = ((sql: string) => {
+    const statement = query(sql);
+    if (!sql.includes('INSERT INTO project_meta')) return statement;
+    return new Proxy(statement, { get(t, p) {
+      if (p === 'run') return (...args: any[]) => {
+        if (!injected && args[0] === 'session_v2_cursor:s' && JSON.parse(args[1]).signature) {
+          injected = true; throw new Error('synthetic final cursor failure after text custody');
+        }
+        return (t.run as any)(...args);
+      };
+      const value = Reflect.get(t, p); return typeof value === 'function' ? value.bind(t) : value;
+    } });
+  }) as typeof f.db.query;
+  runner.start('startup'); await runner.whenIdle();
+  f.db.query = query as typeof f.db.query;
+  await Promise.all(nudges); await runtime.whenIdle();
+  expect(injected).toBe(true);
+  expect(f.db.query<{ directory_key: string | null }, []>("SELECT directory_key FROM session_index_directories WHERE session_id='s'").get()!.directory_key).not.toBeNull();
+  expect(f.db.query("SELECT 1 FROM session_content_fts WHERE content='RETRY_NEW_TEXT'").get()).not.toBeNull();
+  expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled', excluded: { s: expect.stringContaining('synthetic final cursor failure') } });
+  runner.start('startup'); await runner.whenIdle(); // SAME runner/activation, now already certified by the first sink.
+  await Promise.all(nudges); await runtime.whenIdle();
+  expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled', excluded: {} });
+  expect(f.db.query('SELECT id,message_index FROM session_message_embeddings WHERE id IN (?,?) ORDER BY id').all(missing, second))
+    .toEqual([{ id: missing, message_index: 0 }, { id: second, message_index: 1 }]);
+  const nudged = provider.calls.flat().length;
+  await runtime.resume('maintenance'); await runtime.whenIdle(); // Same drain can fill anything discovery missed.
+  expect(provider.calls.flat()).toHaveLength(3);
+  expect(new Set(provider.calls.flat())).toEqual(new Set(['RETRY_MISSING_ACTIVE', 'RETRY_SECOND_RETAINED', 'RETRY_NEW_TEXT']));
+  expect(nudged).toBe(3); // Maintenance must add nothing; retry itself hands work to the existing nudge path.
+});

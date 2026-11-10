@@ -132,7 +132,6 @@ interface SessionPass {
   cursor: Cursor;
   revision: Cursor['revision'];
   signature: string;
-  newAdmission: boolean;
   admit: () => Extract<ReturnType<typeof admitSession>, { ok: true }>;
 }
 
@@ -336,7 +335,6 @@ export function createSessionIndexer(
           cursor,
           revision,
           signature,
-          newAdmission: initialAdmission.certify,
           admit: () => {
             const admission = admitSession(db, host, id, ownership, source.facts(id));
             if (!admission.ok) throw new Error('native session lost custody');
@@ -598,7 +596,7 @@ export function createSessionIndexer(
 
   async function finishSession(pass: IndexPass, work: SessionPass, changes: SessionChanges, certify: boolean) {
     const { source, sourceKey, slice, progress } = pass;
-    const { id, cursor, revision, signature, admit, newAdmission } = work;
+    const { id, cursor, revision, signature, admit } = work;
     await tx(slice, () => {
       const now = source.revision(id);
       const reset = now.life !== revision.life || now.removed > revision.event
@@ -608,11 +606,10 @@ export function createSessionIndexer(
         const admission = admit();
         if (certify) {
           recordCustody(db, id, admission, sourceKey);
-          if (newAdmission) {
-            db.query(`INSERT INTO vector_coverage_log(vec_table,vec_rowid)
-              SELECT 'vec_session_messages',id FROM session_message_embeddings WHERE session_id=?`).run(id);
-            pass.needsDrain = true;
-          }
+          // An earlier sink may already have earned custody before a failed pass. Publish full-pass eligibility again.
+          db.query(`INSERT INTO vector_coverage_log(vec_table,vec_rowid)
+            SELECT 'vec_session_messages',id FROM session_message_embeddings WHERE session_id=?`).run(id);
+          pass.needsDrain = true;
         }
       }
       if (exclude(pass, id, reset ? 'native projection reset; retry' : undefined)) save(db, P7_KEY, progress);
