@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-11-08T22:19-06:00 — CP-stm-126 C9: session_agents gains the served-model columns; assessments are written with sams_assessment (patterns 9-11), pattern 10 reads one agent model's attributed rows, and ordinary write mode no longer reaches the table. Earlier history is in Git.
+Edited by: Partner-GPT 2026-11-10T13:56-06:00 — CP-stm-107 n21: retain CP-stm-126's sams_assessment patterns and served-model columns instead of the v1 transitional notes-prefix protocol. Earlier history is in Git.
 
 ## Purpose
 
