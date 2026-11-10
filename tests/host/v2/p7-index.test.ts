@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { EncodedSessionMessage } from '@sams/opencode-v2';
@@ -42,7 +42,11 @@ function fixture() {
     federation:{current:{state:'disabled'}},federationDb:null,federationReadDb:null} as unknown as SAMSPluginState;
   for(const [k,v] of [['project_name','p7'],['project_uuid','p7'],['backup_change_counter','0']]) db.query('INSERT OR REPLACE INTO project_meta(key,value) VALUES (?,?)').run(k,v);
   const family=arrange(db,'sessions','active');
-  cleanups.push(async()=>{ await activation.cleanup(); host.close(); db.close(); rmSync(root,{recursive:true,force:true}); });
+  cleanups.push(async()=>{
+    await activation.cleanup(); host.close(); db.close();
+    // The existing supervisor removes its owned temp tree after the worker exits.
+    // Do not race per-fixture rmdir against Windows SQLite file release after close().
+  });
   const old=(session:string,position:number,text:string,role:'user'|'assistant'='assistant',vector=true)=>{
     certifySession(db,session,directoryKey(project)!,directoryKey(join(root,'v1.db'))!);
     const out=indexNormalizedSessionMessage({samsDb:db,sessionId:session,messageIndex:position,fullText:text,role,
@@ -125,6 +129,59 @@ test('P7 imported user scope excludes generated file/subtask prose without delet
   seedMessage(f.host,'s',2,'synthetic',{text:'ORIGINAL_SYNTH\n\nThe following tool was executed by the user',metadata:{v1_subtasks:{version:1,parts:[{}]}}},'u_1');
   f.host.query("UPDATE session_message SET time_created=1000 WHERE id='u_1'").run();
   expect(new IndexSource(f.host).page('s',-1,0).map(r=>r.text)).toEqual([authored,'ORIGINAL_SYNTH']);
+});
+
+test('P7 copied imported user scope is withheld when Core has no durable original-row map; direct and native text survive', async () => {
+  const f = fixture(), generated = '[Local file reference: SCOPE_GENERATED_SENTINEL]';
+  for (const id of ['direct', 'fork', 'native']) seedSession(f.host, id);
+  f.host.exec(`CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT);
+    CREATE TABLE part(id TEXT,message_id TEXT,session_id TEXT,data TEXT);`);
+  f.host.query('INSERT INTO message VALUES (?,?,?,?)').run('original-user', 'direct', 1000, JSON.stringify({ role: 'user' }));
+  f.host.query('INSERT INTO part VALUES (?,?,?,?)').run('p1', 'original-user', 'direct', JSON.stringify({ type: 'text', text: 'DIRECT_AUTHORED' }));
+  f.host.query('INSERT INTO part VALUES (?,?,?,?)').run('p2', 'original-user', 'direct', JSON.stringify({ type: 'file', url: 'file:///absent' }));
+  const imported = { acf: { importedV1: true } };
+  seedMessage(f.host, 'direct', 1, 'user', { text: 'DIRECT_AUTHORED\n\n' + generated, metadata: imported }, 'original-user');
+  // Core preserves importedV1/body but remaps IDs on fork; its S11 exact map is a live fact, not stored row provenance.
+  seedMessage(f.host, 'fork', 1, 'user', { text: 'DIRECT_AUTHORED\n\n' + generated, metadata: imported }, 'copied-user');
+  seedMessage(f.host, 'fork', 2, 'synthetic', { text: 'COPIED_SUBTASK_PROSE', metadata: imported }, 'copied-synthetic');
+  seedMessage(f.host, 'fork', 3, 'user', { text: 'COLLATERAL_NATIVE_TEXT' }, 'fork-new-user');
+  seedMessage(f.host, 'native', 1, 'user', { text: generated }, 'authored-lookalike');
+  const retained = f.old('fork', 0, 'RETAINED_ORIGINAL_TEXT', 'user')[0];
+  const runner = createSessionIndexer(f.state, f.activation, () => f.host);
+  runner.start('startup'); await runner.whenIdle();
+  const progress = indexProgress(f.db)!;
+  expect(progress).toMatchObject({ state: 'reconciled', excluded: { fork: expect.stringContaining('imported user text scope unavailable') } });
+  expect(Object.keys(progress.excluded!)).toEqual(['fork']);
+  expect(f.db.query('SELECT content FROM session_content_fts WHERE rowid=?').get(retained)).toEqual({ content: 'RETAINED_ORIGINAL_TEXT' });
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'DIRECT_AUTHORED' })).results.map(r => r.session_id)).toEqual(['direct']);
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'SCOPE_GENERATED_SENTINEL' })).results.map(r => r.session_id)).toEqual(['native']);
+  await expect(searchIndexedSessions(f.state, f.host, { query: 'RETAINED_ORIGINAL_TEXT', session_id: 'fork' })).rejects.toThrow('imported user text scope unavailable');
+  // Synthetic parity cost: one withheld session of three, three public messages of five (including one native continuation).
+  const withheld = JSON.stringify(Object.keys(progress.excluded!));
+  expect(f.host.query<{ n: number }, [string]>('SELECT count(*) n FROM session_v2 WHERE id IN (SELECT value FROM json_each(?))').get(withheld)!.n).toBe(1);
+  expect(f.host.query<{ n: number }, [string]>('SELECT count(*) n FROM session_message WHERE session_id IN (SELECT value FROM json_each(?))').get(withheld)!.n).toBe(3);
+  expect(f.host.query<{ n: number }, []>('SELECT count(*) n FROM session_message').get()!.n).toBe(5);
+});
+
+test('P7 marked imported text without legacy parts is withheld, but copyOf stays outside F10 and native marker lookalikes remain', async () => {
+  const f = fixture(), text = '[Local file reference: AUTHORED_LOOKALIKE]';
+  for (const id of ['missing', 'native']) seedSession(f.host, id);
+  seedMessage(f.host, 'missing', 1, 'user', { text: 'UNPROVEN_IMPORTED_TEXT', metadata: { acf: { importedV1: true } } }, 'missing-original');
+  seedMessage(f.host, 'native', 1, 'user', { text: 'PRIVATE_COPY', metadata: { acf: { importedV1: true, copyOf: 'missing-original' } } }, 'handover-copy');
+  seedMessage(f.host, 'native', 2, 'user', { text, metadata: { acf: { importedV1: 'true' } } }, 'native-string-marker');
+  seedMessage(f.host, 'native', 3, 'synthetic', { text: 'NOTICE_SECRET', metadata: { acf: { importedV1: true }, stored_notice: { producer: 'isc', key: 'notice' } } }, 'notice');
+  const runner = createSessionIndexer(f.state, f.activation, () => f.host);
+  runner.start('startup'); await runner.whenIdle();
+  expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled', excluded: { missing: expect.stringContaining('imported user text scope unavailable') } });
+  expect(Object.keys(indexProgress(f.db)!.excluded!)).toEqual(['missing']);
+  expect(new IndexSource(f.host).page('native', -1, 0).map(r => ({ position: r.position, text: r.text })))
+    .toEqual([{ position: 0, text }, { position: 1, text: '' }]);
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'AUTHORED_LOOKALIKE' })).results[0]).toMatchObject({ session_id: 'native', message_index: 0 });
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'UNPROVEN_IMPORTED_TEXT' })).results).toHaveLength(0);
+  // Separate no-legacy fixture: one of two sessions, one of three public positions; four raw rows.
+  expect(f.host.query<{ n: number }, []>("SELECT count(*) n FROM session_message WHERE json_type(data,'$.metadata.acf.copyOf') IS NOT 'text'").get()!.n).toBe(3);
+  expect(f.host.query<{ n: number }, []>("SELECT count(*) n FROM session_message WHERE session_id='missing'").get()!.n).toBe(1);
+  expect(indexStatus(f.db)!.withheld_sessions).toBe(1);
 });
 
 test('P7 rowid permutation retains exact 8B vector/provenance; retires unreadable rows; idempotent keyword/read coordinates',async()=>{

@@ -1,4 +1,5 @@
-/** P7 bulk text reader, bound to Core 011c55d8ae. No host iterator/snapshot crosses a yield.
+/** P7 bulk text reader, targeting Core dcafd401ec. Native qualification is separate.
+ * No host iterator/snapshot crosses a yield.
  * Mirrors §5.5/publicProjection and SessionLegacy's compaction upgrade, not P3's stimulus.
  * SQL returns text only: native session_part wins over imported inline assistant content.
  */
@@ -170,6 +171,7 @@ export class IndexSource {
           text: string;
           created: number;
           notice: number;
+          imported: number | null;
           position: number;
           completed: number;
         },
@@ -177,6 +179,7 @@ export class IndexSource {
       >(
         `
       SELECT m.id,m.seq,m.type,m.time_created created,
+      (json_type(m.data,'$.metadata.acf.importedV1')='true') imported,
       (m.type!='assistant' OR json_extract(m.data,'$.time.completed') IS NOT NULL) completed,
       (m.type='synthetic' AND json_type(m.data,'$.metadata.stored_notice') IS NOT NULL AND json_type(m.data,'$.metadata.stored_notice')!='null') notice,
       CASE WHEN m.type IN ('user','synthetic') THEN json_extract(m.data,'$.text')
@@ -195,7 +198,8 @@ export class IndexSource {
       if (row.text !== null && typeof row.text !== 'string') throw new Error(`session text unavailable: ${row.id}`);
       const role = row.type === 'assistant' || row.type === 'compaction' ? 'assistant' : 'user';
       let text = row.notice ? '' : (row.text ?? '');
-      if (text && role === 'user' && this.legacy) text = this.importedUserText(id, row.id, row.created, row.type, text);
+      if (text && role === 'user' && (this.legacy || row.imported))
+        text = this.importedUserText(id, row.id, row.created, row.type, text, !!row.imported);
       return {
         id: row.id,
         seq: row.seq,
@@ -208,22 +212,29 @@ export class IndexSource {
   }
 
   /** Retained v1 text parts distinguish authored lookalikes from importer-added file/subtask prose.
-   * Generated mixed-user IDs have a collision-safe numeric suffix; the original always exists.
+   * Direct imports' mixed-user IDs have a collision-safe numeric suffix; copies may lose that origin.
    */
-  private importedUserText(session: string, id: string, created: number, type: string, visible: string): string {
-    const origins = this.db
-      .query<{ id: string; notice: number }, [string, number]>(
+  private importedUserText(
+    session: string, id: string, created: number, type: string, visible: string, imported: boolean,
+  ): string {
+    const origins = this.legacy
+      ? this.db.query<{ id: string; notice: number }, [string, number]>(
         `SELECT id,(json_extract(data,'$.notice') IS NOT NULL) notice
       FROM message WHERE session_id=? AND time_created=?
       AND json_extract(data,'$.role')='user' ORDER BY length(id) DESC`,
       )
-      .all(session, created);
+        .all(session, created)
+      : [];
     const origin = origins.find(
       row =>
         row.id === id
         || (type === 'synthetic' && id.startsWith(row.id + '_') && /^[1-9][0-9]*$/.test(id.slice(row.id.length + 1))),
     );
-    if (!origin) return visible;
+    if (!origin) {
+      // S11's exact map is a live ContextLifecycle fact. Stored fork parent/seq is not incarnation proof.
+      if (imported) throw new Error(`imported user text scope unavailable: ${id}`);
+      return visible;
+    }
     if (origin.notice) return '';
     const parts = this.db
       .query<
