@@ -27,6 +27,15 @@ const mode = process.argv[2];
 let result: unknown;
 if (mode === 'formula') {
   result = { runtime: resolveRuntimeDirectoryWithBranch(), models: resolveModelsRoot() };
+} else if (mode === 'invalid-policy') {
+  let io = 0;
+  const block = () => { io++; throw Object.assign(new Error('S04 policy reached artifact I/O'), { code: 'ENOENT' }); };
+  const spies = [spyOn(fs, 'statSync').mockImplementation(block), spyOn(fs, 'readFileSync').mockImplementation(block)];
+  try {
+    const availability = configuredModelAbsence(CONFIG_DEFAULTS), provider = availability.provider;
+    result = { modelWork: availability.modelWork, cause: provider?.startRefusal?.cause, action: provider?.setup_action,
+      modelId: provider?.modelId, dimensions: provider?.dimensions, document: await provider?.embedDocument('synthetic'), io };
+  } finally { for (const spy of spies) spy.mockRestore(); }
 } else if (mode === 'invalid') {
   let io = 0, probes = 0;
   const block = () => { io++; throw Object.assign(new Error('S04 unexpected model/broker I/O'), { code: 'ENOENT' }); };

@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
 import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';
@@ -90,6 +90,9 @@ test('S04c operator resources copy byte-exact at the paths named by status, with
   expect(PACKET_OPERATOR_RESOURCES).toContain('scripts/vector-space.ts');
   expect(PACKET_OPERATOR_RESOURCES).toContain('docs/gpu-incident-diagnosis.md');
   expect(PACKET_OPERATOR_RESOURCES).toContain('docs/embedding-incident-containment.md');
+  // ISC 17080 retains the dated argv evidence, not the withdrawn maintained operator.
+  expect(PACKET_OPERATOR_RESOURCES).not.toContain('scripts/v2/embedding-launch-plan.ts');
+  expect(existsSync(join(source, 'scripts/v2/embedding-launch-plan.ts'))).toBe(false);
 });
 
 test.skipIf(process.platform !== 'win32')('S04c release: real fixture processes, confusable prefixes, old-service identity and deletion-access controls', () => {

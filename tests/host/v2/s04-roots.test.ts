@@ -74,6 +74,28 @@ test('S04 invalid roots: both compositions refuse before model/broker I/O; facts
   }
 });
 
+test('S04 invalid join-only: v2 names the policy before artifact I/O and disables model work', () => {
+  for (const value of ['0', 'false', 'true', ' ', '01']) {
+    const result = child('invalid-policy', { SAMS_BROKER_JOIN_ONLY: value });
+    expect(result).toMatchObject({ cause: 'broker_join_only_invalid', modelWork: false,
+      modelId: 'unavailable', dimensions: 0, document: null, io: 0 });
+    expect(result.action).toContain('SAMS_BROKER_JOIN_ONLY');
+  }
+});
+
+test('S04 invalid join-only: keyword files work, vectors stay pending and one local warning names the key', () => {
+  const result = child('setup', { SAMS_BROKER_JOIN_ONLY: 'false' });
+  expect(result).toMatchObject({ modelWork: false, indexed: 'indexed', drained: 0, hits: 1,
+    pending: [{ embedding_status: 'pending' }], embeddingService: { available: false, detail: 'broker_join_only_invalid' } });
+  expect(result.warnings).toHaveLength(1); expect(result.warnings[0]).toContain('SAMS_BROKER_JOIN_ONLY');
+  expect(result.current.outages[0].setupAction).toContain('SAMS_BROKER_JOIN_ONLY');
+  for (const value of ['', '1']) {
+    const valid = child('missing', { SAMS_BROKER_JOIN_ONLY: value });
+    expect(valid).toMatchObject({ modelWork: false, hits: 1, embeddingService: { available: false, detail: 'model_artifacts_missing' } });
+    expect(valid.warnings).toEqual([]);
+  }
+}, 120000);
+
 test('S04 v2 refusal lanes keep keyword files usable, vectors pending, model work off and one named warning', () => {
   for (const key of keys) {
     const result = child('setup', { [key]: 'relative-address' });
