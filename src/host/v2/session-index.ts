@@ -116,6 +116,33 @@ interface Cursor {
   revision: ReturnType<IndexSource['revision']>;
 }
 
+interface IndexPass {
+  host: Database;
+  source: IndexSource;
+  sourceKey: string;
+  ownership: SessionOwnership;
+  slice: SliceController;
+  progress: IndexProgress;
+  needsDrain: boolean;
+  publicationDirty: boolean;
+}
+
+interface SessionPass {
+  id: string;
+  cursor: Cursor;
+  revision: Cursor['revision'];
+  signature: string;
+  newAdmission: boolean;
+  admit: () => Extract<ReturnType<typeof admitSession>, { ok: true }>;
+}
+
+interface SessionChanges {
+  delta: boolean;
+  messages: IndexMessage[];
+  publicCount: number;
+  lastPublicSeq: number;
+}
+
 const CURSOR = 'session_v2_cursor:';
 
 export function createSessionIndexer(
@@ -155,7 +182,6 @@ export function createSessionIndexer(
   };
 
   async function run() {
-    let needsDrain = false;
     const slice = slicer();
     await slice.yield();
     slice.throwIfAborted();
@@ -225,7 +251,6 @@ export function createSessionIndexer(
       onlyCleanup = cleanupOnly && initiallyReady;
     scan = false;
     cleanupOnly = false;
-    let publicationDirty = false;
     const targets = new Map<string, ReturnType<IndexSource['facts']>>();
     if (full) {
       const own = db
@@ -252,16 +277,15 @@ export function createSessionIndexer(
     }
     for (const id of dirty) targets.set(id, source.facts(id));
     dirty.clear();
-    const exclude = (id: string, reason?: string) => {
-      if (progress.excluded![id] === reason) return false;
-      publicationDirty = true;
-      if (reason) progress.excluded![id] = reason;
-      else delete progress.excluded![id];
-      progress.epoch = crypto.randomUUID();
-      return true;
-    };
-    const publish = async (id: string, reason?: string) => {
-      if (exclude(id, reason)) await tx(slice, () => save(db, P7_KEY, progress));
+    const pass: IndexPass = {
+      host,
+      source,
+      sourceKey,
+      ownership,
+      slice,
+      progress,
+      needsDrain: false,
+      publicationDirty: false,
     };
     for (const [id, session] of targets) {
       let cursor: Cursor;
@@ -286,49 +310,7 @@ export function createSessionIndexer(
       try {
         slice.throwIfAborted();
         if (!session) {
-          const gone = chunks(db, id);
-          if (!gone.length) {
-            if (progress.excluded![id]) await publish(id);
-            continue;
-          }
-          const legacy = source.legacyFacts(id);
-          const producer = db
-            .query<{ source_key: string | null }, [string]>(
-              'SELECT source_key FROM session_index_directories WHERE session_id=? AND directory_key IS NOT NULL',
-            )
-            .get(id)?.source_key;
-          if (!producer || (nativeEra ? producer !== sourceKey : !legacy || !admitSession(db, host, id, ownership, legacy).ok)) {
-            await publish(id, 'absence is not established in the producing/imported store');
-            continue;
-          }
-          const absent = () => {
-            if (
-              source.facts(id)
-              || !db.query('SELECT 1 FROM session_index_directories WHERE session_id=? AND source_key=? AND directory_key IS NOT NULL').get(id, producer)
-              || (!nativeEra && !admitSession(db, host, id, ownership, source.legacyFacts(id)).ok)
-            )
-              throw new Error('native session absence/custody changed');
-          };
-          await publish(id, 'no native-readable session');
-          for (let at = 0; at < gone.length; ) {
-            await tx(slice, () => {
-              absent();
-              do {
-                deleteSessionIndexRow(db, gone[at++].id, state.vecAvailable);
-                progress.absent_session_chunks = (progress.absent_session_chunks ?? 0) + 1;
-              } while (at < gone.length && !slice.shouldYield());
-              save(db, CURSOR + id, cursor);
-              save(db, P7_KEY, progress);
-            });
-            await slice.maybeYield();
-          }
-          await tx(slice, () => {
-            absent();
-            if (!count(id)) deleteCatalogRow(db, id);
-            cursor.count = 0;
-            save(db, CURSOR + id, cursor);
-          });
-          await publish(id);
+          await retireAbsent(pass, id, cursor, nativeEra);
           continue;
         }
         // Core commits appends and changed-ID stamps above this pre-read watermark.
@@ -343,205 +325,33 @@ export function createSessionIndexer(
         if (!initialAdmission.ok) {
           const reason = initialAdmission.detail ?? initialAdmission.reason;
           if (!count(id)) {
-            if (progress.excluded![id]) await publish(id);
+            if (progress.excluded![id]) await publish(pass, id);
             continue;
           }
-          await publish(id, reason);
+          await publish(pass, id, reason);
           continue;
         }
-        const admitted = () => {
-          const admission = admitSession(db, host, session.id, ownership, source.facts(session.id));
-          if (!admission.ok) throw new Error('native session lost custody');
-          return admission;
+        const work: SessionPass = {
+          id,
+          cursor,
+          revision,
+          signature,
+          newAdmission: initialAdmission.certify,
+          admit: () => {
+            const admission = admitSession(db, host, id, ownership, source.facts(id));
+            if (!admission.ok) throw new Error('native session lost custody');
+            return admission;
+          },
         };
-        const messages: IndexMessage[] = [];
-        const delta =
-          positionsKnown
-          && !!cursor.signature
-          && cursor.count === count(id)
-          && !progress.excluded![id]
-          && revision.life === cursor.revision.life
-          && revision.removed <= cursor.revision.event
-          && revision.event >= cursor.revision.event
-          && !source.shifted(id, cursor.revision.event);
-        let publicCount = delta ? cursor.publicCount! : 0,
-          lastPublicSeq = delta ? cursor.lastPublicSeq! : -1;
-        if (delta)
-          for (const seq of source.updated(id, cursor.revision.event, lastPublicSeq)) {
-            const position = source.position(id, seq, lastPublicSeq, publicCount),
-              row = source.page(id, seq - 1, position, 1, seq)[0];
-            if (row) messages.push(row);
-            await slice.maybeYield();
-          }
-        for (let seq = lastPublicSeq; ; ) {
-          const page = source.page(id, seq, publicCount);
-          if (!page.length) break;
-          messages.push(...page);
-          seq = lastPublicSeq = page.at(-1)!.seq;
-          publicCount += page.length;
-          await slice.maybeYield();
-          slice.throwIfAborted();
-        }
-        const finishSession = async (certify: boolean) => tx(slice, () => {
-          const now = source.revision(id);
-          const reset = now.life !== revision.life || now.removed > revision.event
-            || now.event < revision.event || source.shifted(id, revision.event);
-          if (reset) dirty.add(id);
-          else {
-            const admission = admitted();
-            if (certify) {
-              recordCustody(db, id, admission, sourceKey);
-              if (initialAdmission.certify) {
-                db.query(`INSERT INTO vector_coverage_log(vec_table,vec_rowid)
-                  SELECT 'vec_session_messages',id FROM session_message_embeddings WHERE session_id=?`).run(id);
-                needsDrain = true;
-              }
-            }
-          }
-          if (exclude(id, reset ? 'native projection reset; retry' : undefined)) save(db, P7_KEY, progress);
-          cursor.signature = signature;
-          cursor.revision = revision;
-          cursor.count = count(id);
-          cursor.publicCount = publicCount;
-          cursor.lastPublicSeq = lastPublicSeq;
-          save(db, CURSOR + id, cursor);
-        });
-        if (delta) {
-          for (const m of messages) {
-            if (m.role === 'assistant' && !m.completed) continue;
-            await tx(slice, () => {
-              if (!m.text) {
-                admitted();
-                for (const r of db
-                  .query<{ id: number }, [string, number]>(
-                    'SELECT id FROM session_message_embeddings WHERE session_id=? AND message_index=?',
-                  )
-                  .all(id, m.position))
-                  deleteSessionIndexRow(db, r.id, state.vecAvailable);
-              }
-              const out = indexNormalizedSessionMessage({
-                samsDb: db,
-                sessionId: id,
-                messageIndex: m.position,
-                role: m.role,
-                fullText: m.text,
-                embeddingProvider: state.backgroundEmbeddingProvider,
-                vecAvailable: state.vecAvailable,
-                mode: 'replace-if-changed',
-                manageTransaction: false,
-                custody: { admit: admitted, sourceKey },
-              });
-              needsDrain ||= out.changed || out.embeddedQueued;
-              cursor.count = count(id);
-              cursor.publicCount = publicCount;
-              cursor.lastPublicSeq = lastPublicSeq;
-              save(db, CURSOR + id, cursor);
-            });
-            options.onSlice?.();
-            await slice.maybeYield();
-          }
-          await finishSession(false);
+        const changes = await readChanges(pass, work, positionsKnown);
+        if (changes.delta) {
+          await applyDelta(pass, work, changes);
+          await finishSession(pass, work, changes, false);
           continue;
         }
-        const old = chunks(db, session.id);
-        const desired = messages.map(message => ({ message, texts: chunkMessage(message.text) }));
-        const byPosition = new Map(old.map(r => [`${r.message_index}:${r.chunk_index}`, r]));
-        const rowCounts = new Map<number, number>();
-        for (const row of old) rowCounts.set(row.message_index, (rowCounts.get(row.message_index) ?? 0) + 1);
-        const stable = new Set<number>();
-        for (const { message: m, texts } of desired) {
-          if ((rowCounts.get(m.position) ?? 0) !== texts.length) continue;
-          if (texts.every((text, i) => {
-            const row = byPosition.get(`${m.position}:${i}`);
-            return row?.role === m.role && row.content === text;
-          }))
-            for (let i = 0; i < texts.length; i++) stable.add(byPosition.get(`${m.position}:${i}`)!.id);
-        }
-        const moving = old.filter(r => !stable.has(r.id)),
-          exact = old.length === desired.reduce((n, m) => n + m.texts.length, 0) && stable.size === old.length;
-        if (!exact) {
-          // Correct rows remain in place. Only a genuine move/removal earns private coordinates and exclusion.
-          if (moving.length) {
-            await publish(id, 'coordinate reconciliation in progress');
-          }
-          for (let at = 0; at < moving.length; ) {
-            await tx(slice, () => {
-              admitted();
-              do {
-                const r = moving[at++];
-                db.query('UPDATE session_message_embeddings SET message_index=? WHERE id=?').run(-r.id, r.id);
-              } while (at < moving.length && !slice.shouldYield());
-            });
-            await slice.maybeYield();
-          }
-          const pool = new Map<string, Chunk[]>();
-          for (const r of moving)
-            if (r.content !== null) {
-              const key = JSON.stringify([r.role, r.content]);
-              const group = pool.get(key) ?? [];
-              group.push(r);
-              pool.set(key, group);
-            }
-          const retained = new Set(stable);
-          for (const { message: m, texts } of desired) {
-            if (texts.every((_, i) => stable.has(byPosition.get(`${m.position}:${i}`)?.id ?? -1))) continue;
-            const hits = texts.map(text => pool.get(JSON.stringify([m.role, text]))?.shift());
-            await tx(slice, () => {
-              let fresh: number[] = [];
-              if (hits.every(Boolean)) admitted();
-              else {
-                fresh = indexNormalizedSessionMessage({
-                  samsDb: db,
-                  sessionId: session.id,
-                  messageIndex: m.position,
-                  role: m.role,
-                  fullText: m.text,
-                  embeddingProvider: state.backgroundEmbeddingProvider,
-                  vecAvailable: state.vecAvailable,
-                  mode: 'insert-ignore',
-                  manageTransaction: false,
-                  custody: { admit: admitted, sourceKey },
-                }).rowIds;
-                if (fresh.length !== texts.length) throw new Error('normalized message sink changed shape');
-              }
-              for (const [i, prior] of hits.entries()) {
-                if (!prior) continue;
-                if (fresh[i]) deleteSessionIndexRow(db, fresh[i], state.vecAvailable);
-                db.query('UPDATE session_message_embeddings SET message_index=?,chunk_index=? WHERE id=?').run(
-                  m.position,
-                  i,
-                  prior.id,
-                );
-                insertFtsRow(db, prior.id, session.id, m.position, i, prior.content!);
-                retained.add(prior.id);
-              }
-            });
-            options.onSlice?.();
-            await slice.maybeYield();
-          }
-          const retired = old.filter(r => !retained.has(r.id));
-          const readable = messages
-            .map(m => m.text)
-            .join('\n')
-            .replace(/\s+/g, ' ');
-          for (let at = 0; at < retired.length; ) {
-            await tx(slice, () => {
-              admitted();
-              do {
-                const r = retired[at++];
-                deleteSessionIndexRow(db, r.id, state.vecAvailable);
-                progress.retired_chunks++;
-                if (!r.content || !readable.includes(r.content.replace(/\s+/g, ' ')))
-                  progress.no_readable_text_match++;
-              } while (at < retired.length && !slice.shouldYield());
-              save(db, CURSOR + id, cursor);
-              save(db, P7_KEY, progress);
-            });
-            await slice.maybeYield();
-          }
-        }
-        await finishSession(desired.some(m => m.texts.length > 0));
-        needsDrain ||= !exact;
+        const repair = await reconcile(pass, work, changes);
+        await finishSession(pass, work, changes, repair.certify);
+        pass.needsDrain ||= repair.changed;
         await slice.maybeYield();
       } catch (error) {
         if (signal.aborted) throw error;
@@ -551,20 +361,268 @@ export function createSessionIndexer(
         for (const key of ['retired_chunks', 'no_readable_text_match', 'absent_session_chunks'] as const)
           progress[key] = committed[key] ?? 0;
         try {
-          await publish(id, String(error));
+          await publish(pass, id, String(error));
         } catch {
           // No row move follows a failed exclusion. Final publication retries this desired reason.
         }
       }
     }
     slice.finish();
-    if (full || !initiallyReady || publicationDirty || needsDrain)
+    if (full || !initiallyReady || pass.publicationDirty || pass.needsDrain)
       await tx(slice, () => {
         delete progress.error;
         progress.state = 'reconciled';
         save(db, P7_KEY, progress);
       });
-    if (needsDrain) nudgeDrains(db);
+    if (pass.needsDrain) nudgeDrains(db);
+  }
+
+  function exclude(pass: IndexPass, id: string, reason?: string): boolean {
+    const { progress } = pass;
+    if (progress.excluded![id] === reason) return false;
+    pass.publicationDirty = true;
+    if (reason) progress.excluded![id] = reason;
+    else delete progress.excluded![id];
+    progress.epoch = crypto.randomUUID();
+    return true;
+  }
+
+  async function publish(pass: IndexPass, id: string, reason?: string) {
+    if (exclude(pass, id, reason)) await tx(pass.slice, () => save(db, P7_KEY, pass.progress));
+  }
+
+  async function retireAbsent(pass: IndexPass, id: string, cursor: Cursor, nativeEra: boolean) {
+    const { host, source, sourceKey, ownership, slice, progress } = pass;
+    const gone = chunks(db, id);
+    if (!gone.length) {
+      if (progress.excluded![id]) await publish(pass, id);
+      return;
+    }
+    const legacy = source.legacyFacts(id);
+    const producer = db
+      .query<{ source_key: string | null }, [string]>(
+        'SELECT source_key FROM session_index_directories WHERE session_id=? AND directory_key IS NOT NULL',
+      )
+      .get(id)?.source_key;
+    if (!producer || (nativeEra ? producer !== sourceKey : !legacy || !admitSession(db, host, id, ownership, legacy).ok)) {
+      await publish(pass, id, 'absence is not established in the producing/imported store');
+      return;
+    }
+    const absent = () => {
+      if (
+        source.facts(id)
+        || !db.query('SELECT 1 FROM session_index_directories WHERE session_id=? AND source_key=? AND directory_key IS NOT NULL').get(id, producer)
+        || (!nativeEra && !admitSession(db, host, id, ownership, source.legacyFacts(id)).ok)
+      )
+        throw new Error('native session absence/custody changed');
+    };
+    await publish(pass, id, 'no native-readable session');
+    for (let at = 0; at < gone.length; ) {
+      await tx(slice, () => {
+        absent();
+        do {
+          deleteSessionIndexRow(db, gone[at++].id, state.vecAvailable);
+          progress.absent_session_chunks = (progress.absent_session_chunks ?? 0) + 1;
+        } while (at < gone.length && !slice.shouldYield());
+        save(db, CURSOR + id, cursor);
+        save(db, P7_KEY, progress);
+      });
+      await slice.maybeYield();
+    }
+    await tx(slice, () => {
+      absent();
+      if (!count(id)) deleteCatalogRow(db, id);
+      cursor.count = 0;
+      save(db, CURSOR + id, cursor);
+    });
+    await publish(pass, id);
+  }
+
+  async function readChanges(pass: IndexPass, work: SessionPass, positionsKnown: boolean): Promise<SessionChanges> {
+    const { source, slice, progress } = pass;
+    const { id, cursor, revision } = work;
+    const messages: IndexMessage[] = [];
+    const delta = positionsKnown && !!cursor.signature && cursor.count === count(id) && !progress.excluded![id]
+      && revision.life === cursor.revision.life && revision.removed <= cursor.revision.event
+      && revision.event >= cursor.revision.event && !source.shifted(id, cursor.revision.event);
+    let publicCount = delta ? cursor.publicCount! : 0;
+    let lastPublicSeq = delta ? cursor.lastPublicSeq! : -1;
+    if (delta)
+      for (const seq of source.updated(id, cursor.revision.event, lastPublicSeq)) {
+        const position = source.position(id, seq, lastPublicSeq, publicCount);
+        const row = source.page(id, seq - 1, position, 1, seq)[0];
+        if (row) messages.push(row);
+        await slice.maybeYield();
+      }
+    for (let seq = lastPublicSeq; ; ) {
+      const page = source.page(id, seq, publicCount);
+      if (!page.length) break;
+      messages.push(...page);
+      seq = lastPublicSeq = page.at(-1)!.seq;
+      publicCount += page.length;
+      await slice.maybeYield();
+      slice.throwIfAborted();
+    }
+    return { delta, messages, publicCount, lastPublicSeq };
+  }
+
+  async function applyDelta(pass: IndexPass, work: SessionPass, changes: SessionChanges) {
+    const { sourceKey, slice } = pass;
+    const { id, cursor, admit } = work;
+    for (const m of changes.messages) {
+      if (m.role === 'assistant' && !m.completed) continue;
+      await tx(slice, () => {
+        if (!m.text) {
+          admit();
+          for (const row of db.query<{ id: number }, [string, number]>(
+            'SELECT id FROM session_message_embeddings WHERE session_id=? AND message_index=?',
+          ).all(id, m.position)) deleteSessionIndexRow(db, row.id, state.vecAvailable);
+        }
+        const out = indexNormalizedSessionMessage({
+          samsDb: db,
+          sessionId: id,
+          messageIndex: m.position,
+          role: m.role,
+          fullText: m.text,
+          embeddingProvider: state.backgroundEmbeddingProvider,
+          vecAvailable: state.vecAvailable,
+          mode: 'replace-if-changed',
+          manageTransaction: false,
+          custody: { admit, sourceKey },
+        });
+        pass.needsDrain ||= out.changed || out.embeddedQueued;
+        cursor.count = count(id);
+        cursor.publicCount = changes.publicCount;
+        cursor.lastPublicSeq = changes.lastPublicSeq;
+        save(db, CURSOR + id, cursor);
+      });
+      options.onSlice?.();
+      await slice.maybeYield();
+    }
+  }
+
+  async function reconcile(pass: IndexPass, work: SessionPass, changes: SessionChanges) {
+    const { slice, sourceKey, progress } = pass;
+    const { id, cursor, admit } = work;
+    const old = chunks(db, id);
+    const desired = changes.messages.map(message => ({ message, texts: chunkMessage(message.text) }));
+    const byPosition = new Map(old.map(row => [`${row.message_index}:${row.chunk_index}`, row]));
+    const rowCounts = new Map<number, number>();
+    for (const row of old) rowCounts.set(row.message_index, (rowCounts.get(row.message_index) ?? 0) + 1);
+    const stable = new Set<number>();
+    for (const { message: m, texts } of desired) {
+      if ((rowCounts.get(m.position) ?? 0) !== texts.length) continue;
+      if (texts.every((text, i) => {
+        const row = byPosition.get(`${m.position}:${i}`);
+        return row?.role === m.role && row.content === text;
+      }))
+        for (let i = 0; i < texts.length; i++) stable.add(byPosition.get(`${m.position}:${i}`)!.id);
+    }
+    const moving = old.filter(row => !stable.has(row.id));
+    const exact = old.length === desired.reduce((n, m) => n + m.texts.length, 0) && stable.size === old.length;
+    if (!exact) {
+      // Stage only nonstable messages, after withholding their public coordinates.
+      if (moving.length) await publish(pass, id, 'coordinate reconciliation in progress');
+      for (let at = 0; at < moving.length; ) {
+        await tx(slice, () => {
+          admit();
+          do {
+            const row = moving[at++];
+            db.query('UPDATE session_message_embeddings SET message_index=? WHERE id=?').run(-row.id, row.id);
+          } while (at < moving.length && !slice.shouldYield());
+        });
+        await slice.maybeYield();
+      }
+      const pool = new Map<string, Chunk[]>();
+      for (const row of moving)
+        if (row.content !== null) {
+          const key = JSON.stringify([row.role, row.content]);
+          const group = pool.get(key) ?? [];
+          group.push(row);
+          pool.set(key, group);
+        }
+      const retained = new Set(stable);
+      for (const { message: m, texts } of desired) {
+        if (texts.every((_, i) => stable.has(byPosition.get(`${m.position}:${i}`)?.id ?? -1))) continue;
+        const hits = texts.map(text => pool.get(JSON.stringify([m.role, text]))?.shift());
+        await tx(slice, () => {
+          let fresh: number[] = [];
+          if (hits.every(Boolean)) admit();
+          else {
+            fresh = indexNormalizedSessionMessage({
+              samsDb: db,
+              sessionId: id,
+              messageIndex: m.position,
+              role: m.role,
+              fullText: m.text,
+              embeddingProvider: state.backgroundEmbeddingProvider,
+              vecAvailable: state.vecAvailable,
+              mode: 'insert-ignore',
+              manageTransaction: false,
+              custody: { admit, sourceKey },
+            }).rowIds;
+            if (fresh.length !== texts.length) throw new Error('normalized message sink changed shape');
+          }
+          for (const [i, prior] of hits.entries()) {
+            if (!prior) continue;
+            if (fresh[i]) deleteSessionIndexRow(db, fresh[i], state.vecAvailable);
+            db.query('UPDATE session_message_embeddings SET message_index=?,chunk_index=? WHERE id=?').run(
+              m.position, i, prior.id,
+            );
+            insertFtsRow(db, prior.id, id, m.position, i, prior.content!);
+            retained.add(prior.id);
+          }
+        });
+        options.onSlice?.();
+        await slice.maybeYield();
+      }
+      const retired = old.filter(row => !retained.has(row.id));
+      const readable = changes.messages.map(m => m.text).join('\n').replace(/\s+/g, ' ');
+      for (let at = 0; at < retired.length; ) {
+        await tx(slice, () => {
+          admit();
+          do {
+            const row = retired[at++];
+            deleteSessionIndexRow(db, row.id, state.vecAvailable);
+            progress.retired_chunks++;
+            if (!row.content || !readable.includes(row.content.replace(/\s+/g, ' '))) progress.no_readable_text_match++;
+          } while (at < retired.length && !slice.shouldYield());
+          save(db, CURSOR + id, cursor);
+          save(db, P7_KEY, progress);
+        });
+        await slice.maybeYield();
+      }
+    }
+    return { certify: desired.some(m => m.texts.length > 0), changed: !exact };
+  }
+
+  async function finishSession(pass: IndexPass, work: SessionPass, changes: SessionChanges, certify: boolean) {
+    const { source, sourceKey, slice, progress } = pass;
+    const { id, cursor, revision, signature, admit, newAdmission } = work;
+    await tx(slice, () => {
+      const now = source.revision(id);
+      const reset = now.life !== revision.life || now.removed > revision.event
+        || now.event < revision.event || source.shifted(id, revision.event);
+      if (reset) dirty.add(id);
+      else {
+        const admission = admit();
+        if (certify) {
+          recordCustody(db, id, admission, sourceKey);
+          if (newAdmission) {
+            db.query(`INSERT INTO vector_coverage_log(vec_table,vec_rowid)
+              SELECT 'vec_session_messages',id FROM session_message_embeddings WHERE session_id=?`).run(id);
+            pass.needsDrain = true;
+          }
+        }
+      }
+      if (exclude(pass, id, reset ? 'native projection reset; retry' : undefined)) save(db, P7_KEY, progress);
+      cursor.signature = signature;
+      cursor.revision = revision;
+      cursor.count = count(id);
+      cursor.publicCount = changes.publicCount;
+      cursor.lastPublicSeq = changes.lastPublicSeq;
+      save(db, CURSOR + id, cursor);
+    });
   }
 
   const runner: SessionIndexRunner & { changed(id: string): void } = {
