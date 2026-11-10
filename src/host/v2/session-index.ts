@@ -16,8 +16,6 @@ import {
   embedPendingChunks,
 } from '../../session/session-embeddings.js';
 import { removeSpaceFamilyVectors } from '../../embedding/space-families.js';
-import { inputFingerprint, QWEN3_8B_SPACE } from '../../embedding/vector-space.js';
-import { vectorFamily } from '../../embedding/vector-family.js';
 import { nudgeDrains } from '../../write/embedding-route.js';
 
 export const P7_KEY = 'session_v2_index';
@@ -123,48 +121,6 @@ function remove(db: Database, id: number, vec: boolean) {
   if (vec) db.query('DELETE FROM vec_session_messages WHERE rowid=?').run(id);
   db.query('DELETE FROM session_content_fts WHERE rowid=?').run(id);
   db.query('DELETE FROM session_message_embeddings WHERE id=?').run(id);
-}
-
-/** Current produced inputs only. Coordinate changes never relabel a space or reset its clock. */
-function reusable(
-  db: Database,
-  row: Chunk,
-  maximum = Infinity,
-): { qwen: boolean; current8b: boolean; invalid: string[] } {
-  const provenance = db
-    .query<
-      { pid: number; vec_table: string; space_id: string; input_sha256: string; text_preparation: string },
-      [number]
-    >(
-      `
-    SELECT p.pid,p.vec_table,p.space_id,p.input_sha256,s.text_preparation FROM vector_provenance p JOIN vector_spaces s USING(space_id)
-    JOIN vector_table_spaces a ON a.vec_table=p.vec_table AND a.space_id=p.space_id
-    WHERE p.vec_rowid=? AND p.vec_table GLOB 'vec_session_messages__*' AND p.basis='produced'`,
-    )
-    .all(row.id);
-  let qwen = false,
-    current8b = false;
-  const invalid: string[] = [];
-  for (const p of provenance) {
-    const family = vectorFamily(p.vec_table);
-    if (!family) throw new Error('vector evidence unavailable: unknown family');
-    let fingerprint: string, present: boolean;
-    try {
-      fingerprint = inputFingerprint(row.content!, { textPreparation: p.text_preparation });
-      present = !!db.query(`SELECT rowid FROM ${family.storage.table}_rowids WHERE rowid=?`).get(row.id);
-    } catch {
-      throw new Error('vector evidence unavailable; retained rows were not discarded');
-    }
-    if (!present || p.input_sha256 !== fingerprint) {
-      invalid.push(p.vec_table);
-      continue;
-    }
-    if (p.space_id === QWEN3_8B_SPACE.spaceId) {
-      current8b = true;
-      if (p.pid <= maximum) qwen = true;
-    }
-  }
-  return { qwen, current8b, invalid };
 }
 
 interface Cursor {
@@ -507,7 +463,6 @@ export function createSessionIndexer(
           desired = messages.flatMap(m =>
             chunkMessage(m.text).map((text, i) => ({ position: m.position, i, role: m.role, text })),
           );
-        const evidence = new Map(old.map(r => [r.id, reusable(db, r)]));
         const byPosition = new Map(old.map(r => [`${r.message_index}:${r.chunk_index}`, r]));
         const stable = new Set(
           desired.flatMap(d => {
@@ -545,13 +500,6 @@ export function createSessionIndexer(
               group.push(r);
               pool.set(key, group);
             }
-          for (const group of pool.values())
-            group.sort(
-              (a, b) =>
-                Number(evidence.get(b.id)!.current8b) - Number(evidence.get(a.id)!.current8b)
-                || evidence.get(a.id)!.invalid.length - evidence.get(b.id)!.invalid.length
-                || a.id - b.id,
-            );
           const retained = new Set(stable);
           for (const m of messages) {
             const texts = chunkMessage(m.text);
@@ -593,14 +541,12 @@ export function createSessionIndexer(
                   continue;
                 }
                 const candidates = pool.get(JSON.stringify([fresh.role, fresh.content])) ?? [];
-                let prior: Chunk | undefined,
-                  reuse: ReturnType<typeof reusable> = { qwen: false, current8b: false, invalid: [] };
+                let prior: Chunk | undefined;
                 while (candidates.length) {
                   const r = candidates.shift()!;
                   const actual = chunkById(db, r.id, session.id);
                   if (!actual || actual.content !== r.content || actual.content_hash !== fresh.content_hash) continue;
                   prior = r;
-                  reuse = reusable(db, actual);
                   break;
                 }
                 if (!prior) {
@@ -619,10 +565,6 @@ export function createSessionIndexer(
                   prior.id,
                 );
                 insertFtsRow(db, prior.id, session.id, m.position, i, prior.content!);
-                for (const table of reuse.invalid) {
-                  db.query('DELETE FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').run(table, prior.id);
-                  if (state.vecAvailable) vectorFamily(table)!.deleteVector(db, prior.id);
-                }
                 retained.add(prior.id);
               }
             });
@@ -655,12 +597,6 @@ export function createSessionIndexer(
           const first = old.find(r => stable.has(r.id));
           if (first && (admission.certify || admission.retag))
             insertFtsRow(db, first.id, id, first.message_index, first.chunk_index, first.content!);
-          for (const r of old)
-            if (stable.has(r.id))
-              for (const table of evidence.get(r.id)!.invalid) {
-                db.query('DELETE FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').run(table, r.id);
-                if (state.vecAvailable) vectorFamily(table)!.deleteVector(db, r.id);
-              }
           if (desired.length) recordCustody(db, session.id, admission, sourceKey);
           cursor.signature = signature;
           cursor.count = count(id);

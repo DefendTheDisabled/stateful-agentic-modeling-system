@@ -143,16 +143,17 @@ test('P7 rowid permutation retains exact 8B vector/provenance; retires unreadabl
   expect(f.db.query('PRAGMA quick_check').get()).toEqual({quick_check:'ok'});
 });
 
-test('P7 exact prepared-input evidence discriminates whitespace/hash lookalikes and stale/missing vectors',async()=>{
+test('P7 exact text distinguishes hash lookalikes; coordinate moves leave pre-existing currency to its owner',async()=>{
   for(const fault of ['whitespace','fingerprint','physical'] as const) {
     const f=fixture(); seedSession(f.host,'s'); const id=f.old('s',0,'WORD\nWORD2','user')[0];
     if(fault==='fingerprint') f.db.query('UPDATE vector_provenance SET input_sha256=? WHERE vec_table=? AND vec_rowid=?').run('not-current',f.family.lead,id);
     if(fault==='physical') f.db.query(`DELETE FROM ${f.family.lead} WHERE rowid=?`).run(id);
+    const provenance=f.db.query('SELECT * FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(f.family.lead,id);
     seedMessage(f.host,'s',1,'user',{text:fault==='whitespace'?'WORD\n\nWORD2':'WORD\nWORD2'},'u');
     const runner=createSessionIndexer(f.state,f.activation,()=>f.host); runner.start('startup'); await runner.whenIdle();
     expect(indexProgress(f.db)).toMatchObject({state:'reconciled'});
     expect(f.db.query('SELECT 1 FROM session_message_embeddings WHERE id=?').get(id)===null).toBe(fault==='whitespace');
-    expect(f.db.query('SELECT 1 FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(f.family.lead,id)).toBeNull();
+    expect(f.db.query('SELECT * FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(f.family.lead,id)).toEqual(fault==='whitespace'?null:provenance);
   }
 });
 
@@ -300,29 +301,30 @@ test('P7 contradictory session is excluded before ranking without deleting histo
   expect(indexProgress(f.db)!.excluded).toEqual({});expect((await searchIndexedSessions(f.state,f.host,{query:'SHARED_TOKEN'})).results).toHaveLength(2);
 });
 
-test('P7 cannot-verify vector evidence is withholding, not evidence of staleness or permission to delete',async()=>{
+test('P7 coordinate-only repair does not run its own vector-currency audit',async()=>{
   const f=fixture();seedSession(f.host,'s');seedMessage(f.host,'s',1,'assistant',assistant('PRESERVE'),'a');const id=f.old('s',4,'PRESERVE')[0];
   const provenance=f.db.query('SELECT * FROM vector_provenance ORDER BY pid').all(),query=f.db.query.bind(f.db);
   f.db.query=((sql:string)=>{if(sql.includes(f.family.lead+'_rowids'))throw new Error('confusable unavailable shadow table');return query(sql);}) as typeof f.db.query;
   const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
-  expect(indexProgress(f.db)?.excluded?.s?.includes('vector evidence unavailable')).toBe(true);
+  expect(indexProgress(f.db)).toMatchObject({state:'reconciled',excluded:{}});
   expect(f.db.query('SELECT * FROM vector_provenance ORDER BY pid').all()).toEqual(provenance);
-  expect(f.db.query('SELECT message_index FROM session_message_embeddings WHERE id=?').get(id)).toEqual({message_index:4});
-  expect(indexProgress(f.db)?.state).toBe('reconciled');
-  await expect(searchIndexedSessions(f.state,f.host,{session_id:'s',query:'PRESERVE'})).rejects.toThrow('withheld');
+  expect(f.db.query('SELECT message_index FROM session_message_embeddings WHERE id=?').get(id)).toEqual({message_index:0});
+  expect((await searchIndexedSessions(f.state,f.host,{session_id:'s',query:'PRESERVE'})).results).toHaveLength(1);
   f.db.query=query as typeof f.db.query;
 });
 
 test('P7 first full pass publishes good sessions and withholds a failed session with its reason',async()=>{
   const f=fixture();for(const id of ['a','b']){seedSession(f.host,id);seedMessage(f.host,id,1,'assistant',assistant('FIRST_'+id),id+'-a');f.old(id,4,'FIRST_'+id);}
-  const b=f.db.query<{id:number},[]>('SELECT id FROM session_message_embeddings WHERE session_id=\'b\'').get()!.id,query=f.db.query.bind(f.db);
-  f.db.query=((sql:string)=>{const statement=query(sql);if(sql.includes(f.family.lead+'_rowids'))return new Proxy(statement,{get(t,p){if(p==='get')return(...args:any[])=>{if(args[0]===b)throw new Error('unavailable evidence');return(t.get as any)(...args);};const v=Reflect.get(t,p);return typeof v==='function'?v.bind(t):v;}});return statement;}) as typeof f.db.query;
+  const before=f.db.query('SELECT e.id,e.message_index,f.content FROM session_message_embeddings e JOIN session_content_fts f ON f.rowid=e.id WHERE e.session_id=?').all('b');
+  f.host.query('UPDATE session_message SET type=?,data=? WHERE id=?').run('user',JSON.stringify({text:42}),'b-a');
   const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
-  expect(indexProgress(f.db)).toMatchObject({state:'reconciled',excluded:{b:expect.stringContaining('vector evidence unavailable')}});
+  expect(indexProgress(f.db)).toMatchObject({state:'reconciled',excluded:{b:'Error: session text unavailable: b-a'}});
   expect((await searchIndexedSessions(f.state,f.host,{query:'FIRST_a'})).results).toHaveLength(1);
   await expect(searchIndexedSessions(f.state,f.host,{session_id:'b',query:'FIRST_b'})).rejects.toThrow('withheld');
-  expect(indexStatus(f.db)).toMatchObject({withheld_sessions:1,withheld_reasons:{'Error: vector evidence unavailable; retained rows were not discarded':1}});
-  f.db.query=query as typeof f.db.query;runner.changed('b');await runner.whenIdle();
+  expect(indexStatus(f.db)).toMatchObject({withheld_sessions:1,withheld_reasons:{'Error: session text unavailable: b-a':1}});
+  expect(f.db.query('SELECT e.id,e.message_index,f.content FROM session_message_embeddings e JOIN session_content_fts f ON f.rowid=e.id WHERE e.session_id=?').all('b')).toEqual(before);
+  f.host.query('UPDATE session_message SET type=?,data=? WHERE id=?').run('assistant',JSON.stringify(assistant('FIRST_b')),'b-a');
+  runner.changed('b');await runner.whenIdle();
   expect(indexProgress(f.db)).toMatchObject({state:'reconciled',excluded:{}});
   expect((await searchIndexedSessions(f.state,f.host,{query:'FIRST_a'})).results).toHaveLength(1);
 });
@@ -395,25 +397,28 @@ test('P7 row-less scope noise is not an exclusion; retained holds are disclosed 
   expect(f.db.query('SELECT count(*) n FROM session_message_embeddings WHERE session_id=?').get('moved')).toEqual({n:1});
 });
 
-test('P7 duplicate chunks prefer current 8B without cross-row copying; rowid order breaks equivalent ties',async()=>{
+test('P7 duplicate chunks use rowid order without a private currency policy; normal drain fills a missing vector',async()=>{
   for(const scenario of ['stale-first','missing-first','both-valid','both-stale'] as const) {
     const f=fixture();seedSession(f.host,'s');seedMessage(f.host,'s',1,'assistant',assistant('DUPLICATE'),'a');
     const a=f.old('s',4,'DUPLICATE')[0],b=f.old('s',5,'DUPLICATE')[0];
     if(scenario==='stale-first'||scenario==='both-stale')f.db.query('UPDATE vector_provenance SET input_sha256=? WHERE vec_table=? AND vec_rowid=?').run('bad',f.family.lead,a);
     if(scenario==='both-stale')f.db.query('UPDATE vector_provenance SET input_sha256=? WHERE vec_table=? AND vec_rowid=?').run('bad',f.family.lead,b);
-    if(scenario==='missing-first')f.db.query(`DELETE FROM ${f.family.lead} WHERE rowid=?`).run(a);
-    const expected=scenario==='stale-first'||scenario==='missing-first'?b:a;
+    if(scenario==='missing-first') {
+      f.db.query(`DELETE FROM ${f.family.lead} WHERE rowid=?`).run(a);
+      f.db.query('DELETE FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').run(f.family.lead,a);
+    }
+    const expected=a;
     const provenance=f.db.query('SELECT * FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(f.family.lead,expected);
     const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
     expect(f.db.query('SELECT id FROM session_message_embeddings WHERE session_id=?').all('s')).toEqual([{id:expected}]);
-    const delta=scenario==='both-stale'?1:0;
-    if(!delta)expect(f.db.query('SELECT * FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(f.family.lead,expected)).toEqual(provenance);
+    expect(f.db.query('SELECT * FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(f.family.lead,expected)).toEqual(provenance);
+    if(scenario!=='missing-first')continue;
     const provider=fake8b(),nomic=new ProvenanceMockEmbeddingProvider();
     const runtime=createEmbeddingRecoveryRuntime({db:f.db,dbPath:f.state.dbPath,owner:f.activation.owner,provider:nomic,vecAvailable:true,
       signal:f.activation.abort.signal,watcher:()=>null,sessionRunner:runner,spaceResolver:resolverFor(provider),
       runOwned:(kind,work)=>f.activation.run(kind,work),schedule:f.activation.schedule.bind(f.activation)});
     const unbind=bindEmbeddingRecovery(f.db,runtime);f.activation.own('duplicate-recovery',()=>{runtime.dispose();unbind();});
-    await runtime.resume('startup');await runtime.whenIdle();expect(provider.calls.flat().length).toBe(delta);
+    await runtime.resume('startup');await runtime.whenIdle();expect(provider.calls.flat().length).toBe(1);
   }
 });
 
