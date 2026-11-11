@@ -1098,8 +1098,11 @@ function validateDiagnosticsObject(
   // serialization"), and a length bound alone would admit 64 characters of anything. Bounding
   // it here means a record carrying text in this field fails closed on the authoritative
   // path, exactly as every other field does.
+  // CP-stm-108 (ISC 16072): '-' is admitted in the provider part because the llama bindings
+  // (`llamacpp-cuda/q8_0`, `llamacpp-cuda-linux/q8_0`, `llamacpp-vulkan/q8_0`) render with one; refusing them
+  // froze the 8B realm's record at its first worker READY and lost every idle-retirement transition.
   if (o.workerBinding !== null
-    && (typeof o.workerBinding !== 'string' || !/^[a-z0-9_]+\/[a-z0-9_]+$/u.test(o.workerBinding))) {
+    && (typeof o.workerBinding !== 'string' || !/^[a-z0-9_-]+\/[a-z0-9_]+$/u.test(o.workerBinding))) {
     return { status: 'malformed', detail: 'workerBinding' };
   }
   if (!isNullableCount(o.hostLogicalProcessors)) return { status: 'malformed', detail: 'hostLogicalProcessors' };

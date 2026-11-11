@@ -1,10 +1,10 @@
 ---
 name: sams-state-update
-description: "Recognize and synthesize state-worthy understanding for persistence. Load before tasking state-manager, or when state-manager gathers session data for entry."
+description: "Recognize and synthesize state-worthy understanding for persistence. Load before tasking state-manager. State-manager loads it only where its instructions name it: extracting from session history, upkeep items, working_model or guide writes."
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Partner-Opus 2026-11-08T22:19-06:00 — CP-stm-126 C9: assessments name the assessed session (agent_assessments.assessed_session), from which sams_assessment reads which model did the work; one assessment per assessed session; agent_id is the exact executing ID. Earlier history is in Git.
+Edited by: Partner-GPT 2026-11-10T15:49-06:00 — CP-stm-107 n21: restore the conflict lines' original newlines; retain conditional skill loading and CP-stm-126's assessed-session/sams_assessment wording under D4. Earlier history is in Git.
 
 ## Purpose
 
@@ -167,7 +167,7 @@ Guard against atomization. When fragments accumulate on a subject (>5 entries av
 
 ### State-Manager Extended Protocol
 
-State-manager MUST load `references/working-model-curation.md` when tasked. State-manager's sole focus is state management — the working-model structural protocol (subject assignment, tier split, content evolution) applies to all working_model operations, not just explicit maintenance tasks. The reference contains the decomposition workflow, anti-pattern detection, and quality gate procedures.
+State-manager loads `references/working-model-curation.md` when its request creates, supersedes or restructures a `working_model` or `guide` entry, or when it triages an oversized or accumulating entry. The working-model structural protocol (subject assignment, tier split, content evolution) applies to all such operations, not just explicit maintenance tasks. The reference contains the decomposition workflow, anti-pattern detection, and quality gate procedures.
 
 ---
 

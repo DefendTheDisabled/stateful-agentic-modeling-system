@@ -8,7 +8,8 @@ import { BINDING_COSTS } from '../../src/embedding/binding-cost.js';
 import { gpuTimingBars, gpuTimingBuild, gpuTimingFile, makeGpuTimingRecord, parseGpuTimingRecord, readGpuTimingRecord,
   runTimedSentinels, timingMatches, writeGpuTimingRecord, type GpuTimingKey } from '../../src/embedding/gpu-timing.js';
 import { BrokerQueue } from '../../src/embedding/broker/queue.js';
-import { admissionDeadlineMs, backgroundBudgetMs, foregroundBudgetMs, chunkItemsFor } from '../../src/embedding/broker/constants.js';
+import { admissionDeadlineMs, backgroundBudgetMs, foregroundBudgetMs, chunkItemsFor, chunkWorstMs } from '../../src/embedding/broker/constants.js';
+import { EMBEDDING_QUERY_TIMEOUT_MS } from '../../src/constants.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 const key: GpuTimingKey = { backend: 'CUDA', binding: 'llamacpp-cuda/q8_0', modelManifest: QWEN3_8B_GGUF.sha256,
@@ -70,7 +71,10 @@ test('T7 every llama row: per-item delay at its own bar completes 64/128 parents
       }
       expect(served).toBe(count); expect(now).toBeLessThan(budget);
     }
-    const callerBudget = foregroundBudgetMs('query', 1, row.binding);
+    // T7 judges the bars against the incumbent formula (200 + one chunk). CP-stm-108's query-wait floor (ISC 16072)
+    // may only raise the effective wait, so the bars stay sufficient without it and the failing control keeps its bite.
+    const callerBudget = EMBEDDING_QUERY_TIMEOUT_MS + chunkWorstMs(row.binding);
+    expect(foregroundBudgetMs('query', 1, row.binding)).toBeGreaterThanOrEqual(callerBudget);
     const priority = new BrokerQueue({ globalCap: 4, perConnectionCap: 3, foregroundReservation: 1,
       foregroundRunBeforeBackground: 2, chunkItemsFor: cls => chunkItemsFor(row.binding, cls) });
     const documentBudget = backgroundBudgetMs('document', 1, row.binding);

@@ -52,6 +52,7 @@ import {
   searchProjectFailure, searchMeaningVerdict, SearchLeaseDatabase,
 } from '../core/search-scope.js';
 import type { SearchListOutcomes } from '../core/search-scope.js';
+import { LOOP_YIELD, yieldToLoop } from '../core/loop-yield.js';
 // CP-stm-087: compiled ranking family, B2c kernels, word-coverage store and A1 labels.
 import { SEARCH_RANKING_FAMILY } from '../constants.js';
 import type { SearchRankingFamily } from '../constants.js';
@@ -319,6 +320,10 @@ export interface SearchTargetObservation {
   owl?: { exact: 'exact' | 'fallthrough' | 'none'; space: string; meaning: boolean; span_refused: number };
   /** CP-stm-120 M2 (payload v4): an OWL pass's retained-corpus use ({ state: 'uncached' } when it ranked without the corpus); absent for other families and fallbacks. */
   owl_corpus?: OwlCorpusCallTelemetry | OwlCorpusUncached;
+  /** CP-stm-125 B (payload v5): on a cross-project OWL call, this target's phase-1 pass over the same corpus, in the same
+   * five-key form. Phase 1 runs first, so a cold or revalidated corpus shows here and `owl_corpus` (the ranking pass)
+   * then reads 'trusted'. Absent where phase 1 built no row models for the target. */
+  owl_corpus_phase1?: OwlCorpusCallTelemetry | OwlCorpusUncached;
   page: Array<{
     entry_id: string; rank: number; final_score: number; cosine: number | null; coverage: number | null;
     word_rank: number | null; meaning_rank: number | null; physical_word: boolean | null; physical_vector: boolean | null; trigger: boolean;
@@ -539,6 +544,12 @@ function addCitedCurrencyFacts(
   }
 }
 
+/** CP-stm-125 B: the target observation's sink, with that target's phase-1 corpus use added when phase 1 recorded one. */
+function withPhase1Corpus(sink: (o: SearchTargetObservation | null) => void,
+  phase1: OwlCorpusCallTelemetry | OwlCorpusUncached | undefined): (o: SearchTargetObservation | null) => void {
+  return phase1 ? o => sink(o ? { ...o, owl_corpus_phase1: phase1 } : o) : sink;
+}
+
 /** CP-stm-083 dispatcher: one address lookup, then each requested project's own pipeline. */
 export async function hybridSearch(
   db: Database, input: SearchInput, embeddingProvider?: EmbeddingProvider | null,
@@ -650,6 +661,18 @@ export async function hybridSearch(
   const projectTraces: Record<string, SearchTrace> = {};
   const homeDelivery = delivery ? new Map<string, DeliveredEntryState>() : undefined;
   let totalMatches = 0;
+  // CP-stm-125 C: between two targets' passes, let the process's event loop run other work (another tool's I/O, a
+  // broker reply) once LOOP_YIELD.sliceMs of this call's work has run since the last turn. Only here: never inside a pass
+  // (each pass holds a read snapshot) and never while any connection this call reads has a transaction open, so no other
+  // work runs inside this call's or a caller's transaction. Each pass reads its own snapshot, as across processes already;
+  // the yield changes when other in-process work may run, not what any pass computes.
+  let sliceStart = performance.now();
+  const betweenTargets = async (): Promise<void> => {
+    if (scope.projects.length < 2 || performance.now() - sliceStart < LOOP_YIELD.sliceMs) return;
+    if (db.inTransaction || [...held.values()].some(kept => kept.db.inTransaction)) return;
+    await yieldToLoop();
+    sliceStart = performance.now();
+  };
   // CP-stm-105 round 2 test seam (§3.6): a cross-project fused request pools the meaning nulls over every project's
   // eligible rows (phase 1, remote leases held for phase 2), then scores each project against that one record. A
   // project without test vectors makes the whole request uniform B2c (no mixed scales in the merge).
@@ -688,6 +711,7 @@ export async function hybridSearch(
     : queryMode && tuning?.owl?.vectorsFor ? tuning.owl : undefined;
   const owlParts = new Map<string, OwlSinkOut>();
   const laneParents = new Map<string, ReadonlyMap<string, OwlLaneParent>>();
+  const phase1Corpus = new Map<string, OwlCorpusCallTelemetry | OwlCorpusUncached>(); // CP-stm-125 B
   let owlExactMode: 'exact' | 'ordinary' | undefined;
   if (OWL_PROFILE.on) xt = owlLap('x.fusion_p1', xt);
   if (owlX) {
@@ -696,6 +720,7 @@ export async function hybridSearch(
     let n = 0, matches = 0;
     const uniform = !owlX.production && scope.projects.some(project => !owlX.vectorsFor!(project.result_id));
     for (const project of scope.projects) {
+      await betweenTargets();
       let target = db;
       if (!project.home) {
         const kept = held.get(project.id);
@@ -710,6 +735,7 @@ export async function hybridSearch(
           uniform || owlX.production ? undefined : owlX.vectorsFor!(project.result_id));
         for (const row of p1.rows) union.push(row);
         n += p1.n; matches += p1.exactMatches;
+        if (p1.corpus) phase1Corpus.set(project.result_id, p1.corpus);
       } catch { /* phase 2's own search classifies the project's failure */ }
     }
     const needle = owlX.params.switches.exactRoute ? owlExactNeedle(input.query!) : null;
@@ -721,6 +747,7 @@ export async function hybridSearch(
   }
   if (OWL_PROFILE.on) xt = owlLap('x.owl_p1', xt);
   for (const [position, project] of scope.projects.entries()) {
+    await betweenTargets();
     const openFailure = planOpenFailures.get(project.id);
     if (openFailure) {
       (sources.not_searched ??= []).push(searchProjectFailure(project, openFailure));
@@ -756,7 +783,7 @@ export async function hybridSearch(
         usable, federationDb, project.home ? config : undefined, project.home ? homeDelivery : undefined,
         projectTuning ? { ...projectTuning, trace: projectTuning.trace ? trace => { projectTraces[project.result_id] = trace; } : undefined } : undefined,
         { queryResult, outcomes, metadataSortKeys: sortKeys, ...(plan ? { plan } : {}),
-          ...(observe ? { observe: observe(project.result_id) } : {}), ...(presentation ? { presentation } : {}),
+          ...(observe ? { observe: withPhase1Corpus(observe(project.result_id), phase1Corpus.get(project.result_id)) } : {}), ...(presentation ? { presentation } : {}),
           ...(projectPage ? { page: projectPage } : {}) });
       if (projectPage?.laneParents?.has(project.result_id)) laneParents.set(project.result_id, projectPage.laneParents.get(project.result_id)!);
       if (queryMode && ![...outcomes.values()].some(success => success)) {
@@ -1463,12 +1490,16 @@ function owlTextsById(db: Database, ids: readonly number[]): { id: number; text:
  * the pooled N, and its exact-route match count when the query is covered (eligibility, filters and replay as phase 2).
  */
 export function collectOwlPhase1(db: Database, input: SearchInput, tuning: Partial<SearchTuning> | undefined,
-  federationDb: Database | null | undefined, vectors: FusionTestVectors | undefined): { rows: NullRow[]; n: number; exactMatches: number } {
+  federationDb: Database | null | undefined, vectors: FusionTestVectors | undefined): {
+  rows: NullRow[]; n: number; exactMatches: number;
+  /** CP-stm-125 B: this pass's corpus use, read after finish() as the ranking pass's is; absent when the pass built no row models. */
+  corpus?: OwlCorpusCallTelemetry | OwlCorpusUncached } {
   const production = tuning?.owl?.production;
   const cacheOk = !!production && !db.inTransaction && OWL_CORPUS.mode !== 'off';
   if (cacheOk) owlCorpusEnsure(db);
-  const active: { corpus?: OwlCorpusCall } = {};
-  try { return withSearchReadSnapshot(db, () => {
+  const active: { corpus?: OwlCorpusCall; uncached?: true } = {};
+  let out: { rows: NullRow[]; n: number; exactMatches: number; corpus?: OwlCorpusCallTelemetry | OwlCorpusUncached };
+  try { out = withSearchReadSnapshot(db, () => {
     let pt = OWL_PROFILE.on ? performance.now() : 0;
     const replay = createSearchReplay(db, tuning, federationDb);
     const filter = entryFilterSql(input, replay);
@@ -1485,6 +1516,7 @@ export function collectOwlPhase1(db: Database, input: SearchInput, tuning: Parti
       const corpus = cacheOk && !replay && owlCorpusUsable(db)
         ? new OwlCorpusCall(db, key, project, (text, version) => owlModel(key, project, text, version), identity.id, tuning?.owl?.retention ?? 'home') : null;
       active.corpus = corpus ?? undefined;
+      if (!corpus) active.uncached = true;
       const read = corpus ? corpus.rows(stored, witnesses) : owlTextsFor(db, stored, applied).map(t => ({ ...t,
         contentSha256: createHash('sha256').update(t.text.content, 'utf8').digest('hex'), model: owlModel(key, project, t.text, t.version) }));
       const produced = productionOwlCosines(db, production, stored.map((row, i) => ({ id: row.id,
@@ -1505,6 +1537,9 @@ export function collectOwlPhase1(db: Database, input: SearchInput, tuning: Parti
     if (OWL_PROFILE.on) owlLap('p1.exact', pt);
     return { rows, n: stored.length, exactMatches };
   }); } finally { active.corpus?.finish(false); } // CP-stm-120 M3: budgets apply after phase 2 (its pass, or the dispatcher's settle)
+  if (active.corpus) out.corpus = active.corpus.telemetry();
+  else if (active.uncached) out.corpus = { state: 'uncached' };
+  return out;
 }
 
 async function b2Search(

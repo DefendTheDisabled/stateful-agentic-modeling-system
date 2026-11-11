@@ -1,5 +1,6 @@
 # Maintenance upkeep
 Author: Partner-Opus 2026-11-01T20:09-06:00 - CP-stm-119 T2: maintenance upkeep method.
+Edited by: Principal-Opus 2026-11-08T16:05-06:00 - N+2 field fix: no separate `maintenance-review` record of upkeep.
 
 Load this when you work items from a Maintenance notice, upkeep you noticed, or upkeep a director asked for. The rules are the ones you already hold — Session-start model curation, Write Patterns, Cascade review, Reminder resolution and retirement, and Summaries. Upkeep gives you no leave to change a limit's terms; to shorten, merge, unpin or archive sound state so the start fits; to edit another project's entries; or to use `sams_sql` maintenance mode except for recovery.
 
@@ -25,6 +26,6 @@ Pass `version` from your read immediately before on every `sams_update` and `sam
 
 ## Raising and reporting
 
-Raise questions with your director once, together, in your report: what needs deciding, about which entries, and your recommendation. Keep the upkeep part of your report short. Give one line for each change that altered what an entry claims: the entry, and what you altered, removed or moved and where; item 7's method finds these. Give one line of counts and IDs for mechanical upkeep (tags, triggers, handling lines, resolved to-dos), and say what you left. When your upkeep changed what an entry claims, also write one short record: an `observation` in section `maintenance` with `subject_type: 'concept'`, `subject_id: 'maintenance-review'`, `injection_priority: 'ARCHIVE'`, `foundational: false` and `skip_audn: true`. List each such change with the entry's version before and after (old and new IDs for a supersession), and the questions raised. The change history holds every other version.
+Raise questions with your director once, together, in your report: what needs deciding, about which entries, and your recommendation. Keep the upkeep part of your report short. Give one line for each change that altered what an entry claims: the entry, and what you altered, removed or moved and where; item 7's method finds these. Give one line of counts and IDs for mechanical upkeep (tags, triggers, handling lines, resolved to-dos), and say what you left. Write no separate record of upkeep: each entry's change history holds its versions, and your session shows every write.
 
 To reverse a change your director judges wrong, reverse that change against the entry's current text through ordinary evolution, keeping later warranted changes; the entry's change history holds the earlier text.
