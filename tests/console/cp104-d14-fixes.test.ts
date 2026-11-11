@@ -97,7 +97,7 @@ describe('item 1: a SAMS check heading without a closing colon', () => {
       '## 2. Correct state-model:1610 (CP-104): SAMS check report',
       '## SAMS check: none', '**SAMS check: sent to state-manager**', 'SAMS check reports', '3. SAMS check reports',
       // Audit S3: a statement that also ends with a colon is still a statement.
-      '## SAMS check: none:', '**SAMS check: none:**',
+      '## SAMS check: none:', '**SAMS check: none:**', '## 3. **SAMS check: none**',
     ]) {
       expect(isForwardHeading(prose)).toBe(false);
       expect(forwardedLines(`${prose}\n- ${LINE}\n`)).toEqual([]);
@@ -105,7 +105,9 @@ describe('item 1: a SAMS check heading without a closing colon', () => {
     for (const heading of ['## SAMS check reports', '## 3. SAMS check reports (forward verbatim)', '**SAMS check reports**', '## SAMS check reports:',
       // Audit S3: a real numbered bold heading (diag-funnel.json), other emphasis, and an entry ID's colon.
       '**6. SAMS check reports, from the implementer:**', '__SAMS check reports__', '*SAMS check reports:*', '**SAMS check reports**:',
-      'SAMS check reports for opencode-pr:1737:', '**SAMS check reports:', 'SAMS check:'])
+      'SAMS check reports for opencode-pr:1737:', '**SAMS check reports:', 'SAMS check:',
+      // Re-audit R1: a section number outside the emphasis (29aa72a0 accepted these; 25ff92d5 lost them).
+      '## 3. **SAMS check reports**', '## 3. **SAMS check reports:**', '3. SAMS check reports:'])
       expect(isForwardHeading(heading)).toBe(true);
   });
 });

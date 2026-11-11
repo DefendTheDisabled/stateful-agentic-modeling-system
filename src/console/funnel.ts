@@ -86,14 +86,17 @@ export function writtenLines(text: string): { lines: Array<{ kind: FunnelLine['k
  * SAMS check is not a heading.
  */
 export function isForwardHeading(row: string): boolean {
+  const number = /^\d+(?:\.\d+)*[.)]?\s+/;
   let text = row.trim();
   const heading = /^#{1,6}\s+/.exec(text);
   if (heading) text = text.slice(heading[0].length).trim();
+  // A section number may stand outside the emphasis (`## 3. **SAMS check reports**`) or inside it (`**6. SAMS check …**`).
+  text = text.replace(number, '');
   const wrapped = /^(\*\*|__|\*|_)(.+?)\1\s*(:?)$/.exec(text);
   // Unpaired asterisks around the text were always allowed in the colon-ended form.
   text = wrapped ? wrapped[2].trim() + wrapped[3] : text.replace(/^\*+\s*/, '').replace(/\s*\*+$/, '');
   const colon = /:$/.test(text);
-  text = text.replace(/\s*:$/, '').replace(/^\d+(?:\.\d+)*[.)]?\s+/, '');
+  text = text.replace(/\s*:$/, '').replace(number, '');
   return /^SAMS check\b/i.test(text) && !/:\s/.test(text) && Boolean(heading || wrapped || colon);
 }
 
