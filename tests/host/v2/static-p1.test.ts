@@ -4,8 +4,9 @@ import { join, resolve } from 'node:path';
 import ts from 'typescript';
 
 const root = resolve(import.meta.dir, '../../..');
-// Independent v1-only control: the same five n21 no-ff merges, with no v2 changes.
-const BUILD_N = '480d94cc4d1b13018a0c055327a4b6c841e7f867';
+// Independent v1-only control: the same five n21 no-ff merges, with no v2 changes (480d94cc), plus CP-stm-125 v0.5 E's
+// reviewed shared-code session-access.ts hunk as one commit (control/cp107-n21-cp125v05; porter ISC 18264).
+const BUILD_N = '64c2ab501c4b8c9ffa4c21d652ae75b5fdee0a23';
 export const protectedFiles = ['src/plugin-entry.ts', 'src/opencode-plugin.d.ts', 'src/plugin/config-hook.ts',
   'src/plugin/configured-roster.ts', 'src/plugin/liveness.ts', 'src/plugin/installer.ts', 'src/plugin/signal-registry.ts',
   'src/session/stored-history.ts', 'src/session/notice-marker.ts', 'src/session/session-access.ts',
