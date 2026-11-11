@@ -21,6 +21,8 @@ type Coverage = 'complete' | 'partial' | 'unknown';
  * state-manager) went unread; `forwarded` when a state-manager session's opening request did.
  */
 export interface FunnelCoverage {
+  /** What the counts range over; complete means complete for this population, not every line in the window. */
+  population: string;
   host_store: 'read' | 'unavailable' | 'unreadable';
   written: Coverage; forwarded: Coverage;
   /** Records in a figure's population that were not read, by cause; all zero when both figures are complete. */
@@ -75,27 +77,24 @@ export function writtenLines(text: string): { lines: Array<{ kind: FunnelLine['k
 }
 
 /**
- * CP-stm-120 M4: a heading that introduces SAMS check lines in a request: a line beginning `SAMS check` and ending with a
- * colon, as directors write it (`SAMS check reports:`, `SAMS check (forwarded verbatim from my subagent):`, `SAMS check:`),
- * optionally bold or a Markdown heading. A sentence that only mentions SAMS check, or `SAMS check: sent to state-manager`, is not one.
- */
-const FORWARD_HEADING = /^\s*(?:#{1,6}\s+)?\**\s*SAMS check\b[^\n]*:\s*\**\s*$/i;
-/** A Markdown heading's text, after an optional section number (`## 3. SAMS check reports`). */
-const MARKDOWN_HEADING = /^\s*#{1,6}\s+(?:\d+(?:\.\d+)*[.)]?\s+)?(.+?)\s*$/;
-/** A line that is only bold text, with an optional colon after the closing asterisks. */
-const BOLD_LINE = /^\s*(\*\*[^*\n]+\*\*)\s*:?\s*$/;
-
-/**
- * CP-104 day-14 §7: a SAMS check heading with or without a closing colon. Beyond the colon-ended form above, a Markdown
- * heading or a wholly bold line whose text begins `SAMS check` (`## SAMS check reports`, `## 3. SAMS check reports
- * (forward verbatim)`, `**SAMS check reports**`). Text after an inner colon (`## SAMS check: none`) is a statement, not a heading.
+ * CP-stm-120 M4, CP-104 day-14 §7: a heading that introduces SAMS check lines in a request. Its text — after an optional
+ * Markdown heading mark, an emphasis wrapper (`**…**`, `*…*`, `__…__`, `_…_`, a colon allowed after it) and a section
+ * number (`3.`, `6.`) — begins `SAMS check`, and the line is a heading: a Markdown heading, a wholly emphasized line, or a
+ * line ending with a colon (`## SAMS check reports`, `**6. SAMS check reports, from the implementer:**`,
+ * `SAMS check (forwarded verbatim from my subagent):`). Text after an inner colon and a space is a statement
+ * (`SAMS check: none`, `SAMS check: sent to state-manager`); an entry ID's colon is not. A sentence that only mentions
+ * SAMS check is not a heading.
  */
 export function isForwardHeading(row: string): boolean {
-  if (FORWARD_HEADING.test(row)) return true;
-  const marked = MARKDOWN_HEADING.exec(row)?.[1] ?? BOLD_LINE.exec(row)?.[1];
-  if (!marked) return false;
-  const text = marked.replace(/^\*\*\s*/, '').replace(/\s*\*\*$/, '').replace(/\s*:\s*$/, '');
-  return /^SAMS check\b/i.test(text) && !/:\s*\S/.test(text);
+  let text = row.trim();
+  const heading = /^#{1,6}\s+/.exec(text);
+  if (heading) text = text.slice(heading[0].length).trim();
+  const wrapped = /^(\*\*|__|\*|_)(.+?)\1\s*(:?)$/.exec(text);
+  // Unpaired asterisks around the text were always allowed in the colon-ended form.
+  text = wrapped ? wrapped[2].trim() + wrapped[3] : text.replace(/^\*+\s*/, '').replace(/\s*\*+$/, '');
+  const colon = /:$/.test(text);
+  text = text.replace(/\s*:$/, '').replace(/^\d+(?:\.\d+)*[.)]?\s+/, '');
+  return /^SAMS check\b/i.test(text) && !/:\s/.test(text) && Boolean(heading || wrapped || colon);
 }
 
 /**
@@ -136,17 +135,28 @@ function clipUtf8(text: string, max: number, keepEnd: boolean): string {
   return keepEnd ? decoded.replace(/^\uFFFD+/, '') : decoded.replace(/\uFFFD+$/, '');
 }
 
+const FUNNEL_POPULATION = "sessions this project recorded as started in the window (an earlier session resumed in it is "
+  + "outside); for each, its last assistant message (written) or first request (forwarded) created by the window's end, "
+  + 'with its text as stored when read';
+
 export interface FunnelInput {
   db: Database; hostDb: Database | null; sinceMs: number; ownEntry: (ref: string) => boolean;
+  /** The window's end (the console's evaluation instant); absent, the window is open-ended. */
+  untilMs?: number;
 }
 
 export function readFunnel(input: FunnelInput): Funnel {
   const { db, hostDb, sinceMs } = input;
-  const since = new Date(sinceMs).toISOString().replace('T', ' ').slice(0, 19);
-  const recorded = once(db).query<{ n: number }, [string]>(
-    `SELECT COUNT(*) AS n FROM validation_findings WHERE finding_id >= 'cp104:l1:' AND finding_id < 'cp104:l1;' AND detected_at >= ?`).get(since)?.n ?? 0;
-  const misled = once(db).query<{ n: number }, [string]>(
-    `SELECT COUNT(*) AS n FROM retrieval_feedback WHERE useful_score < 0.1 AND created_at >= ? AND ltrim(COALESCE(feedback_reason, ''), ' -') LIKE 'misled:%'`).get(since)?.n ?? 0;
+  const sqliteAt = (ms: number) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
+  const since = sqliteAt(sinceMs);
+  // CP-104 day-14 audit S2: records and messages after the window's end stay out, so a later read of a live host store
+  // gives the same session and message choice. The texts are still read as stored when the funnel runs.
+  const untilMs = input.untilMs ?? 8.64e15;
+  const until = input.untilMs === undefined ? '9999-12-31 23:59:59' : sqliteAt(input.untilMs);
+  const recorded = once(db).query<{ n: number }, [string, string]>(
+    `SELECT COUNT(*) AS n FROM validation_findings WHERE finding_id >= 'cp104:l1:' AND finding_id < 'cp104:l1;' AND detected_at >= ? AND datetime(detected_at) <= ?`).get(since, until)?.n ?? 0;
+  const misled = once(db).query<{ n: number }, [string, string]>(
+    `SELECT COUNT(*) AS n FROM retrieval_feedback WHERE useful_score < 0.1 AND created_at >= ? AND datetime(created_at) <= ? AND ltrim(COALESCE(feedback_reason, ''), ' -') LIKE 'misled:%'`).get(since, until)?.n ?? 0;
   const unread: FunnelCoverage['unread'] = {
     subagent_sessions_not_in_host_store: 0, subagent_sessions_over_bound: 0, final_messages_clipped: 0,
     state_manager_sessions_not_in_host_store: 0, state_manager_sessions_over_bound: 0, opening_messages_clipped: 0,
@@ -154,7 +164,7 @@ export function readFunnel(input: FunnelInput): Funnel {
   };
   const outside: FunnelCoverage['not_affecting_coverage'] = { top_level_sessions_not_in_host_store: 0, subagent_sessions_without_final_message: 0 };
   const coverage = (host_store: FunnelCoverage['host_store'], written: Coverage, forwarded: Coverage): FunnelCoverage => ({
-    host_store, written, forwarded, unread, not_affecting_coverage: outside,
+    population: FUNNEL_POPULATION, host_store, written, forwarded, unread, not_affecting_coverage: outside,
     bounds: { subagent_sessions: FUNNEL_MAX_SUBAGENT_SESSIONS, state_manager_openings: FUNNEL_MAX_SM_OPENINGS, message_bytes: FUNNEL_MAX_MESSAGE_BYTES },
   });
   const unknown = (host: 'unavailable' | 'unreadable', reason: string): Funnel => ({ state: 'unknown', reason, written: null, written_by_kind: {},
@@ -167,11 +177,12 @@ export function readFunnel(input: FunnelInput): Funnel {
   type SessionRow = { id: string; primary_agent: string | null; parent_session_id: string | null };
   let sessions: SessionRow[];
   let ownParents = true;
+  const inWindow = 'started_at >= ? AND datetime(started_at) <= ? ORDER BY started_at';
   try {
-    sessions = once(db).query<SessionRow, [string]>('SELECT id, primary_agent, parent_session_id FROM sessions WHERE started_at >= ? ORDER BY started_at').all(since);
+    sessions = once(db).query<SessionRow, [string, string]>(`SELECT id, primary_agent, parent_session_id FROM sessions WHERE ${inWindow}`).all(since, until);
   } catch {
     ownParents = false;
-    sessions = once(db).query<SessionRow, [string]>('SELECT id, primary_agent, NULL AS parent_session_id FROM sessions WHERE started_at >= ? ORDER BY started_at').all(since);
+    sessions = once(db).query<SessionRow, [string, string]>(`SELECT id, primary_agent, NULL AS parent_session_id FROM sessions WHERE ${inWindow}`).all(since, until);
   }
   const ids = sessions.map(s => s.id);
   const parent = new Map<string, string | null>();
@@ -206,12 +217,13 @@ export function readFunnel(input: FunnelInput): Funnel {
   const messageText = (session: string, order: 'first-user' | 'last-assistant'): { text: string; at: number; clipped: boolean } | null => {
     // CP-stm-120 M4: the opening request is the first user message with text that is not synthetic; a synthetic-only
     // message before it (a SAMS start notice) is not the request.
-    const message = once(hostDb).query<{ id: string; time_created: number }, [string]>(order === 'first-user'
-      ? `SELECT m.id, m.time_created FROM message m WHERE m.session_id = ? AND json_extract(m.data, '$.role') = 'user'
+    const message = once(hostDb).query<{ id: string; time_created: number }, [string, number]>(order === 'first-user'
+      ? `SELECT m.id, m.time_created FROM message m WHERE m.session_id = ? AND m.time_created <= ? AND json_extract(m.data, '$.role') = 'user'
            AND EXISTS (SELECT 1 FROM part p WHERE p.message_id = m.id AND json_extract(p.data, '$.type') = 'text'
              AND COALESCE(json_extract(p.data, '$.synthetic'), 0) = 0)
          ORDER BY m.time_created, m.id LIMIT 1`
-      : `SELECT id, time_created FROM message WHERE session_id = ? AND json_extract(data, '$.role') = 'assistant' ORDER BY time_created DESC, id DESC LIMIT 1`).get(session);
+      : `SELECT id, time_created FROM message WHERE session_id = ? AND time_created <= ? AND json_extract(data, '$.role') = 'assistant'
+         ORDER BY time_created DESC, id DESC LIMIT 1`).get(session, untilMs);
     if (!message) return null;
     // Audit F11/C7: at most FUNNEL_MAX_MESSAGE_BYTES of UTF-8 text per message reach JavaScript. The parts' byte lengths
     // are read first (no text); then only the bytes that fit are read, part by part - last first for a final message,

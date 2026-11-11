@@ -2,8 +2,9 @@
  * CP-104 day-14 review fixes (Artifacts_Agents/evidence/cp104/CP-104-day14-health-review.md §§3, 4, 6, 7):
  * (1) a SAMS check heading without a closing colon forwards its lines; (2) the funnel states, per figure and by cause,
  * what it could not read, and a session another host store served makes a figure partial only when it is in that
- * figure's population; (3) offer-session writes split at each item's receipt into later reuse and an item-phase bound;
- * (4) the ownership cue admits `remain`/`remains`. Real-request fixtures are short verbatim prefixes of host messages.
+ * figure's population, and nothing after the window's end is read; (3) offer-session writes split at the recorded item
+ * outcomes into later reuse and a bound on recorded items' work; (4) the ownership cue admits `remain`/`remains`. The
+ * independent audit's findings (M1, S2, S3) have their own cases. Real-request fixtures are short verbatim prefixes of host messages.
  * Author: Partner-Opus (ses_e387b58ccffeOcYFeM4hEQ8gDa) 2026-11-10
  */
 import { afterEach, describe, expect, test } from 'bun:test';
@@ -95,11 +96,16 @@ describe('item 1: a SAMS check heading without a closing colon', () => {
       'SAMS check reports: none.', 'SAMS check: nothing misled me.', 'No SAMS check lines.',
       '## 2. Correct state-model:1610 (CP-104): SAMS check report',
       '## SAMS check: none', '**SAMS check: sent to state-manager**', 'SAMS check reports', '3. SAMS check reports',
+      // Audit S3: a statement that also ends with a colon is still a statement.
+      '## SAMS check: none:', '**SAMS check: none:**',
     ]) {
       expect(isForwardHeading(prose)).toBe(false);
       expect(forwardedLines(`${prose}\n- ${LINE}\n`)).toEqual([]);
     }
-    for (const heading of ['## SAMS check reports', '## 3. SAMS check reports (forward verbatim)', '**SAMS check reports**', '## SAMS check reports:'])
+    for (const heading of ['## SAMS check reports', '## 3. SAMS check reports (forward verbatim)', '**SAMS check reports**', '## SAMS check reports:',
+      // Audit S3: a real numbered bold heading (diag-funnel.json), other emphasis, and an entry ID's colon.
+      '**6. SAMS check reports, from the implementer:**', '__SAMS check reports__', '*SAMS check reports:*', '**SAMS check reports**:',
+      'SAMS check reports for opencode-pr:1737:', '**SAMS check reports:', 'SAMS check:'])
       expect(isForwardHeading(heading)).toBe(true);
   });
 });
@@ -145,6 +151,22 @@ describe('item 2: the funnel states what it could not read, by figure and cause'
     expect(long).toMatchObject({ state: 'partial', written: 1, coverage: { written: 'partial', unread: { final_messages_clipped: 1 } } });
   });
 
+  test('records and messages after the window end stay out (audit S2)', () => {
+    const db = project(), host = hostStore(), now = Date.now();
+    db.query("INSERT INTO sessions (id, started_at, primary_agent, parent_session_id) VALUES ('ses_sub', datetime('now','-1 hour'), 'partner-gpt', 'ses_dir')").run();
+    host.query("INSERT INTO session VALUES ('ses_sub', 'ses_dir')").run();
+    message(host, 'ses_sub', 'assistant', `Done.\nSAMS check:\n- stale: ${NAME}:3 — says a; now b, per c\n`, now - 30 * 60000);
+    // The session is resumed after the evaluation instant and returns without a block.
+    message(host, 'ses_sub', 'assistant', 'Resumed and done.', now - 5 * 60000);
+    db.query("INSERT INTO sessions (id, started_at, primary_agent, parent_session_id) VALUES ('ses_new', datetime('now','-2 minutes'), 'associate-gpt', 'ses_dir')").run();
+    const at = (untilMs?: number) => readFunnel({ db, hostDb: host, sinceMs: now - 86400000, untilMs, ownEntry: () => true });
+    const fixed = at(now - 10 * 60000);
+    expect(fixed).toMatchObject({ state: 'complete', written: 1, coverage: { written: 'complete', unread: { subagent_sessions_not_in_host_store: 0 } } });
+    expect(fixed.coverage.population).toContain('started in the window');
+    // Open-ended, the later return replaces the final message and the newer session (absent from the host) is unread.
+    expect(at()).toMatchObject({ state: 'partial', written: 0, coverage: { written: 'partial', unread: { subagent_sessions_not_in_host_store: 1 } } });
+  });
+
   test('without a host store both figures are unknown, never zero', () => {
     const db = project();
     expect(readFunnel({ db, hostDb: null, sinceMs: 0, ownEntry: () => true })).toMatchObject({ state: 'unknown', written: null, forwarded: null,
@@ -152,51 +174,57 @@ describe('item 2: the funnel states what it could not read, by figure and cause'
   });
 });
 
-describe('item 3: offer-session writes split at the item receipt', () => {
-  async function offerSession(withEarlierTurn: boolean, withInTurn: boolean) {
+describe('item 3: offer-session writes split at the recorded outcomes', () => {
+  /** An offer session whose item outcome is recorded at R, with own-attributed writes at the given offsets from R. */
+  async function offerSession(offsetsMs: number[]) {
     const db = project(), host = hostStore();
     db.query("INSERT INTO sessions(id,started_at,primary_agent,parent_session_id) VALUES ('ses_sm',datetime('now','-2 hours'),'state-manager','ses_dir')").run();
     host.query("INSERT INTO session VALUES ('ses_sm', 'ses_dir')").run();
     const f = await stale(db, id => `The front belongs to ${NAME}:${num(id)}.`);
     sample(db, [[f.unit, 'content', f.owner]]);
-    const others = await Promise.all([create(db, 'Entry zero.'), create(db, 'Entry one.'), create(db, 'Entry two.')]);
-    const pin = (id: string, t: string) => db.query("UPDATE state_history SET created_at=? WHERE state_entry_id=? AND session_id='ses_sm'").run(t, pk(db, id));
+    const others: string[] = [];
+    for (let i = 0; i < offsetsMs.length; i++) others.push(await create(db, `Entry ${i}.`));
     const a = await update(db, f.unit, { content: row(db, f.unit).content.replace(`${NAME}:${num(f.owner)}`, `${NAME}:${num(f.successor)}`) });
-    if (withEarlierTurn) await update(db, others[0], { tags: ['earlier-turn'] });
-    if (withInTurn) await update(db, others[1], { tags: ['same-turn'] });
+    for (const [i, id] of others.entries()) await update(db, id, { tags: [`write-${i}`] });
     executeFinding(db, { action: 'resolve', item: f.item, outcome: 'repaired', diagnosis: 'stale_pointer', reason: 'Repointed', trigger: 'notice',
       correction: String(a.history_id) } as any, { session_id: 'ses_sm', agent: 'state-manager' });
-    await update(db, others[2], { tags: ['later-reuse'] });
     const at = parseNotes(db.query<any, [string]>('SELECT notes FROM validation_findings WHERE finding_id = ?').get(f.item)!.notes)!.outcomes.at(-1)!.at;
     const receipt = Date.parse(`${at.replace(' ', 'T')}Z`);
     const text = (ms: number) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
-    pin(others[0], text(receipt - 20 * 60000)); pin(others[1], text(receipt - 60000)); pin(others[2], text(receipt + 60 * 60000));
-    // Turns: an earlier request, the item's request turn (5 minutes before the receipt), a synthetic notice inside it
-    // that does not start a turn, and a later request after the receipt.
-    message(host, 'ses_sm', 'user', 'First request.', receipt - 30 * 60000);
-    message(host, 'ses_sm', 'user', 'Second request.', receipt - 5 * 60000);
-    message(host, 'ses_sm', 'user', '<notice>ISC notice</notice>', receipt - 2 * 60000, true);
-    message(host, 'ses_sm', 'user', 'Third request.', receipt + 30 * 60000);
-    return { db, host };
+    for (const [i, id] of others.entries())
+      db.query("UPDATE state_history SET created_at=? WHERE state_entry_id=? AND session_id='ses_sm'").run(text(receipt + offsetsMs[i]), pk(db, id));
+    return { db, host, receipt };
   }
+  const split = (db: Database, host?: Database) => projectConsole(db, host ? { sessionDb: host } : {}, 7).queue.cost;
 
-  test('later reuse, the in-turn bound and the whole-window proxy are reported apart', async () => {
-    const { db, host } = await offerSession(true, true);
-    const cost = projectConsole(db, { sessionDb: host }, 7).queue.cost;
+  test('later reuse is split from the writes at or before the outcome; the old total stays as the proxy', async () => {
+    // Earlier request work (R-20 min), item work (R-1 min), ordinary work after the outcome (R+60 min).
+    const { db, host } = await offerSession([-20 * 60000, -60000, 60 * 60000]);
+    const cost = split(db, host);
     expect(cost.writes_beyond_item_by_offer_sessions).toBe(3);
-    expect(cost.offer_session_writes).toMatchObject({ proxy_total: 3, later_reuse: 1, before_receipt: 2, before_receipt_in_turn: 1,
-      item_phase: "unknown: at most 1; the item's first tool call is not recorded", turn_unknown_receipts: 0 });
+    expect(cost.offer_session_writes).toMatchObject({ proxy_total: 3, later_reuse: 1, before_receipt: 2,
+      recorded_item_phase: "unknown: at most 2; where an item's work began is not recorded" });
     expect(cost.offer_session_writes.before_receipt_writes.items).toHaveLength(2);
-    // Without the host store the request turn is unknown: the bound widens to every write at or before the receipt.
-    const blind = projectConsole(db, {}, 7).queue.cost.offer_session_writes;
-    expect(blind).toMatchObject({ proxy_total: 3, later_reuse: 1, before_receipt: 2, before_receipt_in_turn: 'unknown: no host session store',
-      item_phase: "unknown: at most 2; the item's first tool call is not recorded", turn_unknown_receipts: 1 });
+    // The host store does not change the split: nothing in it marks where the item's work began.
+    expect(split(db).offer_session_writes).toEqual(cost.offer_session_writes);
   });
 
-  test('an earlier request turn is not the item phase: with no in-turn write the item phase is exactly zero', async () => {
-    const { db, host } = await offerSession(true, false);
-    const split = projectConsole(db, { sessionDb: host }, 7).queue.cost.offer_session_writes;
-    expect(split).toMatchObject({ proxy_total: 2, later_reuse: 1, before_receipt: 1, before_receipt_in_turn: 0, item_phase: 0 });
+  test('a supplemental request during the item cannot hide its write (audit M1)', async () => {
+    // A write during the item's work (R-60 s), then a user's supplemental message (R-10 s) before the outcome. A bound
+    // taken from the latest user message would start after the write and report an exact zero.
+    const { db, host, receipt } = await offerSession([-60000]);
+    message(host, 'ses_sm', 'user', 'Request.', receipt - 5 * 60000);
+    message(host, 'ses_sm', 'user', 'Also check the v2 port.', receipt - 10000);
+    message(host, 'ses_sm', 'user', 'Next request.', receipt + 750);
+    expect(split(db, host).offer_session_writes).toMatchObject({ later_reuse: 0, before_receipt: 1,
+      recorded_item_phase: "unknown: at most 1; where an item's work began is not recorded" });
+  });
+
+  test('a write in the outcome second stays inside the bound; only after the last outcome is the count exactly zero', async () => {
+    const same = await offerSession([0]);
+    expect(split(same.db).offer_session_writes).toMatchObject({ later_reuse: 0, before_receipt: 1 });
+    const later = await offerSession([1000, 60 * 60000]);
+    expect(split(later.db).offer_session_writes).toMatchObject({ proxy_total: 2, later_reuse: 2, before_receipt: 0, recorded_item_phase: 0 });
   });
 });
 
