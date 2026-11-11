@@ -308,7 +308,8 @@ function finishFileSearch(
 }
 /** CP-stm-125 D: the async entry's merge, with C's turn of the event loop (turnBetweenTargets) before each target's
  * search, never inside one. A cross-project search held the loop for the sum of its homes' searches (30.9 s in the field;
- * 2.6-5.8 s on copies of all 16 homes); each home's search is now its own stretch. */
+ * 2.6-5.8 s on copies of all 16 homes). Within this loop a stretch is now at most about LOOP_YIELD.sliceMs of work plus
+ * one home's search; no turn is taken while a checked connection is in a transaction. */
 async function finishFileSearchTurning(
   db: Database, targets: PreparedProject[], scope: SearchScope, params: FileSearchParams, queryResult: QueryVectorResult,
   config?: SamsConfig, requestSpace?: RequestSpace,
