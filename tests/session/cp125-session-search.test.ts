@@ -86,3 +86,15 @@ test('P7 exclusions narrow both the CP-125 one-session point lookup and its KNN 
     expect(JSON.stringify(await run(['ses_target']))).toBe(JSON.stringify(excluded));
   } finally { read.mockRestore(); }
 });
+
+test('P7 global KNN excludes the nearest session before LIMIT and returns an admitted next result', async () => {
+  const db = await home(), provider = query(REPEATED), params = { query: REPEATED, limit: 1 };
+  const run = (excludedSessionIds?: string[]) => sessionSearchDetailed(db, db, provider, params, undefined,
+    { spaceResolver: resolverFor(provider), ...(excludedSessionIds ? { excludedSessionIds } : {}) });
+  const before = await run();
+  expect(before.results[0]?.session_id).toBe('ses_target');
+  const after = await run(['ses_target']);
+  expect(after.results).toHaveLength(1);
+  expect(after.results[0]?.session_id).not.toBe('ses_target');
+  expect(after.results[0]?.match_type).not.toBe('keyword');
+});

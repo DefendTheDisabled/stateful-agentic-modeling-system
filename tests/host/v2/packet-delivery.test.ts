@@ -5,7 +5,9 @@ import { join, resolve } from 'node:path';
 import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
 import { assertMemberPath, assertSameNativeGeneration, nativePackageEntries, PACKET_BUN_SHA256,
   readPacketManifest, verifyInstalledPacket, type VerifiableManifest } from '../../../scripts/v2/verify-packet.js';
-import { copyTree, inventory } from '../../../scripts/v2/materialize-packet.js';
+import { copyTree, inventory, PACKET_HOST_STORE_CONTRACT } from '../../../scripts/v2/materialize-packet.js';
+import { BULK_COLUMNS } from '../../../src/host/v2/session-db.js';
+import { FUNNEL_COLUMNS } from '../../../src/host/v2/console-funnel.js';
 import { SAMS_PACKAGE_VERSION } from '../../../src/constants.js';
 import { version } from '../../../package.json';
 
@@ -13,6 +15,17 @@ const hash = (content: Uint8Array | string) => createHash('sha256').update(conte
 const blob = (content: Uint8Array) => createHash('sha1').update(`blob ${content.byteLength}\0`).update(content).digest('hex');
 test('packet source version mirrors authoritative package metadata', () => {
   expect(SAMS_PACKAGE_VERSION).toBe(version);
+});
+
+test('final-h manifest binds qualified Core and P7 while keeping the console part-table dependency conditional', () => {
+  const contract = PACKET_HOST_STORE_CONTRACT;
+  expect(contract.corePin).toBe('dcafd401ecc6a9e8a5f84533b1124d0d03a496b9');
+  expect(contract.tables).toBe(BULK_COLUMNS);
+  expect(Object.hasOwn(contract.tables, 'session_part')).toBe(false);
+  expect(contract.conditionalTables?.console).toBe(FUNNEL_COLUMNS);
+  expect(contract.conditionalTables?.console.session_part).toEqual(['message_id', 'ordinal', 'type', 'data']);
+  expect(contract.uses.some(use => use.startsWith('P7:'))).toBe(true);
+  expect(contract.indexing).not.toContain('deferred');
 });
 
 function fixture() {
