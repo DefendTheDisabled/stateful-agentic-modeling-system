@@ -101,7 +101,9 @@ test('switched, 8B serving: request qwen3-8b, no fallback; the home was read fro
     expect(regime.request).toEqual({ space: 'qwen3-8b' });
     expect(regime.projects).toHaveLength(1);
     expect(regime.projects[0].read).toEqual({ space: 'qwen3-8b', family: set8b('files').lead });
-    expect(regime.projects[0].embedding).toBeDefined(); // the existing declaration block is kept
+    // The legacy table's space records are kept under their own name (CP-stm-125 F); they are not the space read.
+    expect(regime.projects[0].vec_project_files_space_records).toBeDefined();
+    expect(regime.projects[0].embedding).toBeUndefined();
   }
 });
 

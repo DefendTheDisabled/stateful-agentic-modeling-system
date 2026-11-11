@@ -1003,6 +1003,14 @@ export async function sessionSearchDetailed(
   // CP-stm-094 E4: a missing or incompatible ownership catalog is an error, never unscoped search.
   const shape = catalogShape(samsDb);
   if (shape !== 'present') throw new SessionScopeUnavailableError(shape);
+  // CP-stm-125 E: a named session of which this index holds no chunk (another project's session, or none) has no result
+  // for any query, so answer before the query embedding and both arms: on a copy of state-model's index this case took
+  // 3.5 s cold and 0.5 s warm, and a field call 33.8 s. The answer is the empty one the search returns, without a meaning
+  // qualification, since no meaning search ran. A one-shot statement adds no cached query to a short-lived connection.
+  if (params.session_id && !getOnce<{ found: number }>(samsDb,
+    'SELECT 1 AS found FROM session_message_embeddings WHERE session_id = ? LIMIT 1', params.session_id)) {
+    return { results: [], indexScope: readIndexScope(samsDb) };
+  }
 
   try {
     // The query embedding is computed BEFORE the read snapshot: no proof is reused across an await.

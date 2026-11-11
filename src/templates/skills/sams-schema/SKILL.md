@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-GPT 2026-11-10T15:49-06:00 — CP-stm-107 n21: restore the unchanged pattern-9 line's original newline; retain CP-stm-126's assessment patterns/columns, not the v1 transitional notes prefix. Earlier history is in Git.
+Edited by: Partner-Opus 2026-11-11T07:21-06:00 — CP-stm-125 F: file-search observation payload version 2 renames the regime's per-project `embedding` object. Earlier history is in Git.
 
 ## Purpose
 
@@ -273,7 +273,7 @@ CREATE TABLE IF NOT EXISTS file_search_observation_days (
 ) STRICT;
 ```
 
-The migration/fresh-schema installer inserts the meta singleton with zero counts and payload version 1. Each raw event's own `payload_version` is authoritative. Rollups count errors separately from successful empty pages; `location_pages` means at least one location-form row. `cross_project_calls` means a non-local scope mode (`named` or `all`), not proof that remote results appeared.
+The migration/fresh-schema installer inserts the meta singleton with zero counts and the payload version current when it is created. Each raw event's own `payload_version` is authoritative: in version 2 (CP-stm-125 F) each `regime.projects[]` member's `embedding` object is named `vec_project_files_space_records`, the legacy table's CP-106 space records, not the space a call read (that is `regime.request.space` and per-project `read`). Rollups count errors separately from successful empty pages; `location_pages` means at least one location-form row. `cross_project_calls` means a non-local scope mode (`named` or `all`), not proof that remote results appeared.
 
 ### FTS5 Virtual Tables
 

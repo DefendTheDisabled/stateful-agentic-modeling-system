@@ -26,10 +26,14 @@ function readFamily(db: Database, request: FileRequestSpace | undefined): Record
   } catch (error) { return { read: { unknown: observationErrorCode(error) } }; }
 }
 
+/** CP-stm-125 F (payload version 2): `vec_project_files_space_records` is the table vec_project_files' CP-106 space
+ * records (declaration, provisional labels, legacy verdicts), not the space this call read. In a home whose files consumer
+ * is active in the 8B that table is the retained nomic family; the space read is `request.space`, per home `read`.
+ * Version 1 called the same object `embedding`. */
 function projectRegime(db: Database, request?: FileRequestSpace): Record<string, unknown> {
-  let embedding: Record<string, unknown>;
+  let records: Record<string, unknown>;
   try {
-    embedding = {
+    records = {
       declaration: rows(db, `SELECT t.space_id,t.legacy_label,s.kind,s.model_id,s.weights_file,s.model_manifest,
         s.tokenizer_manifest,s.dimensions,s.text_preparation FROM vector_table_spaces t
         LEFT JOIN vector_spaces s ON s.space_id=t.space_id WHERE t.vec_table='vec_project_files'`)[0] ?? null,
@@ -38,14 +42,14 @@ function projectRegime(db: Database, request?: FileRequestSpace): Record<string,
       verdicts: rows(db, `SELECT legacy_space_id,space_id,verdict FROM vector_legacy_verdicts
         WHERE vec_table='vec_project_files' ORDER BY legacy_space_id,space_id`),
     };
-  } catch (error) { embedding = { unknown: observationErrorCode(error) }; }
+  } catch (error) { records = { unknown: observationErrorCode(error) }; }
   let layout: Record<string, unknown> | null;
   try {
     const receipt = readFileSourceReceipt(db);
     layout = receipt ? { layout_version: receipt.layout_version, layout_generation: receipt.layout_generation,
       scope_generation: receipt.scope_generation, policy_fingerprint: receipt.policy_fingerprint } : null;
   } catch (error) { layout = { unknown: observationErrorCode(error) }; }
-  return { embedding, layout, ...readFamily(db, request) };
+  return { vec_project_files_space_records: records, layout, ...readFamily(db, request) };
 }
 
 export function fileSearchRegime(db: Database, federationDb: Database | null | undefined,

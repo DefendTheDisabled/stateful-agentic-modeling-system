@@ -14,3 +14,19 @@ export const LOOP_YIELD = { sliceMs: 50 };
 export function yieldToLoop(): Promise<void> {
   return new Promise<void>(resolve => { setTimeout(resolve, 0); });
 }
+
+/** CP-stm-125 C and D: the turn a call over several targets (projects) takes at the boundary between two targets' passes,
+ * awaited there and never inside a pass (each pass holds a read snapshot). It turns only when the call has at least two
+ * targets, LOOP_YIELD.sliceMs of its work has run since its last turn (or since this was made), and no connection the
+ * call reads has a transaction open, so no other work runs inside this call's or a caller's transaction. `turn` is the
+ * caller's own yieldToLoop, passed in so a test observes every turn at the caller's import. */
+export function turnBetweenTargets(targets: number, connections: () => Iterable<{ readonly inTransaction: boolean }>,
+  turn: () => Promise<void>): () => Promise<void> {
+  let sliceStart = performance.now();
+  return async () => {
+    if (targets < 2 || performance.now() - sliceStart < LOOP_YIELD.sliceMs) return;
+    for (const db of connections()) if (db.inTransaction) return;
+    await turn();
+    sliceStart = performance.now();
+  };
+}

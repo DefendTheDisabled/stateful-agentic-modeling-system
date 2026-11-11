@@ -2,7 +2,11 @@
 import type { Database } from 'bun:sqlite';
 import { FILE_LAYOUT_MIGRATION_NAME, FILE_LAYOUT_MIGRATION_VERSION } from './file-layout-schema.js';
 
-export const FILE_SEARCH_OBSERVATION_PAYLOAD_VERSION = 1;
+/** Written in each row's own `payload_version`, which is authoritative per row (the meta singleton's is its creation
+ * version). 2 (CP-stm-125 F): each `regime.projects[]` member's `embedding` is renamed `vec_project_files_space_records`,
+ * the same object: table vec_project_files' CP-106 space records, not the space the call read (that is `regime.request.space`
+ * and, per home, `read`). Nothing else changes from 1. */
+export const FILE_SEARCH_OBSERVATION_PAYLOAD_VERSION = 2;
 /** ISC 12818 registry: after genuine CP-111 19; CP-108 moves to 21. Never derive from local MAX. */
 export const FILE_SEARCH_OBSERVATION_MIGRATION_VERSION = 20;
 export const FILE_SEARCH_OBSERVATION_MIGRATION_NAME = 'cp113_file_search_observations';

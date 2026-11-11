@@ -19,6 +19,7 @@ import { anyNomicFamily, consumerReadTable, defaultReaderSpaceResolver, requestS
   type ReaderSpaceResolver, type RequestSpace } from '../embedding/space-readers.js';
 import type { SearchHomeContext, SearchProject, SearchScope, SearchListOutcomes } from '../core/search-scope.js';
 import { fileSourceReadContext, fileReadFlags, type FileReadManifest } from './source-read.js';
+import { turnBetweenTargets, yieldToLoop } from '../core/loop-yield.js';
 export type { SearchHomeContext } from '../core/search-scope.js';
 
 interface FTS5Row {
@@ -250,43 +251,75 @@ function prepareProjects(db: Database, params: FileSearchParams, scope: SearchSc
   }
   return targets;
 }
+/** One cross-project file search's merge state; each target adds to it in scope order. */
+interface FileSearchMerge {
+  readonly scope: SearchScope; readonly params: FileSearchParams; readonly queryResult: QueryVectorResult;
+  readonly requestSpace?: RequestSpace; readonly maxResults: number;
+  readonly sources: ReturnType<typeof searchSources<'hybrid' | 'keyword', FileList>>;
+  readonly candidates: Array<{ row: FileSearchResult; position: number; order: number }>;
+  totalMatches: number;
+}
+function fileSearchMerge(scope: SearchScope, params: FileSearchParams, queryResult: QueryVectorResult,
+  config?: SamsConfig, requestSpace?: RequestSpace): FileSearchMerge {
+  return { scope, params, queryResult, ...(requestSpace ? { requestSpace } : {}), candidates: [], totalMatches: 0,
+    maxResults: params.max_results ?? config?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS,
+    sources: searchSources<'hybrid' | 'keyword', FileList>(scope) };
+}
+/** One target's search (its own read snapshot, inside searchFileProject) and its rows and source record. */
+function searchFileTarget(merge: FileSearchMerge, target: PreparedProject, position: number): void {
+  const { project } = target, { params, queryResult, requestSpace, maxResults, sources, candidates } = merge;
+  try {
+    const outcomes: SearchListOutcomes<FileList> = new Map();
+    const output = target.matches
+      ? searchFileProject(target.db, { ...params, max_results: maxResults }, project.result_id, queryResult.vector,
+        undefined, { outcomes, filterAlreadyChecked: true, querySpace: queryResult.space, vecLoaded: target.vecLoaded, sourceRoot: project.root,
+          ...(requestSpace ? { requestSpace } : {}) })
+      : { results: [], total_matches: 0, truncated: false };
+    if (target.matches && ![...outcomes.values()].some(success => success)) {
+      (sources.not_searched ??= []).push(searchProjectFailure(project, 'error')); return;
+    }
+    const failed = [...outcomes].filter(([, success]) => !success).map(([list]) => list);
+    sources.searched.push(Object.assign({ project: project.name, project_id: project.result_id,
+      search: outcomes.has('meaning') ? 'hybrid' as const : 'keyword' as const,
+      ...(output.meaning_skipped || queryResult.meaning_skipped ? { meaning: {
+        status: output.meaning_skipped?.partial ? 'partial' as const : 'skipped' as const,
+        reason: (output.meaning_skipped ?? queryResult.meaning_skipped)!.reason } } : {}),
+      ...(failed.length ? { failed } : {}), ...(project.root === undefined ? {} : { root: project.root }) },
+      'file_index' in output ? { file_index: output.file_index } : {}));
+    merge.totalMatches += output.total_matches;
+    output.results.forEach((row, order) => candidates.push({ row, position, order }));
+  } catch (error) {
+    (sources.not_searched ??= []).push(searchProjectFailure(project, 'error'));
+  }
+}
+function finishFileMerge(merge: FileSearchMerge): FileSearchOutput {
+  const { candidates, maxResults, totalMatches } = merge;
+  candidates.sort((a, b) => (b.row.score - a.row.score) || (a.position - b.position) || (a.order - b.order));
+  return { sources: merge.sources, results: candidates.slice(0, maxResults).map(candidate => candidate.row), total_matches: totalMatches,
+    truncated: totalMatches > maxResults, ...queryLossFields(merge.queryResult) };
+}
 function finishFileSearch(
   targets: PreparedProject[], scope: SearchScope, params: FileSearchParams, queryResult: QueryVectorResult,
   config?: SamsConfig, requestSpace?: RequestSpace,
 ): FileSearchOutput {
-  const sources = searchSources<'hybrid' | 'keyword', FileList>(scope);
-  const maxResults = params.max_results ?? config?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS;
-  let totalMatches = 0;
-  const candidates: Array<{ row: FileSearchResult; position: number; order: number }> = [];
+  const merge = fileSearchMerge(scope, params, queryResult, config, requestSpace);
+  for (const [position, target] of targets.entries()) searchFileTarget(merge, target, position);
+  return finishFileMerge(merge);
+}
+/** CP-stm-125 D: the async entry's merge, with C's turn of the event loop (turnBetweenTargets) before each target's
+ * search, never inside one. A cross-project search held the loop for the sum of its homes' searches (30.9 s in the field;
+ * 2.6-5.8 s on copies of all 16 homes); each home's search is now its own stretch. */
+async function finishFileSearchTurning(
+  db: Database, targets: PreparedProject[], scope: SearchScope, params: FileSearchParams, queryResult: QueryVectorResult,
+  config?: SamsConfig, requestSpace?: RequestSpace,
+): Promise<FileSearchOutput> {
+  const merge = fileSearchMerge(scope, params, queryResult, config, requestSpace);
+  const betweenTargets = turnBetweenTargets(scope.projects.length, () => [db, ...targets.map(target => target.db)], yieldToLoop);
   for (const [position, target] of targets.entries()) {
-    const { project } = target;
-    try {
-      const outcomes: SearchListOutcomes<FileList> = new Map();
-      const output = target.matches
-        ? searchFileProject(target.db, { ...params, max_results: maxResults }, project.result_id, queryResult.vector,
-          undefined, { outcomes, filterAlreadyChecked: true, querySpace: queryResult.space, vecLoaded: target.vecLoaded, sourceRoot: project.root,
-            ...(requestSpace ? { requestSpace } : {}) })
-        : { results: [], total_matches: 0, truncated: false };
-      if (target.matches && ![...outcomes.values()].some(success => success)) {
-        (sources.not_searched ??= []).push(searchProjectFailure(project, 'error')); continue;
-      }
-      const failed = [...outcomes].filter(([, success]) => !success).map(([list]) => list);
-      sources.searched.push(Object.assign({ project: project.name, project_id: project.result_id,
-        search: outcomes.has('meaning') ? 'hybrid' as const : 'keyword' as const,
-        ...(output.meaning_skipped || queryResult.meaning_skipped ? { meaning: {
-          status: output.meaning_skipped?.partial ? 'partial' as const : 'skipped' as const,
-          reason: (output.meaning_skipped ?? queryResult.meaning_skipped)!.reason } } : {}),
-        ...(failed.length ? { failed } : {}), ...(project.root === undefined ? {} : { root: project.root }) },
-        'file_index' in output ? { file_index: output.file_index } : {}));
-      totalMatches += output.total_matches;
-      output.results.forEach((row, order) => candidates.push({ row, position, order }));
-    } catch (error) {
-      (sources.not_searched ??= []).push(searchProjectFailure(project, 'error'));
-    }
+    await betweenTargets();
+    searchFileTarget(merge, target, position);
   }
-  candidates.sort((a, b) => (b.row.score - a.row.score) || (a.position - b.position) || (a.order - b.order));
-  return { sources, results: candidates.slice(0, maxResults).map(candidate => candidate.row), total_matches: totalMatches,
-    truncated: totalMatches > maxResults, ...queryLossFields(queryResult) };
+  return finishFileMerge(merge);
 }
 
 /** Synchronous entry stays keyword-only, even if a provider is passed. */
@@ -327,6 +360,6 @@ export async function executeFileSearchAsync(
       // Only homes whose filters match are searched, so only they decide the request's space.
       ? await embedFileRequest(targets.filter(target => target.matches).map(target => target.db), embeddingProvider, params.query, spaceResolver) : null;
     if (request) { const { result: _result, ...space } = request; onRequestSpace?.(space); }
-    return finishFileSearch(targets, scope, params, request?.result ?? { vector: null, space: null }, config, request?.space);
+    return await finishFileSearchTurning(db, targets, scope, params, request?.result ?? { vector: null, space: null }, config, request?.space);
   } finally { for (const target of targets) if (target.remote) target.db.close(); }
 }

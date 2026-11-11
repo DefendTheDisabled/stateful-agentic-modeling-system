@@ -52,7 +52,7 @@ import {
   searchProjectFailure, searchMeaningVerdict, SearchLeaseDatabase,
 } from '../core/search-scope.js';
 import type { SearchListOutcomes } from '../core/search-scope.js';
-import { LOOP_YIELD, yieldToLoop } from '../core/loop-yield.js';
+import { turnBetweenTargets, yieldToLoop } from '../core/loop-yield.js';
 // CP-stm-087: compiled ranking family, B2c kernels, word-coverage store and A1 labels.
 import { SEARCH_RANKING_FAMILY } from '../constants.js';
 import type { SearchRankingFamily } from '../constants.js';
@@ -662,17 +662,9 @@ export async function hybridSearch(
   const homeDelivery = delivery ? new Map<string, DeliveredEntryState>() : undefined;
   let totalMatches = 0;
   // CP-stm-125 C: between two targets' passes, let the process's event loop run other work (another tool's I/O, a
-  // broker reply) once LOOP_YIELD.sliceMs of this call's work has run since the last turn. Only here: never inside a pass
-  // (each pass holds a read snapshot) and never while any connection this call reads has a transaction open, so no other
-  // work runs inside this call's or a caller's transaction. Each pass reads its own snapshot, as across processes already;
+  // broker reply); the rule is turnBetweenTargets'. Each pass reads its own snapshot, as across processes already;
   // the yield changes when other in-process work may run, not what any pass computes.
-  let sliceStart = performance.now();
-  const betweenTargets = async (): Promise<void> => {
-    if (scope.projects.length < 2 || performance.now() - sliceStart < LOOP_YIELD.sliceMs) return;
-    if (db.inTransaction || [...held.values()].some(kept => kept.db.inTransaction)) return;
-    await yieldToLoop();
-    sliceStart = performance.now();
-  };
+  const betweenTargets = turnBetweenTargets(scope.projects.length, () => [db, ...[...held.values()].map(kept => kept.db)], yieldToLoop);
   // CP-stm-105 round 2 test seam (§3.6): a cross-project fused request pools the meaning nulls over every project's
   // eligible rows (phase 1, remote leases held for phase 2), then scores each project against that one record. A
   // project without test vectors makes the whole request uniform B2c (no mixed scales in the merge).
