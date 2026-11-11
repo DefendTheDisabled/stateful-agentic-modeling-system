@@ -1,20 +1,51 @@
 import { expect, test } from 'bun:test';
 import { join, resolve } from 'node:path';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolveRuntimeDirectoryWithBranch, embeddingRootOverride, EmbeddingRootInvalidError } from '../../../src/embedding/broker/runtime-root.js';
-import { buildCurrentIsolatedChildEnvironment, buildIsolatedProcessEnvironment, getCurrentIsolationLayout, isProtectedEnvironmentKey } from '../../isolation/harness.js';
+import { buildCurrentIsolatedChildEnvironment, buildIsolatedProcessEnvironment, createIsolationLayout, getCurrentIsolationLayout, isProtectedEnvironmentKey } from '../../isolation/harness.js';
 import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
 
 const keys = ['SAMS_BROKER_RUNTIME_DIR', 'SAMS_MODELS_ROOT'] as const;
+const fixturePath = resolve(import.meta.dir, '../../fixtures/cp107-s04-root-child.ts');
 function child(mode: string, roots: NodeJS.ProcessEnv = {}) {
-  const env = { ...buildCurrentIsolatedChildEnvironment(), ...roots, BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0' };
-  const run = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', resolve(import.meta.dir, '../../fixtures/cp107-s04-root-child.ts'), mode],
+  // Other files in the Full worker may have provisioned its shared cache. The
+  // missing-model predicates require a genuinely fresh private R/M, not that cache.
+  // Keep the formula/default-root cases on their original outer layout.
+  const privateLayout = mode === 'missing'
+    ? createIsolationLayout(createIsolatedTestDir('s04-missing-home')) : undefined;
+  const env: NodeJS.ProcessEnv = { ...(privateLayout ? buildIsolatedProcessEnvironment(privateLayout) : buildCurrentIsolatedChildEnvironment()),
+    ...roots, BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0' };
+  if (privateLayout) {
+    for (const key of keys) expect(env[key]).toBeUndefined();
+    expect(existsSync(join(privateLayout.xdgCacheHome, 'sams', 'models'))).toBe(false);
+    expect(existsSync(join(privateLayout.xdgStateHome, 'sams', 'broker'))).toBe(false);
+  }
+  const run = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', fixturePath, mode],
     { env, stdout: 'pipe', stderr: 'pipe', timeout: 30000 });
   expect(run.exitCode, run.stderr.toString()).toBe(0);
+  if (privateLayout) {
+    // No model is installed and no broker pair was launched by these predicates.
+    // The existing isolation supervisor remains the owner of outer-root deletion.
+    expect(existsSync(join(privateLayout.xdgCacheHome, 'sams', 'models'))).toBe(false);
+    expect(existsSync(join(privateLayout.xdgStateHome, 'sams', 'broker'))).toBe(false);
+  }
   const line = run.stdout.toString().split(/\r?\n/).find(line => line.startsWith('S04_RESULT '));
   expect(line, run.stdout.toString()).toBeDefined();
   return JSON.parse(line!.slice('S04_RESULT '.length));
 }
+
+test('S04 standalone result: fully writes a large tagged payload before host exit', () => {
+  const result = child('serialize');
+  expect(result.payload).toBe('S04_HEAD|' + 'x'.repeat(1 << 20) + '|S04_TAIL');
+});
+
+test('S04 standalone result: an exception stays nonzero and cannot emit a success tag', () => {
+  const run = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', fixturePath, 'unknown-mode'],
+    { env: buildCurrentIsolatedChildEnvironment(), stdout: 'pipe', stderr: 'pipe', timeout: 30000 });
+  expect(run.exitCode).not.toBeNull(); expect(run.exitCode).not.toBe(0);
+  expect(run.stderr.toString()).toContain('Unknown S04 fixture mode');
+  expect(run.stdout.toString()).not.toContain('S04_RESULT ');
+});
 
 test('S04 roots: absent/empty preserve every legacy runtime branch; scratch overrides normalize and use supplied', () => {
   const root = createIsolatedTestDir('s04-formulas'), home = join(root, 'home');

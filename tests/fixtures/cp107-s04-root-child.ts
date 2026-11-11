@@ -25,7 +25,10 @@ import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
 
 const mode = process.argv[2];
 let result: unknown;
-if (mode === 'formula') {
+if (mode === 'serialize') {
+  // Exercise this fixture's real result writer beyond a pipe buffer without model work.
+  result = { payload: 'S04_HEAD|' + 'x'.repeat(1 << 20) + '|S04_TAIL' };
+} else if (mode === 'formula') {
   result = { runtime: resolveRuntimeDirectoryWithBranch(), models: resolveModelsRoot() };
 } else if (mode === 'invalid-policy') {
   let io = 0;
@@ -84,4 +87,8 @@ if (mode === 'formula') {
       current: await host.rpcRoutes.get('sams')!.currentAvailability({}) };
   } finally { await cleanup(); }
 } else throw new Error('Unknown S04 fixture mode');
-console.log('S04_RESULT ' + JSON.stringify(result));
+// A standalone fixture owns this host process, not the process-realm broker client.
+// All service work, including the existing awaited finally/Cleanup, precedes this
+// complete synchronous write. A failed work/Cleanup/write must still exit nonzero.
+fs.writeFileSync(1, 'S04_RESULT ' + JSON.stringify(result) + '\n');
+process.exit(0);
