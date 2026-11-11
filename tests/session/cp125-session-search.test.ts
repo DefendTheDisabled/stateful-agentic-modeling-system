@@ -67,3 +67,22 @@ test('S1: the 8B family call spends one reference count (the verdict), not two',
   await sessionSearchDetailed(db, db, query('harbour gantry'), { query: 'harbour gantry', session_id: 'ses_target', limit: 6 }, undefined, { spaceResolver: resolverFor(query('harbour gantry')) });
   expect(events).toEqual(['reference']);
 });
+
+test('P7 exclusions narrow both the CP-125 one-session point lookup and its KNN fallback', async () => {
+  const db = await home(), provider = query(REPEATED);
+  const params = { query: REPEATED, session_id: 'ses_target', limit: 6 };
+  const run = (excludedSessionIds?: string[]) => sessionSearchDetailed(db, db, provider, params, undefined,
+    { spaceResolver: resolverFor(provider), ...(excludedSessionIds ? { excludedSessionIds } : {}) });
+  const read = spyOn(vec0Nearest, 'scopedNearest');
+  try {
+    const baseline = await run();
+    expect(baseline.results.some(r => r.match_type !== 'keyword')).toBe(true);
+    expect(JSON.stringify(await run(['ses_1']))).toBe(JSON.stringify(baseline));
+    read.mockClear();
+    const excluded = await run(['ses_target']);
+    expect(read.mock.results.some(r => Array.isArray(r.value))).toBe(true);
+    expect(excluded.results).toEqual([]);
+    read.mockImplementationOnce(() => null);
+    expect(JSON.stringify(await run(['ses_target']))).toBe(JSON.stringify(excluded));
+  } finally { read.mockRestore(); }
+});
