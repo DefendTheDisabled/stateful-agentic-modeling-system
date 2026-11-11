@@ -34,8 +34,8 @@
  * ## The refusal that is NOT an error, and is the one that will fire most
  *
  * `model_artifacts_absent`. §3.5.1's compared core carries `modelArtifactManifest` — a digest
- * over the model closure — and {@link closureDigest} computes it with `readFileSync`. So a
- * current client derives its expected profile from actual files on disk. A cold cache therefore
+ * over the model closure — and {@link closureDigest} reads it synchronously with bounded memory.
+ * Shared composers can reuse prior hashes on unchanged metadata. A cold cache therefore
  * refuses before election; this Part-A-only build has no automatic model supplier.
  *
  * The composition therefore refuses on a cold machine. **It does NOT fall back to the
@@ -74,9 +74,9 @@
  * already echoes on every response header.
  */
 
-// Edited by: Partner-GPT 2026-11-10T11:55-06:00 — keep the memo behind original structural/dependency checks and inside the original I/O refusal boundary.
+// Edited by: Partner-GPT 2026-11-10T18:13-06:00 — fingerprint failure is a cache miss, not artifact refusal; remove redundant metadata work and state reuse precisely.
 import { connect as netConnect, Socket } from 'node:net';
-import { realpathSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { QUERY_PREFIX, DOCUMENT_PREFIX } from '../text-preparation.js';
 import { buildHasNomicGpu } from '../mode.js';
@@ -260,8 +260,8 @@ export interface ProductionBrokerOptions {
  * than about a session — and if they ever stop agreeing, §4.4 refuses the peer, which is the
  * designed outcome for exactly this class of divergence.
  *
- * Returns a refusal instead of throwing for every reachable failure. `closureDigest`'s
- * `readFileSync` is the one that fires on a fresh machine.
+ * Returns a refusal instead of throwing for every reachable failure. A fresh machine's
+ * missing canonical files fail in `closureDigest`'s bounded synchronous reads.
  */
 function reconstructExpectedProfile(
   binding: ProfileBinding,
@@ -287,11 +287,9 @@ function reconstructExpectedProfile(
   // present as §4.4 refusing every peer, with no wrong vector and no obvious cause.
   const artifactBase = join(modelsRoot, ...EMBEDDING_MODEL_ID.split('/'));
 
-  // The digests are the only step that touches model bytes, and the only one that throws on a
-  // machine where the closure has not been downloaded. Caught rather than guarded with
-  // `existsSync`, deliberately: an `existsSync` pre-check would be a second, weaker statement
-  // of the same condition that could pass while `readFileSync` still failed (a partially
-  // downloaded closure, a permissions fault, a file replaced between the two calls).
+  // On a miss, bounded synchronous hashing determines artifact refusal. A matching metadata
+  // fingerprint reuses prior hashes without checking current byte readability; the worker's
+  // own fresh digest at handshake remains authoritative. Fingerprint failure is only a miss.
   let modelArtifactManifest: string;
   let tokenizerArtifactManifest: string;
   try {
@@ -464,12 +462,15 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
 
   let closureKey: string | undefined;
   const built = reconstructExpectedProfile(binding, modelsRoot, !options.realmShared ? undefined : () => {
-    const base = join(modelsRoot, ...EMBEDDING_MODEL_ID.split('/'));
-    closureKey = JSON.stringify([...modelClosureFor(binding), ...TOKENIZER_CLOSURE].map(relative => {
-      const path = realpathSync(join(base, relative)), stat = statSync(path, { bigint: true });
-      return [path, stat.size.toString(), stat.mtimeMs.toString(), stat.mtimeNs.toString(), stat.ino.toString(), stat.ctimeNs.toString()];
-    }));
-    return readEmbeddingClosureMemo(closureKey);
+    try {
+      const base = join(modelsRoot, ...EMBEDDING_MODEL_ID.split('/'));
+      closureKey = JSON.stringify([...modelClosureFor(binding), ...TOKENIZER_CLOSURE].map(relative => {
+        const stat = statSync(join(base, relative), { bigint: true });
+        // dev+ino identify a file across volumes; nanosecond time subsumes mtimeMs, without realpath I/O.
+        return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(value => value.toString());
+      }));
+      return readEmbeddingClosureMemo(closureKey);
+    } catch { return undefined; } // An unavailable fingerprint must not overrule readable model bytes.
   });
   if (!built.ok) return { ok: false, reason: built.reason };
 
@@ -502,7 +503,7 @@ function composeRuntimeBroker(options: ProductionBrokerOptions, binding: Profile
     }
   }
 
-  // All semantic facts precede the sharing gate; only unchanged closure bytes reuse their hashes.
+  // All other semantic facts precede the sharing gate; unchanged closure metadata reuses prior hashes.
   // Do not follow across bindings here: reusing a client's semantics requires full equality.
   if (options.realmShared) {
     const slot = lookupEmbeddingBrokerSlot(PROTOCOL_VERSION, runtime.path, built.profile);
