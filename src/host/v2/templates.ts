@@ -18,14 +18,17 @@ export function validateStateManagerOverrides(raw: unknown): StateManagerOverrid
       || typeof rule.action !== 'string' || typeof rule.resource !== 'string' || !['allow', 'deny', 'ask'].includes(rule.effect)))) {
     throw new ValidationError('SAMS stateManager accepts only model, variant and native permissions overrides.', 'stateManager');
   }
+  if (value.model === undefined && value.variant !== undefined) {
+    throw new ValidationError('SAMS stateManager variant requires a model to replace the bundled model profiles.', 'stateManager');
+  }
   return value;
 }
-function applyHomeOverrides(agent: ReturnType<typeof migrateAgentTemplate>, raw: unknown): void {
-  const value = validateStateManagerOverrides(raw);
+function applyHomeOverrides(agent: AgentInfo, value: StateManagerOverrides | undefined): void {
   if (!value) return;
   if (value.model !== undefined) {
     const slash = value.model.indexOf('/');
-    agent.model = { providerID: value.model.slice(0, slash), model: value.model.slice(slash + 1) };
+    delete agent.modelProfiles;
+    agent.model = { providerID: value.model.slice(0, slash), id: value.model.slice(slash + 1) };
   }
   if (value.variant !== undefined && agent.model) agent.model = { ...agent.model, variant: value.variant };
   agent.permissions.push(...value.permissions ?? []);
@@ -45,14 +48,24 @@ export function migrateAgentTemplate(source: string) {
   // Temperature retired by Sean's decision (ISC 12077); do not map the top-level template field.
   const body = { ...data.options,
     ...(data.top_p === undefined ? {} : { top_p: data.top_p }) };
-  const separator = typeof data.model === 'string' && /^[^/#]+\/[^#]+$/.test(data.model) ? data.model.indexOf('/') : -1;
-  const provider = separator < 0 ? undefined : data.model.slice(0, separator);
-  const model = separator < 0 ? undefined : {
-    providerID: provider === 'azure-cognitive-services' ? 'azure' : provider === 'google-vertex-anthropic' ? 'google-vertex' : provider,
-    model: data.model.slice(separator + 1),
-    ...(typeof data.variant === 'string' && data.variant.length && !data.variant.includes('#') ? { variant: data.variant } : {}),
+  const selection = (value: unknown, variant: unknown) => {
+    const separator = typeof value === 'string' && /^[^/#]+\/[^#]+$/.test(value) ? value.indexOf('/') : -1;
+    if (separator < 0 || typeof value !== 'string') return;
+    const provider = value.slice(0, separator);
+    return {
+      providerID: provider === 'azure-cognitive-services' ? 'azure' : provider === 'google-vertex-anthropic' ? 'google-vertex' : provider,
+      model: value.slice(separator + 1),
+      ...(typeof variant === 'string' && variant.length && !variant.includes('#') ? { variant } : {}),
+    };
   };
-  return { model, request: { body, headers: {} }, system: content.trim(), permissions,
+  const model = selection(data.model, data.variant);
+  const modelProfiles: AgentInfo['modelProfiles'] = data.model_profiles?.map((profile: { alias: string; model: string; variant?: string }) => {
+    const model = selection(profile.model, profile.variant);
+    if (!model) throw new ValidationError('SAMS template model profile requires a provider/model selection.', 'stateManager');
+    return { alias: profile.alias, model: { providerID: model.providerID, id: model.model,
+      ...(model.variant === undefined ? {} : { variant: model.variant }) } };
+  });
+  return { model, modelProfiles, request: { body, headers: {} }, system: content.trim(), permissions,
     description: data.description as string | undefined, mode: data.mode as AgentInfo['mode'] | undefined,
     hidden: data.hidden as boolean | undefined, steps: data.steps as number | undefined,
     color: data.color === undefined ? undefined : String(data.color).startsWith('#') ? String(data.color) : '#aaaaaa' };
@@ -60,6 +73,10 @@ export function migrateAgentTemplate(source: string) {
 
 /** R6 step 2: mutate the editor-supplied Info.default, as the native config plugin does. */
 export function applyAgentTemplate(agent: AgentInfo, item: ReturnType<typeof migrateAgentTemplate>): void {
+  if (item.modelProfiles !== undefined) {
+    agent.modelProfiles = item.modelProfiles.map(profile => ({ alias: profile.alias, model: { ...profile.model } }));
+    agent.model = { ...agent.modelProfiles[0].model };
+  }
   if (item.model !== undefined && agent.modelProfiles === undefined) agent.model = {
     providerID: item.model.providerID, id: item.model.model, ...(item.model.variant === undefined ? {} : { variant: item.model.variant }),
   };
@@ -83,8 +100,11 @@ export async function registerTemplates(context: Context, activation: Activation
   });
   if (definition === 'bundled') {
     const agent = migrateAgentTemplate(readFileSync(join(root, 'agent/state-manager.md'), 'utf8'));
-    applyHomeOverrides(agent, overrides);
-    const agentRegistration = await context.agent.transform(editor => editor.update('state-manager', current => applyAgentTemplate(current, agent)));
+    const home = validateStateManagerOverrides(overrides);
+    const agentRegistration = await context.agent.transform(editor => editor.update('state-manager', current => {
+      applyAgentTemplate(current, agent);
+      applyHomeOverrides(current, home);
+    }));
     activation.register(() => { void agentRegistration.dispose().catch(error => {
       try { activation.record('agent-template-dispose-failed', { owner: activation.owner, error: String(error) }); } catch { /* nonfatal */ }
     }); });
