@@ -178,21 +178,50 @@ test('packet c home state-manager overrides preserve canonical body, mode and de
   const agent = h.registeredAgents.get('state-manager')!, canonical = migrateAgentTemplate(readFileSync(new URL('../../../src/templates/agent/state-manager.md', import.meta.url), 'utf8'));
   expect(agent.system).toBe(canonical.system); expect(canonical.mode).toBe('subagent'); expect(agent.mode).toBe('subagent'); expect(agent.description).toBe(canonical.description);
   expect(agent.model).toEqual({ providerID: 'fixture', id: 'home-model', variant: 'home-variant' });
+  expect(agent.modelProfiles).toBeUndefined();
   expect(agent.permissions.slice(-permissions.length)).toEqual(permissions);
+});
+
+test('packet c home model without a variant clears bundled profiles and inherits no profile variant', async () => {
+  const f = home('packet-c-agent-model-only');
+  const { h } = await start(f, f.directory, { stateManager: { model: 'openai/gpt-6.1-sol' } });
+  const agent = h.registeredAgents.get('state-manager')!;
+  expect(agent.modelProfiles).toBeUndefined();
+  expect(agent.model).toEqual({ providerID: 'openai', id: 'gpt-6.1-sol' });
+});
+
+test('packet c permissions-only home preserves both bundled profiles and appends its rules', async () => {
+  const f = home('packet-c-agent-permissions-only'), permissions: PermissionRule[] = [
+    { action: 'subagent', resource: '*', effect: 'deny' },
+  ];
+  const { h } = await start(f, f.directory, { stateManager: { permissions } });
+  const agent = h.registeredAgents.get('state-manager')!;
+  expect(agent.modelProfiles).toEqual([
+    { alias: 'gpt-6.1-sol', model: { providerID: 'openai', id: 'gpt-6.1-sol', variant: 'xhigh' } },
+    { alias: 'opus-5-5', model: { providerID: 'anthropic', id: 'opus-5-5', variant: 'high' } },
+  ]);
+  expect(agent.model).toEqual(agent.modelProfiles![0].model);
+  expect(agent.permissions.at(-1)).toEqual(permissions[0]);
 });
 
 for (const [overrides, message] of [
   [{ federationRoot: 'relative' }, 'SAMS federationRoot must be false or an absolute folder path.'],
   [{ stateManager: { system: 'Do not replace the canonical role.' } }, 'SAMS stateManager accepts only model, variant and native permissions overrides.'],
+  [{ stateManager: { modelProfiles: [] } }, 'no new modelProfiles home option'],
+  [{ stateManager: { variant: 'low' } }, 'variant-only cannot override bundled profiles'],
 ] as const) test(`packet c invalid companion option refuses before project writes: ${message}`, async () => {
   const f = home('packet-c-companion'), h = fakeHost(f.directory);
   h.options = { projectRoots: [f.directory], ...overrides };
-  cleanups.push(await setup(h, { environment: f.environment, embeddingProvider: null }));
-  const names = 'federationRoot' in overrides ? ['federationRoot'] : ['stateManager'];
-  expect(h.rpcEvents[0]).toMatchObject({ selector: 'disabled:invalid_options', invalidOptions: names });
-  expect(outageToast(h.rpcEvents[0]).message).toContain(`invalid (${names.join(', ')})`);
-  expect(h.tools.size).toBe(0); expect(h.registeredAgents.size).toBe(0);
-  expect(existsSync(join(f.directory, '.state'))).toBe(false); expect(existsSync(join(f.directory, '.gitignore'))).toBe(false);
+  const configRead = spyOn(configModule, 'resolveConfig'), schemas = spyOn(admission, 'admitStoredSchemas');
+  try {
+    cleanups.push(await setup(h, { environment: f.environment, embeddingProvider: null }));
+    const names = 'federationRoot' in overrides ? ['federationRoot'] : ['stateManager'];
+    expect(h.rpcEvents[0]).toMatchObject({ selector: 'disabled:invalid_options', invalidOptions: names });
+    expect(outageToast(h.rpcEvents[0]).message).toContain(`invalid (${names.join(', ')})`);
+    expect(configRead).not.toHaveBeenCalled(); expect(schemas).not.toHaveBeenCalled();
+    expect(h.tools.size).toBe(0); expect(h.registeredAgents.size).toBe(0);
+    expect(existsSync(join(f.directory, '.state'))).toBe(false); expect(existsSync(join(f.directory, '.gitignore'))).toBe(false);
+  } finally { configRead.mockRestore(); schemas.mockRestore(); }
 });
 
 for (const key of ['projectRoots', 'projectRootsExclude'] as const)

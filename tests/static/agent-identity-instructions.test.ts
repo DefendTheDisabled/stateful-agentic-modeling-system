@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { parseCp060SkillForOpenCodeDiscovery } from '../../src/migration/agent-identity.js';
 import { installTemplates } from '../../src/plugin/installer.js';
+import matter from 'gray-matter';
 
 const STATE_MODEL_ROOT = resolve(import.meta.dir, '../../..');
 const DEPLOYED_ROOT = resolve(STATE_MODEL_ROOT, '..', 'test-home', 'config', 'opencode');
@@ -47,7 +48,8 @@ const CP066_CURRENT_GOVERNED_PATHS = [
 ];
 
 function withoutModelLine(content: string): string {
-  return content.split(/(?<=\n)/u).filter(line => !/^model:/u.test(line)).join('');
+  return content.replace(/^model_profiles:\r?\n(?:[ \t]+[^\n]*\n)*/mu, '')
+    .split(/(?<=\n)/u).filter(line => !/^(model|variant):/u.test(line)).join('');
 }
 
 describe('CP-060 post-success active-skill cleanup', () => {
@@ -115,7 +117,7 @@ describe('CP-060 post-success active-skill cleanup', () => {
       mkdirSync(join(owned, 'agent'), { recursive: true });
       writeFileSync(join(owned, 'agent', 'state-manager.md'), canonical!
         .replace('You are state-manager', 'You were state-manager')
-        .replace(/^model: .*$/mu, 'model: test/custom')
+        .replace(/^model_profiles:\r?\n(?:[ \t]+[^\n]*\n)*/mu, 'model: test/custom\r\n')
         .replace(/^(mode: subagent\r?\n)/mu, '$1disable: true\ntop_p: 0.5\ntemperature: 0.3\n'));
       installTemplates(owned, join(STATE_MODEL_ROOT, 'sams', 'src', 'templates'));
       installed = readFileSync(join(owned, 'agent', 'state-manager.md'), 'utf8');
@@ -131,8 +133,12 @@ describe('CP-060 post-success active-skill cleanup', () => {
     for (const line of [/^model: test\/custom\r?$/mu, /^disable: true\r?$/mu, /^top_p: 0\.5\r?$/mu]) expect(installed).toMatch(line);
     expect(installed).not.toMatch(/^temperature:/mu);
     expect(installed).not.toContain('You were state-manager');
-    expect(canonical).toContain('model: openai/gpt-6.1-sol');
-    expect(staging).toContain('model: openai/gpt-6.1-sol');
+    const profiles = [
+      { alias: 'gpt-6.1-sol', model: 'openai/gpt-6.1-sol', variant: 'xhigh' },
+      { alias: 'opus-5-5', model: 'anthropic/opus-5-5', variant: 'high' },
+    ];
+    expect(matter(canonical!).data.model_profiles).toEqual(profiles);
+    expect(matter(staging!).data.model_profiles).toEqual(profiles);
     const copies = [canonical!, staging!, installed];
     for (const content of copies) {
       // CP-068 C-13 / change 6: the CP-060 cutover subsection is gone; only the two
