@@ -24,6 +24,9 @@ import { projectRootsPolicy, containedFederationRoot } from './project-roots.js'
 import { bindDatabaseAdmission } from '../../core/remote-admission.js';
 import { FROZEN_TOAST_PAYLOADS } from '../../core/embedding-health.js';
 import type { PluginOptionName } from './rpc.js';
+import { sessionDatabase } from './session-db.js';
+import { createSessionIndexer, indexStatus } from './session-index.js';
+import type { SessionIndexRunner } from '../../session/session-index-run.js';
 
 export interface SetupOptions {
   environment?: NodeJS.ProcessEnv;
@@ -38,6 +41,11 @@ export async function setup(context: Context, options: SetupOptions = {}) {
   const activation = new Activation(`${paths.project}#${context.location.workspaceID ?? ''}`, (event, detail) => sink(event, detail));
   try {
     const host = capabilities(activation, config => { sink = debugSink(paths.config, config.debug || config.debug_verbose); });
+    const bulk=sessionDatabase(context.app.channel,paths.environment);
+    activation.own('session-bulk-reader',()=>bulk.close());
+    let nativeRunner: SessionIndexRunner | undefined;
+    const sessionRuntime=host.sessionRuntime!;
+    host.sessionRuntime=input=>{ const value=sessionRuntime(input); nativeRunner=value.runner; delete value.unavailable; return value; };
     // Cross-project write targets now close with their last call-scoped holder. Cleanup drains this activation's
     // calls before shutdown; a module-wide close here would instead invalidate a peer Location's live hold.
     host.releaseTargetCache = () => {};
@@ -85,8 +93,9 @@ export async function setup(context: Context, options: SetupOptions = {}) {
       outage.local(FROZEN_TOAST_PAYLOADS['entered:operator_change'], undefined, embeddingProvider.setup_action);
     }
     const statusHostView: StatusHostView = {
-      sessionPipeline: { host: 'v2', indexing: 'inactive', observation: INDEXING_INACTIVE },
-      sessionIndexing: { active: false, existing_indexes: 'read-only', observation: INDEXING_INACTIVE },
+      sessionPipeline: { host: 'v2', indexing: 'active', observation: 'Native v2 text-only background indexing; search admits reconciled homes only.' },
+      sessionIndexing: { active: true, existing_indexes: 'writable', observation: 'Imported coordinates reconcile once per project; no remote writes from search.' },
+      sessionReconciliation: db=>indexStatus(db)??{state:'not yet reconciled on v2'},
       configuration: { mode: 'read-only', sources,
         ...(ignoredKeys.length ? { ignored_keys: ignoredKeys.sort(),
           ignored: `Ignored in this OpenCode home: ${ignoredKeys.join(', ')} (set only by the home's SAMS configuration).` } : {}),
@@ -98,18 +107,23 @@ export async function setup(context: Context, options: SetupOptions = {}) {
         ? 'entered:broker_may_recover' : 'cleared:broker_may_recover']),
       acquireConfiguredRoster: () => acquireConfiguredRoster(context, 2000, activation.abort.signal) });
     activation.own(`runtime:${state.dbPath}`, () => shutdownPlugin(state));
+    const indexer=createSessionIndexer(state,activation,()=>bulk.get()); Object.assign(nativeRunner!,indexer);
     if (roots.contained) for (const db of [state.db, state.readDb, state.internalDb, state.federationDb, state.federationReadDb]) {
       if (db) bindDatabaseAdmission(db, roots.admit);
     }
     // Stop the live watcher before draining any handler that may be using its DB.
     activation.register(() => state.fileWatcher?.stop());
     registerCotenancyProbe(activation, state, paths.home);
-    await registerTools(context, activation, state, paths.environment, statusHostView);
+    await registerTools(context, activation, state, paths.environment, statusHostView,bulk);
     await registerShaping(context, activation, state);
     await registerCompaction(context, activation);
     const work = await registerWork(context, activation, state);
     const delegation = await registerDelegation(context, activation, state);
-    registerEvents(context, activation, { ...work, manager: state.sessionManager, created: delegation.created });
+    registerEvents(context, activation, { ...work, manager: state.sessionManager, created: delegation.created,
+      knownSession:id=>work.knownSession(id) || !!state.db!.query('SELECT 1 FROM session_index_directories WHERE session_id=? AND directory_key IS NOT NULL').get(id),
+      index:id=>indexer.changed(id) });
+    // Install the live subscriber before the first catch-up, including a recovery-flight handoff.
+    activation.schedule('session-index-startup',100,()=>{indexer.start('startup');});
     options.observe?.(activation, state);
     sink('setup-complete', { owner: activation.owner, directory: paths.project, dbPath: state.dbPath,
       sessionSource: state.sessionRuntimeUnavailable, ready: activation.ready });

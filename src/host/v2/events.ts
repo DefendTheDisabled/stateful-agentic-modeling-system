@@ -5,6 +5,7 @@ import { ownsSession } from './identity.js';
 import { record } from './normalize.js';
 
 const handled = new Set(['session.created', 'session.compaction.ended', 'session.revert.committed', 'session.forked', 'session.deleted', 'session.moved', 'session.instructions.refreshed']);
+const indexed = new Set([...handled,'session.inbox.delivered','session.synthetic','session.text.ended','session.step.ended','session.step.failed','session.message.content.updated','session.context.handover']);
 
 export interface EventEffects {
   history: { markStale(sessionID: string): void; forget?(sessionID: string): void; noteRefresh(sessionID: string, created: number): void };
@@ -13,6 +14,7 @@ export interface EventEffects {
   refresh(sessionID: string): Promise<void>;
   removed?(sessionID: string): void;
   knownSession?(sessionID: string): boolean;
+  index?(sessionID:string): void;
   moved?(sessionID: string): void | Promise<void>;
   /** P3c fork recovery (work.ts/fork.ts); never delegated-child classification. */
   forked?(event: Extract<SessionEvent, { type: 'session.forked' }>): void | Promise<void>;
@@ -25,7 +27,7 @@ export function registerEvents(context: Context, activation: Activation, effects
   const handle = async (input: unknown): Promise<void> => {
     const event = record(input), data = record(event?.data), location = record(event?.location);
     if (!activation.admitting || !event || !data || typeof data.sessionID !== 'string') return;
-    if (!handled.has(String(event.type))) return;
+    if (!handled.has(String(event.type)) && !(effects.index && indexed.has(String(event.type)))) return;
     // session.moved names its destination in data.location. Its bus envelope may
     // still be the source Location, so never route destination work by that envelope.
     const placement = event.type === 'session.moved' ? record(data.location) : location;
@@ -34,11 +36,21 @@ export function registerEvents(context: Context, activation: Activation, effects
       ? { directory: placement.directory, ...(typeof placement.workspaceID === 'string' ? { workspaceID: placement.workspaceID } : {}) }
       : undefined;
     const deletion = event.type === 'session.deleted';
-    // A contradictory location is never excused by cached ownership. Native HTTP deletion
-    // may be location-less AFTER deleting Session.Info; permit only already-owned local cleanup.
-    if (deletion && location && (!ref || ref.directory !== context.location.directory || ref.workspaceID !== context.location.workspaceID)) return;
-    const owned = deletion && !ref ? effects.knownSession?.(data.sessionID) === true : await ownsSession(context, data.sessionID, ref);
-    if (!owned || !activation.admitting) return;
+    // A contradictory location never grants foreign lifecycle effects. Native HTTP deletion
+    // may be location-less AFTER deleting Session.Info; permit already-owned local lifecycle cleanup.
+    // The index-only branch below separately proves its stored-source write/absence authority.
+    const foreignDeletion = deletion && location
+      && (!ref || ref.directory !== context.location.directory || ref.workspaceID !== context.location.workspaceID);
+    const owned = foreignDeletion ? false
+      : deletion && !ref ? effects.knownSession?.(data.sessionID) === true : await ownsSession(context, data.sessionID, ref);
+    if (!activation.admitting) return;
+    if (!owned) {
+      // A known-own published prefix may still exist after a move. Re-evaluate its safety,
+      // without running foreign history/lifecycle effects or granting foreign write admission.
+      if (indexed.has(String(event.type)) && effects.knownSession?.(data.sessionID)) effects.index?.(data.sessionID);
+      return;
+    }
+    if (indexed.has(String(event.type))) effects.index?.(data.sessionID);
     const accepted = input as SessionEvent;
     switch (accepted.type) {
       case 'session.created': await effects.created(accepted); break;
@@ -72,7 +84,7 @@ export function registerEvents(context: Context, activation: Activation, effects
         if (!activation.admitting) break;
         // The global stream includes token/progress traffic. Do not allocate an owned
         // operation (and resource leases) for events that cannot cause SAMS work.
-        if (!handled.has(String(record(event)?.type))) continue;
+        if (!handled.has(String(record(event)?.type)) && !(effects.index && indexed.has(String(record(event)?.type)))) continue;
         void activation.run('event', () => handle(event)).catch(report);
       }
     } catch (error) { if (!activation.abort.signal.aborted) report(error); }

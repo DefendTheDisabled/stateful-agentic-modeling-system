@@ -736,7 +736,7 @@ function deleteVecRow(samsDb: Database, rowid: number, vecAvailable: boolean): v
   samsDb.query<void, [number]>(SESSION_INDEX_SQL.vecDeleteById).run(rowid);
 }
 
-function indexNormalizedSessionMessage(options: {
+export function indexNormalizedSessionMessage(options: {
   samsDb: Database;
   sessionId: string;
   messageIndex: number;

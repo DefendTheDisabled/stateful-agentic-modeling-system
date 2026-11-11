@@ -150,12 +150,13 @@ test('P4-T8 actual adapter call ID reaches one-snapshot ancestry telemetry; conf
   }finally{await f.activation.cleanup();rmSync(root,{recursive:true,force:true});}
 });
 
-test('P4 search keeps SAMS index and discloses v2 non-indexing; home hint uses unwrapped session.get', async () => {
+test('P4/P7 search reports unavailable native source honestly; home hint uses unwrapped session.get', async () => {
   const f = await world();
   f.host.sessions.set('ses_v2',{id:'ses_v2',location:{directory:'C:/other-project'}});
   const ops = sessionOperations(f.host, f.deps as unknown as SAMSPluginState, () => { throw new Error('No host SQL for search'); });
   const result = await ops.search({ query:'nothing-indexed', session_id:'ses_v2' });
-  expect(result).toMatchObject({ results: [], notice: expect.stringContaining('not indexed') });
+  expect(result).toMatchObject({ unavailable: true, error: 'session store unavailable', reason: 'No host SQL for search' });
+  expect(result).not.toHaveProperty('results');
   expect(await ops.homeHint('ses_v2')).toContain('C:/other-project');
   expect(await ops.homeHint('ses_missing')).toContain('unavailable');
 });

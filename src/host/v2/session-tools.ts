@@ -10,8 +10,9 @@ import { toSqliteUtcBound } from '../../utils/date-bounds.js';
 import { refused, record } from './normalize.js';
 import { S9Source } from './history.js';
 import { sourceFailure } from './source-status.js';
+import { indexProgress } from './session-index.js';
+import { searchIndexedSessions, IndexNotReady } from './session-index-search.js';
 
-export const UNINDEXED = 'OpenCode v2 sessions are not indexed by SAMS until P7. Retained v1 index results are historical, not a complete current v2 transcript search; their message_index coordinates need not equal v2 session_read offsets after migration.';
 export const unavailable = (error: unknown) => ({ unavailable: true, error: 'session store unavailable', reason: sourceFailure(error) });
 
 // Core stats/revert exclude exactly text-valued copyOf, not merely a truthy marker.
@@ -162,28 +163,26 @@ export function sessionOperations(context: Context, state: SAMSPluginState, getD
       const agents = new Set([...projected.flatMap(row => row.agent ? [row.agent] : []), ...rows.flatMap(row => row.type === 'agent-switched' ? [row.agent] : [])]);
       if (session.agent) agents.add(session.agent);
       const project = session.location.directory === context.location.directory ? meta() : undefined;
+      const progress=project?indexProgress(state.readDb!):null;
       return { session_id: session.id, title: session.title ?? '', message_count: projected.length,
         date_range: { first: projected[0]?.timestamp ?? '', last: projected.at(-1)?.timestamp ?? '' }, agents_used: [...agents],
         ...todoStatus(rows, session), project_name: project?.projectName ?? '', project_path: session.location.directory,
         sams_project_uuid: project?.samsProjectUuid ?? '', opencode_project_id: session.projectID,
         origin: session.parentID === undefined ? 'direct' : 'delegated', parent_id: session.parentID,
-        indexed: false, indexing_reason: UNINDEXED,
+        indexed: project ? progress?.state === 'reconciled' && !progress?.excluded?.[session.id]
+          && !!state.readDb!.query('SELECT 1 FROM session_message_embeddings WHERE session_id=? LIMIT 1').get(session.id) : null,
+        indexing_reason: project ? (progress?.excluded?.[session.id] ?? (progress?.state === 'reconciled' ? 'Native v2 text-only index' : 'not yet reconciled on v2')) : 'Index state unknown for this session home',
         synthetic_marking: 'Native synthetics are marked; v1-migrated assistant text has no recoverable part-level synthetic flag (SAMS-11)' };
     }),
     search: params => guarded(async () => {
-      const scope = resolveProjectFilter(params.project, meta(), state.federationReadDb ?? state.federationDb, null);
-      if ('error' in scope) throw new Error(scope.error);
-      // Existing search never reads its sessionDb argument: it searches SAMS-owned
-      // indexes exclusively. No bulk-host dependency is introduced for this call.
-      const result = await sessionSearchWithProject(state.readDb!, state.readDb!, state.embeddingProvider,
-        params, scope, state.federationReadDb ?? state.federationDb, state.resolvedConfig);
-      return { ...(Array.isArray(result) ? { results: result } : result), notice: UNINDEXED };
+      try { return await searchIndexedSessions(state,getDatabase(),params); }
+      catch(error) { if (error instanceof IndexNotReady) return {unavailable:true,error:'session index unavailable',reason:error.message}; throw error; }
     }),
     async homeHint(sessionID) {
       try {
         const session = await context.session.get({ sessionID });
-        return `${UNINDEXED} Session home: ${session.location.directory}.`;
-      } catch (error) { return `${UNINDEXED} Session home unavailable: ${sourceFailure(error)}`; }
+        return `Session home: ${session.location.directory}.`;
+      } catch (error) { return `Session home unavailable: ${sourceFailure(error)}`; }
     },
   };
 }

@@ -912,6 +912,8 @@ export const SESSION_SCOPE_OVERFETCH = 16;
 export const SESSION_SCOPE_ALL_OWN_VARIANT: SessionScopeVariant = 'boundary';
 
 export interface SessionSearchScopeOptions {
+  /** CP107 P7: narrow, never broaden, the certified-own set. Native adapter discloses withheld sessions. */
+  excludedSessionIds?: readonly string[];
   /** Measurement/test seam: the all-own arm to use (mixed scope always filters). */
   allOwnVariant?: SessionScopeVariant;
   /** Diagnostics: which arm ran and whether all-own was proved. */
@@ -1063,6 +1065,11 @@ export async function sessionSearchDetailed(
           ftsParams.push(params.session_id);
         }
 
+        if (options?.excludedSessionIds?.length) {
+          scopeClause += ' AND +rowid IN (SELECT id FROM session_message_embeddings WHERE session_id NOT IN (SELECT value FROM json_each(?)))';
+          ftsParams.push(JSON.stringify(options.excludedSessionIds));
+        }
+
         // session_content_fts columns: session_id (UNINDEXED), message_id (UNINDEXED), chunk_index (UNINDEXED), content
         // rowid matches session_message_embeddings.id
         const ftsSql = `
@@ -1130,6 +1137,10 @@ export async function sessionSearchDetailed(
           const vectorScope = eligible ?? `SELECT id FROM session_message_embeddings${params.session_id ? ' WHERE session_id = ?' : ''}`;
           const admitted = eligibleCutSql(samsDb, vecTable, queryResult.space,
             vectorScope, params.session_id ? [params.session_id] : []);
+          if (options?.excludedSessionIds?.length) {
+            admitted.sql = `SELECT id FROM session_message_embeddings WHERE id IN (${admitted.sql}) AND session_id NOT IN (SELECT value FROM json_each(?))`;
+            admitted.params.push(JSON.stringify(options.excludedSessionIds));
+          }
           // CP-stm-125 S2: one session's admitted chunks, when few, are read by point lookups in the KNN's own order. A
           // whole-index scope is never small, so it goes straight to the KNN without the admitted read's ~5-40 ms.
           const vecRows: VecHitRow[] = (params.session_id ? scopedNearest(samsDb, vecTable, vecColumn, admitted, queryEmbedding, k) : null)

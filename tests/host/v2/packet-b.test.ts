@@ -55,10 +55,12 @@ test('packet b absent models: setup status, startup backfill and file drains sta
   expect(report.embedding_service).toMatchObject({ available: false, detail: 'model_artifacts_missing', dimensions: 768 });
   expect(report.embedding_service.model_id).toBe(state.embeddingProvider!.modelId);
   expect(report.embedding_service.missing_artifacts).toEqual(['config.json', 'model_fp16.onnx', 'tokenizer.json', 'tokenizer_config.json']);
-  expect(report.session_pipeline).toMatchObject({ host: 'v2', indexing: 'inactive' });
+  // P7 indexing capability is active even without models; source readiness is separate.
+  expect(report.session_pipeline).toMatchObject({ host: 'v2', indexing: 'active' });
   expect(report.session_pipeline).not.toHaveProperty('status');
   expect(JSON.stringify(report.session_pipeline)).not.toContain('v1-live');
-  expect(report.session_index.indexing).toMatchObject({ active: false, existing_indexes: 'read-only' });
+  expect(report.session_index.indexing).toMatchObject({ active: true, existing_indexes: 'writable' });
+  expect(report.session_index.v2_reconciliation.state).not.toBe('reconciled');
   expect(report.anomalies.join('\n')).not.toMatch(/Session-index last run unknown|Local embedding service unavailable/);
   expect(report.configuration.mode).toBe('read-only');
   expect(report.configuration.sources.every((s: any) => s.state === 'read' || !('missing_keys' in s))).toBe(true);
