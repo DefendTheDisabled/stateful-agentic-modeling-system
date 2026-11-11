@@ -11,6 +11,7 @@ import { copyFileSync, mkdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { openFederation, registerProject } from '../../src/core/federation.js';
 import * as loopYield from '../../src/core/loop-yield.js';
+import * as scope from '../../src/core/search-scope.js';
 import { executeFileSearchAsync } from '../../src/files/search.js';
 import { prepareDocumentForSpace } from '../../src/embedding/text-preparation.js';
 import { QWEN3_8B_ATTRIBUTION } from '../../src/embedding/vector-space.js';
@@ -94,6 +95,18 @@ describe('CP-stm-125 D: turns between homes', () => {
     expect(JSON.parse(one).sources.searched.map((s: any) => s.project_id)).toEqual([R1]); // a remote, not the local path
     w.home.exec('BEGIN'); try { await call(w, ALL); } finally { w.home.exec('ROLLBACK'); }
     expect(turns).toHaveBeenCalledTimes(0);
+  });
+
+  test('no turn while a remote lease the call holds has a transaction open', async () => {
+    const w = await world(); loopYield.LOOP_YIELD.sliceMs = 0;
+    const open = scope.openSearchProject;
+    const leases = spyOn(scope, 'openSearchProject').mockImplementation((project: any, source?: any) => {
+      const lease = open(project, source); if (lease && project.id === R1) lease.db.exec('BEGIN'); return lease; }); spies.push(leases);
+    const turns = spyOn(loopYield, 'yieldToLoop'); spies.push(turns);
+    const out = JSON.parse(await call(w, ALL));
+    expect(leases).toHaveBeenCalledTimes(2);
+    expect(turns).toHaveBeenCalledTimes(0);
+    expect(out.sources.searched).toHaveLength(3); // the held transaction only stops turns; every home is still searched
   });
 
   test('two calls interleaved at every boundary each equal the same call made alone', async () => {
