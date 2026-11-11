@@ -6,6 +6,7 @@ import type { Database } from 'bun:sqlite';
 import { sessionSearchDetailed } from '../../src/session/session-access.js';
 import * as scope from '../../src/core/search-scope.js';
 import * as vec0Nearest from '../../src/embedding/vec0-nearest.js';
+import * as directory from '../../src/session/session-directory.js';
 import { SESSION_SCOPE_PROGRESS_KEY } from '../../src/session/session-classification.js';
 import { prepareDocumentForSpace } from '../../src/embedding/text-preparation.js';
 import { QWEN3_8B_ATTRIBUTION } from '../../src/embedding/vector-space.js';
@@ -64,6 +65,36 @@ test('confusables: a held session is searched as before, also when nothing in it
   const all = await run(db, 'harbour gantry', undefined);
   expect([all.embeds, all.verdicts]).toEqual([1, 1]);
   expect(all.out.results.length).toBeGreaterThan(0);
+});
+
+test('membership is read when the call starts: a first chunk indexed during the query embedding is not seen, where the full path saw it', async () => {
+  // Audit r1 F1 (accepted read point, CP §13.4): the full path reads the index after the query embedding; E reads
+  // membership before it. Same index history, two read points.
+  const MEMBERSHIP = 'SELECT 1 AS found FROM session_message_embeddings WHERE session_id = ? LIMIT 1';
+  const arrive = async (fullPath: boolean) => {
+    const db = await home();
+    let release!: () => void, embeds = 0;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const provider = Object.assign(fake8b(), { async embedQueryAttributed() { embeds++; await gate;
+      return { vector: fakeVector(prepareDocumentForSpace('harbour gantry', 'tq1')), binding: QWEN3_8B_ATTRIBUTION.binding, attribution: QWEN3_8B_ATTRIBUTION }; } });
+    const original = directory.getOnce;
+    // The full path: E's membership statement answers "found", so the call goes on to the embedding as before E.
+    const spy = fullPath ? spyOn(directory, 'getOnce').mockImplementation(((d: Database, sql: string, ...args: Array<string | number | null>) =>
+      sql === MEMBERSHIP ? { found: 1 } : original(d, sql, ...args)) as never) : null;
+    try {
+      const pending = sessionSearchDetailed(db, db, provider, { query: 'harbour gantry', limit: 5, session_id: 'ses_new' },
+        undefined, { spaceResolver: resolverFor(provider) });
+      seedSession(db, 'session new message 0 about harbour gantry', 0, 'ses_new'); // the first chunk, during the embedding
+      release();
+      return { out: await pending, embeds };
+    } finally { spy?.mockRestore(); }
+  };
+  const full = await arrive(true);
+  expect(full.embeds).toBe(1);
+  expect(full.out.results.map(row => row.session_id)).toEqual(['ses_new']);
+  const early = await arrive(false);
+  expect(early.embeds).toBe(0);
+  expect(early.out).toEqual({ results: [], indexScope: null });
 });
 
 test('the early answer carries the same index scope as the full search while classification is pending', async () => {

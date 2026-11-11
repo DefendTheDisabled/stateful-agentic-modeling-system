@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-11-11T07:21-06:00 — CP-stm-125 F: file-search observation payload version 2 renames the regime's per-project `embedding` object. Earlier history is in Git.
+Edited by: Partner-Opus 2026-11-11T08:24-06:00 — CP-stm-125 F: file-search observation payload version 2 renames the regime's per-project `embedding` object; the selected query space is not proof of a meaning read. Earlier history is in Git.
 
 ## Purpose
 
@@ -273,7 +273,7 @@ CREATE TABLE IF NOT EXISTS file_search_observation_days (
 ) STRICT;
 ```
 
-The migration/fresh-schema installer inserts the meta singleton with zero counts and the payload version current when it is created. Each raw event's own `payload_version` is authoritative: in version 2 (CP-stm-125 F) each `regime.projects[]` member's `embedding` object is named `vec_project_files_space_records`, the legacy table's CP-106 space records, not the space a call read (that is `regime.request.space` and per-project `read`). Rollups count errors separately from successful empty pages; `location_pages` means at least one location-form row. `cross_project_calls` means a non-local scope mode (`named` or `all`), not proof that remote results appeared.
+The migration/fresh-schema installer inserts the meta singleton with zero counts and the payload version current when it is created. Each raw event's own `payload_version` is authoritative. In version 2 (CP-stm-125 F) each `regime.projects[]` member's `embedding` object is named `vec_project_files_space_records`: the legacy table's CP-106 space records, not a record of what the call searched. `regime.request.space` (present when a searched home's files consumer is 8B-active) is the request's selected query space, and per home `read` maps it to the family that home retained when sampled after output; neither shows that a meaning arm ran, so read them with `regime.request.fallback` and the row's `meaning_skipped`, `semantic_unavailable` and `sources`. Rollups count errors separately from successful empty pages; `location_pages` means at least one location-form row. `cross_project_calls` means a non-local scope mode (`named` or `all`), not proof that remote results appeared.
 
 ### FTS5 Virtual Tables
 

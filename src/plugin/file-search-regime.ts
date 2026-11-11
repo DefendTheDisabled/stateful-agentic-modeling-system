@@ -27,9 +27,10 @@ function readFamily(db: Database, request: FileRequestSpace | undefined): Record
 }
 
 /** CP-stm-125 F (payload version 2): `vec_project_files_space_records` is the table vec_project_files' CP-106 space
- * records (declaration, provisional labels, legacy verdicts), not the space this call read. In a home whose files consumer
- * is active in the 8B that table is the retained nomic family; the space read is `request.space`, per home `read`.
- * Version 1 called the same object `embedding`. */
+ * records (declaration, provisional labels, legacy verdicts); in a home whose files consumer is active in the 8B, the
+ * retained nomic family. It records nothing about what the call searched: `request.space` is the request's selected query
+ * space and, per home, `read` maps it to the family the home retains when sampled here, after output; whether a meaning
+ * arm ran is told by `request.fallback` and the row's loss and source fields. Version 1 called the same object `embedding`. */
 function projectRegime(db: Database, request?: FileRequestSpace): Record<string, unknown> {
   let records: Record<string, unknown>;
   try {
