@@ -485,12 +485,59 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     expect(count('await embedDocumentAttributedSomethingElse(p, t);')).toBe(0);
   });
 
-  test('ONLY the composition root may name a service class', () => {
-    // The invariant that closes the routing claim. `backgroundEmbeddingProvider` exists in
-    // exactly one module; every other module receives its class from a caller and cannot
-    // choose one. Combined with the edge assertions above, this means the class is decided at
-    // the composition root and nowhere else - so the thirteen call sites cannot drift out of
-    // the routing table without changing plugin/index.ts.
+  test('ONLY the composition root decides class; native P7 reads the composed BACKGROUND field at four pinned sites', () => {
+    // P7's class choice has two hops: the root fills the state field from the background
+    // member; the native receiver selects that field at these exact drain/guard sites.
+    const handoffs = (text: string): string[] => {
+      const source = ts.createSourceFile('handoff.ts', text, ts.ScriptTarget.Latest, true);
+      const callee = (node: ts.Node): string => ts.isCallExpression(node) && ts.isIdentifier(node.expression) ? node.expression.text : '?';
+      const out: string[] = [];
+      const visit = (node: ts.Node): void => {
+        if (ts.isPropertyAccessExpression(node) && ['embeddingProvider', 'backgroundEmbeddingProvider'].includes(node.name.text)) {
+          const p = node.parent;
+          const site = ts.isPropertyAssignment(p) && p.initializer === node && p.name.getText(source) === 'embeddingProvider' ? 'arg:' + callee(p.parent.parent)
+            : ts.isNonNullExpression(p) && ts.isCallExpression(p.parent) && p.parent.arguments.indexOf(p) === 1 ? 'arg:' + callee(p.parent)
+            : ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken ? 'guard' : 'other';
+          out.push(`${node.getText(source)}@${site}`);
+        } else if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && node.text === 'backgroundEmbeddingProvider'
+          && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) out.push('other');
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+      return out;
+    };
+    const p7 = readFileSync(join(SRC_ROOT, 'host/v2/session-index.ts'), 'utf8');
+    const expected = [
+      'state.backgroundEmbeddingProvider@arg:indexNormalizedSessionMessage',
+      'state.backgroundEmbeddingProvider@arg:indexNormalizedSessionMessage',
+      'state.backgroundEmbeddingProvider@guard',
+      'state.backgroundEmbeddingProvider@arg:embedPendingChunks',
+    ];
+    expect(handoffs(p7)).toEqual(expected);
+    expect(/createEmbeddingProvider|embeddingProviders\b|foreground/i.test(p7)).toBe(false);
+    const crossed = p7.replace('embedPendingChunks(db, state.backgroundEmbeddingProvider!', 'embedPendingChunks(db, state.embeddingProvider!');
+    expect(crossed).not.toBe(p7);
+    expect(handoffs(crossed)).not.toEqual(expected);
+    expect(handoffs('(state.backgroundEmbeddingProvider) = replacement;')).toEqual(['state.backgroundEmbeddingProvider@other']);
+    const rootHandoffs = (source: ts.SourceFile): string[] => {
+      const filled: string[] = [];
+      const visit = (node: ts.Node): void => {
+        if (ts.isObjectLiteralExpression(node)) for (const p of node.properties)
+          if ('name' in p && p.name && ts.isIdentifier(p.name) && p.name.text === 'backgroundEmbeddingProvider')
+            filled.push(ts.isShorthandPropertyAssignment(p) ? p.name.text : ts.isPropertyAssignment(p) ? p.initializer.getText(source) : '<other>');
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+      return filled.map(expr => resolveExpr(expr, localBindings(source)));
+    };
+    expect(rootHandoffs(parseFile(join(SRC_ROOT, 'plugin/index.ts')))).toEqual([BACKGROUND_ROOT]);
+    const wrongRoot = ts.createSourceFile('root-mutant.ts', [
+      'const embeddingProviders = createEmbeddingProvider(config);',
+      'const embeddingProvider = embeddingProviders.foreground;',
+      'const backgroundEmbeddingProvider = embeddingProviders.background;',
+      'const state = { backgroundEmbeddingProvider: embeddingProvider };',
+    ].join('\n'), ts.ScriptTarget.Latest, true);
+    expect(rootHandoffs(wrongRoot)).toEqual([FOREGROUND_ROOT]);
     const naming = new Set<string>();
     const walk = (dir: string): void => {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -502,7 +549,7 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
       }
     };
     walk(SRC_ROOT);
-    expect([...naming].sort()).toEqual(['src/plugin/index.ts']);
+    expect([...naming].sort()).toEqual(['src/host/v2/session-index.ts', 'src/plugin/index.ts']);
   });
 
   test('CONFUSABLE NEGATIVE - a drain rewired to the other class fails its arm', () => {

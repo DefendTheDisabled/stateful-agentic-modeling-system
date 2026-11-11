@@ -31,8 +31,7 @@ function fixture() {
   const root=mkdtempSync(join(tmpdir(),'cp107-p7-unit-'));
   writeFileSync(join(root,'OWNER.md'),'Owner: Partner-GPT ses_e3e358164ffeMmCgmUqv6hUhpT\nSynthetic P7 unit fixture; test-owned cleanup after termination.\n');
   const host=v2Database(join(root,'host.db')),db=migratedDb();
-  host.exec(`CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,data TEXT);
-    CREATE TABLE event_sequence(aggregate_id TEXT PRIMARY KEY,seq INTEGER);
+  host.exec(`CREATE TABLE event_sequence(aggregate_id TEXT PRIMARY KEY,seq INTEGER);
     CREATE TABLE _acf_message_update(id TEXT PRIMARY KEY,session_id TEXT,seq INTEGER);
     CREATE TABLE _acf_session_history(session_id TEXT PRIMARY KEY,generation TEXT,removed_seq INTEGER);`);
   ensureSessionFTS(db);
@@ -105,7 +104,7 @@ test('P7 SQL reader equals F10 positions; parts override inline, notices consume
   ].map((r,i)=>({...r,time:{created:(i+1)*1000}})) as EncodedSessionMessage[];
   rows.forEach((r,i)=>seedMessage(f.host,'s',i+1,r.type,r,r.id));
   for(const [ordinal,type,text] of [[2,'text','SECOND'],[0,'text','FIRST'],[1,'reasoning','REASONING_SECRET'],[3,'tool','TOOL_SECRET']] as const)
-    f.host.query('INSERT INTO session_part VALUES (?,?,?,?,?)').run('a','s',ordinal,type,JSON.stringify({type,text}));
+    f.host.query('INSERT INTO session_part(message_id,session_id,ordinal,type,data,time_created,time_updated) VALUES (?,?,?,?,?,0,0)').run('a','s',ordinal,type,JSON.stringify({type,text}));
   const actual=new IndexSource(f.host).page('s',-1,0);
   const hydrated=rows.map(r=>r.id==='a'?{...r,content:[{type:'text',text:'FIRST'},{type:'text',text:'SECOND'}]}:r) as EncodedSessionMessage[];
   expect(actual.map(r=>r.position)).toEqual(publicProjection(hydrated).map((_,i)=>i));
