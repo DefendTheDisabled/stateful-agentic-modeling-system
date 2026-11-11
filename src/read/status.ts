@@ -46,6 +46,8 @@ export interface StatusDeps {
   sessionPipeline?: SessionPipelineState;
   /** CP-stm-104: the host's stored sessions, read by the console's SAMS check funnel; absent → funnel unknown. */
   sessionDb?: Database | null;
+  /** Native host-store reads for the console only; never used by v1 session consumers. */
+  funnelHost?: import('../console/funnel.js').FunnelInput['funnelHost'];
   /** CP-stm-104: the console honours the resolved read-output budget and reports the repair_offers switch; CP-stm-119
    *  curation reports the maintenance_notice switch. */
   resolvedConfig?: { read_output_max_bytes?: number; repair_offers?: boolean; maintenance_notice?: boolean } & Partial<FileScopeConfig>
@@ -299,7 +301,8 @@ export async function getConsole(deps: StatusDeps, input: StatusInput): Promise<
     try {
       const local = names.includes(selector) || (selector === 'local' && !names.length);
       const home = local ? deps.readDb : (remote = openRegisteredReadDb(resolveRegisteredReadProject(deps.federationDb, selector)));
-      const body = projectConsole(home, { sessionDb: deps.sessionDb ?? null, repairOffers: local ? deps.resolvedConfig?.repair_offers ?? 'unknown' : 'unknown' }, days);
+      const body = projectConsole(home, { sessionDb: deps.sessionDb ?? null, funnelHost: deps.funnelHost,
+        repairOffers: local ? deps.resolvedConfig?.repair_offers ?? 'unknown' : 'unknown' }, days);
       projects.push(index < CONSOLE_FULL_PROJECTS ? fitBody(body, share)
         : { project: clip(String(body.project), 200), headline: (body.headline as string[]).map(line => clip(line, 300)) });
     } catch (error) { projects.push({ project: clip(selector, 200), error: clip(message(error), 300) }); }

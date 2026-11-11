@@ -187,6 +187,10 @@ export interface ToolRegistrationDeps {
    */
   sessionPipeline?: SessionPipelineState;
   sessionOperations?: SessionOperations;
+  /** CP-stm-107: native bulk reads for the console funnel, separate from legacy sessionDb. */
+  funnelHost?: import('../console/funnel.js').FunnelInput['funnelHost'];
+  /** Native parent fact for sams_finding attribution; not a legacy host DB handle. */
+  hostSessionParent?: (sessionID: string) => Promise<string | null>;
   observationHost?: ObservationHost;
   /** CP-stm-126 C2: the host's read of an assessed session's replies (v2 native S9); absent elsewhere, so rows read unknown. */
   hostSessionReader?: HostSessionReader | null;
@@ -1156,7 +1160,8 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         // The host's parent session is this state-manager session's director (CP-stm-104 §3.6 binding); unknown without the host store.
         let directorSession: string | null = null;
         try {
-          directorSession = deps.sessionDb?.query<{ parent_id: string | null }, [string]>('SELECT parent_id FROM session WHERE id = ?')
+          directorSession = deps.hostSessionParent ? await deps.hostSessionParent(sessionContext.session_id)
+            : deps.sessionDb?.query<{ parent_id: string | null }, [string]>('SELECT parent_id FROM session WHERE id = ?')
             .get(sessionContext.session_id)?.parent_id ?? null;
         } catch { directorSession = null; }
         const result = executeFinding(deps.db, args as FindingArgs,
