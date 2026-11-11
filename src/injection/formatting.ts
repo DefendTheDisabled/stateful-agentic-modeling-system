@@ -459,7 +459,7 @@ function formatRecentEvent(event: SnapshotEvent, project: string, shown: Set<str
 export const COLLABORATORS_LEGEND = 'Assessed occasions here, by agent and model. An occasion is one director session\'s '
   + `rated assessments on one UTC day; (<${PROFILE_SUFFICIENT_OCCASIONS}) marks fewer than the ${PROFILE_SUFFICIENT_OCCASIONS} counted as enough. Counts are assessments, not measures of `
   + 'ability. A replaced model shows only where its replacement is recorded. Principals and state-manager have no '
-  + 'cards; read a Principal\'s model through that model\'s partner card.';
+  + 'cards; for a Principal, a partner card on the same model, where there is one, is evidence from related work.';
 /** CP-stm-126 §7.5: the unknown-roster form's opening line. */
 export const COLLABORATORS_UNKNOWN_ROSTER = 'Configured agent membership is unknown; each role\'s assessed models are '
   + 'listed with their occasion counts here (an occasion is one director session\'s rated assessments on one UTC day), '

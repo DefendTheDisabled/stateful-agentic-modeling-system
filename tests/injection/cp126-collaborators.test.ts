@@ -316,14 +316,16 @@ describe('CP-stm-126 T7: session start', () => {
     profile(4, 'principal:anthropic/opus-5-5', 'Principal on Opus 5.5');
     profile(5, 'state-manager:openai/gpt-6.1-sol', 'State-manager on Sol');
     profile(6, 'partner:anthropic/opus-5-5', 'Partner on Opus 5.5');
+    occasions(9, 'principal-confusable', SOL); // a tasked agent whose ID only starts like a Principal's
     const state = await start({ status: 'known', agents: [agent('principal', OPUS55),
       agent('principal-gemini', 'google/gateway-gemini-3.8-flash-high'), agent('state-manager', SOL, OPUS55),
-      agent('partner', OPUS55)] }, {});
+      agent('partner', OPUS55), agent('principal-confusable', SOL)] }, {});
     const text = collaborators(state);
     expect(text).toContain('**partner**');
     expect(text).toContain('Partner on Opus 5.5 body');
+    expect(text).toContain('**principal-confusable**');
     for (const heading of ['**principal**', '**principal-gemini**', '**state-manager**']) expect(text).not.toContain(heading);
-    expect(text).toContain("read a Principal's model through that model's partner card");
+    expect(text).toContain('for a Principal, a partner card on the same model, where there is one, is evidence from related work');
     const block = formatStateBlock(state);
     expect(block).not.toContain('Principal on Opus 5.5');
     expect(block).not.toContain('State-manager on Sol');

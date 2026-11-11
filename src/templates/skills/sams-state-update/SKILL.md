@@ -4,7 +4,7 @@ description: "Recognize and synthesize state-worthy understanding for persistenc
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Principal-Opus 2026-11-11T11:35-06:00 — Session Performance: leave out state-manager and yourself (session 5's decision on Sean's 2026-11-11 direction). Earlier history is in Git.
+Edited by: Principal-Opus 2026-11-11T11:35-06:00 — Session Performance: leave state-manager out; your own work only as a labelled self-report (session 5's decision on Sean's 2026-11-11 direction). Earlier history is in Git.
 
 ## Purpose
 
@@ -289,7 +289,7 @@ For an entry found on a `sams_search` page, add to the `reason` that page's `sea
 
 ## Agent Performance: Dual Output
 
-When preparing Session Performance entries (`type: 'agent_state'`, `section: 'Session Performance'`), ALSO include `session_agents` assessment data in the same state-manager task. This is Agent Performance Dual Output: one narrative `agent_state` entry and structured `session_agents` rows derived from the same assessment. It feeds two SAMS representations and is not backend dual-write. Leave out state-manager and yourself: neither has a Collaborators card. Where state-manager's handling shows something its instructions should change, say so in your next request or ask it to record an observation about its instructions. A lesson your own session taught about your model's lead work can go in the narrative as a self-report.
+When preparing Session Performance entries (`type: 'agent_state'`, `section: 'Session Performance'`), ALSO include `session_agents` assessment data in the same state-manager task. This is Agent Performance Dual Output: one narrative `agent_state` entry and structured `session_agents` rows derived from the same assessment. It feeds two SAMS representations and is not backend dual-write. Leave state-manager out of performance assessments, and record your own work only as a labelled self-report in the narrative, not as a rated row: Principals and state-manager have no Collaborators cards, and a self-rating is not independent evidence. Where state-manager's handling shows something its instructions should change, say so in your next request or ask it to record an observation about its instructions.
 
 For each agent assessed in the session, include:
 

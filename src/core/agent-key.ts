@@ -37,13 +37,17 @@ export function keyOf(agentId: string): string {
  * Agents with no Collaborators card and no written per-model profile (session 5's 2026-11-11 decision on Sean's
  * direction). A card helps a director choose and brief a collaborator. Nobody chooses state-manager by its record:
  * it is SAMS's only writer, and its model profiles serve availability and cross-model review. Principals are opened
- * by the user, not tasked by a director, and their rows are mostly self-ratings; a Principal's model is read
- * through that model's partner card. Their rows are kept and attributed as before; only presentation changes.
+ * by the user rather than tasked by a director, and their rows are mostly self-ratings; a same-model partner card,
+ * where there is one, is evidence from related work, an inference rather than a measure of Principal work. Rows are
+ * kept and attributed as before; only automatic presentation changes (a profile named in an opening can still show
+ * as a navigation line). Revisit when a Principal-specific selection or briefing need appears.
  */
 export const UNPRESENTED_ROLES: readonly string[] = Object.freeze(['principal', 'state-manager']);
-/** True for those roles under v2 or v1 IDs, including a retired `principal-*` ID that maps to no role. */
+/** Retired Principal IDs that map to no role; exact IDs only, since a tasked agent may carry a `principal-` prefix. */
+export const RETIRED_PRINCIPAL_IDS: readonly string[] = Object.freeze(['principal-gemini', 'principal-chatgpt']);
+/** True for those roles under v2 or mapped v1 IDs, and for the exact retired Principal IDs. */
 export function isUnpresented(agentId: string): boolean {
-  return UNPRESENTED_ROLES.includes(keyOf(agentId)) || agentId.startsWith('principal-');
+  return UNPRESENTED_ROLES.includes(keyOf(agentId)) || RETIRED_PRINCIPAL_IDS.includes(agentId);
 }
 
 /** The IDs whose evidence pools under `key`: the key itself and every v1 ID mapped to it (sams-schema pattern 10). */
