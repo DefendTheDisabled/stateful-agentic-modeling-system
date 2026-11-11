@@ -33,6 +33,19 @@ export function keyOf(agentId: string): string {
   return Object.hasOwn(ORDINARY_REPLACEMENTS, agentId) ? ORDINARY_REPLACEMENTS[agentId] : agentId;
 }
 
+/**
+ * Agents with no Collaborators card and no written per-model profile (session 5's 2026-11-11 decision on Sean's
+ * direction). A card helps a director choose and brief a collaborator. Nobody chooses state-manager by its record:
+ * it is SAMS's only writer, and its model profiles serve availability and cross-model review. Principals are opened
+ * by the user, not tasked by a director, and their rows are mostly self-ratings; a Principal's model is read
+ * through that model's partner card. Their rows are kept and attributed as before; only presentation changes.
+ */
+export const UNPRESENTED_ROLES: readonly string[] = Object.freeze(['principal', 'state-manager']);
+/** True for those roles under v2 or v1 IDs, including a retired `principal-*` ID that maps to no role. */
+export function isUnpresented(agentId: string): boolean {
+  return UNPRESENTED_ROLES.includes(keyOf(agentId)) || agentId.startsWith('principal-');
+}
+
 /** The IDs whose evidence pools under `key`: the key itself and every v1 ID mapped to it (sams-schema pattern 10). */
 export function idsFor(key: string): string[] {
   return [key, ...Object.keys(ORDINARY_REPLACEMENTS).filter(id => ORDINARY_REPLACEMENTS[id] === key)];

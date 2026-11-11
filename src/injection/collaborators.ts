@@ -8,7 +8,7 @@
 import type { Database } from 'bun:sqlite';
 import type { CollaboratorLine, ConfiguredRoster, RosterModelKey, SnapshotCollaborators } from '../types.js';
 import { PROFILE_SUFFICIENT_OCCASIONS } from '../constants.js';
-import { RETAINED_SPECIALISTS, V2_ROLES, keyOf } from '../core/agent-key.js';
+import { RETAINED_SPECIALISTS, V2_ROLES, isUnpresented, keyOf } from '../core/agent-key.js';
 import { samsDebug } from '../core/debug.js';
 import { attributionValid, type AttributionRow } from '../session/served-model.js';
 import { eventTimeMs } from '../core/entry-events.js';
@@ -155,7 +155,7 @@ export function selectCollaborators(input: {
   if (roster.status !== 'known') {
     // §7.5: one compact line per mapped role with attributed evidence or per-model profiles; no bodies, no predecessors.
     // Unmapped and retired IDs (associate-chatgpt, state-updater, principal-gemini, odd spellings) join no role.
-    const mapped = new Set<string>([...V2_ROLES, ...RETAINED_SPECIALISTS]);
+    const mapped = new Set<string>([...V2_ROLES, ...RETAINED_SPECIALISTS].filter(role => !isUnpresented(role)));
     const roles = [...new Set([...assessments.map(row => row.agentKey),
       ...[...profilesByPair.keys()].map(pair => pair.slice(0, pair.indexOf(':')))])].filter(role => mapped.has(role)).sort();
     const lines = roles.map(role => {
@@ -172,17 +172,19 @@ export function selectCollaborators(input: {
   }
 
   const headings: SnapshotCollaborators['headings'] = [];
+  // Principals and state-manager get no heading, card or profile (agent-key.ts UNPRESENTED_ROLES).
+  const presented = roster.agents.filter(agent => !isUnpresented(agent.name));
   // A predecessor is "no longer enabled" only when no heading of its role enables it: before the switchover two old IDs
   // can map to one role (session 4's F1). Where a role's shared predecessor first nested, by successor and heading.
   const roleEnabled = new Map<string, Set<string>>();
-  for (const agent of roster.agents) {
+  for (const agent of presented) {
     if (agent.keys === undefined) continue;
     const role = keyOf(agent.name), enabled = roleEnabled.get(role) ?? new Set<string>();
     for (const key of agent.keys) enabled.add(key.model);
     roleEnabled.set(role, enabled);
   }
   const shownPredecessors = new Map<string, Map<string, { heading: string; successor: string }>>();
-  for (const agent of roster.agents) {
+  for (const agent of presented) {
     const lines: CollaboratorLine[] = [];
     if (agent.keys === undefined) {
       // A roster without structured keys (an older builder) names its models only; there is no pair to count.

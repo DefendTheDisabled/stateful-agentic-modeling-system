@@ -309,4 +309,30 @@ describe('CP-stm-126 T7: session start', () => {
     expect(text).not.toContain('**associate-gpt**');
     expect(text).toContain('sol = gpt-6.1-sol (openai, variant max)');
   });
+  test('Principals and state-manager have no heading, card or profile; a partner on the same model keeps its card', async () => {
+    const OPUS55 = 'anthropic/opus-5-5';
+    occasions(9, 'principal-opus', OPUS55); occasions(9, 'principal', OPUS55);
+    occasions(9, 'state-manager', SOL); occasions(9, 'partner', OPUS55);
+    profile(4, 'principal:anthropic/opus-5-5', 'Principal on Opus 5.5');
+    profile(5, 'state-manager:openai/gpt-6.1-sol', 'State-manager on Sol');
+    profile(6, 'partner:anthropic/opus-5-5', 'Partner on Opus 5.5');
+    const state = await start({ status: 'known', agents: [agent('principal', OPUS55),
+      agent('principal-gemini', 'google/gateway-gemini-3.8-flash-high'), agent('state-manager', SOL, OPUS55),
+      agent('partner', OPUS55)] }, {});
+    const text = collaborators(state);
+    expect(text).toContain('**partner**');
+    expect(text).toContain('Partner on Opus 5.5 body');
+    for (const heading of ['**principal**', '**principal-gemini**', '**state-manager**']) expect(text).not.toContain(heading);
+    expect(text).toContain("read a Principal's model through that model's partner card");
+    const block = formatStateBlock(state);
+    expect(block).not.toContain('Principal on Opus 5.5');
+    expect(block).not.toContain('State-manager on Sol');
+    const indexed = state.snapshot!.index.map(entry => entry.entry_id);
+    expect(indexed).not.toContain('p:4');
+    expect(indexed).not.toContain('p:5');
+    const unknown = collaborators(await start({ status: 'unknown', reason: 'timeout' }, {}));
+    expect(unknown).toContain('- partner: opus-5-5');
+    expect(unknown).not.toContain('- principal:');
+    expect(unknown).not.toContain('- state-manager:');
+  });
 });
