@@ -5,7 +5,8 @@ export const listScope = (projectPath = 'C:/repository/sub-a', ownIds: string[] 
   ownership: new SessionOwnership({ projectPath, sourceKey: null, tenureExpected: () => false }) });
 
 /** Vendored relevant CREATE TABLE statements, schema.gen.ts:102–118,160–170,184–224,
- * OpenCode 8408fe5178787b83a9abb0d1d26c4c2acea2f482. Not a renamed v1 fixture. */
+ * OpenCode 8408fe5178787b83a9abb0d1d26c4c2acea2f482; session_part added from dcafd401ec
+ * packages/core/src/session/sql.ts:110-131 (CP-stm-107 console). Not a renamed v1 fixture. */
 export const V2_DDL = `
 CREATE TABLE project (
   id text PRIMARY KEY, worktree text NOT NULL, vcs text, name text, icon_url text,
@@ -32,7 +33,15 @@ CREATE TABLE session_v2 (
   CONSTRAINT fk_session_v2_project_id_project_id_fk FOREIGN KEY (project_id) REFERENCES project(id) ON DELETE CASCADE
 );
 CREATE INDEX session_v2_parent_idx ON session_v2(parent_id);
-CREATE UNIQUE INDEX session_message_session_seq_idx ON session_message(session_id,seq);`;
+CREATE UNIQUE INDEX session_message_session_seq_idx ON session_message(session_id,seq);
+CREATE TABLE session_part (
+  message_id text NOT NULL REFERENCES session_message(id) ON DELETE CASCADE,
+  session_id text NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE,
+  ordinal integer NOT NULL, type text NOT NULL, call_id text,
+  time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL,
+  PRIMARY KEY(message_id, ordinal)
+);
+CREATE INDEX session_part_session_message_idx ON session_part(session_id,message_id,ordinal);`;
 
 export function v2Database(path = ':memory:') {
   const db = new Database(path);

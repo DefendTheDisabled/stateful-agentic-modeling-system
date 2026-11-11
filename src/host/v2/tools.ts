@@ -10,6 +10,7 @@ import { sessionOperations } from './session-tools.js';
 import { sessionDatabase } from './session-db.js';
 import { observationHost } from './observations.js';
 import { servedModelReader } from './served-model-reader.js';
+import { funnelReader } from './console-funnel.js';
 import type { StatusHostView } from '../../types.js';
 
 const unavailableReason = 'SAMS session history is unavailable: no native session operations were supplied.';
@@ -72,6 +73,12 @@ export async function registerTools(context: Context, activation: Activation, st
     projectPath: state.projectPath, sessionDb: state.sessionDb, vecAvailable: state.vecAvailable,
     resolvedConfig: state.resolvedConfig, sessionPipeline: state.sessionPipeline, statusHostView,
     sessionOperations: sessionOperations(context, state, () => bulk.get()), observationHost: observationHost(() => bulk.get()),
+    funnelHost: () => funnelReader(bulk.get()),
+    hostSessionParent: async id => {
+      const session = await context.session.get({ sessionID: id });
+      if (session.id !== id) throw new Error('session.get identity mismatch');
+      return session.parentID ?? null;
+    },
     // CP-stm-126 C2 (ledger C10/C11): per-session S9 read of an assessed session's replies; never the bulk handle.
     hostSessionReader: servedModelReader(context.session),
   }));

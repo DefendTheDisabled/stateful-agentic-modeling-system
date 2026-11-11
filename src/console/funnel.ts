@@ -38,7 +38,7 @@ export interface FunnelCoverage {
 export interface Funnel {
   state: 'complete' | 'partial' | 'unknown';
   reason?: string;
-  /** Null when the host store could not be read (unknown, not zero). A partial figure counts what was read. */
+  /** Null when its host view is unavailable or cannot preserve the figure's meaning. Partial counts what was read. */
   written: number | null; written_by_kind: Record<string, number>; sent_markers: number | null;
   forwarded: number | null; recorded: number; misled_ratings: number;
   forwarded_share_within_7_days: number | null;
@@ -138,12 +138,46 @@ function clipUtf8(text: string, max: number, keepEnd: boolean): string {
   return keepEnd ? decoded.replace(/^\uFFFD+/, '') : decoded.replace(/\uFFFD+$/, '');
 }
 
+/** Shared v1 byte-span assembly, including its empty-part and decoded-growth boundary behavior. */
+export function readFunnelText<T extends { n: number | null }>(lengths: readonly T[],
+  span: (part: T, start: number, take: number) => Uint8Array | null | undefined, fromEnd: boolean): { text: string; clipped: boolean } {
+  const pieces: string[] = [];
+  let remaining = FUNNEL_MAX_MESSAGE_BYTES;
+  let clipped = false;
+  for (const part of lengths) {
+    const n = part.n ?? 0;
+    const room = remaining - (pieces.length ? 1 : 0); // a newline joins parts
+    if (room <= 0) { clipped = true; break; }
+    const take = Math.min(n, room);
+    if (take < n) clipped = true;
+    if (take === 0) { pieces.push(''); continue; }
+    const bytes = span(part, fromEnd ? n - take + 1 : 1, take);
+    let piece = bytes ? Buffer.from(bytes).toString('utf8') : '';
+    if (take < n) piece = fromEnd ? piece.replace(/^\uFFFD+/, '') : piece.replace(/\uFFFD+$/, '');
+    pieces.push(piece);
+    remaining -= (pieces.length > 1 ? 1 : 0) + Buffer.byteLength(piece, 'utf8');
+    if (take < n) break;
+  }
+  let text = (fromEnd ? pieces.reverse() : pieces).join('\n');
+  if (Buffer.byteLength(text, 'utf8') > FUNNEL_MAX_MESSAGE_BYTES) { text = clipUtf8(text, FUNNEL_MAX_MESSAGE_BYTES, fromEnd); clipped = true; }
+  return { text, clipped };
+}
+
 const FUNNEL_POPULATION = "sessions this project recorded as started in the window (an earlier session resumed in it is "
   + "outside); for each, its last assistant message (written) or first request (forwarded) created by the window's end, "
   + 'with its text as stored when read';
 
+export type FunnelMessageText = { text: string; at: number; clipped: boolean } | { unknown: string };
+/** Only the console's bounded bulk reads. A native handle must never enter legacy sessionDb consumers. */
+export interface FunnelHostReader {
+  parents(ids: string[]): Array<{ id: string; parent_id: string | null }>;
+  messageText(session: string, order: 'first-user' | 'last-assistant', untilMs: number): FunnelMessageText | null;
+}
+
 export interface FunnelInput {
   db: Database; hostDb: Database | null; sinceMs: number; ownEntry: (ref: string) => boolean;
+  /** Supplied only by the native host; opened lazily on a console request. */
+  funnelHost?: () => FunnelHostReader;
   /** The window's end (the console's evaluation instant); absent, the window is open-ended. */
   untilMs?: number;
 }
@@ -173,7 +207,10 @@ export function readFunnel(input: FunnelInput): Funnel {
   const unknown = (host: 'unavailable' | 'unreadable', reason: string): Funnel => ({ state: 'unknown', reason, written: null, written_by_kind: {},
     sent_markers: null, forwarded: null, recorded, misled_ratings: misled, forwarded_share_within_7_days: null,
     coverage: coverage(host, 'unknown', 'unknown'), examples: { written: [], not_forwarded: [] } });
-  if (!hostDb) return unknown('unavailable', 'no host session store in this process');
+  let native: FunnelHostReader | undefined;
+  try { native = input.funnelHost?.(); }
+  catch (error) { return unknown('unavailable', `host session store unavailable: ${error instanceof Error ? error.message : String(error)}`); }
+  if (!hostDb && !native) return unknown('unavailable', 'no host session store in this process');
   const failed = (what: string, error: unknown) => unknown('unreadable', `${what} unreadable: ${error instanceof Error ? error.message : String(error)}`);
   // This project's sessions in the window (the plugin records each session it served), with SAMS's own record of each
   // session's parent; a database without that column leaves an absent session's population unknown (counted as a subagent).
@@ -192,8 +229,9 @@ export function readFunnel(input: FunnelInput): Funnel {
   try {
     for (let i = 0; i < ids.length; i += 500) {
       const chunk = ids.slice(i, i + 500);
-      for (const row of once(hostDb).query<{ id: string; parent_id: string | null }, string[]>(
-        `SELECT id, parent_id FROM session WHERE id IN (${chunk.map(() => '?').join(',')})`).all(...chunk)) parent.set(row.id, row.parent_id);
+      const rows = native ? native.parents(chunk) : once(hostDb!).query<{ id: string; parent_id: string | null }, string[]>(
+        `SELECT id, parent_id FROM session WHERE id IN (${chunk.map(() => '?').join(',')})`).all(...chunk);
+      for (const row of rows) parent.set(row.id, row.parent_id);
     }
   } catch (error) { return failed('host session table', error); }
   const isSm = (agent: string | null) => !!agent && /state[-_]manager/i.test(agent);
@@ -217,7 +255,9 @@ export function readFunnel(input: FunnelInput): Funnel {
     managers = managers.slice(-FUNNEL_MAX_SM_OPENINGS);
   }
 
-  const messageText = (session: string, order: 'first-user' | 'last-assistant'): { text: string; at: number; clipped: boolean } | null => {
+  const messageText = (session: string, order: 'first-user' | 'last-assistant'): FunnelMessageText | null => {
+    if (native) return native.messageText(session, order, untilMs);
+    if (!hostDb) throw new Error('no host session store in this process');
     // CP-stm-120 M4: the opening request is the first user message with text that is not synthetic; a synthetic-only
     // message before it (a SAMS start notice) is not the request.
     const message = once(hostDb).query<{ id: string; time_created: number }, [string, number]>(order === 'first-user'
@@ -237,38 +277,20 @@ export function readFunnel(input: FunnelInput): Funnel {
       `SELECT id, length(${TEXT}) AS n FROM part WHERE message_id = ? AND json_extract(data, '$.type') = 'text'
          AND COALESCE(json_extract(data, '$.synthetic'), 0) = 0 ORDER BY id ${fromEnd ? 'DESC' : 'ASC'}`).all(message.id);
     const span = hostDb.prepare<{ b: Uint8Array | null }, [number, number, string]>(`SELECT substr(${TEXT}, ?, ?) AS b FROM part WHERE id = ?`);
-    const pieces: string[] = [];
-    let remaining = FUNNEL_MAX_MESSAGE_BYTES;
-    let clipped = false;
     try {
-      for (const part of lengths) {
-        const n = part.n ?? 0;
-        const room = remaining - (pieces.length ? 1 : 0); // a newline joins parts
-        if (room <= 0) { clipped = true; break; }
-        const take = Math.min(n, room);
-        if (take < n) clipped = true;
-        if (take === 0) { pieces.push(''); continue; }
-        const row = span.get(fromEnd ? n - take + 1 : 1, take, part.id);
-        let piece = row?.b ? Buffer.from(row.b).toString('utf8') : '';
-        // A cut inside a character decodes to replacement characters at the cut edge; drop them.
-        if (take < n) piece = fromEnd ? piece.replace(/^\uFFFD+/, '') : piece.replace(/\uFFFD+$/, '');
-        pieces.push(piece);
-        remaining -= (pieces.length > 1 ? 1 : 0) + Buffer.byteLength(piece, 'utf8');
-        if (take < n) break;
-      }
+      return { ...readFunnelText(lengths, (part, start, take) => span.get(start, take, part.id)?.b, fromEnd), at: message.time_created };
     } finally { span.finalize(); }
-    let text = (fromEnd ? pieces.reverse() : pieces).join('\n');
-    if (Buffer.byteLength(text, 'utf8') > FUNNEL_MAX_MESSAGE_BYTES) { text = clipUtf8(text, FUNNEL_MAX_MESSAGE_BYTES, fromEnd); clipped = true; }
-    return { text, at: message.time_created, clipped };
   };
 
   const written: FunnelLine[] = [];
+  const writtenUnknown = new Map<string, number>(), forwardedUnknown = new Map<string, number>();
   let sentMarkers = 0;
   try {
     for (const session of subagents) {
       const message = messageText(session.id, 'last-assistant');
       // Read, with nothing to count: a subagent session that never produced a final message wrote no block.
       if (!message) { outside.subagent_sessions_without_final_message++; continue; }
+      if ('unknown' in message) { writtenUnknown.set(message.unknown, (writtenUnknown.get(message.unknown) ?? 0) + 1); continue; }
       if (message.clipped) unread.final_messages_clipped++;
       const found = writtenLines(message.text);
       if (found.sent) sentMarkers++;
@@ -281,18 +303,22 @@ export function readFunnel(input: FunnelInput): Funnel {
       const message = messageText(session.id, 'first-user');
       // CP-stm-120 M4: a state-manager session whose request cannot be found leaves the forwarded count incomplete.
       if (!message) { unread.state_manager_requests_not_found++; continue; }
+      if ('unknown' in message) { forwardedUnknown.set(message.unknown, (forwardedUnknown.get(message.unknown) ?? 0) + 1); continue; }
       if (message.clipped) unread.opening_messages_clipped++;
       for (const line of forwardedLines(message.text)) forwarded.push({ line, at: message.at });
     }
   } catch (error) { return failed('host messages', error); }
 
-  const writtenCoverage: Coverage = unread.subagent_sessions_not_in_host_store || unread.subagent_sessions_over_bound
+  const writtenCoverage: Coverage = writtenUnknown.size ? 'unknown' : unread.subagent_sessions_not_in_host_store || unread.subagent_sessions_over_bound
     || unread.final_messages_clipped ? 'partial' : 'complete';
-  const forwardedCoverage: Coverage = unread.state_manager_sessions_not_in_host_store || unread.state_manager_sessions_over_bound
+  const forwardedCoverage: Coverage = forwardedUnknown.size ? 'unknown' : unread.state_manager_sessions_not_in_host_store || unread.state_manager_sessions_over_bound
     || unread.opening_messages_clipped || unread.state_manager_requests_not_found ? 'partial' : 'complete';
   const partial = writtenCoverage === 'partial' || forwardedCoverage === 'partial';
+  const unknownFigure = writtenCoverage === 'unknown' || forwardedCoverage === 'unknown';
   const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
   const causes = [
+    ...[...writtenUnknown].map(([reason, n]) => `written: ${plural(n, 'session')}: ${reason}`),
+    ...[...forwardedUnknown].map(([reason, n]) => `forwarded: ${plural(n, 'session')}: ${reason}`),
     unread.subagent_sessions_not_in_host_store && `written: ${plural(unread.subagent_sessions_not_in_host_store, 'subagent session')} not in this host store`,
     unread.subagent_sessions_over_bound && `written: ${plural(unread.subagent_sessions_over_bound, 'subagent session')} beyond the ${FUNNEL_MAX_SUBAGENT_SESSIONS}-session bound`,
     unread.final_messages_clipped && `written: ${plural(unread.final_messages_clipped, 'final message')} clipped to ${FUNNEL_MAX_MESSAGE_BYTES} bytes`,
@@ -306,10 +332,12 @@ export function readFunnel(input: FunnelInput): Funnel {
   const byKind: Record<string, number> = {};
   for (const line of written) byKind[line.kind] = (byKind[line.kind] ?? 0) + 1;
   return {
-    state: partial ? 'partial' : 'complete', ...(partial ? { reason: causes.join('; ') } : {}),
-    written: written.length, written_by_kind: byKind, sent_markers: sentMarkers, forwarded: forwarded.length, recorded, misled_ratings: misled,
-    forwarded_share_within_7_days: relayable.length ? matched.length / relayable.length : null,
+    state: unknownFigure ? 'unknown' : partial ? 'partial' : 'complete', ...(partial || unknownFigure ? { reason: causes.join('; ') } : {}),
+    written: writtenUnknown.size ? null : written.length, written_by_kind: writtenUnknown.size ? {} : byKind,
+    sent_markers: writtenUnknown.size ? null : sentMarkers, forwarded: forwardedUnknown.size ? null : forwarded.length, recorded, misled_ratings: misled,
+    forwarded_share_within_7_days: !unknownFigure && relayable.length ? matched.length / relayable.length : null,
     coverage: coverage('read', writtenCoverage, forwardedCoverage),
-    examples: { written: written.slice(-5).map(l => l.line), not_forwarded: relayable.filter(l => !matched.includes(l)).slice(-5).map(l => l.line) },
+    examples: { written: writtenUnknown.size ? [] : written.slice(-5).map(l => l.line),
+      not_forwarded: unknownFigure ? [] : relayable.filter(l => !matched.includes(l)).slice(-5).map(l => l.line) },
   };
 }

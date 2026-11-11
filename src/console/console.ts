@@ -485,10 +485,12 @@ function queueHealth(db: Database, forms: OwnProjectForms, records: Record104[],
   };
 }
 
-export interface ConsoleDeps { readDb: Database; sessionDb?: Database | null; repairOffers?: boolean }
+export interface ConsoleDeps { readDb: Database; sessionDb?: Database | null; repairOffers?: boolean;
+  funnelHost?: import('./funnel.js').FunnelInput['funnelHost'] }
 
 /** One project's console body. */
-export function projectConsole(db: Database, deps: { sessionDb?: Database | null; repairOffers?: boolean | 'unknown' }, consoleDays: number, nowMs = Date.now()) {
+export function projectConsole(db: Database, deps: { sessionDb?: Database | null; repairOffers?: boolean | 'unknown';
+  funnelHost?: import('./funnel.js').FunnelInput['funnelHost'] }, consoleDays: number, nowMs = Date.now()) {
   const forms = ownProjectForms(db);
   const sinceMs = nowMs - consoleDays * DAY_MS;
   const observations = readObservations(db, sinceMs);
@@ -507,7 +509,7 @@ export function projectConsole(db: Database, deps: { sessionDb?: Database | null
     if (!exists.has(m[2])) exists.set(m[2], entryByNumber(db, forms, m[2]) !== null);
     return exists.get(m[2])!;
   };
-  const funnel = readFunnel({ db, hostDb: deps.sessionDb ?? null, sinceMs, untilMs: nowMs, ownEntry: own });
+  const funnel = readFunnel({ db, hostDb: deps.sessionDb ?? null, funnelHost: deps.funnelHost, sinceMs, untilMs: nowMs, ownEntry: own });
   const versions = observations.rows.reduce<Record<string, number>>((a, r) => { const k = `v${r.version}/${r.payload?.surface ?? 'native'}`; a[k] = (a[k] ?? 0) + 1; return a; }, {});
   const counters = { ...searchObservationProcessCounters };
   return {
