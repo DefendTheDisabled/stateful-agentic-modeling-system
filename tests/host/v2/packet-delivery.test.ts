@@ -17,9 +17,9 @@ test('packet source version mirrors authoritative package metadata', () => {
   expect(SAMS_PACKAGE_VERSION).toBe(version);
 });
 
-test('final-h manifest binds qualified Core and P7 while keeping the console part-table dependency conditional', () => {
+test('cutover manifest binds qualified Core and P7 while keeping the console part-table dependency conditional', () => {
   const contract = PACKET_HOST_STORE_CONTRACT;
-  expect(contract.corePin).toBe('dcafd401ecc6a9e8a5f84533b1124d0d03a496b9');
+  expect(contract.corePin).toBe('84fdf60235de068a79606bb05ef1aeeb05903c21');
   expect(contract.tables).toBe(BULK_COLUMNS);
   expect(Object.hasOwn(contract.tables, 'session_part')).toBe(false);
   expect(contract.conditionalTables?.console).toBe(FUNNEL_COLUMNS);
