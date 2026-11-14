@@ -152,6 +152,21 @@ test('P7 imported template stripping is whole-paragraph, guarded and v2-only',()
   ]);
 });
 
+test('P7 imported templates are retained on the other Core row type',()=>{
+  const f=fixture();seedSession(f.host,'s');
+  const files=[
+    '[Local file reference: captured.txt (text/plain). Historical Read output is retained in this conversation.]',
+    '[Attachment unavailable after migration: absent.txt (text/plain)]',
+    '[Local file reference: file:///current.txt. Current-file copy read at migration; it may differ from the original file.]',
+  ].join('\n\n'),literal='The following tool was executed by the user';
+  const metadata={acf:{importedV1:true},v1_subtasks:{version:1,parts:[{}]}};
+  seedMessage(f.host,'s',1,'synthetic',{text:files,metadata},'synthetic-file-lookalikes');
+  seedMessage(f.host,'s',2,'user',{text:literal,metadata},'user-subtask-lookalike');
+  seedMessage(f.host,'s',3,'user',{text:files,metadata},'generated-files');
+  seedMessage(f.host,'s',4,'synthetic',{text:literal,metadata},'generated-subtask');
+  expect(new IndexSource(f.host).page('s',-1).map(r=>r.text)).toEqual([files,literal,'','']);
+});
+
 test('P7 copied imported sessions index without legacy origin rows, including their native continuation', async () => {
   const f = fixture(), generated = '[Attachment unavailable after migration: SCOPE_GENERATED_SENTINEL (text/plain)]';
   for (const id of ['direct', 'fork', 'native']) seedSession(f.host, id);
@@ -383,11 +398,11 @@ test('P7 incomplete import withholds in background without retiring history; com
 test('P7 import gate uses only kv: absent and completed are ready; other states are not',()=>{
   const f=fixture(),source=new IndexSource(f.host);
   f.host.exec(`INSERT INTO kv VALUES ('other.key','{"phase":"completed"}')`);
-  expect(source.importReady()).toBe(true);expect(source.importReady(true)).toBe(false);
+  expect(source.importReady()).toBe(true);
   for(const value of ['{"phase":"completed"}','{"phase":"sessions"}','{"phase":"failed"}','{}','null','not json']) {
     f.host.query('INSERT OR REPLACE INTO kv VALUES (?,?)').run('migration.v1-v2',value);
     const completed=value==='{"phase":"completed"}';
-    expect(source.importReady()).toBe(completed);expect(source.importReady(true)).toBe(completed);
+    expect(source.importReady()).toBe(completed);
   }
   f.host.exec('ALTER TABLE kv RENAME COLUMN value TO wrong');
   expect(()=>source.importReady()).toThrow('session import state unavailable: kv');
@@ -595,23 +610,24 @@ test('P7 duplicate chunks use rowid order without a private currency policy; nor
   }
 });
 
-test('P7 absent history from an unestablished store is withheld, not deleted; completed import plus catalog certificate permits retirement',async()=>{
+test('P7 absent history from an unestablished store is withheld, not deleted, even after a completed import',async()=>{
   const f=fixture(),id=f.old('unseen',0,'OTHER_STORE_HISTORY')[0];
   const before=f.db.query('SELECT * FROM vector_provenance ORDER BY pid').all();
   const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
   expect(indexProgress(f.db)?.excluded?.unseen).toContain('absence is not established');
   expect(f.db.query('SELECT * FROM vector_provenance ORDER BY pid').all()).toEqual(before);
   expect(f.db.query('SELECT 1 FROM session_message_embeddings WHERE id=?').get(id)).not.toBeNull();
-  // A fresh native host with no marker does not prove it imported this certified v1 history.
+  // Store-wide completion does not prove this certified history was imported.
   f.host.exec(`INSERT INTO kv VALUES ('migration.v1-v2','{"phase":"completed"}');`);
   await f.activation.cleanup();
   const next=new Activation(f.root+'-reopened');cleanups.push(()=>next.cleanup());
   const backupBefore = Number(f.db.query<{value:string},[]>('SELECT value FROM project_meta WHERE key=\'backup_change_counter\'').get()!.value);
   const reopened=createSessionIndexer(f.state,next,()=>f.host);reopened.start('startup');await reopened.whenIdle();
-  expect(f.db.query('SELECT 1 FROM session_message_embeddings WHERE id=?').get(id)).toBeNull();
-  expect(indexProgress(f.db)).toMatchObject({absent_session_chunks:1,excluded:{}});
-  expect(f.db.query('SELECT 1 FROM session_index_directories WHERE session_id=?').get('unseen')).toBeNull();
-  expect(Number(f.db.query<{value:string},[]>('SELECT value FROM project_meta WHERE key=\'backup_change_counter\'').get()!.value)).toBe(backupBefore + 1);
+  expect(f.db.query('SELECT 1 FROM session_message_embeddings WHERE id=?').get(id)).not.toBeNull();
+  expect(indexProgress(f.db)).toMatchObject({absent_session_chunks:0,excluded:{unseen:'absence is not established in the producing/imported store'}});
+  expect(f.db.query('SELECT 1 FROM session_index_directories WHERE session_id=?').get('unseen')).not.toBeNull();
+  expect(f.db.query('SELECT * FROM vector_provenance ORDER BY pid').all()).toEqual(before);
+  expect(Number(f.db.query<{value:string},[]>('SELECT value FROM project_meta WHERE key=\'backup_change_counter\'').get()!.value)).toBe(backupBefore);
 });
 
 for(const certificate of ['missing-certificate','withheld-directory'] as const)
@@ -624,19 +640,25 @@ test('P7 completed import cannot retire absent history without an own source cer
   expect(indexProgress(f.db)?.excluded?.unseen).toContain('absence is not established');
 });
 
-test('P7 pre-native absence rechecks completed import after each yield',async()=>{
-  const f=fixture();
-  for(let i=0;i<3;i++)f.old('unseen',i,'OLD_'+i);
+test('P7 fallback reset with a completed import preserves certified pre-native absent history',async()=>{
+  const f=fixture();seedSession(f.host,'s');
+  seedMessage(f.host,'s',1,'user',{text:'NATIVE_BEFORE_RESTORE'},'u');
+  const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
+  await f.activation.cleanup();
+  f.old('fallback',0,'V1_FALLBACK_HISTORY');
   f.host.exec(`INSERT INTO kv VALUES ('migration.v1-v2','{"phase":"completed"}');`);
-  let changed=false;
-  const runner=createSessionIndexer(f.state,f.activation,()=>f.host,{slice:{budgetMs:0,sleep:async()=>{
-    if(!changed && indexProgress(f.db)?.absent_session_chunks===1){changed=true;f.host.exec('DELETE FROM kv');}
-    await Bun.sleep(0);
-  }}});
-  runner.start('startup');await runner.whenIdle();
-  expect(changed).toBe(true);
-  expect(indexProgress(f.db)).toMatchObject({absent_session_chunks:1,excluded:{unseen:expect.stringContaining('custody changed')}});
-  expect(f.db.query("SELECT count(*) n FROM session_message_embeddings WHERE session_id='unseen'").get()).toEqual({n:2});
+  f.host.exec("DELETE FROM session_message;DELETE FROM session_v2");
+  f.db.exec("DELETE FROM project_meta WHERE key='session_v2_index' OR key GLOB 'session_v2_cursor:*'");
+  const rows=f.db.query('SELECT * FROM session_message_embeddings ORDER BY id').all();
+  const catalog=f.db.query('SELECT * FROM session_index_directories ORDER BY session_id').all();
+  const provenance=f.db.query('SELECT * FROM vector_provenance ORDER BY pid').all();
+  const next=new Activation(f.root+'-fallback-reset');cleanups.push(()=>next.cleanup());
+  const reopened=createSessionIndexer(f.state,next,()=>f.host);reopened.start('startup');await reopened.whenIdle();
+  expect(indexProgress(f.db)).toMatchObject({state:'reconciled',absent_session_chunks:0,excluded:{
+    s:'absence is not established in the producing/imported store',fallback:'absence is not established in the producing/imported store'}});
+  expect(f.db.query('SELECT * FROM session_message_embeddings ORDER BY id').all()).toEqual(rows);
+  expect(f.db.query('SELECT * FROM session_index_directories ORDER BY session_id').all()).toEqual(catalog);
+  expect(f.db.query('SELECT * FROM vector_provenance ORDER BY pid').all()).toEqual(provenance);
 });
 
 test('P7 derivation change does not reset the generation or re-read already indexed imported rows',async()=>{
@@ -1025,13 +1047,11 @@ test('P7 a normal live delta drains without rewriting unchanged home progress', 
   expect((await searchIndexedSessions(f.state, f.host, { query: 'LIVE_APPEND' })).results[0]).toMatchObject({ message_index: 1 });
 });
 
-for (const interrupted of ['absence', 'reconcile-retirement', 'reset-before-adoption']) test('P7 interrupted imported retirement retains its producing-store era: ' + interrupted, async () => {
+for (const interrupted of ['reconcile-retirement', 'reset-before-adoption']) test('P7 interrupted imported retirement retains its producing-store era: ' + interrupted, async () => {
   const f = fixture();
   f.host.exec(`INSERT INTO kv VALUES ('migration.v1-v2','{"phase":"completed"}');`);
-  if (interrupted !== 'absence') {
-    seedSession(f.host, 's'); seedMessage(f.host, 's', 1, 'assistant', assistant('RETAINED_EXACT'), 'a');
-    f.old('s', 0, 'RETAINED_EXACT'); // Exact stable row: no sink takes custody before retirement.
-  }
+  seedSession(f.host, 's'); seedMessage(f.host, 's', 1, 'assistant', assistant('RETAINED_EXACT'), 'a');
+  f.old('s', 0, 'RETAINED_EXACT'); // Exact stable row: no sink takes custody before retirement.
   if (interrupted !== 'reset-before-adoption')
     for (let i = 0; i < 33; i++) f.old('s', i + 1, 'INTERRUPTED_RETIRE_' + i);
   let aborted = false;
@@ -1069,7 +1089,7 @@ for (const interrupted of ['absence', 'reconcile-retirement', 'reset-before-adop
   const left = f.db.query<{ n: number }, []>('SELECT count(*) n FROM session_message_embeddings').get()!.n;
   expect(left).toBeGreaterThan(0);
   if (interrupted === 'reset-before-adoption') expect(left).toBe(1);
-  else expect(left).toBeLessThan(interrupted === 'absence' ? 33 : 34);
+  else expect(left).toBeLessThan(34);
   expect(f.db.query('SELECT source_key FROM session_index_directories WHERE session_id=?').get('s'))
     .toEqual({ source_key: directoryKey(join(f.root, 'v1.db')) });
   await f.activation.cleanup();
@@ -1078,10 +1098,9 @@ for (const interrupted of ['absence', 'reconcile-retirement', 'reset-before-adop
   cleanups.push(async () => { await next.cleanup(); });
   const resumed = createSessionIndexer(f.state, next, () => f.host);
   resumed.start('startup'); await resumed.whenIdle();
-  expect(f.db.query('SELECT count(*) n FROM session_message_embeddings').get()).toEqual({ n: 0 });
-  expect(f.db.query('SELECT 1 FROM session_index_directories WHERE session_id=?').get('s')).toBeNull();
+  expect(f.db.query('SELECT count(*) n FROM session_message_embeddings').get()).toEqual({ n: left });
+  expect(f.db.query('SELECT 1 FROM session_index_directories WHERE session_id=?').get('s')).not.toBeNull();
   const progress = indexProgress(f.db)!;
-  expect(progress).toMatchObject({ state: 'reconciled', excluded: {} });
-  expect(progress.retired_chunks + progress.absent_session_chunks).toBe(
-    interrupted === 'reset-before-adoption' ? 1 : interrupted === 'absence' ? 33 : 34);
+  expect(progress).toMatchObject({ state: 'reconciled', absent_session_chunks:0,
+    excluded: {s:'absence is not established in the producing/imported store'} });
 });
