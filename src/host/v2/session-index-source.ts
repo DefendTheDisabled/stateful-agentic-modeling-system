@@ -51,8 +51,8 @@ export class IndexSource {
     return this.db.query<IndexSession, [string]>('SELECT id,directory,time_created FROM session_v2 WHERE id=?').get(id);
   }
 
-  /** A fresh store is ready to index, but only a completed import proves pre-native absence. */
-  importReady(requireCompleted = false): boolean {
+  /** A fresh store or completed import is ready to index. */
+  importReady(): boolean {
     const columns = new Set(
       this.db
         .query<{ name: string }, []>('PRAGMA table_info(kv)')
@@ -64,7 +64,7 @@ export class IndexSource {
       `SELECT CASE WHEN json_valid(value) THEN json_extract(value,'$.phase') END phase
        FROM kv WHERE key='migration.v1-v2'`,
     ).get();
-    return (!requireCompleted && !row) || row?.phase === 'completed';
+    return !row || row.phase === 'completed';
   }
 
   revision(id: string): { event: number; life: string; removed: number } {
@@ -177,7 +177,7 @@ export class IndexSource {
       const role = row.type === 'assistant' || row.type === 'compaction' ? 'assistant' : 'user';
       let text = row.notice ? '' : (row.text ?? '');
       if (text && role === 'user' && row.imported && !row.userOnly)
-        text = importedUserText(text, !!row.subtasks);
+        text = importedUserText(text, row.type, !!row.subtasks);
       return {
         id: row.id,
         seq: row.seq,
@@ -195,11 +195,12 @@ export class IndexSource {
  * template paragraphs are removed. Multiline references are conservatively retained;
  * an authored paragraph exactly matching a template is an accepted scope limit.
  */
-export function importedUserText(text: string, subtasks: boolean): string {
+export function importedUserText(text: string, type: string, subtasks: boolean): string {
   return text.split('\n\n').filter(paragraph =>
-    !(subtasks && paragraph === 'The following tool was executed by the user')
-    && !/^\[Local file reference: [^\r\n]+ \([^\r\n]+\)\. Historical Read output is retained in this conversation\.\]$/.test(paragraph)
-    && !/^\[Attachment unavailable after migration: [^\r\n]+ \([^\r\n]+\)\]$/.test(paragraph)
-    && !/^\[Local file reference: file:[^\r\n]+\. [^\r\n]+\]$/.test(paragraph),
+    !(type === 'synthetic' && subtasks && paragraph === 'The following tool was executed by the user')
+    && (type !== 'user' || (
+      !/^\[Local file reference: [^\r\n]+ \([^\r\n]+\)\. Historical Read output is retained in this conversation\.\]$/.test(paragraph)
+      && !/^\[Attachment unavailable after migration: [^\r\n]+ \([^\r\n]+\)\]$/.test(paragraph)
+      && !/^\[Local file reference: file:[^\r\n]+\. [^\r\n]+\]$/.test(paragraph))),
   ).join('\n\n');
 }

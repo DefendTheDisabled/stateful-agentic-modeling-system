@@ -414,7 +414,7 @@ export function createSessionIndexer(
         'SELECT source_key FROM session_index_directories WHERE session_id=? AND directory_key IS NOT NULL',
       )
       .get(id)?.source_key;
-    if (!producer || (nativeEra ? producer !== sourceKey : !source.importReady(true))) {
+    if (!producer || !nativeEra || producer !== sourceKey) {
       await publish(pass, id, 'absence is not established in the producing/imported store');
       return;
     }
@@ -422,7 +422,6 @@ export function createSessionIndexer(
       if (
         source.facts(id)
         || !db.query('SELECT 1 FROM session_index_directories WHERE session_id=? AND source_key=? AND directory_key IS NOT NULL').get(id, producer)
-        || (!nativeEra && !source.importReady(true))
       )
         throw new Error('native session absence/custody changed');
     };
