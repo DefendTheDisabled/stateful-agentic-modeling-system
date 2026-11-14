@@ -32,6 +32,7 @@ function fixture() {
   writeFileSync(join(root,'OWNER.md'),'Owner: Partner-GPT ses_e3e358164ffeMmCgmUqv6hUhpT\nSynthetic P7 unit fixture; test-owned cleanup after termination.\n');
   const host=v2Database(join(root,'host.db')),db=migratedDb();
   host.exec(`CREATE TABLE event_sequence(aggregate_id TEXT PRIMARY KEY,seq INTEGER);
+    CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT);
     CREATE TABLE _acf_message_update(id TEXT PRIMARY KEY,session_id TEXT,seq INTEGER);
     CREATE TABLE _acf_session_history(session_id TEXT PRIMARY KEY,generation TEXT,removed_seq INTEGER);`);
   ensureSessionFTS(db);
@@ -114,33 +115,49 @@ test('P7 SQL reader equals F10 positions; parts override inline, notices consume
   expect(()=>new IndexSource(f.host)).toThrow('session_part');
 });
 
-test('P7 imported user scope excludes generated file/subtask prose without deleting authored lookalikes',()=>{
+test('P7 imported template stripping is whole-paragraph, guarded and v2-only',()=>{
   const f=fixture(); seedSession(f.host,'s');
-  f.host.exec(`CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT);
-    CREATE TABLE part(id TEXT,message_id TEXT,session_id TEXT,data TEXT);`);
-  f.host.query('INSERT INTO message VALUES (?,?,?,?)').run('u','s',1000,JSON.stringify({role:'user'}));
-  const authored='[Local file reference: authored lookalike]';
-  for(const [id,data] of [['1',{type:'text',text:authored}],['2',{type:'file',url:'file:///absent'}],
-    ['3',{type:'text',text:'ORIGINAL_SYNTH',synthetic:true}],['4',{type:'subtask',prompt:'NOT_TEXT'}],
-    ['5',{type:'text',text:'IGNORED_SECRET',ignored:true}]] as const)
-    f.host.query('INSERT INTO part VALUES (?,?,?,?)').run(id,'u','s',JSON.stringify(data));
-  seedMessage(f.host,'s',1,'user',{text:authored+'\n\nGENERATED_FILE_REFERENCE'},'u');
-  seedMessage(f.host,'s',2,'synthetic',{text:'ORIGINAL_SYNTH\n\nThe following tool was executed by the user',metadata:{v1_subtasks:{version:1,parts:[{}]}}},'u_1');
-  f.host.query("UPDATE session_message SET time_created=1000 WHERE id='u_1'").run();
-  expect(new IndexSource(f.host).page('s',-1,0).map(r=>r.text)).toEqual([authored,'ORIGINAL_SYNTH']);
+  const templates = [
+    '[Local file reference: file:///captured (text/plain). Historical Read output is retained in this conversation.]',
+    '[Attachment unavailable after migration: absent.txt (text/plain)]',
+    '[Local file reference: file:///current.txt. Current-file copy read at migration; it may differ from the original file.]',
+  ], literal = 'The following tool was executed by the user';
+  const nearMatch = '[Local file reference: not-a-file-url. Authored sentence.]';
+  const authored = ['FIRST\nline', '[Local file reference: authored lookalike]', nearMatch, 'LAST'].join('\n\n');
+  const imported = {acf:{importedV1:true}};
+  seedMessage(f.host,'s',1,'user',{text:[...templates,'FIRST\nline',templates[0],'[Local file reference: authored lookalike]',nearMatch,'LAST'].join('\n\n'),metadata:imported},'u');
+  seedMessage(f.host,'s',2,'synthetic',{text:'ORIGINAL_SYNTH\n\n'+literal,metadata:{...imported,v1_subtasks:{version:1,parts:[{}]}}},'u_1');
+  seedMessage(f.host,'s',3,'synthetic',{text:literal,metadata:imported},'literal');
+  seedMessage(f.host,'s',4,'user',{text:templates.join('\n\n')},'native');
+  const multiline = '[Local file reference: file:///current.txt. Description first\n\nDescription last]';
+  seedMessage(f.host,'s',5,'user',{text:multiline+'\n\nAFTER',metadata:imported},'multiline');
+  seedMessage(f.host,'s',6,'synthetic',{text:templates[0]+'\n\nIGNORED_ONLY_RECEIPT',metadata:{acf:{importedV1:true,userOnly:true}}},'receipt');
+  seedMessage(f.host,'s',7,'user',{text:'Prefix '+templates[1]+'\n\n'+templates[2]+' suffix',metadata:imported},'not-whole');
+  expect(new IndexSource(f.host).page('s',-1,0).map(r=>r.text)).toEqual([
+    authored,'ORIGINAL_SYNTH',literal,templates.join('\n\n'),multiline+'\n\nAFTER',
+    templates[0]+'\n\nIGNORED_ONLY_RECEIPT','Prefix '+templates[1]+'\n\n'+templates[2]+' suffix',
+  ]);
+  // Exact authored-template collisions are the documented limit, not a new provenance mechanism.
+  seedMessage(f.host,'s',8,'user',{text:templates[0],metadata:imported},'collision');
+  expect(new IndexSource(f.host).page('s',7)[0].text).toBe('');
+  seedMessage(f.host,'s',9,'assistant',{...assistant(templates[0]),metadata:imported},'imported-assistant');
+  seedMessage(f.host,'s',10,'compaction',{status:'completed',summary:templates[0],reason:'manual',metadata:imported},'imported-compaction');
+  const singleLineBreak='[Local file reference: file:///current.txt. Description first\nDescription last]';
+  seedMessage(f.host,'s',11,'user',{text:singleLineBreak,metadata:imported},'single-line-break');
+  seedMessage(f.host,'s',12,'user',{text:'AUTHORED\n\n\n'+templates[0],metadata:imported},'newline-prefix');
+  // Core retains the raw file: URL, which can itself contain spaces, parentheses or '. '.
+  seedMessage(f.host,'s',13,'user',{text:'[Local file reference: file:///captured (text/plain). Current-copy description.]',metadata:imported},'url-parentheses');
+  expect(new IndexSource(f.host).page('s',8).map(r=>r.text)).toEqual([
+    templates[0],templates[0],singleLineBreak,'AUTHORED\n\n\n'+templates[0],'',
+  ]);
 });
 
-test('P7 copied imported user scope is withheld when Core has no durable original-row map; direct and native text survive', async () => {
-  const f = fixture(), generated = '[Local file reference: SCOPE_GENERATED_SENTINEL]';
+test('P7 copied imported sessions index without legacy origin rows, including their native continuation', async () => {
+  const f = fixture(), generated = '[Attachment unavailable after migration: SCOPE_GENERATED_SENTINEL (text/plain)]';
   for (const id of ['direct', 'fork', 'native']) seedSession(f.host, id);
-  f.host.exec(`CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT);
-    CREATE TABLE part(id TEXT,message_id TEXT,session_id TEXT,data TEXT);`);
-  f.host.query('INSERT INTO message VALUES (?,?,?,?)').run('original-user', 'direct', 1000, JSON.stringify({ role: 'user' }));
-  f.host.query('INSERT INTO part VALUES (?,?,?,?)').run('p1', 'original-user', 'direct', JSON.stringify({ type: 'text', text: 'DIRECT_AUTHORED' }));
-  f.host.query('INSERT INTO part VALUES (?,?,?,?)').run('p2', 'original-user', 'direct', JSON.stringify({ type: 'file', url: 'file:///absent' }));
   const imported = { acf: { importedV1: true } };
   seedMessage(f.host, 'direct', 1, 'user', { text: 'DIRECT_AUTHORED\n\n' + generated, metadata: imported }, 'original-user');
-  // Core preserves importedV1/body but remaps IDs on fork; its S11 exact map is a live fact, not stored row provenance.
+  // Core preserves importedV1/body but remaps IDs on raw fork/transfer.
   seedMessage(f.host, 'fork', 1, 'user', { text: 'DIRECT_AUTHORED\n\n' + generated, metadata: imported }, 'copied-user');
   seedMessage(f.host, 'fork', 2, 'synthetic', { text: 'COPIED_SUBTASK_PROSE', metadata: imported }, 'copied-synthetic');
   seedMessage(f.host, 'fork', 3, 'user', { text: 'COLLATERAL_NATIVE_TEXT' }, 'fork-new-user');
@@ -149,20 +166,15 @@ test('P7 copied imported user scope is withheld when Core has no durable origina
   const runner = createSessionIndexer(f.state, f.activation, () => f.host);
   runner.start('startup'); await runner.whenIdle();
   const progress = indexProgress(f.db)!;
-  expect(progress).toMatchObject({ state: 'reconciled', excluded: { fork: expect.stringContaining('imported user text scope unavailable') } });
-  expect(Object.keys(progress.excluded!)).toEqual(['fork']);
-  expect(f.db.query('SELECT content FROM session_content_fts WHERE rowid=?').get(retained)).toEqual({ content: 'RETAINED_ORIGINAL_TEXT' });
-  expect((await searchIndexedSessions(f.state, f.host, { query: 'DIRECT_AUTHORED' })).results.map(r => r.session_id)).toEqual(['direct']);
+  expect(progress).toMatchObject({ state: 'reconciled', excluded: {} });
+  expect(f.db.query('SELECT content FROM session_content_fts WHERE rowid=?').get(retained)).toBeNull();
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'DIRECT_AUTHORED' })).results.map(r => r.session_id).sort()).toEqual(['direct','fork']);
   expect((await searchIndexedSessions(f.state, f.host, { query: 'SCOPE_GENERATED_SENTINEL' })).results.map(r => r.session_id)).toEqual(['native']);
-  await expect(searchIndexedSessions(f.state, f.host, { query: 'RETAINED_ORIGINAL_TEXT', session_id: 'fork' })).rejects.toThrow('imported user text scope unavailable');
-  // Synthetic parity cost: one withheld session of three, three public messages of five (including one native continuation).
-  const withheld = JSON.stringify(Object.keys(progress.excluded!));
-  expect(f.host.query<{ n: number }, [string]>('SELECT count(*) n FROM session_v2 WHERE id IN (SELECT value FROM json_each(?))').get(withheld)!.n).toBe(1);
-  expect(f.host.query<{ n: number }, [string]>('SELECT count(*) n FROM session_message WHERE session_id IN (SELECT value FROM json_each(?))').get(withheld)!.n).toBe(3);
-  expect(f.host.query<{ n: number }, []>('SELECT count(*) n FROM session_message').get()!.n).toBe(5);
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'COLLATERAL_NATIVE_TEXT',session_id:'fork' })).results).toHaveLength(1);
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'COPIED_SUBTASK_PROSE',session_id:'fork' })).results).toHaveLength(1);
 });
 
-test('P7 marked imported text without legacy parts is withheld, but copyOf stays outside F10 and native marker lookalikes remain', async () => {
+test('P7 marked imported text needs no legacy parts; copyOf stays outside F10 and native marker lookalikes remain', async () => {
   const f = fixture(), text = '[Local file reference: AUTHORED_LOOKALIKE]';
   for (const id of ['missing', 'native']) seedSession(f.host, id);
   seedMessage(f.host, 'missing', 1, 'user', { text: 'UNPROVEN_IMPORTED_TEXT', metadata: { acf: { importedV1: true } } }, 'missing-original');
@@ -171,16 +183,14 @@ test('P7 marked imported text without legacy parts is withheld, but copyOf stays
   seedMessage(f.host, 'native', 3, 'synthetic', { text: 'NOTICE_SECRET', metadata: { acf: { importedV1: true }, stored_notice: { producer: 'isc', key: 'notice' } } }, 'notice');
   const runner = createSessionIndexer(f.state, f.activation, () => f.host);
   runner.start('startup'); await runner.whenIdle();
-  expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled', excluded: { missing: expect.stringContaining('imported user text scope unavailable') } });
-  expect(Object.keys(indexProgress(f.db)!.excluded!)).toEqual(['missing']);
+  expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled', excluded: {} });
   expect(new IndexSource(f.host).page('native', -1, 0).map(r => ({ position: r.position, text: r.text })))
     .toEqual([{ position: 0, text }, { position: 1, text: '' }]);
   expect((await searchIndexedSessions(f.state, f.host, { query: 'AUTHORED_LOOKALIKE' })).results[0]).toMatchObject({ session_id: 'native', message_index: 0 });
-  expect((await searchIndexedSessions(f.state, f.host, { query: 'UNPROVEN_IMPORTED_TEXT' })).results).toHaveLength(0);
-  // Separate no-legacy fixture: one of two sessions, one of three public positions; four raw rows.
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'UNPROVEN_IMPORTED_TEXT' })).results).toHaveLength(1);
   expect(f.host.query<{ n: number }, []>("SELECT count(*) n FROM session_message WHERE json_type(data,'$.metadata.acf.copyOf') IS NOT 'text'").get()!.n).toBe(3);
   expect(f.host.query<{ n: number }, []>("SELECT count(*) n FROM session_message WHERE session_id='missing'").get()!.n).toBe(1);
-  expect(indexStatus(f.db)!.withheld_sessions).toBe(1);
+  expect(indexStatus(f.db)!.withheld_sessions).toBe(0);
 });
 
 test('P7 rowid permutation retains exact 8B vector/provenance; retires unreadable rows; idempotent keyword/read coordinates',async()=>{
@@ -352,9 +362,7 @@ test('P7 a raced second append retries as delta after partial progress, not a wh
 
 test('P7 incomplete import withholds in background without retiring history; completion resumes automatically',async()=>{
   const f=fixture(),id=f.old('s',0,'RETAINED')[0];
-  f.host.exec(`CREATE TABLE session(id TEXT); INSERT INTO session VALUES ('s');
-    CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT); CREATE TABLE part(id TEXT,message_id TEXT,session_id TEXT,data TEXT);
-    CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT); INSERT INTO kv VALUES ('migration.v1-v2','{"phase":"sessions"}');`);
+  f.host.exec(`INSERT INTO kv VALUES ('migration.v1-v2','{"phase":"sessions"}');`);
   const prov=f.db.query('SELECT * FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(f.family.lead,id);
   let entered!:()=>void,release!:()=>void,held=false;
   const waiting=new Promise<void>(r=>entered=r),gate=new Promise<void>(r=>release=r);
@@ -370,6 +378,19 @@ test('P7 incomplete import withholds in background without retiring history; com
   release(); await runner.whenIdle();
   expect(indexProgress(f.db)!.state).toBe('reconciled');
   expect(f.db.query('SELECT * FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(f.family.lead,id)).toEqual(prov);
+});
+
+test('P7 import gate uses only kv: absent and completed are ready; other states are not',()=>{
+  const f=fixture(),source=new IndexSource(f.host);
+  f.host.exec(`INSERT INTO kv VALUES ('other.key','{"phase":"completed"}')`);
+  expect(source.importReady()).toBe(true);expect(source.importReady(true)).toBe(false);
+  for(const value of ['{"phase":"completed"}','{"phase":"sessions"}','{"phase":"failed"}','{}','null','not json']) {
+    f.host.query('INSERT OR REPLACE INTO kv VALUES (?,?)').run('migration.v1-v2',value);
+    const completed=value==='{"phase":"completed"}';
+    expect(source.importReady()).toBe(completed);expect(source.importReady(true)).toBe(completed);
+  }
+  f.host.exec('ALTER TABLE kv RENAME COLUMN value TO wrong');
+  expect(()=>source.importReady()).toThrow('session import state unavailable: kv');
 });
 
 test('P7 a move alone preserves certified prefix reads, refuses foreign writes and re-evaluates known foreign changes', async () => {
@@ -574,18 +595,16 @@ test('P7 duplicate chunks use rowid order without a private currency policy; nor
   }
 });
 
-test('P7 absent history from an unestablished store is withheld, not deleted; imported-store evidence permits retirement',async()=>{
+test('P7 absent history from an unestablished store is withheld, not deleted; completed import plus catalog certificate permits retirement',async()=>{
   const f=fixture(),id=f.old('unseen',0,'OTHER_STORE_HISTORY')[0];
   const before=f.db.query('SELECT * FROM vector_provenance ORDER BY pid').all();
   const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
   expect(indexProgress(f.db)?.excluded?.unseen).toContain('absence is not established');
   expect(f.db.query('SELECT * FROM vector_provenance ORDER BY pid').all()).toEqual(before);
   expect(f.db.query('SELECT 1 FROM session_message_embeddings WHERE id=?').get(id)).not.toBeNull();
-  f.host.exec(`CREATE TABLE session(id TEXT,directory TEXT,time_created INTEGER); CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT);
-    CREATE TABLE part(id TEXT,message_id TEXT,session_id TEXT,data TEXT); CREATE TABLE kv(key TEXT,value TEXT);
-    INSERT INTO kv VALUES ('migration.v1-v2','{"phase":"completed"}');`);
-  f.host.query('INSERT INTO session VALUES (?,?,?)').run('unseen',f.state.projectPath,1000);
-  await f.activation.cleanup(); // Host schema replacement/restore requires a new activation, not live DDL reuse.
+  // A fresh native host with no marker does not prove it imported this certified v1 history.
+  f.host.exec(`INSERT INTO kv VALUES ('migration.v1-v2','{"phase":"completed"}');`);
+  await f.activation.cleanup();
   const next=new Activation(f.root+'-reopened');cleanups.push(()=>next.cleanup());
   const backupBefore = Number(f.db.query<{value:string},[]>('SELECT value FROM project_meta WHERE key=\'backup_change_counter\'').get()!.value);
   const reopened=createSessionIndexer(f.state,next,()=>f.host);reopened.start('startup');await reopened.whenIdle();
@@ -593,6 +612,50 @@ test('P7 absent history from an unestablished store is withheld, not deleted; im
   expect(indexProgress(f.db)).toMatchObject({absent_session_chunks:1,excluded:{}});
   expect(f.db.query('SELECT 1 FROM session_index_directories WHERE session_id=?').get('unseen')).toBeNull();
   expect(Number(f.db.query<{value:string},[]>('SELECT value FROM project_meta WHERE key=\'backup_change_counter\'').get()!.value)).toBe(backupBefore + 1);
+});
+
+for(const certificate of ['missing-certificate','withheld-directory'] as const)
+test('P7 completed import cannot retire absent history without an own source certificate: '+certificate,async()=>{
+  const f=fixture(),id=f.old('unseen',0,'UNCERTIFIED_HISTORY')[0];
+  f.host.exec(`INSERT INTO kv VALUES ('migration.v1-v2','{"phase":"completed"}');`);
+  f.db.exec(certificate==='missing-certificate'?'DELETE FROM session_index_directories':'UPDATE session_index_directories SET directory_key=NULL');
+  const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.changed('unseen');await runner.whenIdle();
+  expect(f.db.query('SELECT 1 FROM session_message_embeddings WHERE id=?').get(id)).not.toBeNull();
+  expect(indexProgress(f.db)?.excluded?.unseen).toContain('absence is not established');
+});
+
+test('P7 pre-native absence rechecks completed import after each yield',async()=>{
+  const f=fixture();
+  for(let i=0;i<3;i++)f.old('unseen',i,'OLD_'+i);
+  f.host.exec(`INSERT INTO kv VALUES ('migration.v1-v2','{"phase":"completed"}');`);
+  let changed=false;
+  const runner=createSessionIndexer(f.state,f.activation,()=>f.host,{slice:{budgetMs:0,sleep:async()=>{
+    if(!changed && indexProgress(f.db)?.absent_session_chunks===1){changed=true;f.host.exec('DELETE FROM kv');}
+    await Bun.sleep(0);
+  }}});
+  runner.start('startup');await runner.whenIdle();
+  expect(changed).toBe(true);
+  expect(indexProgress(f.db)).toMatchObject({absent_session_chunks:1,excluded:{unseen:expect.stringContaining('custody changed')}});
+  expect(f.db.query("SELECT count(*) n FROM session_message_embeddings WHERE session_id='unseen'").get()).toEqual({n:2});
+});
+
+test('P7 derivation change does not reset the generation or re-read already indexed imported rows',async()=>{
+  const f=fixture(),text='AUTHORED\n\n[Attachment unavailable after migration: old.txt (text/plain)]';
+  seedSession(f.host,'s');seedMessage(f.host,'s',1,'user',{text,metadata:{acf:{importedV1:true}}},'u');
+  const page=IndexSource.prototype.page;
+  IndexSource.prototype.page=function(...args){return page.apply(this,args).map(r=>({...r,text}));};
+  try{
+    const runner=createSessionIndexer(f.state,f.activation,()=>f.host);runner.start('startup');await runner.whenIdle();
+  }finally{IndexSource.prototype.page=page;}
+  const before=indexProgress(f.db),cursor=f.db.query('SELECT value FROM project_meta WHERE key=?').get('session_v2_cursor:s');
+  await f.activation.cleanup();const next=new Activation(f.root+'-warm');cleanups.push(()=>next.cleanup());
+  let reads=0;IndexSource.prototype.page=function(...args){reads++;return page.apply(this,args);};
+  try{
+    const runner=createSessionIndexer(f.state,next,()=>f.host);runner.start('startup');await runner.whenIdle();
+    expect(reads).toBe(0);expect(indexProgress(f.db)).toEqual(before);
+    expect(f.db.query('SELECT value FROM project_meta WHERE key=?').get('session_v2_cursor:s')).toEqual(cursor);
+    expect(f.db.query('SELECT content FROM session_content_fts').all()).toEqual([{content:text}]);
+  }finally{IndexSource.prototype.page=page;}
 });
 
 test('P7 partial-chunk reuse feeds only the changed/missing remainder through the normal fake 8B drain',async()=>{
@@ -740,6 +803,9 @@ test('P7 absence retirement rechecks custody after each yield; a newer producer 
     excluded: { s: expect.stringContaining('custody changed') } });
   expect(f.db.query('SELECT source_key FROM session_index_directories WHERE session_id=?').get('s')).toEqual({ source_key: replacementSource });
   expect(f.db.query('SELECT content FROM session_content_fts WHERE content=?').all('NEWER_PRODUCER')).toHaveLength(1);
+  expect(f.db.query('SELECT count(*) n FROM session_message_embeddings WHERE session_id=?').get('s')).toEqual({ n: 3 });
+  runner.changed('s');await runner.whenIdle();
+  expect(indexProgress(f.db)?.excluded?.s).toBe('absence is not established in the producing/imported store');
   expect(f.db.query('SELECT count(*) n FROM session_message_embeddings WHERE session_id=?').get('s')).toEqual({ n: 3 });
 });
 
@@ -961,11 +1027,7 @@ test('P7 a normal live delta drains without rewriting unchanged home progress', 
 
 for (const interrupted of ['absence', 'reconcile-retirement', 'reset-before-adoption']) test('P7 interrupted imported retirement retains its producing-store era: ' + interrupted, async () => {
   const f = fixture();
-  f.host.exec(`CREATE TABLE session(id TEXT,directory TEXT,time_created INTEGER);
-    CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT);
-    CREATE TABLE part(id TEXT,message_id TEXT,session_id TEXT,data TEXT);
-    CREATE TABLE kv(key TEXT,value TEXT);INSERT INTO kv VALUES ('migration.v1-v2','{"phase":"completed"}');`);
-  f.host.query('INSERT INTO session VALUES (?,?,?)').run('s', f.state.projectPath, 1000);
+  f.host.exec(`INSERT INTO kv VALUES ('migration.v1-v2','{"phase":"completed"}');`);
   if (interrupted !== 'absence') {
     seedSession(f.host, 's'); seedMessage(f.host, 's', 1, 'assistant', assistant('RETAINED_EXACT'), 'a');
     f.old('s', 0, 'RETAINED_EXACT'); // Exact stable row: no sink takes custody before retirement.
