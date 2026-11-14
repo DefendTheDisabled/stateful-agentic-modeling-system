@@ -403,19 +403,18 @@ export function createSessionIndexer(
   }
 
   async function retireAbsent(pass: IndexPass, id: string, cursor: Cursor, nativeEra: boolean) {
-    const { host, source, sourceKey, ownership, slice, progress } = pass;
+    const { source, sourceKey, slice, progress } = pass;
     const gone = chunks(db, id);
     if (!gone.length) {
       if (progress.excluded![id]) await publish(pass, id);
       return;
     }
-    const legacy = source.legacyFacts(id);
     const producer = db
       .query<{ source_key: string | null }, [string]>(
         'SELECT source_key FROM session_index_directories WHERE session_id=? AND directory_key IS NOT NULL',
       )
       .get(id)?.source_key;
-    if (!producer || (nativeEra ? producer !== sourceKey : !legacy || !admitSession(db, host, id, ownership, legacy).ok)) {
+    if (!producer || (nativeEra ? producer !== sourceKey : !source.importReady(true))) {
       await publish(pass, id, 'absence is not established in the producing/imported store');
       return;
     }
@@ -423,7 +422,7 @@ export function createSessionIndexer(
       if (
         source.facts(id)
         || !db.query('SELECT 1 FROM session_index_directories WHERE session_id=? AND source_key=? AND directory_key IS NOT NULL').get(id, producer)
-        || (!nativeEra && !admitSession(db, host, id, ownership, source.legacyFacts(id)).ok)
+        || (!nativeEra && !source.importReady(true))
       )
         throw new Error('native session absence/custody changed');
     };

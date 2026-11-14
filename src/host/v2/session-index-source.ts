@@ -1,4 +1,4 @@
-/** P7 bulk text reader, targeting Core dcafd401ec. Native qualification is separate.
+/** P7 bulk text reader, targeting Core 84fdf60235. Native qualification is separate.
  * No host iterator/snapshot crosses a yield.
  * Mirrors §5.5/publicProjection and SessionLegacy's compaction upgrade, not P3's stimulus.
  * SQL returns text only: native session_part wins over imported inline assistant content.
@@ -28,8 +28,6 @@ const localSummary = `(m.type != 'compaction' OR (json_extract(m.data,'$.status'
 const publicRow = `m.type IN ('user','synthetic','assistant','compaction') AND ${original} AND ${localSummary}`;
 
 export class IndexSource {
-  readonly legacy: boolean;
-
   constructor(readonly db: Database) {
     for (const [table, required] of Object.entries({
       session_v2: ['id', 'directory', 'time_created'],
@@ -47,37 +45,14 @@ export class IndexSource {
       );
       if (required.some(name => !columns.has(name))) throw new Error(`session store schema unavailable: ${table}`);
     }
-    this.legacy =
-      db
-        .query<{ n: number }, []>(
-          `SELECT count(*) n FROM sqlite_master WHERE type='table' AND name IN ('message','part')`,
-        )
-        .get()!.n === 2;
   }
 
   facts(id: string): IndexSession | null {
     return this.db.query<IndexSession, [string]>('SELECT id,directory,time_created FROM session_v2 WHERE id=?').get(id);
   }
 
-  legacyFacts(id: string): IndexSession | null {
-    if (!this.legacy) return null;
-    const cols = new Set(
-      this.db
-        .query<{ name: string }, []>('PRAGMA table_info(session)')
-        .all()
-        .map(r => r.name),
-    );
-    if (!['id', 'directory', 'time_created'].every(c => cols.has(c))) return null;
-    return this.db.query<IndexSession, [string]>('SELECT id,directory,time_created FROM session WHERE id=?').get(id);
-  }
-
-  importReady(): boolean {
-    if (
-      !this.legacy
-      || !this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session'").get()
-      || !this.db.query('SELECT 1 FROM session LIMIT 1').get()
-    )
-      return true;
+  /** A fresh store is ready to index, but only a completed import proves pre-native absence. */
+  importReady(requireCompleted = false): boolean {
     const columns = new Set(
       this.db
         .query<{ name: string }, []>('PRAGMA table_info(kv)')
@@ -85,11 +60,11 @@ export class IndexSource {
         .map(row => row.name),
     );
     if (!columns.has('key') || !columns.has('value')) throw new Error('session import state unavailable: kv');
-    return (
-      JSON.parse(
-        this.db.query<{ value: string }, []>("SELECT value FROM kv WHERE key='migration.v1-v2'").get()?.value ?? 'null',
-      )?.phase === 'completed'
-    );
+    const row = this.db.query<{ phase: string | null }, []>(
+      `SELECT CASE WHEN json_valid(value) THEN json_extract(value,'$.phase') END phase
+       FROM kv WHERE key='migration.v1-v2'`,
+    ).get();
+    return (!requireCompleted && !row) || row?.phase === 'completed';
   }
 
   revision(id: string): { event: number; life: string; removed: number } {
@@ -169,17 +144,20 @@ export class IndexSource {
           seq: number;
           type: string;
           text: string;
-          created: number;
           notice: number;
           imported: number | null;
+          subtasks: number;
+          userOnly: number | null;
           position: number;
           completed: number;
         },
         (string | number)[]
       >(
         `
-      SELECT m.id,m.seq,m.type,m.time_created created,
+      SELECT m.id,m.seq,m.type,
       (json_type(m.data,'$.metadata.acf.importedV1')='true') imported,
+      (json_type(m.data,'$.metadata.v1_subtasks') IS NOT NULL) subtasks,
+      (json_type(m.data,'$.metadata.acf.userOnly')='true') userOnly,
       (m.type!='assistant' OR json_extract(m.data,'$.time.completed') IS NOT NULL) completed,
       (m.type='synthetic' AND json_type(m.data,'$.metadata.stored_notice') IS NOT NULL AND json_type(m.data,'$.metadata.stored_notice')!='null') notice,
       CASE WHEN m.type IN ('user','synthetic') THEN json_extract(m.data,'$.text')
@@ -198,8 +176,8 @@ export class IndexSource {
       if (row.text !== null && typeof row.text !== 'string') throw new Error(`session text unavailable: ${row.id}`);
       const role = row.type === 'assistant' || row.type === 'compaction' ? 'assistant' : 'user';
       let text = row.notice ? '' : (row.text ?? '');
-      if (text && role === 'user' && (this.legacy || row.imported))
-        text = this.importedUserText(id, row.id, row.created, row.type, text, !!row.imported);
+      if (text && role === 'user' && row.imported && !row.userOnly)
+        text = importedUserText(text, !!row.subtasks);
       return {
         id: row.id,
         seq: row.seq,
@@ -211,52 +189,17 @@ export class IndexSource {
     });
   }
 
-  /** Retained v1 text parts distinguish authored lookalikes from importer-added file/subtask prose.
-   * Direct imports' mixed-user IDs have a collision-safe numeric suffix; copies may lose that origin.
-   */
-  private importedUserText(
-    session: string, id: string, created: number, type: string, visible: string, imported: boolean,
-  ): string {
-    const origins = this.legacy
-      ? this.db.query<{ id: string; notice: number }, [string, number]>(
-        `SELECT id,(json_extract(data,'$.notice') IS NOT NULL) notice
-      FROM message WHERE session_id=? AND time_created=?
-      AND json_extract(data,'$.role')='user' ORDER BY length(id) DESC`,
-      )
-        .all(session, created)
-      : [];
-    const origin = origins.find(
-      row =>
-        row.id === id
-        || (type === 'synthetic' && id.startsWith(row.id + '_') && /^[1-9][0-9]*$/.test(id.slice(row.id.length + 1))),
-    );
-    if (!origin) {
-      // S11's exact map is a live ContextLifecycle fact. Stored fork parent/seq is not incarnation proof.
-      if (imported) throw new Error(`imported user text scope unavailable: ${id}`);
-      return visible;
-    }
-    if (origin.notice) return '';
-    const parts = this.db
-      .query<
-        { id: string; type: string; text: string | null; ignored: number | null; synthetic: number | null },
-        [string, string]
-      >(
-        `
-      SELECT id,json_extract(data,'$.type') type,CASE WHEN json_extract(data,'$.type')='text' THEN json_extract(data,'$.text') END text,json_extract(data,'$.ignored') ignored,
-        json_extract(data,'$.synthetic') synthetic FROM part WHERE session_id=? AND message_id=?`,
-      )
-      .all(session, origin.id)
-      .sort((a, b) => a.id.localeCompare(b.id));
-    const ignoredOnly = parts.length > 0 && parts.every(p => p.type === 'text' && p.ignored === 1);
-    return parts
-      .filter(
-        p =>
-          p.type === 'text'
-          && typeof p.text === 'string'
-          && (ignoredOnly || (!p.ignored && (type === 'synthetic' ? p.synthetic === 1 : !p.synthetic))),
-      )
-      .map(p => p.text!)
-      .filter(text => visible.includes(text))
-      .join('\n\n');
-  }
+}
+
+/** Core 84fd v1-migration.bun.ts:469–509,1723–1730. Only whole, single-line
+ * template paragraphs are removed. Multiline references are conservatively retained;
+ * an authored paragraph exactly matching a template is an accepted scope limit.
+ */
+export function importedUserText(text: string, subtasks: boolean): string {
+  return text.split('\n\n').filter(paragraph =>
+    !(subtasks && paragraph === 'The following tool was executed by the user')
+    && !/^\[Local file reference: [^\r\n]+ \([^\r\n]+\)\. Historical Read output is retained in this conversation\.\]$/.test(paragraph)
+    && !/^\[Attachment unavailable after migration: [^\r\n]+ \([^\r\n]+\)\]$/.test(paragraph)
+    && !/^\[Local file reference: file:[^\r\n]+\. [^\r\n]+\]$/.test(paragraph),
+  ).join('\n\n');
 }
