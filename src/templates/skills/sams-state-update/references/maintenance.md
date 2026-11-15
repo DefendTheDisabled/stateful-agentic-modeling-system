@@ -1,6 +1,6 @@
 # Maintenance upkeep
 Author: Partner-Opus 2026-11-01T20:09-06:00 - CP-stm-119 T2: maintenance upkeep method.
-Edited by: Principal-Opus 2026-11-08T16:05-06:00 - N+2 field fix: no separate `maintenance-review` record of upkeep.
+Edited by: Partner-Opus 2026-11-14T19:18-06:00 — CP-stm-129/130/131 first landing (session 5 overlay); earlier history is in Git.
 
 Load this when you work items from a Maintenance notice, upkeep you noticed, or upkeep a director asked for. The rules are the ones you already hold — Session-start model curation, Write Patterns, Cascade review, Reminder resolution and retirement, and Summaries. Upkeep gives you no leave to change a limit's terms; to shorten, merge, unpin or archive sound state so the start fits; to edit another project's entries; or to use `sams_sql` maintenance mode except for recovery.
 
@@ -17,8 +17,8 @@ Keep upkeep proportionate to the request you are serving (your instructions' Mai
   - Open, and keeping, scheduling or withdrawing it needs facts, direction or authority you lack: raise it (below) with your recommendation, and write "Raised with <director session or report> <date>: <question>".
   - If you cannot settle it, write nothing on it and say so in your report. A check that failed is not a verification; never report it as one.
   Keep one current handling line per item, with the evidence it still needs, and replace it — wording included — when the situation changes. Use `content_edits` for it. The line moves the item off the notice; after 30 more unchanged days it can be listed again. Before raising a question again, read the item and its citers for an answer, deferral or decision recorded since, and respect what you find.
-- **Limits without a reach tag or triggers** (item 3). Add the reach tag and, for a scoped limit, triggers merged with any it has. Never change a limit's terms. Other upkeep item 3 permits — stable citations, its form rule — you may do; raise only what item 3 does not let you settle.
-- **Upkeep you noticed.** Apply the item that governs it: the status directory (item 2: move detail a directory line does not need into the cited entry and check it arrived; drop a front its entry shows closed whose completion no longer affects others' work), a working model (item 4), a profile (item 5, which says when to synthesize and when to report), or an oversized entry (Pre-Decomposition Triage, which may conclude it should stay whole). Where a fix needs facts or authority you lack, raise it instead.
+- **Limits without a reach tag or triggers** (item 3). Add the reach tag and, for a scoped limit, triggers merged with any it has. Never change a limit's terms. Other upkeep item 3 permits — stable citations — you may do; its form rule waits for the occasions it names. Raise only what item 3 does not let you settle.
+- **Upkeep you noticed.** Apply the item that governs it: the status directory (item 2: move detail a directory line does not need into the cited entry and check it arrived; drop a front its entry shows closed whose completion no longer affects others' work), a working model (item 4), a profile (item 5, which says when to synthesize and when to report), or an oversized entry (Pre-Decomposition Triage, which may conclude it should stay whole). Where a fix needs facts or authority you lack, raise it instead. When a director declines or defers work you proposed, or asks for an account to stay in an entry, keep the answer as one handling line on the entry ("Proposed <date>: <work>; declined | deferred until <condition> | kept at the director's request, <director session>"), replaced when the answer changes.
 
 ## Writing safely
 
