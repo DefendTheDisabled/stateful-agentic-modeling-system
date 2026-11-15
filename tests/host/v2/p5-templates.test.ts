@@ -126,6 +126,7 @@ test('P5-T2 six canonical skills keep the real base directory and reference file
   }
   const update = host.registeredSkills.get('sams-state-update')!;
   expect(existsSync(join(update.path, '..', 'references/working-model-curation.md'))).toBe(true);
+  expect(existsSync(join(update.path, '..', 'references/evolving-state.md'))).toBe(true); // CP-stm-131
 });
 
 test('P5-T3 duplicate IDs use the native Map add semantics; native post-config precedence is walked', async () => {

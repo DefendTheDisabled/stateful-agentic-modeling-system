@@ -283,10 +283,18 @@ describe('CP-stm-119 T1-T3 and C5 - the texts the notice relies on, and their in
       "after your request's own work, keep up the upkeep nobody's request reaches.",
       'Then do the upkeep the request can carry, which may be none.',
       'propose a costly item instead of starting it.',
-      'Do none when the director needs the result now, when the request is read-only or says to do only its own work, or while project status says upkeep is on hold.',
-      'Load `/sams-state-update` and follow its `references/maintenance.md`.',
+      // CP-stm-129 A3/A4 with session 5's overlay: the skip and hold rules now live in Cascade review's bounds, which
+      // Maintenance calls; together they still name the result-now, read-only, own-work-only and hold cases.
+      'Before starting each independent item, weigh its whole cost',
+      'Do none when a bound in Cascade review stops upkeep.',
+      'A request that is narrowed or urgent (the director needs the result now), and every request while project status says upkeep is on hold, still has its citers reviewed and its other checks made;',
+      'These bounds, a read-only request and one that says to do only its own work also stop what you would add of your own accord: a phase cut, a derivation, upkeep.',
+      'The notice lists again only its own kinds; upkeep you noticed is carried by your report alone, so read the entry for a director\'s recorded answer before proposing the same work again.',
+      // The earlier pin ('Load `/sams-state-update` and follow …') had already been reworded on the base; this is the current sentence.
+      'When you take on an item, load `/sams-state-update` and follow its `references/maintenance.md`;',
       "and its `maintenance` record: the items the Maintenance notice lists.",
     ]) expect(manager).toContain(sentence);
+    expect(manager).not.toContain('the notice keeps listing it');
     expect(manager).not.toContain('As part of your standard operations, check for cognitive maintenance candidates:');
     expect(manager).toContain('A whole-project pass needs an explicit mandate.');
     expect(manager.match(/^Edited by: /gm)).toHaveLength(1);
@@ -304,6 +312,13 @@ describe('CP-stm-119 T1-T3 and C5 - the texts the notice relies on, and their in
     expect(skill.match(/^Edited by: /gm)).toHaveLength(1);
     expect(TEMPLATE_MANIFEST).toContainEqual({ source: 'skills/sams-state-update/references/maintenance.md',
       target: 'skills/sams-state-update/references/maintenance.md' });
+  });
+  test('CP-stm-131: the evolving-state reference carries its heading and its limits, and state-manager calls it by name', () => {
+    const reference = read('skills', 'sams-state-update', 'references', 'evolving-state.md');
+    expect(reference.startsWith('# Evolving state\n')).toBe(true);
+    expect(reference).toContain("A derivation never changes a decision, a limit's terms, what the status commits a front to or another project's entries, moves nothing into what waits on the user and merges nothing: limits you already hold.");
+    expect(reference.match(/^Edited by: /gm)).toHaveLength(1);
+    expect(read('agent', 'state-manager.md')).toContain('load `/sams-state-update` and follow its `references/evolving-state.md` before you write any of it.');
   });
 });
 
