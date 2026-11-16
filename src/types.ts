@@ -4,6 +4,7 @@
  */
 
 import { ValidationError } from './errors.js';
+import type { LinksResult } from './core/entry-links.js';
 
 // ─── Entry Types ───────────────────────────────────────────────
 
@@ -1436,6 +1437,31 @@ export interface WriteInput {
    * entry IDs. Intra-project only.
    */
   source_entry_id?: string;
+  /** CP-stm-128: the entry's links, its whole set (§3.1). Validated in core, whatever a host's schema says. */
+  links?: LinkInputItem[];
+}
+
+/** CP-stm-128: one link as a caller gives it; core validates every field and names any it does not define. */
+export interface LinkInputItem {
+  rel?: string; entry?: string; file?: string; citation?: string;
+  at?: string; quote?: string; checked?: string; note?: string;
+  [field: string]: unknown;
+}
+/** CP-stm-128: a `links_change.remove` item: one target, optionally narrowed by `rel`, `at` or `quote`. */
+export interface LinkRemoveItem {
+  entry?: string; file?: string; citation?: string; rel?: string; at?: string; quote?: string;
+  [field: string]: unknown;
+}
+/** CP-stm-128: links to add and remove, saying nothing about the others. */
+export interface LinksChange {
+  add?: LinkInputItem[];
+  remove?: LinkRemoveItem[];
+  [field: string]: unknown;
+}
+/** CP-stm-128: the two link arguments of the revision tools; never both. */
+export interface LinkArguments {
+  links?: LinkInputItem[];
+  links_change?: LinksChange;
 }
 
 /** CP-stm-106: only a saved entry without a stored vector carries this note. */
@@ -1472,6 +1498,8 @@ export interface WriteOutput extends WriteEmbeddingNotes {
   compact_summary_status?: CompactSummaryStatus;
   warnings?: string[];
   similar_entries?: SimilarEntrySuggestion[];
+  /** CP-stm-128: present only when there is something to report about links (§3.3). */
+  links?: LinksResult;
 }
 
 export type CompactSummaryStatus = 'content_passthrough' | 'agent_generated' | 'pending';
@@ -1498,7 +1526,7 @@ export interface ContentEdit { op: ContentEditOp; old_text?: string; new_text?: 
 export interface ContentEditReceipt { applied: number; chars_before: number; chars_after: number; line_endings_normalized?: true }
 
 /** sams_update input (§4.1) */
-export interface UpdateInput {
+export interface UpdateInput extends LinkArguments {
   entry_id: string;
   version: number;
   valid_at?: string;
@@ -1535,12 +1563,14 @@ export interface UpdateOutput extends Pick<WriteEmbeddingNotes, 'embedding'> {
   fields_changed: string[];
   history_id: number;
   warnings?: string[];
+  /** CP-stm-128: present only when there is something to report about links (§3.3). */
+  links?: LinksResult;
   /** CP-stm-096 P9: present only when content_edits changed the stored body. */
   content_edits?: ContentEditReceipt;
 }
 
 /** sams_supersede input (§4.1) */
-export interface SupersedeInput {
+export interface SupersedeInput extends LinkArguments {
   entry_id: string;
   /** Exactly one of new_content and content_edits is given (CP-stm-096 P3). */
   new_content?: string;
@@ -1599,6 +1629,8 @@ export interface SupersedeOutput extends Pick<WriteEmbeddingNotes, 'embedding'> 
   /** CP-stm-090 B-D: present only when different_subject was supplied; false when it was true, so the old entry's ratings do not count for the successor. */
   subject_continues?: boolean;
   warnings?: string[];
+  /** CP-stm-128: present only when there is something to report about links (§3.3). */
+  links?: LinksResult;
   /** CP-stm-096 P9: present whenever content_edits built the successor. */
   content_edits?: ContentEditReceipt;
 }
@@ -1609,7 +1641,7 @@ export interface SuccessorField<T> {
 }
 
 /** sams_merge input (§4.1) */
-export interface MergeInput {
+export interface MergeInput extends LinkArguments {
   content: string;
   source_entry_ids: string[];
   compact_summary?: string;
@@ -1641,6 +1673,8 @@ export interface MergeOutput extends Pick<WriteEmbeddingNotes, 'embedding'> {
   /** CP-stm-090 B-D: present only when different_subject was supplied; false when it was true, so the sources' ratings do not count for the merged entry. */
   subject_continues?: boolean;
   warnings?: string[];
+  /** CP-stm-128: present only when there is something to report about links (§3.3). */
+  links?: LinksResult;
 }
 
 /** sams_get_state input (§5.1) */

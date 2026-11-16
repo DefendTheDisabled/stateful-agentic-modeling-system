@@ -768,6 +768,41 @@ export const EDIT_NEW_TEXT_DESCRIPTION = "replace: the text that takes its place
 export const EDIT_ANCHOR_DESCRIPTION = "insert_after, insert_before: exact text occurring exactly once; text goes immediately after or before it, and it stays";
 export const EDIT_TEXT_DESCRIPTION = "insert_after, insert_before: the text to add. append: the text to add at the end as a new paragraph; SAMS adds line breaks until a blank line separates it";
 
+// CP-stm-128: the link arguments of the write tools (session 5's trimmed texts, landing/stage2/tools/tool-texts-trimmed.md).
+export const WRITE_LINKS_DESCRIPTION = "What this entry relies on, and what conflicts with it: your judgment, recorded, not inferred by SAMS. Each link has `rel` - `relies_on`, or `conflicts_with` for a source that does not fit with a claim the entry still makes, or counts against it - and exactly one target: `entry` (`<project>:<n>`), `file` (a path in this project), or `citation` (a source outside the project, written as you would cite it). Optional: `at`, where in the target (a page, section, line, paragraph or timestamp); `quote`, words taken from the target; `checked`, the time the target was verified to say this, by you or in a verification the request reports (whose it was goes in `note`); `note`, a few words on why it bears. SAMS records them, reports whether a quote is present in the file and whether a cited entry is still current, and never judges that a source supports the entry.";
+export const UPDATE_LINKS_DESCRIPTION = "Each link as on `sams_write`; the whole set, as on `sams_supersede`.";
+export const SUPERSEDE_LINKS_DESCRIPTION = "Each link as on `sams_write`. This list is the entry's whole set of links, so it must hold every one you are keeping, not only the one you are adding, and the result names each link it removed. Giving it says the links hold for the text you are writing, so judge each one you keep against that text. To add or remove a link without saying anything about the others, use `links_change` instead. Omit both and the entry keeps the links it has; where the text changed, they are shown as carried. Declaring a different subject carries nothing.";
+export const SUPERSEDE_LINKS_CHANGE_DESCRIPTION = "Add or remove links without saying anything about the others. `add`: links to add, replacing any link with the same relation, target, place and quote. `remove`: links to drop, each named by its target; add `rel`, `at` or `quote` to drop only the links to that target that match, otherwise every link to it goes. Any you do not hold are reported. Removals apply first, so to correct a link, remove it and add the corrected one. Links you do not name keep their dates, and where the text changed they are shown as carried. Cannot be given together with `links`.";
+export const AS_ON_SUPERSEDE_DESCRIPTION = "As on `sams_supersede`.";
+
+/**
+ * CP-stm-128 §3.1: flat objects, a `rel` enum and optional strings, as CP-096 P12. Unlike CONTENT_EDIT_ITEM they pass
+ * unknown keys through: a host that parses arguments (v2) would otherwise strip a key such as `lines` before core can
+ * name it, and the link would be stored without the place the agent gave. Core validates every field.
+ */
+const LINK_ITEM = z.object({
+  rel: z.enum(['relies_on', 'conflicts_with']),
+  entry: z.string().optional(),
+  file: z.string().optional(),
+  citation: z.string().optional(),
+  at: z.string().optional(),
+  quote: z.string().optional(),
+  checked: z.string().optional(),
+  note: z.string().optional(),
+}).passthrough();
+const LINK_REMOVE_ITEM = z.object({
+  entry: z.string().optional(),
+  file: z.string().optional(),
+  citation: z.string().optional(),
+  rel: z.enum(['relies_on', 'conflicts_with']).optional(),
+  at: z.string().optional(),
+  quote: z.string().optional(),
+}).passthrough();
+const LINKS_CHANGE = z.object({
+  add: z.array(LINK_ITEM).optional(),
+  remove: z.array(LINK_REMOVE_ITEM).optional(),
+}).passthrough();
+
 /** CP-stm-096 P12: a flat object with an op enum and optional strings (no union, no passthrough); core enforces per-op fields. */
 const CONTENT_EDIT_ITEM = z.object({
   op: z.enum(['replace', 'insert_after', 'insert_before', 'append']).describe(EDIT_OP_DESCRIPTION),
@@ -800,6 +835,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       section: z.string().optional().describe('Section path'),
       tags: z.array(z.string()).optional().describe('Tags array'),
       triggers: z.array(z.string()).optional().describe('Trigger phrases'),
+      links: z.array(LINK_ITEM).optional().describe(WRITE_LINKS_DESCRIPTION),
       confidence: z.number().optional().describe('Confidence (0-1)'),
       confidence_source: z.enum(['explicit', 'inferred', 'derived', 'bayesian']).optional().describe('Confidence source'),
       injection_priority: z.enum(['ALWAYS_LOADED', 'SEARCH_AVAILABLE', 'ARCHIVE']).optional().describe('Injection priority tier'),
@@ -859,6 +895,8 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       section: z.string().optional().describe('New section'),
       tags: z.array(z.string()).optional().describe('New tags'),
       triggers: z.array(z.string()).optional().describe('New triggers'),
+      links: z.array(LINK_ITEM).optional().describe(UPDATE_LINKS_DESCRIPTION),
+      links_change: LINKS_CHANGE.optional().describe(AS_ON_SUPERSEDE_DESCRIPTION),
       subject_type: z.enum(['agent', 'tool', 'subsystem', 'concept', 'external_system']).optional().describe('Subject type'),
       subject_id: z.string().optional().describe('Subject ID'),
       epistemic_status: z.enum(['asserted', 'hypothesis', 'verified', 'disputed', 'eliminated', 'superseded']).optional().describe('Epistemic status'),
@@ -905,6 +943,8 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       compact_summary: z.string().optional().describe(CREATION_SUMMARY_DESCRIPTION),
       tags: z.array(z.string()).optional().describe("Successor tags; replaces the inherited set. Omit to keep the old entry's tags."),
       triggers: z.array(z.string()).optional().describe("Successor trigger phrases (words that bring the entry up in activation); replaces the inherited set. Omit to keep the old entry's."),
+      links: z.array(LINK_ITEM).optional().describe(SUPERSEDE_LINKS_DESCRIPTION),
+      links_change: LINKS_CHANGE.optional().describe(SUPERSEDE_LINKS_CHANGE_DESCRIPTION),
       valid_at: z.string().optional().describe(SUCCESSOR_VALID_AT_DESCRIPTION),
       foundational: z.boolean().optional().describe('Successor foundational flag; overrides re-derivation.'),
       reason: z.string().describe('Supersession reason'),
@@ -954,6 +994,8 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       compact_summary: z.string().optional().describe(CREATION_SUMMARY_DESCRIPTION),
       tags: z.array(z.string()).optional().describe("Merged entry tags; replaces the default union of the sources' tags."),
       triggers: z.array(z.string()).optional().describe("Merged entry trigger phrases; replaces the default union of the sources' triggers."),
+      links: z.array(LINK_ITEM).optional().describe(AS_ON_SUPERSEDE_DESCRIPTION),
+      links_change: LINKS_CHANGE.optional().describe(AS_ON_SUPERSEDE_DESCRIPTION),
       source_entry_ids: z.array(z.string()).min(2).describe("IDs of this project's entries to merge (project-name:number or project-uuid:number)."),
       different_subject: z.boolean().optional().describe(MERGE_DIFFERENT_SUBJECT_DESCRIPTION),
       title: z.string().optional().describe('Merged entry title'),
@@ -974,6 +1016,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           args as unknown as MergeInput,
           deps.embeddingProvider,
           sessionContext,
+          deps.federationDb, // CP-stm-128: link addresses naming another project
         );
         return JSON.stringify(result);
       } catch (e: unknown) {
