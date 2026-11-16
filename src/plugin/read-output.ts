@@ -42,10 +42,10 @@ import { READ_REFUSAL_TEXT, READ_RESTART_NOTE_CHANGED, READ_RESTART_NOTE_CURSOR,
 
 /**
  * The clauses of a read-tool result's one line-1 `note`, in the order they are joined: CP-099's partial-row clause,
- * CP-100's cited-currency and unverified-currency clauses, CP-101's meaning-cue clause. Each CP adds its clause text
- * to read-output-text.ts and passes it under its key; nothing else writes a `note` member.
+ * CP-100's cited-currency and unverified-currency clauses, CP-128's links clause, CP-101's meaning-cue clause. Each CP
+ * adds its clause text to read-output-text.ts and passes it under its key; nothing else writes a `note` member.
  */
-export const READ_NOTE_CLAUSE_ORDER = ['partial_rows', 'cited_currency', 'unverified_currency', 'meaning_cue'] as const;
+export const READ_NOTE_CLAUSE_ORDER = ['partial_rows', 'cited_currency', 'unverified_currency', 'links', 'meaning_cue'] as const;
 export type ReadNoteClause = typeof READ_NOTE_CLAUSE_ORDER[number];
 export type ReadNoteClauses = Partial<Record<ReadNoteClause, string | undefined>>;
 

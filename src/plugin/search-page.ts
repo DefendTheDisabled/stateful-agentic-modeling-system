@@ -132,7 +132,7 @@ function deepFreeze<T>(value: T): T {
 /** The page string (CP §4.3). */
 export const searchPageLine = searchPageText; // wording: read-output-text.ts
 
-/** One row in a given form: the read layer's keys in order without `highlight`, the body last (D-4, D-28). */
+/** One row in a given form: the read layer's keys in order without `highlight` or `links`, the body last (D-4, D-28). */
 function rowInForm(row: SearchResult, form: SearchRowForm, facts: EntryPresentationFacts | undefined, passages: () => { parts: ShownPassage[]; otherMatches: number },
   owlSpan?: { start: number; end: number }, lane?: { label: string; start: number; end: number; excerpt?: boolean }): Record<string, unknown> {
   // One partial-entry formatter owns lifecycle/advisory/citation facts and fetch cues.
@@ -141,7 +141,8 @@ function rowInForm(row: SearchResult, form: SearchRowForm, facts: EntryPresentat
     ? { lane: lane.label, entry_id: row.entry_id, project_id: row.project_id, title: row.title } : {};
   const source = row as unknown as Record<string, unknown>;
   for (const key of Object.keys(source)) {
-    if (key === 'highlight' || key === 'content') continue;
+    // CP-stm-128 C8 (session 3, ISC 18323): search does not show an entry's links; `sams_get_state` and `sams_links` do.
+    if (key === 'highlight' || key === 'content' || key === 'links') continue;
     if (lane && (key === 'score' || key === 'scoring_breakdown' || key in out)) continue;
     out[key] = source[key];
   }

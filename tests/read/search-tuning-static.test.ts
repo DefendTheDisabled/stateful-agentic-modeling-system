@@ -72,7 +72,8 @@ test('CP-stm-083 static: full native/bridge state/file descriptions and input su
   // CP-stm-100 C-R4 re-pin: READ_NOTE_CITED_CURRENCY and READ_NOTE_UNVERIFIED_CURRENCY (CP Appendix A.3) added.
   // CP-stm-111 8.1 re-pin (branch Full, 2026-10-28): the file_search description, path/heading argument descriptions
   // and exact-offset cue move here (verbatim in tests/plugin/cp111-adapters.test.ts). Previous pin 40e71bcf..
-  expect(hash(text('plugin/read-output-text.ts'))).toBe('e2a4d7bda3254e6406e870ae6b757e7440ffee2450b69672b94e4a20f09d9353');
+  // CP-stm-128 stage 3 re-pin: READ_NOTE_LINKS (proposal §3.5 item 6) added; nothing else in the file changed. Previous pin e2a4d7bd..
+  expect(hash(text('plugin/read-output-text.ts'))).toBe('8604a8e3d8322409aac548ed81cdd58f35754b5cfd5cf566bed147eb8da7d820');
   for (const setting of ['idLookup', 'kFts', 'kVector', 'kImportance', 'importanceCredit', 'candidateSource', 'typeBoost', 'minListDepth', 'asOf', 'expectedEntryIds', 'SearchTuning', 'forceCoverageUncached', 'family:']) {
     for (const surface of [input, native, bridge, nativeFile, bridgeFile, text('plugin/config.ts')]) expect(surface.includes(setting)).toBe(false);
   }

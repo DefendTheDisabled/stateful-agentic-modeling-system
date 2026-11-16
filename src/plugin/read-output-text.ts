@@ -37,6 +37,13 @@ export const READ_NOTE_CITED_CURRENCY = "cited_not_current checks only IDs of th
 export const READ_NOTE_UNVERIFIED_CURRENCY =
   'cited_currency_unverified marks an entry whose cited IDs could not be checked; there, a missing cited_not_current does not mean none.';
 
+/**
+ * CP-stm-128 §3.5 item 6: the `links` clause of the composed `note`, once per `sams_get_state` call that returns an
+ * entry showing at least one link, carried or not (not for an entry showing only the links-unavailable marker).
+ */
+export const READ_NOTE_LINKS =
+  "Links record what the entry relies on (evidence, a premise, a method, a baseline: whatever would call for another look at the entry if it changed) and what conflicts with or counts against a claim it still makes. A link marked *carried* was not given with the entry's current text: it was kept through a revision, not stated for what the entry now says. An unmarked link was given with this text; that is its writer's statement, not a check by SAMS or by anyone since.";
+
 /** `full_text` cue of every passage or summary row. */
 export const READ_PARTIAL_ROW_CUE = 'not shown: sams_get_state returns it whole';
 

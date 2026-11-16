@@ -45,6 +45,8 @@ import { findReplacement } from '../core/replacement.js';
 import { samsDebug } from '../core/debug.js';
 import { composeReadNote } from '../plugin/read-output.js';
 import { citedCurrencyFields, citedCurrencyNoteClauses } from './cited-currency.js';
+import { anyEntryHoldsLinks, fetchedLinksPart } from './links-display.js';
+import { READ_NOTE_LINKS } from '../plugin/read-output-text.js';
 import { readJournalImage, journalTimestamp, journalImageChanges, stampWriteId, type JournalImage } from '../write/history.js';
 import {
   MIGRATION_MANIFEST_MAX_UTF8_BYTES,
@@ -374,7 +376,9 @@ export function getState(
   // holding any entry says once what they are. The native tool removes it with the counter fields
   // unless include_scoring is true.
   // CP-stm-100 C-R1: CP-100's clauses of the composed `note`, first so it arrives in part 1.
-  const note = composeReadNote(citedCurrencyNoteClauses(allEntries));
+  // CP-stm-128 §3.5 item 6: the `links` clause once per call, when any returned entry shows a link, carried or not.
+  const note = composeReadNote({ ...citedCurrencyNoteClauses(allEntries),
+    links: anyEntryHoldsLinks(allEntries) ? READ_NOTE_LINKS : undefined });
   const head = note !== undefined ? { note } : {};
   return allEntries.some(entry => !Object.prototype.hasOwnProperty.call(entry, 'error'))
     ? { ...head, entries: allEntries, legacy_counters: LEGACY_COUNTERS_NOTE }
@@ -392,9 +396,13 @@ function processEntryRow(db: Database, entry: EntryDBRow, input: GetStateInput):
   // CP-stm-100 C-R1: own-project cited IDs no longer current, resolved in the entry's home database, immediately
   // before `content` so the list travels with the entry's first fetch part.
   const cited = citedCurrencyFields(db, entry.entry_id, entry.content);
+  // CP-stm-128 C5 (§3.8): the links part follows CP-100's fields, immediately before `content`, for the same reason; an
+  // entry holding none has no `links` key, and a row from a database without the column shows the predates marker.
+  const links = fetchedLinksPart(db, entry as unknown as Record<string, unknown>);
   const obj: any = {};
   for (const [key, value] of Object.entries(entry)) {
-    if (key === 'content') Object.assign(obj, cited);
+    if (key === 'links') continue;
+    if (key === 'content') { Object.assign(obj, cited); if (links) obj.links = links; }
     obj[key] = value;
   }
   if (entry.invalid_at !== null) {
