@@ -168,7 +168,10 @@ describe('CP114 request regime: metadata and availability are independent', () =
   test('branch 4: mixed, unqualified or retained-8B homes use production nomic', () => {
     for (const spaces of [[{ ...nomic, role: 'active' as const }], [{ ...eight, qualified: false }, nomic],
       [{ ...eight, role: 'retained' as const }, nomic], [{ ...eight, spaceId: 'different@qualified' }, nomic]]) {
-      expect(classifyStateSearch([home(), home('two', spaces)], { owl: true, nomic: true })).toEqual({ regime: 'b2c-nomic' });
+      // CP-stm-132: the decision also reports the mixed scope beside the unchanged regime; 'two' is the off-space home.
+      const { scopeSpace, ...decision } = classifyStateSearch([home(), home('two', spaces)], { owl: true, nomic: true });
+      expect(decision).toEqual({ regime: 'b2c-nomic' });
+      expect(scopeSpace?.off_space.map(h => h.project_id)).toEqual(['two']); expect(scopeSpace?.unreadable).toEqual([]);
     }
   });
   test('branch 5: non-8B scope without nomic query uses production words-only', () => {
@@ -177,7 +180,11 @@ describe('CP114 request regime: metadata and availability are independent', () =
   test('unreadable role metadata is non-8B and its reason survives both production branches', () => {
     const unreadable: StateSearchHomeStatus = { projectId: 'broken', metadata: { ok: false, reason: 'not_migrated' },
       availability: { available: true } };
-    for (const available of [false, true]) expect(classifyStateSearch([home(), unreadable], { owl: true, nomic: available }))
-      .toEqual({ regime: available ? 'b2c-nomic' : 'b2c-words', metadataUnavailable: [{ project_id: 'broken', reason: 'not_migrated' }] });
+    for (const available of [false, true]) {
+      // CP-stm-132: the unreadable home is also listed in the scope record, beside the unchanged decision.
+      const { scopeSpace, ...decision } = classifyStateSearch([home(), unreadable], { owl: true, nomic: available });
+      expect(decision).toEqual({ regime: available ? 'b2c-nomic' : 'b2c-words', metadataUnavailable: [{ project_id: 'broken', reason: 'not_migrated' }] });
+      expect(scopeSpace?.unreadable).toEqual([{ project_id: 'broken', reason: 'not_migrated' }]);
+    }
   });
 });
