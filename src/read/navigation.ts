@@ -50,7 +50,13 @@ export const LINKS_TOOL_MESSAGES = {
   noEntry: (address: string) => `No entry '${address}'.`,
   unreachable: (address: string) => `'${address}' is in a project that cannot be read now.`,
   timeLimit: 'This lookup did not finish within its time limit, and a result in several parts cannot be cut part-way. Narrow it: a smaller scope, fewer projects or a lower depth.',
+  // Builder's text, not §3.5's (the Principal's reversal of stage-5 choice 9; wording to session 5): a key `gaps` does not
+  // declare is refused, because a dropped filter answers a wider question than the one asked.
+  gapsUnknownField: (field: string) => `\`gaps\`: unknown field \`${field}\`. It has \`type\`, \`section\`, \`tags\` and \`problems\`.`,
 } as const;
+
+/** The fields `gaps` declares; any other is refused, by the tool's schema and again here for callers that bypass it. */
+export const GAPS_FIELDS = ['type', 'section', 'tags', 'problems'] as const;
 
 /** The paging time error (§3.4, ruling H): a business error of its own, returned instead of any part. */
 export class LinksTimeLimitError extends Error {
@@ -142,6 +148,10 @@ function validate(input: LinksQuery): 'forward' | 'reverse' | 'gaps' {
     if (!Number.isInteger(input.depth) || input.depth < 1 || input.depth > 8) throw new ValidationError(LINKS_TOOL_MESSAGES.depthRange, 'depth');
   }
   if (input.quote !== undefined && input.target === undefined) throw new ValidationError(LINKS_TOOL_MESSAGES.quoteWithoutTarget, 'quote');
+  if (input.gaps !== undefined && input.gaps !== null && typeof input.gaps === 'object') {
+    const unknown = Object.keys(input.gaps).find(key => !(GAPS_FIELDS as readonly string[]).includes(key));
+    if (unknown !== undefined) throw new ValidationError(LINKS_TOOL_MESSAGES.gapsUnknownField(unknown), 'gaps');
+  }
   return input.entry_id !== undefined ? 'forward' : input.target !== undefined ? 'reverse' : 'gaps';
 }
 

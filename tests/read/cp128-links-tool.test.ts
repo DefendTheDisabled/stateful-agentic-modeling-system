@@ -479,4 +479,31 @@ describe('A12: the tool surface', () => {
     }
     expect(finalSchema('sams_write').safeParse({ type: 'observation', content: 'c', links: [{ rel: 'conflicts_with', file: 'a.md' }] }).success).toBe(true);
   });
+
+  test('a key gaps does not declare is refused on v2, through the native handler and by the core for a caller that bypasses the schema', async () => {
+    const all = tools() as Record<string, any>;
+    const finalSchema = z.object(all.sams_links.args).passthrough();
+    const misspelt = { gaps: { typ: 'decision', problems: true } };
+    // v2: Core validates with the schema's own check; the issue sits on `gaps` and carries the sentence.
+    const refused = finalSchema.safeParse(misspelt);
+    expect(refused.success).toBe(false);
+    expect(refused.error!.issues.map(issue => [issue.path.join('.'), issue.message]))
+      .toEqual([['gaps', LINKS_TOOL_MESSAGES.gapsUnknownField('typ')]]);
+    expect(LINKS_TOOL_MESSAGES.gapsUnknownField('typ')).toBe('`gaps`: unknown field `typ`. It has `type`, `section`, `tags` and `problems`.');
+    // The schema the host sends leaves gaps open, so v2's input repair (which deletes an undeclared key only where
+    // additionalProperties is false) passes the key on to that check instead of dropping it.
+    const sent = (finalSchema as any)['~standard'].jsonSchema.input({ target: 'draft-2020-12' });
+    expect(sent.properties.gaps.type).toBe('object');
+    expect(sent.properties.gaps.additionalProperties).not.toBe(false);
+    expect(sent.properties.gaps.patternProperties).toBeUndefined();
+    // Declared keys still validate, alone and together.
+    expect(finalSchema.safeParse({ gaps: {} }).success).toBe(true);
+    expect(finalSchema.safeParse({ gaps: { type: 'decision', section: 'a', tags: ['t'], problems: false } }).success).toBe(true);
+    // The native handler, given the arguments unvalidated, answers with the same sentence and the field.
+    const answer = JSON.parse(await all.sams_links.execute(misspelt, { sessionID: 's', messageID: 'm', agent: 'a', abort: new AbortController().signal }));
+    expect(answer).toEqual({ error: `Validation error on field 'gaps': ${LINKS_TOOL_MESSAGES.gapsUnknownField('typ')}`, code: 'VALIDATION', field: 'gaps' });
+    // The core itself, as the scaffold calls it.
+    await expect((async () => followLinks({ db, projectPath: root, federationDb: null }, misspelt as never))())
+      .rejects.toThrow(LINKS_TOOL_MESSAGES.gapsUnknownField('typ'));
+  });
 });

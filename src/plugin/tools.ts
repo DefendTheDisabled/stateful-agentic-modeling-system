@@ -87,7 +87,7 @@ import {
   READ_HOW_ENTRIES, READ_HOW_MESSAGES, clipTitle, describeItems, fitToolOutput, itemRanges, overlapOf, readFullTextThreshold, readOutputBudget,
   lineCount, utf8Length,
 } from './read-output.js';
-import { followLinks, LinksTimeLimitError, LINKS_TOOL_MESSAGES, type LinksQuery } from '../read/navigation.js';
+import { followLinks, GAPS_FIELDS, LinksTimeLimitError, LINKS_TOOL_MESSAGES, type LinksQuery } from '../read/navigation.js';
 import { formatLinedArray, formatLinedOutput } from './search-output.js';
 import { presentSessionSearch } from './session-search-page.js';
 import { presentFileSearchPage } from './file-search-page.js';
@@ -1336,11 +1336,16 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       entry_id: z.string().optional().describe(LINKS_ARGS.entry_id),
       target: z.string().optional().describe(LINKS_ARGS.target),
       quote: z.string().optional().describe(LINKS_ARGS.quote),
+      // Open in the schema the host sends (no `additionalProperties: false`, which v2's input repair would answer by
+      // deleting the key unseen), and refused here by name: a misspelt filter must not widen the answer silently.
       gaps: z.object({
         type: z.string().optional(),
         section: z.string().optional(),
         tags: z.array(z.string()).optional(),
         problems: z.boolean().optional(),
+      }).passthrough().superRefine((value, ctx) => {
+        const unknown = Object.keys(value).find(key => !(GAPS_FIELDS as readonly string[]).includes(key));
+        if (unknown !== undefined) ctx.addIssue({ code: 'custom', message: LINKS_TOOL_MESSAGES.gapsUnknownField(unknown) });
       }).optional().describe(LINKS_ARGS.gaps),
       depth: linksDepth.optional().describe(LINKS_ARGS.depth),
       check_files: z.boolean().optional().describe(LINKS_ARGS.check_files),
