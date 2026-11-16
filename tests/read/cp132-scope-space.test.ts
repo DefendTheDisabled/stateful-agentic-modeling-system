@@ -69,6 +69,9 @@ describe('CP-132 mixedScopeSpace: decision table', () => {
     // No readable qualified home: the space is null and the readable home is listed with its own space.
     expect(mixedScopeSpace([home('a', NOMIC, false), home('x', null, false, 'error')])).toEqual({
       space: null, set_by: [], off_space: [{ project_id: 'a', space: NOMIC }], unreadable: [{ project_id: 'x', reason: 'error' }] });
+    // An unreadable home is never in the space, whatever its flags say: listed unreadable, not set_by.
+    expect(mixedScopeSpace([home('a', S8, true), home('x', S8, true, 'checking')])).toEqual({
+      space: S8, set_by: ['a'], off_space: [], unreadable: [{ project_id: 'x', reason: 'checking' }] });
   });
   test('two qualified spaces: the majority sets it; a tie goes to the lower space ID; unqualified 8B does not count', () => {
     expect(mixedScopeSpace([home('a', S4, true), home('b', S8, true), home('c', S8, true)])).toMatchObject({
