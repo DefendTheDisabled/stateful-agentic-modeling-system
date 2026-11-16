@@ -1,0 +1,444 @@
+{
+  "generated_from": "c4dd84d1121d2c2a954542f2313faa4b41ac1f63",
+  "bun": "1.4.2",
+  "shapes": {
+    "create": {
+      "entry_id": "string",
+      "action": "string",
+      "similar_entry": "null",
+      "compact_summary_status": "string"
+    },
+    "create, skip_audn": {
+      "entry_id": "string",
+      "action": "string",
+      "similar_entry": "null",
+      "compact_summary_status": "string"
+    },
+    "create, no vector (embedding, duplicate_check, meaning_skipped)": {
+      "entry_id": "string",
+      "action": "string",
+      "similar_entry": "null",
+      "compact_summary_status": "string",
+      "embedding": {
+        "status": "string",
+        "reason": "string",
+        "detail": "string",
+        "note": "string"
+      },
+      "duplicate_check": {
+        "route": "string",
+        "note": "string"
+      },
+      "meaning_skipped": {
+        "reason": "string",
+        "detail": "string"
+      }
+    },
+    "create, summary warning": {
+      "entry_id": "string",
+      "action": "string",
+      "similar_entry": "null",
+      "compact_summary_status": "string",
+      "warnings": [
+        "string"
+      ]
+    },
+    "reinforce, hash before embedding": {
+      "entry_id": "string",
+      "action": "string",
+      "similar_entry": {
+        "entry_id": "string",
+        "title": "string",
+        "similarity": "number",
+        "version": "number"
+      }
+    },
+    "reinforce, AUDN hash after embedding": {
+      "entry_id": "string",
+      "action": "string",
+      "similar_entry": {
+        "entry_id": "string",
+        "title": "string",
+        "similarity": "number",
+        "version": "number"
+      }
+    },
+    "merge suggested": {
+      "entry_id": "string",
+      "action": "string",
+      "similar_entries": [
+        {
+          "entry_id": "string",
+          "title": "string",
+          "type": "string",
+          "section": "string",
+          "epistemic_status": "string",
+          "modified_at": "string",
+          "version": "number",
+          "similarity": "number",
+          "arm": "string",
+          "compact_summary": "string"
+        }
+      ],
+      "similar_entry": {
+        "entry_id": "string",
+        "title": "string",
+        "similarity": "number",
+        "version": "number"
+      }
+    },
+    "merge suggested, words only (duplicate_check)": {
+      "entry_id": "string",
+      "action": "string",
+      "duplicate_check": {
+        "route": "string",
+        "note": "string"
+      },
+      "similar_entries": [
+        {
+          "entry_id": "string",
+          "title": "string",
+          "type": "string",
+          "section": "string",
+          "epistemic_status": "string",
+          "modified_at": "string",
+          "version": "number",
+          "similarity": "number",
+          "arm": "string",
+          "compact_summary": "string"
+        }
+      ],
+      "similar_entry": {
+        "entry_id": "string",
+        "title": "string",
+        "similarity": "number",
+        "version": "number"
+      }
+    },
+    "update, no change": {
+      "entry_id": "string",
+      "version": "number",
+      "fields_changed": [],
+      "history_id": "number"
+    },
+    "update, metadata only": {
+      "entry_id": "string",
+      "version": "number",
+      "fields_changed": [
+        "string"
+      ],
+      "history_id": "number"
+    },
+    "update, status to disputed": {
+      "entry_id": "string",
+      "version": "number",
+      "fields_changed": [
+        "string"
+      ],
+      "history_id": "number"
+    },
+    "update, text change": {
+      "entry_id": "string",
+      "version": "number",
+      "fields_changed": [
+        "string"
+      ],
+      "history_id": "number"
+    },
+    "update, content_edits with no vector (embedding, content_edits)": {
+      "entry_id": "string",
+      "version": "number",
+      "fields_changed": [
+        "string"
+      ],
+      "history_id": "number",
+      "embedding": {
+        "status": "string",
+        "reason": "string",
+        "note": "string"
+      },
+      "content_edits": {
+        "applied": "number",
+        "chars_before": "number",
+        "chars_after": "number"
+      }
+    },
+    "update, content_edits leaving the text unchanged (warnings)": {
+      "entry_id": "string",
+      "version": "number",
+      "fields_changed": [],
+      "history_id": "number",
+      "warnings": [
+        "string"
+      ]
+    },
+    "update, rejected summary only (second guard)": {
+      "entry_id": "string",
+      "version": "number",
+      "fields_changed": [],
+      "history_id": "number",
+      "warnings": [
+        "string"
+      ]
+    },
+    "supersede": {
+      "new_entry_id": "string",
+      "old_entry_id": "string",
+      "old_entry_invalidated_at": "string",
+      "successor_metadata": {
+        "title": {
+          "value": "string",
+          "source": "string"
+        },
+        "section": {
+          "value": "string",
+          "source": "string"
+        },
+        "tags": {
+          "value": [
+            "string"
+          ],
+          "source": "string"
+        },
+        "triggers": {
+          "value": "null",
+          "source": "string"
+        },
+        "subject_type": {
+          "value": "null",
+          "source": "string"
+        },
+        "subject_id": {
+          "value": "null",
+          "source": "string"
+        },
+        "confidence": {
+          "value": "number",
+          "source": "string"
+        },
+        "confidence_source": {
+          "value": "string",
+          "source": "string"
+        },
+        "epistemic_status": {
+          "value": "string",
+          "source": "string"
+        },
+        "valid_at": {
+          "value": "null",
+          "source": "string"
+        },
+        "type": {
+          "value": "string",
+          "source": "string"
+        },
+        "injection_priority": {
+          "value": "string",
+          "source": "string"
+        },
+        "foundational": {
+          "value": "boolean",
+          "source": "string"
+        },
+        "preserve_until": {
+          "value": "null",
+          "source": "string"
+        }
+      },
+      "compact_summary_status": "string"
+    },
+    "supersede, different_subject": {
+      "new_entry_id": "string",
+      "old_entry_id": "string",
+      "old_entry_invalidated_at": "string",
+      "successor_metadata": {
+        "title": {
+          "value": "string",
+          "source": "string"
+        },
+        "section": {
+          "value": "string",
+          "source": "string"
+        },
+        "tags": {
+          "value": [
+            "string"
+          ],
+          "source": "string"
+        },
+        "triggers": {
+          "value": "null",
+          "source": "string"
+        },
+        "subject_type": {
+          "value": "null",
+          "source": "string"
+        },
+        "subject_id": {
+          "value": "null",
+          "source": "string"
+        },
+        "confidence": {
+          "value": "number",
+          "source": "string"
+        },
+        "confidence_source": {
+          "value": "string",
+          "source": "string"
+        },
+        "epistemic_status": {
+          "value": "string",
+          "source": "string"
+        },
+        "valid_at": {
+          "value": "null",
+          "source": "string"
+        },
+        "type": {
+          "value": "string",
+          "source": "string"
+        },
+        "injection_priority": {
+          "value": "string",
+          "source": "string"
+        },
+        "foundational": {
+          "value": "boolean",
+          "source": "string"
+        },
+        "preserve_until": {
+          "value": "null",
+          "source": "string"
+        }
+      },
+      "compact_summary_status": "string",
+      "subject_continues": "boolean"
+    },
+    "supersede, content_edits with no vector (embedding, content_edits)": {
+      "new_entry_id": "string",
+      "old_entry_id": "string",
+      "old_entry_invalidated_at": "string",
+      "successor_metadata": {
+        "title": {
+          "value": "string",
+          "source": "string"
+        },
+        "section": {
+          "value": "string",
+          "source": "string"
+        },
+        "tags": {
+          "value": [
+            "string"
+          ],
+          "source": "string"
+        },
+        "triggers": {
+          "value": "null",
+          "source": "string"
+        },
+        "subject_type": {
+          "value": "null",
+          "source": "string"
+        },
+        "subject_id": {
+          "value": "null",
+          "source": "string"
+        },
+        "confidence": {
+          "value": "number",
+          "source": "string"
+        },
+        "confidence_source": {
+          "value": "string",
+          "source": "string"
+        },
+        "epistemic_status": {
+          "value": "string",
+          "source": "string"
+        },
+        "valid_at": {
+          "value": "null",
+          "source": "string"
+        },
+        "type": {
+          "value": "string",
+          "source": "string"
+        },
+        "injection_priority": {
+          "value": "string",
+          "source": "string"
+        },
+        "foundational": {
+          "value": "boolean",
+          "source": "string"
+        },
+        "preserve_until": {
+          "value": "null",
+          "source": "string"
+        }
+      },
+      "compact_summary_status": "string",
+      "embedding": {
+        "status": "string",
+        "reason": "string",
+        "note": "string"
+      },
+      "content_edits": {
+        "applied": "number",
+        "chars_before": "number",
+        "chars_after": "number"
+      }
+    },
+    "merge": {
+      "new_entry_id": "string",
+      "source_entries_invalidated": [
+        "string"
+      ],
+      "merge_generation": "number",
+      "lineage_ids": [
+        "number"
+      ],
+      "compact_summary_status": "string"
+    },
+    "merge, different_subject, no vector": {
+      "new_entry_id": "string",
+      "source_entries_invalidated": [
+        "string"
+      ],
+      "merge_generation": "number",
+      "lineage_ids": [
+        "number"
+      ],
+      "compact_summary_status": "string",
+      "subject_continues": "boolean",
+      "embedding": {
+        "status": "string",
+        "reason": "string",
+        "note": "string"
+      }
+    },
+    "merge, low coherence (warning)": {
+      "new_entry_id": "string",
+      "source_entries_invalidated": [
+        "string"
+      ],
+      "merge_generation": "number",
+      "lineage_ids": [
+        "number"
+      ],
+      "compact_summary_status": "string",
+      "warning": {
+        "type": "string",
+        "details": "string",
+        "low_pairs": [
+          {
+            "entry_a": "string",
+            "entry_b": "string",
+            "similarity": "number"
+          }
+        ]
+      }
+    }
+  }
+}
