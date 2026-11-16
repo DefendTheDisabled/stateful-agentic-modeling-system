@@ -17,6 +17,7 @@ import { processFile } from '../../src/files/indexer.js';
 import { FileScope } from '../../src/files/scope.js';
 import { attachFileProducer, publishFileSourceReady, publishFileSourceScan } from '../../src/files/source-state.js';
 import { drainSpaceFamilies } from '../../src/lifecycle/space-migration.js';
+import { auditVectorCurrency } from '../../src/lifecycle/vector-currency.js';
 import { reconcileVectorConsumers, type SpaceSwitchEnvironment } from '../../src/lifecycle/space-switch.js';
 import { indexNormalizedSessionMessage } from '../../src/session/session-embeddings.js';
 import { certifySession, directoryKey } from '../../src/session/session-directory.js';
@@ -130,4 +131,19 @@ test('after the nomic purge: a file change and state writes reach the active 8B 
   expect(has8b(db, 'state', written)).toBe(true);
   expect(has8b(db, 'state', entry)).toBe(true);
   for (const table of LEGACY) expect(tableExists(db, table)).toBe(false);
+});
+
+test('after the nomic purge: the currency audit finds nothing in a dropped legacy table and leaves the active families alone', async () => {
+  const { db, message } = await purgedProject();
+  const provenance = () => db.query<{ n: number }, [string, number]>('SELECT count(*) AS n FROM vector_provenance WHERE vec_table=? AND vec_rowid=?')
+    .get(set8b('sessions').lead, message)!.n;
+  expect(provenance()).toBe(1);
+  // The old nomic status column still reads 'complete'; with the table gone that is not a missing-provenance finding.
+  for (const table of LEGACY) {
+    expect(await auditVectorCurrency(db, table, { yield: async () => {} }))
+      .toMatchObject({ findings: 0, missingProvenance: 0, queuedMissingProvenance: 0, interrupted: false });
+  }
+  expect(provenance()).toBe(1);
+  expect(has8b(db, 'sessions', message)).toBe(true);
+  expect(db.query('SELECT embedding_status FROM session_message_embeddings WHERE id=?').get(message)).toEqual({ embedding_status: 'complete' });
 });

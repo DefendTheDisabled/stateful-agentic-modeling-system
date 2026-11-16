@@ -79,6 +79,10 @@ export async function auditVectorCurrency(db: Database, table: VectorTable,
   if (stopped() || !vectorProvenanceAvailable(db)) return result;
   const family = vectorFamily(table);
   if (!family || !vectorFamilySourcesPresent(db, family)) return result;
+  // CP-stm-108: a purged legacy family's physical table holds no vectors to audit. Its sources' status column is still
+  // nomic's, so "complete without provenance" would requeue rows, and the sessions pending trigger would then
+  // withdraw the active family's provenance. (BLOB families keep their storage table.)
+  if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(family.storage.table)) return result;
   const size = Math.max(1, Math.min(512, options.sliceSize ?? 128));
   const maximum = db.query<{ pid: number | null }, [string]>(
     "SELECT MAX(pid) AS pid FROM vector_provenance WHERE vec_table=? AND basis='produced'",
