@@ -4,7 +4,7 @@
  * Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
  */
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import { countOccurrences, fileCheckSession, foldForQuote, nodeLocatorFs, type FileObservation, type LocatorFs, type LocatorStat } from '../../src/files/locator-check.js';
@@ -223,5 +223,82 @@ describe('A5: the real filesystem (this host)', () => {
     const session = fileCheckSession(root, fs, () => performance.now(), limits({ maxFileBytes: 10 }));
     expect(await session.check({ path: 'big.md', quote: 'x' })).toEqual({ file: 'too_large' });
     expect(posix.basename('a/b')).toBe('b');
+  });
+
+  // Audit S2: the link refusal shown on the real adapter, not a facade that manufactures isSymbolicLink().
+  test.if(process.platform === 'win32')('Windows: a file reached through a directory junction inside the project is refused as a link, with no read', async () => {
+    const root = project();
+    mkdirSync(join(root, 'real', 'inner'), { recursive: true });
+    writeFileSync(join(root, 'real', 'inner', 'note.md'), 'marker words');
+    symlinkSync(join(root, 'real'), join(root, 'junc'), 'junction'); // needs no privilege
+    const real = await nodeLocatorFs();
+    const reads: string[] = [];
+    const fs: LocatorFs = { ...real, read: (path, max) => { reads.push(path); return real.read(path, max); } };
+    const session = fileCheckSession(root, fs, () => performance.now());
+    expect(await session.check({ path: 'junc/inner/note.md', quote: 'marker words' })).toEqual({ file: 'refused', why: 'link' });
+    expect(await session.check({ path: 'junc/inner/note.md' })).toEqual({ file: 'refused', why: 'link' });
+    expect(reads).toEqual([]);
+    // The control beside it: the same file by its ordinary path is read.
+    expect(await session.check({ path: 'real/inner/note.md', quote: 'marker words' })).toEqual({ file: 'present_once' });
+    expect(reads.length).toBe(1);
+  });
+
+  test.if(process.platform === 'win32')('Windows: aliases of a refused name never come back as a quote count', async () => {
+    const root = project();
+    writeFileSync(join(root, 'probe.env'), 'marker words');
+    const fs = await nodeLocatorFs();
+    const session = (windows: boolean) => fileCheckSession(root, fs, () => performance.now(), undefined, { windows });
+    expect(await session(true).check({ path: 'probe.env', quote: 'marker' })).toEqual({ file: 'refused', why: 'secret_style_name' });
+    expect(await session(true).check({ path: 'PROBE.ENV', quote: 'marker' })).toEqual({ file: 'refused', why: 'secret_style_name' });
+    // This Bun does not strip a trailing space or dot from the last component: the alias names no file.
+    for (const alias of ['probe.env ', 'probe.env.', 'probe.env. . ']) {
+      expect(await session(true).check({ path: alias, quote: 'marker' })).toEqual({ file: 'file_not_found' });
+    }
+    // The stream spelling: refused unlooked-at under Windows rules; even without them the real-path name test refuses it.
+    expect(await session(true).check({ path: 'probe.env::$DATA', quote: 'marker' })).toEqual({ file: 'refused', why: 'not_regular_file' });
+    expect(await session(false).check({ path: 'probe.env::$DATA', quote: 'marker' })).toEqual({ file: 'refused', why: 'secret_style_name' });
+  });
+
+  test.if(process.platform !== 'win32')('Linux: file and directory symbolic links, inside and out, are refused as links; a colon is an ordinary character', async () => {
+    const root = project();
+    mkdirSync(join(root, 'real', 'inner'), { recursive: true });
+    writeFileSync(join(root, 'real', 'inner', 'note.md'), 'marker words');
+    writeFileSync(join(root, '.env:x'), 'marker words');
+    symlinkSync(join(root, 'records', 'letter.md'), join(root, 'filelink.md'));
+    symlinkSync(join(root, 'real'), join(root, 'dirlink'));
+    symlinkSync('/etc/hostname', join(root, 'outlink'));
+    const session = fileCheckSession(root, await nodeLocatorFs(), () => performance.now());
+    expect(await session.check({ path: 'filelink.md', quote: 'March 3' })).toEqual({ file: 'refused', why: 'link' });
+    expect(await session.check({ path: 'filelink.md' })).toEqual({ file: 'refused', why: 'link' });
+    expect(await session.check({ path: 'dirlink/inner/note.md', quote: 'marker' })).toEqual({ file: 'refused', why: 'link' });
+    expect(await session.check({ path: 'outlink', quote: 'a' })).toEqual({ file: 'refused', why: 'link' });
+    expect(await session.check({ path: 'real/inner/note.md', quote: 'marker' })).toEqual({ file: 'present_once' });
+    expect(await session.check({ path: '.env:x', quote: 'marker' })).toEqual({ file: 'present_once' });
+  });
+});
+
+describe('Audit S1: Windows stream spellings', () => {
+  const streams = ['.env:proof', 'sams.db:proof', 'notes.md::$DATA', 'docs:x/notes.md'];
+  test('under Windows rules a path component with a colon is refused as not_regular_file with no filesystem call', async () => {
+    for (const path of streams) {
+      for (const quote of ['proof', undefined]) {
+        const { fs, calls } = facade({ ...file('.env', 'x'), ...file('sams.db', 'x'), ...file('notes.md', 'proof'), ...dirs('docs') });
+        const session = fileCheckSession(ROOT, fs, clock(), limits(), { windows: true });
+        expect(await session.check({ path, ...(quote ? { quote } : {}) })).toEqual({ file: 'refused', why: 'not_regular_file' });
+        expect(calls).toEqual([]);
+      }
+    }
+    const { fs, calls } = facade({ ...file('notes.md', 'proof') });
+    expect(await fileCheckSession(ROOT, fs, clock(), limits(), { windows: true }).check({ path: 'notes.md', quote: 'proof' })).toEqual({ file: 'present_once' });
+    expect(calls.map(([call]) => call)).toContain('read');
+  });
+
+  test('under other rules a colon is an ordinary character: the same paths reach lstat', async () => {
+    for (const path of streams) {
+      const { fs, calls } = facade({ ...file(path, 'proof'), ...dirs('docs:x') });
+      const outcome = await fileCheckSession(ROOT, fs, clock(), limits(), { windows: false }).check({ path, quote: 'proof' });
+      expect(calls[0]?.[0]).toBe('lstat');
+      expect(outcome).toEqual({ file: 'present_once' });
+    }
   });
 });

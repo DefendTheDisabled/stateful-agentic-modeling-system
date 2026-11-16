@@ -96,6 +96,16 @@ describe('A4: what a row is, order, count and more', () => {
     } finally { fed.close(); }
   });
 
+  test('a number is matched whole: links to 1011 and to 10 are not rows for entry 101', async () => {
+    const target = (await create(db, 'Entry one hundred and one.')).entry_id;
+    expect(n(target)).toBe(101);
+    await create(db, 'Names a longer number.', [{ rel: 'relies_on', entry: 'cp106:1011' }]);
+    await create(db, 'Names a shorter number.', [{ rel: 'relies_on', entry: 'cp106:10' }]);
+    const exact = (await create(db, 'Names the entry itself.', [to(target)])).entry_id;
+    const out = await update(db, target, { content: 'Changed.' });
+    expect(out.links?.linked_from).toEqual({ count: 1, scope: LINKED_FROM_SCOPE, entries: [{ entry_id: exact, rel: 'relies_on', names: target }] });
+  });
+
   test('twelve linking entries: count 12, the first ten listed, more.linked_from 2; entries replaced since are not counted', async () => {
     const target = (await create(db, 'Widely relied on.')).entry_id;
     const linking: string[] = [];

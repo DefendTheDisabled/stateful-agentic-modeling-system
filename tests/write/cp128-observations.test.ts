@@ -25,14 +25,24 @@ import { create, update, supersede, linksOf, writerDb, steppingClock, resetClock
 let db: Database;
 let root: string;
 let fx: ReturnType<typeof federationFixture>;
-beforeEach(() => {
+/** The default facade of every test here: real files, each call recorded with whether the writer was in a transaction. */
+let guard: Awaited<ReturnType<typeof recordingFs>>;
+beforeEach(async () => {
   db = writerDb(); steppingClock();
   root = mkdtempSync(join(tmpdir(), 'cp128-observe-'));
   mkdirSync(join(root, 'records'), { recursive: true });
   writeFileSync(join(root, 'records', 'letter.md'), 'We received your request on March 3. We received it.');
   fx = federationFixture();
+  guard = await recordingFs();
+  setLinkObservationDefaultsForTests({ fs: guard.fs });
 });
-afterEach(() => { setLinkObservationDefaultsForTests(); resetClock(); db.close(); fx.close(); });
+afterEach(() => {
+  setLinkObservationDefaultsForTests(); resetClock();
+  const inTransaction = guard.inTransaction.filter(Boolean).length;
+  db.close(); fx.close();
+  // Audit (stages 3-4), item 3: no filesystem call of an observation is made inside the write's transaction.
+  expect(inTransaction).toBe(0);
+});
 
 const ctx = { sessionID: 'ses_cp128_observe', agent: 'state-manager', messageID: 'msg', abort: new AbortController().signal } as never;
 const tools = (fed: Database | null = fx.fed, projectPath = root) => createOpenCodeTools({ db, readDb: db, embeddingProvider: null,
@@ -51,14 +61,16 @@ const startDate = (entryId: string) => {
   return dateOf(data.evidence.get(data.byId.get(entryId)!.id)!.latest);
 };
 
-/** A facade that records each call and otherwise passes to the real filesystem. */
-async function recordingFs(): Promise<{ fs: LocatorFs; calls: string[] }> {
+/** A facade that records each call, and whether the writer was then in a transaction, and passes to the real filesystem. */
+async function recordingFs(): Promise<{ fs: LocatorFs; calls: string[]; inTransaction: boolean[] }> {
   const real = await nodeLocatorFs();
   const calls: string[] = [];
-  return { calls, fs: {
-    lstat: path => { calls.push(`lstat ${path}`); return real.lstat(path); },
-    realpath: path => { calls.push(`realpath ${path}`); return real.realpath(path); },
-    read: (path, max) => { calls.push(`read ${path}`); return real.read(path, max); },
+  const inTransaction: boolean[] = [];
+  const note = (call: string) => { calls.push(call); inTransaction.push(db.inTransaction); };
+  return { calls, inTransaction, fs: {
+    lstat: path => { note(`lstat ${path}`); return real.lstat(path); },
+    realpath: path => { note(`realpath ${path}`); return real.realpath(path); },
+    read: (path, max) => { note(`read ${path}`); return real.read(path, max); },
   } };
 }
 
@@ -119,6 +131,61 @@ describe('A5: entry targets, through the write handler', () => {
   });
 });
 
+describe('Audit M1: after_check reads the whole history, not its newest 200 rows', () => {
+  test('a status change, then 200 revisions, both after checked: after_check names both kinds', async () => {
+    const target = (await create(db, 'A target that changes status, then text many times.')).entry_id;
+    await update(db, target, { epistemic_status: 'disputed' });
+    for (let i = 0; i < 200; i++) await update(db, target, { content: `Revision ${i} of the target.` });
+    const out = await write('Relies on a much-revised target.', [{ rel: 'relies_on', entry: `cp106:${numberOf(target)}`, checked: '2026-01-01T00:00:00Z' }]);
+    expect(out.links.added[0].observed).toMatchObject({ entry: 'current', status: 'disputed', after_check: ['revised', 'status_changed'] });
+    expect(out.links.added[0].observed.last_changed).toBe(startDate(target));
+  });
+
+  test('the converse: one revision, then 200 status changes, both after checked', async () => {
+    const target = (await create(db, 'A target revised once, then its status changes many times.')).entry_id;
+    await update(db, target, { content: 'The one revision.' });
+    for (let i = 0; i < 200; i++) await update(db, target, { epistemic_status: i % 2 === 0 ? 'disputed' : 'hypothesis' });
+    const out = await write('Relies on a target whose status keeps changing.', [{ rel: 'relies_on', entry: `cp106:${numberOf(target)}`, checked: '2026-01-01T00:00:00Z' }]);
+    expect(out.links.added[0].observed).toMatchObject({ entry: 'current', after_check: ['revised', 'status_changed'] });
+  });
+});
+
+describe('Audit (stages 3-4) item 5: after_check at an equal instant and across offsets; a chain that ends retired', () => {
+  test('a change at the checked instant is not after it, in any offset spelling; a millisecond earlier it is', async () => {
+    const target = (await create(db, 'A target revised at a known instant.')).entry_id;
+    await update(db, target, { content: 'Revised at the known instant.' });
+    const id = db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ?').get(target)!.id;
+    db.run("UPDATE state_entries SET created_at = '2026-02-01 00:00:00' WHERE id = ?", [id]);
+    db.run("UPDATE state_history SET created_at = '2026-03-01 10:00:00' WHERE state_entry_id = ?", [id]);
+    const at = (checked: string, place: string) => ({ rel: 'relies_on', entry: `cp106:${numberOf(target)}`, at: place, checked });
+    const out = await write('Relies on one target, checked at several instants.', [
+      at('2026-03-01T10:00:00Z', 'equal, Z'),
+      at('2026-03-01T04:00:00-06:00', 'equal, -06:00'),
+      at('2026-03-01T15:30:00+05:30', 'equal, +05:30'),
+      at('2026-03-01T09:59:59.999Z', 'a millisecond before'),
+      at('2026-03-01T03:59:59-06:00', 'a second before, -06:00'),
+      at('2026-03-01T15:29:00+05:30', 'a minute before, +05:30'),
+      at('2026-03-01T10:00:00.001+00:00', 'a millisecond after'),
+    ]);
+    const byPlace = new Map(out.links.added.map((item: any) => [item.at, item.observed.after_check ?? []]));
+    for (const place of ['equal, Z', 'equal, -06:00', 'equal, +05:30', 'a millisecond after']) expect(byPlace.get(place)).toEqual([]);
+    for (const place of ['a millisecond before', 'a second before, -06:00', 'a minute before, +05:30']) expect(byPlace.get(place)).toEqual(['revised']);
+  });
+
+  test('a target whose chain of replacements ends retired: successor shown, no current successor', async () => {
+    const old = (await create(db, 'The first version of a retired line.')).entry_id;
+    const last = (await supersede(db, old, { new_content: 'The last version, later retired.' })).new_entry_id;
+    db.run("UPDATE state_entries SET invalid_at = '2026-03-02T00:00:00.000Z' WHERE entry_id = ?", [last]);
+    const out = await write('Relies on a retired line.', [
+      { rel: 'relies_on', entry: `cp106:${numberOf(old)}` },
+      { rel: 'relies_on', entry: `cp106:${numberOf(last)}` },
+    ]);
+    const observed = new Map(out.links.added.map((item: any) => [item.target, item.observed]));
+    expect(observed.get(`cp106:${numberOf(old)}`)).toMatchObject({ entry: 'replaced', via: 'supersede', successor: `cp106:${numberOf(last)}`, current_successor: null });
+    expect(observed.get(`cp106:${numberOf(last)}`)).toMatchObject({ entry: 'replaced', via: null, successor: null, current_successor: null });
+  });
+});
+
 describe('A5: file and citation targets, limits, D18', () => {
   test('file outcomes against the project folder; a citation is not_checkable; a result without dates carries no dates note', async () => {
     writeFileSync(join(root, '.env'), 'SECRET=1');
@@ -140,6 +207,9 @@ describe('A5: file and citation targets, limits, D18', () => {
     expect(seen['.env']).toEqual({ file: 'refused', why: 'secret_style_name' });
     expect(seen['Poe R. A null result. 2022.']).toEqual({ citation: 'not_checkable' });
     expect(out.links.dates_note).toBeUndefined();
+    // The transaction guard is not vacuous: these checks went through it, every one outside a transaction.
+    expect(guard.calls.some(call => call.startsWith('read '))).toBe(true);
+    expect(guard.inTransaction.every(flag => !flag)).toBe(true);
   });
 
   test('a target_project write resolves files in the target project\'s folder', async () => {
@@ -172,7 +242,7 @@ describe('A5: file and citation targets, limits, D18', () => {
     // The clock: the call starts at 0; the first link is checked at 0 (twice: before the target and in the file check);
     // by the second link 600 ms have passed, past the 500 ms budget.
     const times = [0, 0, 0, 600];
-    setLinkObservationDefaultsForTests({ now: () => times.length > 1 ? times.shift()! : times[0] });
+    setLinkObservationDefaultsForTests({ fs: guard.fs, now: () => times.length > 1 ? times.shift()! : times[0] });
     const out = await write('Time-limited.', [
       { rel: 'relies_on', file: 'records/letter.md', quote: 'March 3' },
       { rel: 'relies_on', citation: 'A source.' },
@@ -186,7 +256,7 @@ describe('A5: file and citation targets, limits, D18', () => {
 
   test('the file cap: later quoted links on new paths are file_cap; a path already read is served; unquoted links still observed', async () => {
     writeFileSync(join(root, 'records', 'b.md'), 'beta');
-    setLinkObservationDefaultsForTests({ limits: { maxFileBytes: 4 * 1024 * 1024, maxFilesRead: 1, timeBudgetMs: 500 } });
+    setLinkObservationDefaultsForTests({ fs: guard.fs, limits: { maxFileBytes: 4 * 1024 * 1024, maxFilesRead: 1, timeBudgetMs: 500 } });
     const out = await write('Capped.', [
       { rel: 'relies_on', file: 'records/letter.md', quote: 'March 3' },
       { rel: 'relies_on', file: 'records/b.md', quote: 'beta' },
@@ -228,6 +298,12 @@ describe('A5: changed_again and faults never fail a stored write', () => {
     await observeWriteLinks(again, () => { throw new Error('no context'); });
     expect(again.links!.added![0].observed).toEqual({ not_checked: 'fault' });
     expect(linksOf(db, again.entry_id)).toHaveLength(1);
+  });
+
+  test('nothing in the observer throws, from its first line: a result whose links cannot be read is returned as it came', async () => {
+    const odd = { entry_id: 'x', get links(): never { throw new Error('unreadable result'); } };
+    expect(await observeWriteLinks(odd, () => { throw new Error('never built'); })).toBe(odd);
+    expect(await observeWriteLinks(null as never, () => { throw new Error('never built'); })).toBeNull();
   });
 });
 

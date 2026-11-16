@@ -130,6 +130,40 @@ describe('A6: sams_get_state', () => {
     } finally { fed.close(); migrated.db.close(); older.db.close(); }
   });
 
+  test("a remote holder's link to its own project's entry is resolved in the holder's database, not the caller's", async () => {
+    const fed = federationFixture();
+    const other = fed.project('other', OTHER);
+    try {
+      applyEntryLinksSchema(other.db);
+      // Here, cp106:101 is current; in the other project, its own 101 was retired, and its 102 is current.
+      const here = (await create(db, 'The caller\'s own entry 101.')).entry_id;
+      expect(here.endsWith(':101')).toBe(true);
+      seed(other.db, 101, { entry_id: `${OTHER}:101`, invalid_at: '2026-11-01T00:00:00.000Z' });
+      seed(other.db, 102, { entry_id: `${OTHER}:102` });
+      const linksJson = JSON.stringify([
+        { rel: 'relies_on', kind: 'entry', project: OTHER, n: 101, written: 'other:101', recorded: '2026-11-16T12:00:00Z' },
+        { rel: 'relies_on', kind: 'entry', project: OTHER, n: 102, written: 'other:102', recorded: '2026-11-16T12:00:00Z' },
+      ]);
+      seed(other.db, 7, { entry_id: `${OTHER}:7`, links: linksJson });
+      const items = fetch(db, ['other:7'], fed.fed).entries[0].links.items as Array<Record<string, unknown>>;
+      expect(items.map(item => item.target_now)).toEqual([
+        { entry: 'replaced', via: null, successor: null, current_successor: null }, { entry: 'current' }]);
+    } finally { fed.close(); other.db.close(); }
+  });
+
+  test('a stored value that is not a list of links shows unreadable on a fetch and in an export, never its text', async () => {
+    const e = (await create(db, 'An entry whose stored links were edited outside SAMS.', [C1])).entry_id;
+    for (const value of ['{"note":"raw stored words"}', '["raw stored words"]', '"raw stored words"', '[{"kind":"citation","text":"raw stored words"}]']) {
+      db.query('UPDATE state_entries SET links = ? WHERE entry_id = ?').run(value, e);
+      const entry = fetch(db, [e]).entries[0];
+      expect(entry.links).toEqual({ unavailable: 'unreadable' });
+      expect(JSON.stringify(entry)).not.toContain('raw stored words');
+      const md = exportToMarkdown(db, 'cp106');
+      expect(md).toContain('*Links: unreadable*');
+      expect(md).not.toContain('raw stored words');
+    }
+  });
+
   test('the fetch observation row records the same fields with or without links', async () => {
     const tools = createOpenCodeTools({ db, readDb: db, embeddingProvider: null, sessionManager: new SessionManager(), federationDb: null,
       projectPath: '/cp128', sessionDb: null, resolvedConfig: CONFIG_DEFAULTS, sessionOperations: pendingSessionOperations,

@@ -98,8 +98,14 @@ export function isCleanObservation(observed: LinkObservation | undefined): boole
  * then. Returns the result; never throws.
  */
 export async function observeWriteLinks<T extends object>(result: T, context: () => Promise<LinkObservationContext> | LinkObservationContext): Promise<T> {
-  const links = (result as { links?: LinksResult }).links;
-  const pending = linksToObserve(links);
+  let links: LinksResult | undefined;
+  let pending: LinksToObserve | undefined;
+  try {
+    links = (result as { links?: LinksResult } | null)?.links;
+    pending = linksToObserve(links);
+  } catch {
+    return result; // nothing found to observe: the write's own result stands as returned
+  }
   if (!links || !pending) return result;
   let observations: Map<StoredLink, LinkObservation>;
   let ctx: LinkObservationContext | undefined;
@@ -133,7 +139,7 @@ function apply(links: LinksResult, pending: LinksToObserve, observations: Map<St
 }
 
 /** One database an entry target is read in: the home, or a lease of another project; null when it cannot be read. */
-interface EntryHome { db: Database; forms: OwnProjectForms }
+export interface EntryHome { db: Database; forms: OwnProjectForms }
 
 async function observe(pending: LinksToObserve, ctx: LinkObservationContext): Promise<Map<StoredLink, LinkObservation>> {
   const out = new Map<StoredLink, LinkObservation>();
@@ -190,18 +196,18 @@ async function observe(pending: LinksToObserve, ctx: LinkObservationContext): Pr
 }
 
 /** The target row of an entry link, read in its home: the row the address resolves to, as resolveEntryIds resolves it. */
-function observeEntry(home: EntryHome, link: StoredLink, timeSpent: () => boolean): EntryObservation | { not_checked: 'time' } {
+export function observeEntry(home: EntryHome, link: StoredLink, timeSpent: () => boolean): EntryObservation | { not_checked: 'time' } {
   const resolved = resolveOwnNumbers(home.db, home.forms, [String(link.n)]).get(String(link.n)) ?? null;
   if (!resolved) return { entry: 'not_found' };
   const row = home.db.query<{ id: number; content: string; created_at: string; invalid_at: string | null; epistemic_status: string }, [number]>(
     'SELECT id, content, created_at, invalid_at, epistemic_status FROM state_entries WHERE id = ?').get(resolved.id)!;
-  const events = entryEvents(home.db, row.id, row.created_at);
-  const lastChanged = events.latest === null ? 'unknown' : new Date(events.latest).toISOString().slice(0, 10);
   const checkedAt = link.checked !== undefined ? eventTimeMs(link.checked.trim()) : null;
+  const events = entryEvents(home.db, row.id, row.created_at, checkedAt);
+  const lastChanged = events.latest === null ? 'unknown' : new Date(events.latest).toISOString().slice(0, 10);
   const after: AfterCheck[] = [];
   if (checkedAt !== null) {
-    if (events.list.some(event => event.kind === 'revised' && event.at > checkedAt)) after.push('revised');
-    if (events.list.some(event => event.kind === 'status changed' && event.at > checkedAt)) after.push('status_changed');
+    if (events.after.revised) after.push('revised');
+    if (events.after.status_changed) after.push('status_changed');
     const retired = row.invalid_at !== null ? eventTimeMs(row.invalid_at) : null;
     if (retired !== null && retired > checkedAt) after.push('replaced');
   }
@@ -225,31 +231,52 @@ function quoteOutcome(content: string, quote: string): QuoteOutcome {
   return count === 0 ? 'not_present' : count === 1 ? 'present_once' : 'present_more_than_once';
 }
 
-/** At most this many history rows per target (§3.7 History walk back). */
+/** `sams_links`' walk back through an entry's earlier versions stops at this many (§3.7 History walk back). */
 export const LINK_HISTORY_ROWS = 200;
+/** `last_changed` is the newest event among a target's newest this-many history rows, as before the audit (M1). */
+const LAST_CHANGED_ROWS = 200;
 
 /**
  * One target's change events by readSnapshotData's event rule (injection/snapshot-data.ts): created (its created_at, or
  * its initial content row), revised (a later content change), status changed (an epistemic_status change other than
- * the retirement a replacement writes). `latest` is the newest of them, or null when none has a readable time.
+ * the retirement a replacement writes).
+ * - `latest` is the newest of them among the newest LAST_CHANGED_ROWS history rows, or null when none has a time.
+ * - `after`, given a `checked` instant: whether any revision, and any status change, of the target's whole recorded
+ *   history falls after it. The walk reads newest first and stops once both kinds are found (audit M1: a cut history
+ *   could hide a kind); with no instant it reads only what `latest` needs.
  */
-export function entryEvents(db: Database, id: number, createdAt: string): { latest: number | null; list: Array<{ at: number; kind: 'created' | 'revised' | 'status changed' }> } {
-  const list: Array<{ at: number; kind: 'created' | 'revised' | 'status changed' }> = [];
+export function entryEvents(db: Database, id: number, createdAt: string, checkedAt: number | null = null): {
+  latest: number | null; after: { revised: boolean; status_changed: boolean };
+} {
   const created = eventTimeMs(createdAt);
-  if (created !== null) list.push({ at: created, kind: 'created' });
-  const history = db.query<{ field_changed: string; created_at: string; initial_content: number; retirement_status: number }, [number, number]>(`
+  let latest = created;
+  let createdKnown = created !== null;
+  const after = { revised: false, status_changed: false };
+  const history = db.query<{ field_changed: string; created_at: string; initial_content: number; retirement_status: number }, [number]>(`
     SELECT sh.field_changed, sh.created_at,
            (sh.field_changed = 'content' AND sh.old_value IS NULL) AS initial_content,
            (sh.field_changed = 'epistemic_status' AND sh.new_value = 'superseded' AND se.invalid_at IS NOT NULL) AS retirement_status
     FROM state_history sh JOIN state_entries se ON se.id = sh.state_entry_id
     WHERE sh.state_entry_id = ? AND sh.field_changed IN ('content', 'epistemic_status') AND sh.old_value IS NOT sh.new_value
-    ORDER BY sh.sequence_number DESC LIMIT ?
-  `).all(id, LINK_HISTORY_ROWS);
-  for (const record of history) {
+    ORDER BY sh.sequence_number DESC
+  `);
+  let read = 0;
+  for (const record of history.iterate(id)) {
+    read++;
     const at = eventTimeMs(record.created_at);
-    if (at === null) continue;
-    if (record.initial_content) { if (!list.some(event => event.kind === 'created')) list.push({ at, kind: 'created' }); }
-    else if (!record.retirement_status) list.push({ at, kind: record.field_changed === 'content' ? 'revised' : 'status changed' });
+    if (at !== null) {
+      const forLatest = read <= LAST_CHANGED_ROWS;
+      if (record.initial_content) {
+        if (!createdKnown && forLatest) { latest = latest === null ? at : Math.max(latest, at); createdKnown = true; }
+      } else if (!record.retirement_status) {
+        if (forLatest) latest = latest === null ? at : Math.max(latest, at);
+        if (checkedAt !== null && at > checkedAt) {
+          if (record.field_changed === 'content') after.revised = true; else after.status_changed = true;
+        }
+      }
+    }
+    const kindsSettled = checkedAt === null || (after.revised && after.status_changed);
+    if (read >= LAST_CHANGED_ROWS && kindsSettled) break;
   }
-  return { latest: list.length ? Math.max(...list.map(event => event.at)) : null, list };
+  return { latest, after };
 }

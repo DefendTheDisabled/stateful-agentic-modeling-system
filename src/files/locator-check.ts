@@ -102,20 +102,38 @@ function inside(root: string, target: string): boolean {
 type PathResult = { done: FileObservation } | { text: string; lossy: boolean };
 
 /**
+ * What sessions of one call share when it checks files in several project folders (`sams_links`, §3.7: 64 files and
+ * 3 s per call, across levels and projects): the clock's start and the count of files read.
+ */
+export interface SharedFileBudget { started: number; filesRead: number }
+
+export interface FileCheckOptions {
+  /** The call's clock start and file count, so that sessions over several folders spend one budget. */
+  shared?: SharedFileBudget;
+  /** Windows path rules: a path component holding a colon (an alternate data stream, `name:stream` or `name::$DATA`) is
+   * refused unlooked-at. Default: this process's platform. No Windows file name contains a colon. */
+  windows?: boolean;
+}
+
+/**
  * One call's checks over `root` (the project folder: the writing project's, or the target project's on a
  * `target_project` write). `now` is the injected clock in milliseconds.
  */
-export function fileCheckSession(root: string, fs: LocatorFs, now: () => number, limits: FileCheckLimits = WRITE_FILE_CHECK_LIMITS): FileCheckSession {
-  const started = now();
+export function fileCheckSession(root: string, fs: LocatorFs, now: () => number, limits: FileCheckLimits = WRITE_FILE_CHECK_LIMITS,
+  options: FileCheckOptions = {}): FileCheckSession {
+  const budget: SharedFileBudget = options.shared ?? { started: now(), filesRead: 0 };
+  const windows = options.windows ?? process.platform === 'win32';
   const results = new Map<string, Promise<PathResult>>();
-  let filesRead = 0;
   let realRoot: Promise<string> | null = null;
-  const timeSpent = () => now() - started >= limits.timeBudgetMs;
+  const timeSpent = () => now() - budget.started >= limits.timeBudgetMs;
 
   async function located(path: string, wantText: boolean): Promise<{ done: FileObservation } | { text: string; lossy: boolean } | 'place_found'> {
     const refusedName = nameRefusal(path);
     if (refusedName) return { done: { file: 'refused', why: refusedName } };
     const parts = path.split('/');
+    // A colon names a stream on Windows (`.env:x` reads a stream of `.env`), so the name tests above could be passed by a
+    // spelling that reaches a refused file. Such a path is not looked at (audit S1; the proposal owner's rule).
+    if (windows && parts.some(part => part.includes(':'))) return { done: { file: 'refused', why: 'not_regular_file' } };
     let last: LocatorStat | null = null;
     try {
       for (let i = 0; i < parts.length; i++) {
@@ -146,7 +164,7 @@ export function fileCheckSession(root: string, fs: LocatorFs, now: () => number,
     let bytes: Uint8Array;
     try { bytes = await fs.read(real, limits.maxFileBytes + 1); } catch { return { done: { not_checked: 'read_error' } }; }
     if (bytes.length > limits.maxFileBytes) return { done: { file: 'too_large' } };
-    filesRead++;
+    budget.filesRead++;
     try {
       const decoded = decodeFileSource(bytes);
       return { text: foldForQuote(decoded.text), lossy: decoded.decodeLossy };
@@ -167,7 +185,7 @@ export function fileCheckSession(root: string, fs: LocatorFs, now: () => number,
     }
     let pending = results.get(path);
     if (!pending) {
-      if (filesRead >= limits.maxFilesRead) return { not_checked: 'file_cap' };
+      if (budget.filesRead >= limits.maxFilesRead) return { not_checked: 'file_cap' };
       pending = located(path, true) as Promise<PathResult>;
       results.set(path, pending);
     }
@@ -178,7 +196,7 @@ export function fileCheckSession(root: string, fs: LocatorFs, now: () => number,
     return found.lossy ? { file: outcome, lossy_decode: true } : { file: outcome };
   }
 
-  return { check, timeSpent, get filesRead() { return filesRead; } };
+  return { check, timeSpent, get filesRead() { return budget.filesRead; } };
 }
 
 /** The facade over the real filesystem (`node:fs/promises`), reading at most `maxBytes` bytes. */
