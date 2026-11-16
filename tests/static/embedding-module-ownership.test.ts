@@ -464,6 +464,8 @@ const FROZEN_TOOL_NAMES = [
   'sams_citers',
   // CP-stm-126 C3 adds the state-manager-only assessment record tool (session_agents writes), under its own authority.
   'sams_assessment',
+  // CP-stm-128 C9 adds the read-only tool that follows recorded links, for every agent, under its own authority.
+  'sams_links',
 ] as const;
 
 /**

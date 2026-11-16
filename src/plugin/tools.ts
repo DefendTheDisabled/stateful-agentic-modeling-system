@@ -85,7 +85,9 @@ import {
 } from './read-output-text.js';
 import {
   READ_HOW_ENTRIES, READ_HOW_MESSAGES, clipTitle, describeItems, fitToolOutput, itemRanges, overlapOf, readFullTextThreshold, readOutputBudget,
+  lineCount, utf8Length,
 } from './read-output.js';
+import { followLinks, LinksTimeLimitError, LINKS_TOOL_MESSAGES, type LinksQuery } from '../read/navigation.js';
 import { formatLinedArray, formatLinedOutput } from './search-output.js';
 import { presentSessionSearch } from './session-search-page.js';
 import { presentFileSearchPage } from './file-search-page.js';
@@ -94,7 +96,7 @@ import {
   readObservationWatermark, observationErrorCode, observeNonfatally, owlDeliveryOf, searchTiming, type ObservationSite, type ObservationHost,
 } from './search-observations.js';
 import { fileSearchRegime } from './file-search-regime.js';
-import { FILE_SEARCH_MAX_RESULTS } from '../constants.js';
+import { FILE_SEARCH_MAX_RESULTS, READ_OUTPUT_MAX_LINES } from '../constants.js';
 import { getState, executeSamsSQL, executeMaintenanceSQL, resolveActiveStateEndpoint, serializeSqlParamsForAudit } from '../read/tools.js';
 import { citedCurrencyNoteClauses } from '../read/cited-currency.js';
 import { computeContentHash } from '../injection/anti-feedback.js';
@@ -696,7 +698,8 @@ function isBusinessError(e: unknown): boolean {
     e instanceof SqlSecurityError ||
     e instanceof SqlExecutionError ||
     e instanceof ContentEditError ||
-    e instanceof FindingRefusedError
+    e instanceof FindingRefusedError ||
+    e instanceof LinksTimeLimitError
   );
 }
 
@@ -709,6 +712,7 @@ export function serializeBusinessError(e: unknown): Record<string, unknown> {
   if (e instanceof SqlSecurityError) return { error, code: 'SQL_REFUSED', violation: e.violation };
   if (e instanceof SqlExecutionError) return { error, code: 'SQL_ERROR' };
   if (e instanceof FindingRefusedError) return { error, code: 'FINDING_REFUSED' };
+  if (e instanceof LinksTimeLimitError) return { error, code: e.code };
   if (e instanceof ContentEditError) {
     return {
       error, code: 'CONTENT_EDIT', problem: e.problem, edit: e.edit,
@@ -776,6 +780,23 @@ export const UPDATE_LINKS_DESCRIPTION = "Each link as on `sams_write`; the whole
 export const SUPERSEDE_LINKS_DESCRIPTION = "Each link as on `sams_write`. This list is the entry's whole set of links, so it must hold every one you are keeping, not only the one you are adding, and the result names each link it removed. Giving it says the links hold for the text you are writing, so judge each one you keep against that text. To add or remove a link without saying anything about the others, use `links_change` instead. Omit both and the entry keeps the links it has; where the text changed, they are shown as carried. Declaring a different subject carries nothing.";
 export const SUPERSEDE_LINKS_CHANGE_DESCRIPTION = "Add or remove links without saying anything about the others. `add`: links to add, replacing any link with the same relation, target, place and quote. `remove`: links to drop, each named by its target; add `rel`, `at` or `quote` to drop only the links to that target that match, otherwise every link to it goes. Any you do not hold are reported. Removals apply first, so to correct a link, remove it and add the corrected one. Links you do not name keep their dates, and where the text changed they are shown as carried. Cannot be given together with `links`.";
 export const AS_ON_SUPERSEDE_DESCRIPTION = "As on `sams_supersede`.";
+
+// CP-stm-128 C9: `sams_links` (§3.5 item 13) and session 3's clause on `sams_search` (§3.5 item 8, ISC 18323). Each
+// text is defined once here and used by both registrations (this file and the dormant scaffold, plugin/mcp-bridge.ts).
+export const LINKS_DESCRIPTION = 'Follow the links agents record on entries, `relies_on` and `conflicts_with`. Ask one of: `entry_id`, what that entry relies on, and with `depth`, what those sources rely on in turn; `target`, which entries rely on or conflict with a given entry or project file; `gaps`, entries in a scope that record nothing they rely on, that record a conflict, or whose links were carried through a revision without being given again. Every result states what it covered and what it left out.';
+export const LINKS_ARGS = {
+  entry_id: "An entry, '<project>:<n>'. Returns what it relies on and what it conflicts with.",
+  target: 'An entry or a path in the project. Returns the entries whose links name it.',
+  quote: 'Words to narrow a target lookup: links whose own quote contains them or lies within them, and links that quote nothing.',
+  gaps: 'A scope to look through: type, section, tags, as on sams_search. With problems: true it also reads the files and lists entries whose links report a problem — a quote not found, a target missing, an entry replaced since it was checked.',
+  depth: 'Steps to follow along relies_on, 1 to 8, default 1. Works forward from entry_id and backward from target. Each step is listed with its level.',
+  check_files: 'With entry_id or target, read the files now to check quoted words. Default false: links are returned without a file check, reported as not checked.',
+  project_ids: 'As on sams_search.',
+  project_group: 'As on sams_search.',
+  cross_project: 'As on sams_search.',
+  output_cursor: READ_FROM_CONTINUE_WITH,
+} as const;
+export const SEARCH_LINKS_CLAUSE = 'Search does not read the links agents record on entries; `sams_links` lists them.';
 
 /**
  * CP-stm-128 §3.1: flat objects, a `rel` enum and optional strings, as CP-096 P12. Unlike CONTENT_EDIT_ITEM they pass
@@ -1305,6 +1326,54 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   // ─── Read Tools (all non-excluded agents) ──────────────────
+  // CP-stm-128 C9: follows the links recorded on entries (§3.4). Every agent's, as sams_search is; not a write tool.
+  const linksDepth = z.number().int({ error: LINKS_TOOL_MESSAGES.depthRange })
+    .min(1, { error: LINKS_TOOL_MESSAGES.depthRange }).max(8, { error: LINKS_TOOL_MESSAGES.depthRange });
+  tools.sams_links = {
+    description: LINKS_DESCRIPTION,
+    args: {
+      entry_id: z.string().optional().describe(LINKS_ARGS.entry_id),
+      target: z.string().optional().describe(LINKS_ARGS.target),
+      quote: z.string().optional().describe(LINKS_ARGS.quote),
+      gaps: z.object({
+        type: z.string().optional(),
+        section: z.string().optional(),
+        tags: z.array(z.string()).optional(),
+        problems: z.boolean().optional(),
+      }).optional().describe(LINKS_ARGS.gaps),
+      depth: linksDepth.optional().describe(LINKS_ARGS.depth),
+      check_files: z.boolean().optional().describe(LINKS_ARGS.check_files),
+      project_ids: z.array(z.string()).optional().describe(LINKS_ARGS.project_ids),
+      project_group: z.string().optional().describe(LINKS_ARGS.project_group),
+      cross_project: z.boolean().optional().describe(LINKS_ARGS.cross_project),
+      output_cursor: z.string().optional().describe(LINKS_ARGS.output_cursor),
+    },
+    execute: async args => {
+      try {
+        const { output_cursor: outputCursor, ...callArgs } = args;
+        const outcome = await followLinks({ db: deps.db, projectPath: deps.projectPath, federationDb: deps.federationDb }, callArgs as LinksQuery);
+        // One row per line, paged through every row of the first step (§3.4), as sams_citers pages.
+        const lined = formatLinedOutput(outcome.result, ['rows']);
+        const budget = readOutputBudget(deps.resolvedConfig);
+        // Ruling H: a time cut stands only on a result that fits one part and was not asked for from a cursor.
+        const onePart = outputCursor === undefined && utf8Length(lined) <= budget && lineCount(lined) <= READ_OUTPUT_MAX_LINES;
+        if (outcome.cutByTime && !onePart) throw new LinksTimeLimitError();
+        const rows = outcome.result.rows;
+        const ranges = itemRanges(lined, 1);
+        const fit = fitToolOutput(lined, {
+          budget, args: callArgs, outputCursor, how: READ_HOW_ENTRIES,
+          describe: ranges.length === rows.length
+            ? describeItems(ranges, i => ({ from: rows[i].from, ...(rows[i].target !== undefined ? { target: rows[i].target } : { gap: rows[i].gap }) }), 'rows')
+            : undefined,
+        });
+        return fit.text;
+      } catch (e: unknown) {
+        if (isBusinessError(e)) return JSON.stringify(serializeBusinessError(e));
+        return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+      }
+    },
+  };
+
   tools.sams_status = {
     description: "Inspect SAMS's recorded integrity and progress for this project or named registered projects: entries by embedding status and how many marked complete lack a stored vector, how many carry a session number ahead of the project's session count, the last recorded maintenance run and what it skipped, session-index cursors, status counts and the last run's outcome and write/claim failures, and cross-project notification counts. For this project only, it also reports the selected federation, this project's registration or their failure, this process's recorded embedding-service condition and session-pipeline status, not other running instances'. Read-only; lists anomalies found. An unreadable vector table gives an unknown count, not zero. A missing or unreadable session-index run record is unknown, not evidence of health. For cleanup-only runs or an embedding drain that did not run, indexing health is not established and undrained fields say 'not run'. These checks do not certify search completeness, index freshness or notification delivery. Also reports observed word-match-index mode (ready, degraded, needs-build, disabled, not-used-by-this-release or unknown), pending-row counts, retained search/fetch size against its 1 GB review point and degraded reads/record-write losses known to this process. Unavailable figures are unknown, not zero. It also lists curation candidates per project (entries awaiting a summary, oversized entries, groups identical after ignoring dates and whitespace, fragment clusters, entries merged three or more times, entries whose rated-useful evidence comes only from earlier versions' ratings, not renewed since written), up to ten each with counts; candidates are for review, not defects. Long entries in exact sections project-identity, project-status and standing-decisions are counted separately as long_by_design, not listed as oversized candidates. Each project's curation report also gives its sampled session-start fit (start_fit): whether recent starts showed model entries as summary lines for lack of room, the latest sample and its condition tag, and the current start-fit assessments and whether one covers it. Samples are compositions on observed start days, not every start; 'no record' means nothing has been sampled, not that the start fits. " + STATUS_CONSOLE_SENTENCE,
     args: {
@@ -1319,7 +1388,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.sams_search = {
-    description: 'Search and filter state entries. With query: ' + SEARCH_RANKING_DESCRIPTION + ' A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\'s UUID). A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Query ranking is selected for the whole request, and results are merged by score; an entry-ID query for this project still returns that entry. Searches that ask for other projects return sources: each project searched and how, and any that could not be searched or were searched only in part; a successful entry-ID lookup returns without sources. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant entries beyond the top results. Without query: structured metadata filter returning entries by modified_at DESC. Each result carries epistemic_status; an invalidated result also carries invalid_at and, when its current replacement can be determined, superseded_by: the ID of that replacement (absent means none was determined).' + SEARCH_LABEL_DESCRIPTION,
+    description: 'Search and filter state entries. With query: ' + SEARCH_RANKING_DESCRIPTION + ' A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\'s UUID). A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete. ' + SEARCH_LINKS_CLAUSE + ' project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Query ranking is selected for the whole request, and results are merged by score; an entry-ID query for this project still returns that entry. Searches that ask for other projects return sources: each project searched and how, and any that could not be searched or were searched only in part; a successful entry-ID lookup returns without sources. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant entries beyond the top results. Without query: structured metadata filter returning entries by modified_at DESC. Each result carries epistemic_status; an invalidated result also carries invalid_at and, when its current replacement can be determined, superseded_by: the ID of that replacement (absent means none was determined).' + SEARCH_LABEL_DESCRIPTION,
     args: {
       query: z.string().optional().describe('Search query (natural language or keywords)'),
       type: z.string().optional().describe('Filter by entry type'),

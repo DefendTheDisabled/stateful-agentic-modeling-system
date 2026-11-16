@@ -2281,7 +2281,7 @@ function metadataOnlySearch(
  * metadata filter — include_archived alone is baseline eligibility, not a request filter.
  * passesFilters remains the runtime boundary after fusion.
  */
-interface EntryFilterSql {
+export interface EntryFilterSql {
   predicates: string;
   params: (string | number)[];
   hasRequestFilter: boolean;
@@ -2289,7 +2289,8 @@ interface EntryFilterSql {
   diagnosticOnly?: boolean;
 }
 
-function entryFilterSql(input: SearchInput, replay?: SearchReplay): EntryFilterSql {
+/** Exported for `sams_links` gaps (CP-stm-128 C9), which scopes by the same filters. */
+export function entryFilterSql(input: SearchInput, replay?: SearchReplay): EntryFilterSql {
   if (replay) {
     // Every supported field is projected BEFORE every bounded arm. One JSON ID-set binding
     // shares the runtime predicate exactly, including nullable values and historical type.

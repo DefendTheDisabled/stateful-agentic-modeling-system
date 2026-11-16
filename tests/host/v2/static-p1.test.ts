@@ -8,7 +8,8 @@ const root = resolve(import.meta.dir, '../../..');
 // reviewed shared-code session-access.ts hunk as one commit (control/cp107-n21-cp125v05; porter ISC 18264).
 // CP-stm-132: re-pinned to 64c2ab50 plus exactly CP-132's mcp-bridge.ts hunk (control/cp107-cp132; porter ISC 19252).
 // CP-stm-108 purge fix: control 90569656 plus only the session-embeddings.ts purged-legacy guard (control/cp107-cp108-purge).
-const BUILD_N = '037d193d4e6d5b417d3c45e9d44a1d0ebac4184a';
+// CP-stm-128 stage 5: control 037d193d plus only CP-128's mcp-bridge.ts change (control/cp107-cp128; porter ISC 19333).
+const BUILD_N = 'e4b64a197eaa7661287c58e8c8a608186c68a243';
 export const protectedFiles = ['src/plugin-entry.ts', 'src/opencode-plugin.d.ts', 'src/plugin/config-hook.ts',
   'src/plugin/configured-roster.ts', 'src/plugin/liveness.ts', 'src/plugin/installer.ts', 'src/plugin/signal-registry.ts',
   'src/session/stored-history.ts', 'src/session/notice-marker.ts', 'src/session/session-access.ts',

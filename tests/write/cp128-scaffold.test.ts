@@ -1,6 +1,7 @@
 /**
- * CP-stm-128, the frozen surface (Principal, msg of Nov 16): the MCP definition scaffold (src/plugin/mcp-bridge.ts) is
- * protected and left without link arguments in stages 1-2. Writes made through it with no link argument must still
+ * CP-stm-128, the scaffold (src/plugin/mcp-bridge.ts): protected, and left without link arguments in stages 1-2; at
+ * stage 5 it mirrors the link arguments and sams_links in one change under a control re-pin (porter, ISC 19333), and
+ * its merge passes the registry handle. Writes made through it with no link argument must still
  * keep every stored link: an update and a supersede keep the set byte for byte (carried where the text changed), a
  * merge carries the union with each link's own fields unaltered, and a metadata-only update leaves the set untouched.
  * Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
@@ -8,7 +9,11 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
-import { create, linksOf, rawLinks, carried, writerDb, steppingClock, resetClock } from './cp128-fixture.js';
+import {
+  AS_ON_SUPERSEDE_DESCRIPTION, LINKS_ARGS, LINKS_DESCRIPTION, SEARCH_LINKS_CLAUSE, SUPERSEDE_LINKS_CHANGE_DESCRIPTION,
+  SUPERSEDE_LINKS_DESCRIPTION, UPDATE_LINKS_DESCRIPTION, WRITE_LINKS_DESCRIPTION,
+} from '../../src/plugin/tools.js';
+import { create, linksOf, rawLinks, carried, writerDb, steppingClock, resetClock, registry, OTHER } from './cp128-fixture.js';
 
 let db: Database;
 beforeEach(() => { db = writerDb(); steppingClock(); });
@@ -22,14 +27,50 @@ const C4 = { rel: 'relies_on', citation: 'Roe S. A replication. 2024.' };
 /** A link's own fields: everything but the marker, which says for which text it was given. */
 const own = ({ given_for: _marker, ...rest }: Record<string, unknown>) => rest;
 
-describe('the scaffold passes no link argument, and stored links are kept', () => {
-  test('the scaffold\'s write tools do not offer links (frozen in stages 1-2)', () => {
+describe('the scaffold mirrors the link arguments (stage 5, porter ISC 19333)', () => {
+  test('links on the four write tools and links_change on three, with the native texts; sams_links with its texts; the search clause', () => {
+    const properties = (name: string) => (tool(name).inputSchema as { properties: Record<string, any> }).properties;
+    expect(properties('sams_write').links.description).toBe(WRITE_LINKS_DESCRIPTION);
+    expect(properties('sams_write').links_change).toBeUndefined();
+    expect(properties('sams_update').links.description).toBe(UPDATE_LINKS_DESCRIPTION);
+    expect(properties('sams_update').links_change.description).toBe(AS_ON_SUPERSEDE_DESCRIPTION);
+    expect(properties('sams_supersede').links.description).toBe(SUPERSEDE_LINKS_DESCRIPTION);
+    expect(properties('sams_supersede').links_change.description).toBe(SUPERSEDE_LINKS_CHANGE_DESCRIPTION);
+    expect(properties('sams_merge').links.description).toBe(AS_ON_SUPERSEDE_DESCRIPTION);
+    expect(properties('sams_merge').links_change.description).toBe(AS_ON_SUPERSEDE_DESCRIPTION);
     for (const name of ['sams_write', 'sams_update', 'sams_supersede', 'sams_merge']) {
-      const properties = (tool(name).inputSchema as { properties: Record<string, unknown> }).properties;
-      expect(Object.keys(properties)).not.toContain('links');
-      expect(Object.keys(properties)).not.toContain('links_change');
+      const item = properties(name).links.items;
+      expect(item.required).toEqual(['rel']);
+      expect(item.properties.rel.enum).toEqual(['relies_on', 'conflicts_with']);
+      expect(Object.keys(item.properties)).toEqual(['rel', 'entry', 'file', 'citation', 'at', 'quote', 'checked', 'note']);
     }
+    expect(Object.keys(properties('sams_update').links_change.properties.remove.items.properties)).toEqual(['entry', 'file', 'citation', 'rel', 'at', 'quote']);
+    const links = tool('sams_links');
+    expect(links.description).toBe(LINKS_DESCRIPTION);
+    expect(Object.fromEntries(Object.entries((links.inputSchema as any).properties).map(([key, value]: [string, any]) => [key, value.description])))
+      .toEqual(Object.fromEntries(Object.entries(LINKS_ARGS).filter(([key]) => key !== 'output_cursor')));
+    expect(tool('sams_search').description).toContain(` ${SEARCH_LINKS_CLAUSE} project_ids (or project_group`);
   });
+
+  test('links given through the scaffold are stored, the merge resolves another project by its handle, and sams_links answers', async () => {
+    const target = (await create(db, 'A target.')).entry_id;
+    const written = await tool('sams_write').handler({ type: 'observation', content: 'Written through the scaffold.', skip_audn: true,
+      links: [{ rel: 'relies_on', entry: `cp106:${target.split(':').at(-1)}` }] }) as any;
+    expect(written.links.added).toHaveLength(1);
+    const fed = registry([[OTHER, 'other-project']]);
+    try {
+      const a = (await create(db, 'Source A.', [C1])).entry_id;
+      const b = (await create(db, 'Source B.')).entry_id;
+      const merged = await createMCPTools({ db, readDb: db, embeddingProvider: null, federationDb: fed }).find(t => t.name === 'sams_merge')!
+        .handler({ source_entry_ids: [a, b], content: 'Merged with a link to another project.', links_change: { add: [{ rel: 'relies_on', entry: 'other-project:3' }] } }) as any;
+      expect(linksOf(db, merged.new_entry_id).map(link => link.project)).toEqual([undefined, OTHER]);
+    } finally { fed.close(); }
+    const result = await tool('sams_links').handler({ target: `cp106:${target.split(':').at(-1)}` }) as any;
+    expect(result.rows.map((row: { from: string }) => row.from)).toEqual([`cp106:${written.entry_id.split(':').at(-1)}`]);
+  });
+});
+
+describe('the scaffold passes no link argument, and stored links are kept', () => {
 
   test('an update that changes metadata only leaves links byte-identical and reports nothing', async () => {
     const e = (await create(db, 'An entry with links.', [C1, F2])).entry_id;
