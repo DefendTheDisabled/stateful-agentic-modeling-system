@@ -6,7 +6,8 @@
  *
  * The rule this module exists to hold: a link an agent recorded is never lost or altered silently. A revision keeps
  * every link it was not told to drop and names every one it drops; a malformed or unresolvable link refuses the whole
- * write; strings are stored exactly as given and compared after trimming and NFC only.
+ * write (a removal naming an address no registered project resolves is reported as not held instead: it can match
+ * nothing); strings are stored exactly as given and compared after trimming and NFC only.
  *
  * Parsing (format rules and the registry lookup) runs before the write's transaction. Resolution against the links the
  * entry holds, the refusals that wait on it, and the application run inside the transaction, on the in-transaction
@@ -50,10 +51,22 @@ export interface StoredLink {
 
 // ─── Model-visible refusal texts (CP-stm-128 §3.5 item 14; `checked` as amended Nov 16) ───────────────────────
 
+/**
+ * The `rel` sentences without an item prefix. A host that validates the tool's schema itself (v2) refuses a wrong or
+ * missing `rel` before core sees it and prefixes the message with its own path, e.g. `- links[0].rel: `
+ * (core/src/tool/runtime.ts formatInputIssues at the running Core); the schema's enum carries these texts so that the
+ * agent is shown the same sentence on both hosts.
+ */
+export const RELATION_TEXTS = {
+  unknown: (value: string) =>
+    `\`rel\` must be \`relies_on\` or \`conflicts_with\`, not \`${value}\`. A relationship that needs its own reasoning is written as an entry that relies on both ends.`,
+  missing: () =>
+    'give `rel`: `relies_on` or `conflicts_with`. A relationship that needs its own reasoning is written as an entry that relies on both ends.',
+} as const;
+
 /** One home for every refusal text, so a wording change is one edit. `p` is the item's prefix, e.g. `links item 2`. */
 export const LINK_MESSAGES = {
-  unknownRelation: (p: string, value: string) =>
-    `${p}: \`rel\` must be \`relies_on\` or \`conflicts_with\`, not \`${value}\`. A relationship that needs its own reasoning is written as an entry that relies on both ends.`,
+  unknownRelation: (p: string, value: string) => `${p}: ${RELATION_TEXTS.unknown(value)}`,
   noTarget: (p: string) => `${p}: give exactly one of entry, file or citation.`,
   manyTargets: (p: string, fields: string[]) =>
     `${p}: has ${fields.length === 2 ? `both ${fields[0]} and ${fields[1]}` : `${fields.slice(0, -1).join(', ')} and ${fields.at(-1)}`}; give exactly one. A source outside the project is a citation; a path inside it is a file.`,
@@ -73,7 +86,7 @@ export const LINK_MESSAGES = {
     `${p}: '${path}' is outside the project. A source outside the project is a citation, written as you would cite it.`,
   lineSuffix: (p: string, file: string, at: string) => `${p}: put the place in \`at\`, not on the path: file '${file}', at '${at}'.`,
   checked: (p: string) =>
-    `${p}: \`checked\` must be a time with its UTC offset, such as '2026-11-11T09:30-06:00'. It records when the source was verified to say this, not when you wrote the link. If only the date is known, leave \`checked\` out and put the date in \`note\`. Whose verification it was goes in \`note\`.`,
+    `${p}: \`checked\` must be a time with its UTC offset or Z, such as '2026-11-11T09:30-06:00': when the source was verified to say this, not when you wrote the link. If the verification gave no time or no offset, do not supply one; leave \`checked\` out and put what it gave, and whose it was, in \`note\`.`,
   sameLink: (arg: string, first: number, second: number) =>
     `${arg} items ${first} and ${second} are the same link: same relation, target, place and quote. Give it once.`,
   malformedRemove: (p: string) =>
@@ -84,8 +97,7 @@ export const LINK_MESSAGES = {
   notList: (arg: string) => `\`${arg}\` must be a list.`,
   notObject: (p: string) => `${p}: a link is an object with \`rel\` and one of \`entry\`, \`file\` or \`citation\`.`,
   notText: (p: string, field: string) => `${p}: \`${field}\` must be text.`,
-  missingRelation: (p: string) =>
-    `${p}: give \`rel\`, \`relies_on\` or \`conflicts_with\`. A relationship that needs its own reasoning is written as an entry that relies on both ends.`,
+  missingRelation: (p: string) => `${p}: ${RELATION_TEXTS.missing()}`,
   changeShape: () => '`links_change` is an object with `add`, a list of links to add, and `remove`, a list of links to drop.',
   changeUnknownField: (field: string) => `\`links_change\`: unknown field \`${field}\`. It has \`add\` and \`remove\`.`,
   noChangeOnCreate: () => '`links_change` changes the links an entry holds; a new entry holds none. Give `links`.',
@@ -337,7 +349,10 @@ export type ResolvedRequest =
   | { mode: 'set'; items: ResolvedLink[] }
   | { mode: 'change'; add: ResolvedLink[]; remove: ResolvedRemove[] };
 
-function resolveTarget(target: ParsedTarget, label: string, context: ResolveContext): ResolvedTarget {
+/** The key of a remove item whose address no project resolves: it equals no stored link's key, so it matches nothing. */
+const NO_TARGET_KEY = '';
+
+function resolveTarget(target: ParsedTarget, label: string, context: ResolveContext, remove = false): ResolvedTarget {
   if (target.kind === 'citation') return { kind: 'citation', text: target.text, key: `c:${fold(target.text)}` };
   if (target.kind === 'file') return { kind: 'file', written: target.written, path: target.path, key: `f:${target.path}` };
   // Step 1: held links first, whatever the registry now says (§3.1, v1.2 rulings §1).
@@ -358,6 +373,9 @@ function resolveTarget(target: ParsedTarget, label: string, context: ResolveCont
   if (target.own) project = target.own;
   else if (target.registry?.status === 'resolved') project = target.registry.id;
   else if (target.registry?.status === 'unreadable') throw new ValidationError(LINK_MESSAGES.registryUnreadable(label, target.written), argOf(label));
+  // Ruling 5 (2026-11-16): the registry was read and named no project, so no held link can be meant (step 1 found
+  // none) and "not held" is true. A removal reports it; storing such an address (an add, a `links` list) is refused.
+  else if (remove && target.registry?.status === 'unresolved') return { kind: 'entry', written: target.written, n: target.n, key: NO_TARGET_KEY };
   else throw new ValidationError(LINK_MESSAGES.unresolvable(label, target.written), argOf(label));
   return { kind: 'entry', project, n: target.n, written: target.written, key: `e:${project.toLowerCase()}:${target.n}` };
 }
@@ -386,7 +404,7 @@ export function resolveLinkRequest(request: LinkRequest, context: ResolveContext
   if (request.mode === 'none') return request;
   if (request.mode === 'set') return { mode: 'set', items: resolveLinks(request.items, 'links', context) };
   const remove = request.remove.map(item => {
-    const target = resolveTarget(item.target, item.label, context);
+    const target = resolveTarget(item.target, item.label, context, true);
     const echo: NotHeldItem = { target: parsedTargetAsWritten(item.target), kind: item.target.kind,
       ...(item.rel !== undefined ? { rel: item.rel } : {}), ...(item.at !== undefined ? { at: item.at } : {}),
       ...(item.quote !== undefined ? { quote: item.quote } : {}) };
@@ -526,6 +544,14 @@ export interface PlanInput {
   reportCarried: boolean;
 }
 
+/**
+ * The plan of a write that gives no link argument to an entry holding no links (most writes): nothing to store or
+ * report, reached without the project lookup or the content hash a plan costs (dispositions of 2026-11-16, item 5).
+ */
+export function noLinksPlan(): LinkPlan {
+  return { links: [], value: null, result: undefined };
+}
+
 function fromResolved(item: ResolvedLink, recorded: string, marker: string): StoredLink {
   const t = item.target;
   return canonical({ rel: item.rel, kind: t.kind,
@@ -647,13 +673,19 @@ export function mergeUnion(sources: StoredLink[][], ownProject: string, sourceNu
   return { union, toSources: [...toSources.values()] };
 }
 
-/** `not_stored` (§3.3): only the submitted links the stored or suggested entry lacks, or holds with other `checked`/`note`. */
-export function notStoredLinks(request: ResolvedRequest, stored: StoredLink[]): Array<{ rel: LinkRelation; target: string; kind: LinkKind }> {
+/**
+ * `not_stored` (§3.3): the submitted links the stored or suggested entry lacks, or holds with other `checked`/`note`.
+ * `storedMarker`, given only for a hash duplicate (the stored text is the submitted text), adds the links it holds only
+ * as carried: the agent has just judged them against this text, and that judgment is recorded nowhere (ruling 6).
+ */
+export function notStoredLinks(request: ResolvedRequest, stored: StoredLink[], storedMarker: string | null = null,
+): Array<{ rel: LinkRelation; target: string; kind: LinkKind }> {
   if (request.mode !== 'set') return [];
   const held = new Map(stored.map(link => [linkIdentity(link), link]));
   return request.items.filter(item => {
     const link = held.get(item.identity);
-    return !link || link.checked !== item.checked || link.note !== item.note;
+    return !link || link.checked !== item.checked || link.note !== item.note
+      || (storedMarker !== null && link.given_for !== storedMarker);
   }).map(item => ({ rel: item.rel, kind: item.target.kind,
     target: item.target.kind === 'citation' ? item.target.text! : item.target.written! }));
 }
@@ -679,7 +711,8 @@ export function entryNumber(entryId: string): number {
  */
 export function requireLinksColumn(db: Database, request: LinkRequest): void {
   if (request.mode !== 'none' && !journalHasLinks(db)) {
-    throw new ValidationError('this database has no links column (migration 23 has not run); nothing was stored', 'links');
+    throw new ValidationError('this database has no links column (migration 23 has not run); nothing was stored',
+      request.mode === 'change' ? 'links_change' : 'links');
   }
 }
 
@@ -698,10 +731,19 @@ export function refuseLinkToNewNumber(request: ResolvedRequest, ownProject: stri
   if (self) throw new ValidationError(LINK_MESSAGES.self(self.label), 'links');
 }
 
-/** `not_stored` for a write that stored nothing: only when a `links` list named something the matched entry lacks. */
+/**
+ * `not_stored` for a write that stored nothing: only when a `links` list named something the matched entry lacks.
+ * `submittedHash` is the write's content_hash, given on the REINFORCE outcomes: where the matched entry's content_hash
+ * equals it, the match is a hash duplicate and a link it holds only as carried is listed too (ruling 6); the two
+ * outcomes that matched by meaning compare as before. One point read of the matched row.
+ */
 export function notStoredResult(db: Database, request: ResolvedRequest, matched: { id: number; entry_id: string },
-  why: NotStoredResult['why']): LinksResult | undefined {
-  if (request.mode !== 'set' || !request.items.length) return undefined;
-  const links = notStoredLinks(request, readStoredLinks(db, matched.id, matched.entry_id));
+  why: NotStoredResult['why'], submittedHash?: string): LinksResult | undefined {
+  if (request.mode !== 'set' || !request.items.length || !journalHasLinks(db)) return undefined;
+  const row = db.query<{ links: string | null; content: string; content_hash: string }, [number]>(
+    'SELECT links, content, content_hash FROM state_entries WHERE id = ?').get(matched.id);
+  const stored = parseStoredLinks(row?.links ?? null, matched.entry_id);
+  const marker = row && submittedHash !== undefined && row.content_hash === submittedHash ? contentMarker(row.content) : null;
+  const links = notStoredLinks(request, stored, marker);
   return links.length ? buildLinksResult({ not_stored: { entry_id: matched.entry_id, why, links } }) : undefined;
 }

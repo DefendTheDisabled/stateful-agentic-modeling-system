@@ -77,7 +77,7 @@ import { requireEntryId } from '../read/tools.js';
 import { findReplacement } from '../core/replacement.js';
 import { readSessionCounter } from '../core/session-clock.js';
 import { readJournalImage, journalTimestamp, journalImageChanges, stampWriteId, RETIREMENT_FIELD_ORDER, type JournalImage } from './history.js';
-import { contentMarker, entryNumber, linkClock, mergeUnion, parseLinkRequest, parseStoredLinks, placeLinksKey, planLinks,
+import { contentMarker, entryNumber, linkClock, mergeUnion, noLinksPlan, parseLinkRequest, parseStoredLinks, placeLinksKey, planLinks,
   readStoredLinks, requireLinksColumn, resolveLinkRequest, type LinkPlan, type RemovedWhy, type StoredLink } from '../core/entry-links.js';
 import { ownProjectForms } from '../core/citations.js';
 
@@ -514,8 +514,9 @@ export async function updateEntry(
     // CP-stm-128 (ruling A): the links held are read here, inside the transaction, and the new set is computed from
     // them; the `links` clause joins the UPDATE only when the stored set changes.
     let linkPlan: LinkPlan | undefined;
-    if (linkRequest.mode !== 'none' || contentChanged) {
-      const held = parseStoredLinks(before.links ?? null, input.entry_id);
+    const held = linkRequest.mode !== 'none' || contentChanged ? parseStoredLinks(before.links ?? null, input.entry_id) : [];
+    // An entry holding no links, given no link argument, has nothing to plan (no project lookup, no hash).
+    if (linkRequest.mode !== 'none' || held.length > 0) {
       const resolved = resolveLinkRequest(linkRequest, { held, ownProject: ownProjectForms(db).canonical,
         selfNumbers: [entryNumber(entry.entry_id)], replacedNumbers: [] });
       linkPlan = planLinks({ request: resolved, base: held, dropped: [],
@@ -540,9 +541,14 @@ export async function updateEntry(
         ...(warnings.length ? { warnings } : {}) }, linkPlan?.result);
     }
 
+    // CP-stm-128 (audit S1): when `links` is the update's only stored change, no column the full-text index reads is
+    // set, and its column-scoped update trigger (base DDL; migration 9) does not fire. The index is then left alone:
+    // no trigger drop, no manual sync, no recreate. Every other update keeps the path below unchanged.
+    const linksOnly = fieldsChanged.length === 1 && fieldsChanged[0] === 'links';
+
     // Temporarily disable FTS5 update trigger to avoid SQLITE_CORRUPT_VTAB
     // (bun:sqlite has known issues with FTS5 content-sync triggers on UPDATE)
-    db.exec('DROP TRIGGER IF EXISTS state_entries_fts_update');
+    if (!linksOnly) db.exec('DROP TRIGGER IF EXISTS state_entries_fts_update');
 
     // UPDATE state_entries
     // CP-stm-089 G3: the version and currency are checked again inside the transaction. A row changed or retired
@@ -562,23 +568,23 @@ export async function updateEntry(
       throw new VersionConflictError(input.entry_id, input.version, current.version);
     }
 
-    // Manually sync FTS5: delete old, insert new
-    db.run(
+    // Manually sync FTS5: delete old, insert new (a links-only update set none of these columns: ftsNew is ftsOld)
+    if (!linksOnly) db.run(
       `INSERT INTO state_entries_fts(state_entries_fts, rowid, title, content, section, tags, triggers)
        VALUES ('delete', ?, ?, ?, ?, ?, ?)`,
       [ftsOld.id, ftsOld.title, ftsOld.content, ftsOld.section, ftsOld.tags, ftsOld.triggers]
     );
-    const ftsNew = db.query<{ title: string | null; content: string; section: string | null; tags: string | null; triggers: string | null }, [number]>(
+    const ftsNew = linksOnly ? ftsOld : db.query<{ title: string | null; content: string; section: string | null; tags: string | null; triggers: string | null }, [number]>(
       `SELECT title, content, section, tags, triggers FROM state_entries WHERE id = ?`
     ).get(entry.id)!;
-    db.run(
+    if (!linksOnly) db.run(
       `INSERT INTO state_entries_fts(rowid, title, content, section, tags, triggers)
        VALUES (?, ?, ?, ?, ?, ?)`,
       [entry.id, ftsNew.title, ftsNew.content, ftsNew.section, ftsNew.tags, ftsNew.triggers]
     );
 
-    // Recreate the trigger for future operations
-    db.exec(`
+    // Recreate the trigger for future operations (its text, stored in sqlite_master, is unchanged)
+    if (!linksOnly) db.exec(`
       CREATE TRIGGER IF NOT EXISTS state_entries_fts_update
       AFTER UPDATE OF title, content, section, tags, triggers ON state_entries BEGIN
         INSERT INTO state_entries_fts(state_entries_fts, rowid, title, content, section, tags, triggers)
@@ -920,12 +926,16 @@ export async function supersedeEntry(
 
     // CP-stm-128 §3.3: the successor's links. Without a links argument the predecessor's carry, with their dates and
     // markers (carried where the text differs); a different subject carries none, and each is named as removed.
-    const resolvedLinks = resolveLinkRequest(linkRequest, { held, ownProject: ownProjectForms(db).canonical,
-      selfNumbers: [newSeq], replacedNumbers: [entryNumber(oldEntry.entry_id)] });
-    const differentSubject = input.different_subject === true;
-    linkPlan = planLinks({ request: resolvedLinks, base: differentSubject ? [] : held,
-      dropped: differentSubject ? held.map(link => ({ link, why: 'different subject' as const })) : [],
-      marker: contentMarker(newContent), now: linkClock(), reportCarried: true });
+    // A predecessor holding no links, superseded with no link argument, has nothing to plan (no lookup, no hash).
+    if (linkRequest.mode === 'none' && held.length === 0) linkPlan = noLinksPlan();
+    else {
+      const resolvedLinks = resolveLinkRequest(linkRequest, { held, ownProject: ownProjectForms(db).canonical,
+        selfNumbers: [newSeq], replacedNumbers: [entryNumber(oldEntry.entry_id)] });
+      const differentSubject = input.different_subject === true;
+      linkPlan = planLinks({ request: resolvedLinks, base: differentSubject ? [] : held,
+        dropped: differentSubject ? held.map(link => ({ link, why: 'different subject' as const })) : [],
+        marker: contentMarker(newContent), now: linkClock(), reportCarried: true });
+    }
     const linkColumn = linkPlan.value !== null ? ', links' : '';
 
     // Build metadata
@@ -1339,18 +1349,23 @@ export async function mergeEntries(
     // CP-stm-128 §3.3 (ruling A, ruling G): each source's links, read inside the transaction before the merged INSERT.
     // Without a links argument their union carries, less links to a merged source; every carried link is carried.
     const sourceLinks = sourceEntries.map(source => readStoredLinks(db, source.id, source.entry_id));
-    const ownProject = ownProjectForms(db).canonical;
-    const sourceNumbers = sourceEntries.map(source => entryNumber(source.entry_id));
-    const { union, toSources } = mergeUnion(sourceLinks, ownProject, sourceNumbers);
-    const resolvedLinks = resolveLinkRequest(linkRequest, { held: sourceLinks.flat(), ownProject,
-      selfNumbers: [newSeq], replacedNumbers: sourceNumbers });
-    const differentSubject = input.different_subject === true;
-    const dropped: Array<{ link: StoredLink; why: RemovedWhy }> = [
-      ...(differentSubject ? union.map(link => ({ link, why: 'different subject' as const })) : []),
-      ...toSources.map(link => ({ link, why: 'points at a merged source' as const })),
-    ];
-    const linkPlan = planLinks({ request: resolvedLinks, base: differentSubject ? [] : union, dropped,
-      marker: contentMarker(input.content), now: linkClock(), reportCarried: true });
+    // Sources holding no links, merged with no link argument: nothing to plan (no lookup, no hash).
+    let linkPlan: LinkPlan;
+    if (linkRequest.mode === 'none' && sourceLinks.every(links => links.length === 0)) linkPlan = noLinksPlan();
+    else {
+      const ownProject = ownProjectForms(db).canonical;
+      const sourceNumbers = sourceEntries.map(source => entryNumber(source.entry_id));
+      const { union, toSources } = mergeUnion(sourceLinks, ownProject, sourceNumbers);
+      const resolvedLinks = resolveLinkRequest(linkRequest, { held: sourceLinks.flat(), ownProject,
+        selfNumbers: [newSeq], replacedNumbers: sourceNumbers });
+      const differentSubject = input.different_subject === true;
+      const dropped: Array<{ link: StoredLink; why: RemovedWhy }> = [
+        ...(differentSubject ? union.map(link => ({ link, why: 'different subject' as const })) : []),
+        ...toSources.map(link => ({ link, why: 'points at a merged source' as const })),
+      ];
+      linkPlan = planLinks({ request: resolvedLinks, base: differentSubject ? [] : union, dropped,
+        marker: contentMarker(input.content), now: linkClock(), reportCarried: true });
+    }
     const linkColumn = linkPlan.value !== null ? ', links' : '';
 
     // Foundational: OR of source foundational flags

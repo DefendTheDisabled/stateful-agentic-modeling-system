@@ -74,6 +74,7 @@ import type {
 } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
 import { parseMigrationSource } from '../write/migration-source.js';
+import { LINK_RELATIONS, RELATION_TEXTS } from '../core/entry-links.js';
 import { hybridSearch, searchOffset, type DeliveredEntryState, type EntryPresentationFacts, type OwlSinkOut, type SearchCallObservation, type StateSearchPage } from '../read/search.js';
 import { owlRenderingOf, presentSearchPage, type SearchPage } from './search-page.js';
 import {
@@ -769,7 +770,7 @@ export const EDIT_ANCHOR_DESCRIPTION = "insert_after, insert_before: exact text 
 export const EDIT_TEXT_DESCRIPTION = "insert_after, insert_before: the text to add. append: the text to add at the end as a new paragraph; SAMS adds line breaks until a blank line separates it";
 
 // CP-stm-128: the link arguments of the write tools (session 5's trimmed texts, landing/stage2/tools/tool-texts-trimmed.md).
-export const WRITE_LINKS_DESCRIPTION = "What this entry relies on, and what conflicts with it: your judgment, recorded, not inferred by SAMS. Each link has `rel` - `relies_on`, or `conflicts_with` for a source that does not fit with a claim the entry still makes, or counts against it - and exactly one target: `entry` (`<project>:<n>`), `file` (a path in this project), or `citation` (a source outside the project, written as you would cite it). Optional: `at`, where in the target (a page, section, line, paragraph or timestamp); `quote`, words taken from the target; `checked`, the time the target was verified to say this, by you or in a verification the request reports (whose it was goes in `note`); `note`, a few words on why it bears. SAMS records them, reports whether a quote is present in the file and whether a cited entry is still current, and never judges that a source supports the entry.";
+export const WRITE_LINKS_DESCRIPTION = "What this entry relies on, and what conflicts with it: your judgment, recorded, not inferred by SAMS. Each link has `rel` — `relies_on`, or `conflicts_with` for a source that does not fit with a claim the entry still makes, or counts against it — and exactly one target: `entry` (`<project>:<n>`), `file` (a path in this project), or `citation` (a source outside the project, written as you would cite it). Optional: `at`, where in the target (a page, section, line, paragraph or timestamp); `quote`, words taken from the target; `checked`, the time the target was verified to say this, by you or in a verification the request reports (whose it was goes in `note`); `note`, a few words on why it bears. SAMS records them, reports whether a quote is present in the file and whether a cited entry is still current, and never judges that a source supports the entry.";
 export const UPDATE_LINKS_DESCRIPTION = "Each link as on `sams_write`; the whole set, as on `sams_supersede`.";
 export const SUPERSEDE_LINKS_DESCRIPTION = "Each link as on `sams_write`. This list is the entry's whole set of links, so it must hold every one you are keeping, not only the one you are adding, and the result names each link it removed. Giving it says the links hold for the text you are writing, so judge each one you keep against that text. To add or remove a link without saying anything about the others, use `links_change` instead. Omit both and the entry keeps the links it has; where the text changed, they are shown as carried. Declaring a different subject carries nothing.";
 export const SUPERSEDE_LINKS_CHANGE_DESCRIPTION = "Add or remove links without saying anything about the others. `add`: links to add, replacing any link with the same relation, target, place and quote. `remove`: links to drop, each named by its target; add `rel`, `at` or `quote` to drop only the links to that target that match, otherwise every link to it goes. Any you do not hold are reported. Removals apply first, so to correct a link, remove it and add the corrected one. Links you do not name keep their dates, and where the text changed they are shown as carried. Cannot be given together with `links`.";
@@ -779,9 +780,17 @@ export const AS_ON_SUPERSEDE_DESCRIPTION = "As on `sams_supersede`.";
  * CP-stm-128 §3.1: flat objects, a `rel` enum and optional strings, as CP-096 P12. Unlike CONTENT_EDIT_ITEM they pass
  * unknown keys through: a host that parses arguments (v2) would otherwise strip a key such as `lines` before core can
  * name it, and the link would be stored without the place the agent gave. Core validates every field.
+ *
+ * The enum stays (ruling 3 of 2026-11-16: a listed pair prevents most wrong relations), and carries core's own
+ * sentences: a host that validates the schema (v2) refuses a wrong or missing `rel` with the schema's message under its
+ * own path prefix, so without them the agent would see only the validator's default text.
  */
+const RELATION = z.enum(LINK_RELATIONS, {
+  error: issue => issue.input === undefined ? RELATION_TEXTS.missing()
+    : RELATION_TEXTS.unknown(typeof issue.input === 'string' ? issue.input : JSON.stringify(issue.input)),
+});
 const LINK_ITEM = z.object({
-  rel: z.enum(['relies_on', 'conflicts_with']),
+  rel: RELATION,
   entry: z.string().optional(),
   file: z.string().optional(),
   citation: z.string().optional(),
@@ -794,7 +803,7 @@ const LINK_REMOVE_ITEM = z.object({
   entry: z.string().optional(),
   file: z.string().optional(),
   citation: z.string().optional(),
-  rel: z.enum(['relies_on', 'conflicts_with']).optional(),
+  rel: RELATION.optional(),
   at: z.string().optional(),
   quote: z.string().optional(),
 }).passthrough();

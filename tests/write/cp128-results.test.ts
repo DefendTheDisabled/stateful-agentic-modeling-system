@@ -11,7 +11,7 @@ import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../../src
 import { computeSHA256 } from '../../src/write/pipeline.js';
 import { normalizeForHashing } from '../../src/injection/anti-feedback.js';
 import { LINK_ECHO_BYTES } from '../../src/core/entry-links.js';
-import { create, update, linksOf, writerDb, steppingClock, resetClock } from './cp128-fixture.js';
+import { create, update, linksOf, registry, writerDb, steppingClock, resetClock, OTHER } from './cp128-fixture.js';
 
 let db: Database;
 beforeEach(() => { db = writerDb(); steppingClock(); });
@@ -75,9 +75,21 @@ describe('A4: caps, more and echoed strings', () => {
     const heavy = '"\\'.repeat(100);
     const second = await create(db, 'Heavy.', [{ rel: 'relies_on', citation: heavy }]);
     expect(escaped(second.links!.added![0].target)).toBeLessThanOrEqual(LINK_ECHO_BYTES);
-    // An entry address is never cut.
-    const address = `${'a'.repeat(150)}:1`;
-    expect(address.length).toBeGreaterThan(LINK_ECHO_BYTES);
+  });
+  test('audit S2: an entry address is never cut, while a citation and a file path of the same length are', async () => {
+    const name = `p${'-long-project-name'.repeat(9)}`;
+    const address = `${name}:1`;
+    expect(escaped(address)).toBeGreaterThan(LINK_ECHO_BYTES);
+    const fed = registry([[OTHER, name]]);
+    const out = await create(db, 'Links to a project with a long name.', [{ rel: 'relies_on', entry: address },
+      { rel: 'relies_on', citation: address.replace(':', ' ') }, { rel: 'relies_on', file: `${name}.md` }], fed);
+    const [entry, citation, file] = out.links!.added!;
+    expect(entry.target).toBe(address);
+    expect(citation.target.endsWith('…')).toBe(true);
+    expect(escaped(citation.target)).toBeLessThanOrEqual(LINK_ECHO_BYTES);
+    expect(file.target.endsWith('…')).toBe(true);
+    expect(linksOf(db, out.entry_id).map(link => link.project)).toEqual([OTHER, undefined, undefined]);
+    fed.close();
   });
   test('the worst case: every list full of heavy strings stays within its maximum and the result under 40,000 bytes', async () => {
     const heavy = (tag: string) => `${tag}"\\§–“”${'"\\§'.repeat(60)}`;
@@ -133,6 +145,57 @@ describe('A4: not_stored on the three outcomes that store nothing', () => {
     expect(out.action).toBe('REINFORCE');
     expect(out.links).toEqual({ not_stored: { entry_id: concurrent, why: 'the text matched this stored entry',
       links: [{ rel: 'relies_on', target: 'Source number 1.', kind: 'citation' }] } });
+  });
+  test('audit S2: not_stored at its own cap: twelve listed, more counts the rest, within its 2,300-byte maximum', async () => {
+    const stored = await create(db, 'The duplicate with many links.');
+    const heavy = (n: number) => ({ rel: 'conflicts_with', citation: `${n}"\\§–“”${'"\\§'.repeat(60)}` });
+    const out = await writeEntry(db, { type: 'observation', content: 'The duplicate with many links.', links: Array.from({ length: 15 }, (_, i) => heavy(i)) }, new WriterProvider());
+    expect(out.action).toBe('REINFORCE');
+    expect(out.links?.not_stored?.entry_id).toBe(stored.entry_id);
+    expect(out.links?.not_stored?.links).toHaveLength(12);
+    expect(out.links!.not_stored!.links.map(item => item.target.split('"')[0])).toEqual(Array.from({ length: 12 }, (_, i) => String(i)));
+    expect(out.links?.more).toEqual({ not_stored: 3 });
+    for (const item of out.links!.not_stored!.links) expect(escaped(item.target)).toBeLessThanOrEqual(LINK_ECHO_BYTES);
+    expect(bytes(out.links!.not_stored)).toBeLessThanOrEqual(2_300);
+    expect(linksOf(db, stored.entry_id)).toEqual([]);
+  });
+  test('ruling 6: a hash duplicate lists a submitted link the stored entry holds only as carried; one held as given is not listed', async () => {
+    const stored = await create(db, 'Earlier words.', [C(1)]);
+    await update(db, stored.entry_id, { content: 'The same words.' });
+    await update(db, stored.entry_id, { links_change: { add: [C(2)] } });
+    const p = new WriterProvider();
+    const out = await writeEntry(db, { type: 'observation', content: 'The same words.', links: [C(1), C(2)] }, p);
+    expect(out.action).toBe('REINFORCE');
+    expect(out.links).toEqual({ not_stored: { entry_id: stored.entry_id, why: 'the text matched this stored entry',
+      links: [{ rel: 'relies_on', target: 'Source number 1.', kind: 'citation' }] } });
+    // The same text up to an ISO date is a hash duplicate whose stored link is given for the stored text: held, not listed.
+    const dated = await create(db, 'Checked on 2026-11-10 against the record.', [C(4)]);
+    const again = await writeEntry(db, { type: 'observation', content: 'Checked on 2026-11-16 against the record.', links: [C(4)] }, p);
+    expect(again.entry_id).toBe(dated.entry_id);
+    expect(again.links).toBeUndefined();
+  });
+  test('ruling 6 on AUDN\'s own hash check: a link the concurrent row holds as carried is listed', async () => {
+    const content = 'Words a concurrent write stored, with a link carried from its earlier text.';
+    const p = new WriterProvider();
+    let concurrent = '';
+    p.beforeReturn = async () => {
+      p.beforeReturn = undefined;
+      const hash = await computeSHA256(normalizeForHashing(content));
+      concurrent = (await create(db, 'the concurrent row\'s earlier text', [C(1)])).entry_id;
+      db.query('UPDATE state_entries SET content = ?, content_hash = ? WHERE entry_id = ?').run(content, hash, concurrent);
+    };
+    const out = await writeEntry(db, { type: 'observation', content, links: [C(1)] }, p);
+    expect(out.action).toBe('REINFORCE');
+    expect(out.links).toEqual({ not_stored: { entry_id: concurrent, why: 'the text matched this stored entry',
+      links: [{ rel: 'relies_on', target: 'Source number 1.', kind: 'citation' }] } });
+  });
+  test('ruling 6 does not reach a match by meaning: a suggested entry holding the link as carried does not list it', async () => {
+    const similar = await create(db, 'an earlier text of the suggested entry', [C(1)]);
+    await update(db, similar.entry_id, { content: 'zebras gallop silently across the plain' });
+    const out = await writeEntry(db, { type: 'observation', content: 'entirely different words here', section: 'observations', links: [C(1)] }, new WriterProvider());
+    expect(out.action).toBe('MERGE_SUGGESTED');
+    expect(out.similar_entry?.entry_id).toBe(similar.entry_id);
+    expect(out.links).toBeUndefined();
   });
   test('MERGE_SUGGESTED: names the suggested entry; placement before the duplicate-check note, else last', async () => {
     const similar = await create(db, 'zebras gallop silently across the plain', [C(1)]);

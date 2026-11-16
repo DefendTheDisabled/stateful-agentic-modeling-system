@@ -77,6 +77,26 @@ describe('A9: the journal image on a database with and without the column', () =
     expect(db.query("SELECT count(*) AS n FROM state_history WHERE field_changed = 'links'").get()).toEqual({ n: 0 });
   });
 
+  test('audit C2: a link argument on a database without the column is refused under the argument it came in, nothing stored', async () => {
+    const { db } = createTestDb(); opened.push(db);
+    db.query("INSERT OR REPLACE INTO project_meta(key,value) VALUES ('entry_sequence','0'), ('project_uuid','c1280000-0000-4000-8000-000000000003')").run();
+    const created = await writeEntry(db, { type: 'observation', content: 'An entry on an old fixture.', skip_audn: true }, null);
+    const message = 'this database has no links column (migration 23 has not run); nothing was stored';
+    const attempt = async (run: () => Promise<unknown>) => {
+      const before = Buffer.from(db.serialize());
+      const error = await run().then(() => null, (err: Error) => err);
+      expect(Buffer.from(db.serialize()).equals(before)).toBe(true);
+      return error?.message;
+    };
+    const link = { rel: 'relies_on' as const, citation: 'A source.' };
+    expect(await attempt(() => writeEntry(db, { type: 'observation', content: 'With a link.', links: [link] }, null)))
+      .toBe(`Validation error on field 'links': ${message}`);
+    expect(await attempt(() => updateEntry(db, { entry_id: created.entry_id, version: 1, links_change: { add: [link] }, reason: 'old' }, null)))
+      .toBe(`Validation error on field 'links_change': ${message}`);
+    expect(await attempt(() => supersedeEntry(db, { entry_id: created.entry_id, new_content: 'Next.', links_change: { add: [link] }, reason: 'old' }, null)))
+      .toBe(`Validation error on field 'links_change': ${message}`);
+  });
+
   test('a connection that read the old form reads links once migration 23 adds the column', () => {
     const db = migrated();
     db.exec(`DROP INDEX idx_entries_links_current; ALTER TABLE state_entries DROP COLUMN links; DELETE FROM schema_migrations WHERE version = 23;

@@ -87,3 +87,54 @@ describe('A2: unknown nested keys are refused on both hosts, never stripped', ()
     expect(linksOf(v2, id)[1]).toMatchObject({ at: 'p. 2', quote: 'words', checked: '2026-11-16T09:00-06:00', note: 'mine' });
   });
 });
+
+describe('ruling 3: a wrong or missing `rel` is refused by the v2 host with core\'s sentence', () => {
+  /**
+   * The lines the running Core shows the agent: it calls the schema's `~standard.validate` and writes each issue as
+   * `- <path>: <message>` (opencode_main-v2-a packages/core/src/tool/runtime.ts:63–99 at c347fd6d, decodeInput and
+   * formatInputIssues), then the arguments and "Update the arguments and call the tool again."
+   */
+  async function hostLines(input: { '~standard': { validate: (v: unknown) => unknown } }, value: unknown): Promise<string[]> {
+    const result = await input['~standard'].validate(value) as { issues?: Array<{ path?: Array<PropertyKey | { key: PropertyKey }>; message: string }> };
+    return (result.issues ?? []).slice(0, 5).map(issue => {
+      const path = issue.path?.reduce<string>((path, segment) => {
+        const key = typeof segment === 'object' ? segment.key : segment;
+        if (typeof key === 'number') return `${path}[${key}]`;
+        return path === '' ? String(key) : `${path}.${String(key)}`;
+      }, '') || 'root';
+      return `- ${path}: ${issue.message}`;
+    });
+  }
+  const reasoning = 'A relationship that needs its own reasoning is written as an entry that relies on both ends.';
+
+  test('sams_write, sams_update, sams_supersede and sams_merge: each link schema carries the sentence, and the fake host refuses with it', async () => {
+    const { host } = await world();
+    const tool = (name: string) => host.directTools().find(t => t.name === name)!;
+    // Each tool's required arguments, so that the link issue is the only one (the host shows at most five).
+    const base: Record<string, Record<string, unknown>> = {
+      sams_write: { type: 'observation', content: 'x' }, sams_update: { entry_id: 'cp106:1', version: 1 },
+      sams_supersede: { entry_id: 'cp106:1', reason: 'r' }, sams_merge: { content: 'x', source_entry_ids: ['cp106:1', 'cp106:2'] },
+    };
+    for (const name of ['sams_write', 'sams_update', 'sams_supersede', 'sams_merge']) {
+      const input = tool(name).input as never;
+      expect(await hostLines(input, { ...base[name], links: [C1, { rel: 'supports', file: 'a.md' }] })).toEqual([
+        `- links[1].rel: \`rel\` must be \`relies_on\` or \`conflicts_with\`, not \`supports\`. ${reasoning}`]);
+      expect(await hostLines(input, { ...base[name], links: [{ file: 'a.md' }] })).toEqual([
+        `- links[0].rel: give \`rel\`: \`relies_on\` or \`conflicts_with\`. ${reasoning}`]);
+      expect(await hostLines(input, { ...base[name], links: [{ rel: 7, file: 'a.md' }] })).toEqual([
+        `- links[0].rel: \`rel\` must be \`relies_on\` or \`conflicts_with\`, not \`7\`. ${reasoning}`]);
+    }
+    for (const name of ['sams_update', 'sams_supersede', 'sams_merge']) {
+      const input = tool(name).input as never;
+      expect(await hostLines(input, { ...base[name], links_change: { add: [{ rel: 'against', citation: 'X.' }] } })).toEqual([
+        `- links_change.add[0].rel: \`rel\` must be \`relies_on\` or \`conflicts_with\`, not \`against\`. ${reasoning}`]);
+      expect(await hostLines(input, { ...base[name], links_change: { remove: [{ citation: 'X.', rel: 'supports' }] } })).toEqual([
+        `- links_change.remove[0].rel: \`rel\` must be \`relies_on\` or \`conflicts_with\`, not \`supports\`. ${reasoning}`]);
+      // A remove item names its target without `rel`: its absence is no issue.
+      expect(await hostLines(input, { ...base[name], links_change: { remove: [{ citation: 'X.' }] } })).toEqual([]);
+    }
+    // The fake host parses with the same schema: its refusal carries the sentence too, and nothing reaches core.
+    await expect(host.invoke('sams_write', { type: 'observation', content: 'Wrong relation.', links: [{ rel: 'supports', file: 'a.md' }] }, call()))
+      .rejects.toThrow(`not \`supports\`. ${reasoning}`);
+  });
+});

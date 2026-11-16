@@ -33,7 +33,7 @@ import { samsDebug } from '../core/debug.js';
 import { readSessionCounter } from '../core/session-clock.js';
 import { maintainWrittenCoverage } from './search-coverage-maintenance.js';
 import { readJournalImage, journalTimestamp, journalImageChanges, stampWriteId } from './history.js';
-import { contentMarker, linkClock, notStoredResult, parseLinkRequest, placeLinksKey, planLinks, refuseLinkToNewNumber,
+import { contentMarker, linkClock, noLinksPlan, notStoredResult, parseLinkRequest, placeLinksKey, planLinks, refuseLinkToNewNumber,
   requireLinksColumn, resolveLinkRequest } from '../core/entry-links.js';
 import { ownProjectForms } from '../core/citations.js';
 
@@ -185,7 +185,8 @@ export async function processWritePipeline(
   // to the number this entry takes waits for that number, inside the transaction.
   const linkRequest = parseLinkRequest(input, { db, federationDb: options?.federationDb ?? null, allowChange: false });
   requireLinksColumn(db, linkRequest);
-  const ownProject = ownProjectForms(db).canonical;
+  // A write with no link argument does no link work at all: no project lookup here, no plan or hash below.
+  const ownProject = linkRequest.mode === 'none' ? '' : ownProjectForms(db).canonical;
   const links = resolveLinkRequest(linkRequest, { held: [], ownProject, selfNumbers: [], replacedNumbers: [] });
 
   // ─── Step 2: Assign defaults (§4.4) ──────────────────────────
@@ -249,8 +250,9 @@ export async function processWritePipeline(
     const reinforced = reinforceEntry(db, hashMatch.id, hashMatch.entry_id, hashMatch.title,
       hashMatch.version, 1.0, 'Exact content hash match (SHA-256)',
       actorType, actorId, directorSessionId, sessionContext);
-    // CP-stm-128: nothing is stored; the result names the submitted links the stored entry does not hold as given.
-    return placeLinksKey(reinforced, notStoredResult(db, links, hashMatch, 'the text matched this stored entry'));
+    // CP-stm-128: nothing is stored; the result names the submitted links the stored entry lacks, holds with other
+    // `checked`/`note`, or holds only as carried (this is the same text: ruling 6 of 2026-11-16).
+    return placeLinksKey(reinforced, notStoredResult(db, links, hashMatch, 'the text matched this stored entry', contentHash));
   }
 
   // ─── Step 9: Generate embedding (BEFORE transaction!) ─────────
@@ -298,8 +300,10 @@ export async function processWritePipeline(
       audnDecision.matchedEntryTitle, audnDecision.matchedEntryVersion!,
       audnDecision.similarity ?? 1.0, audnDecision.reason,
       actorType, actorId, directorSessionId, sessionContext);
+    // A hash match found here (a duplicate stored during the embedding wait) is a hash duplicate too; the stored row's
+    // content_hash, not this decision's reason text, tells the two kinds of REINFORCE apart.
     const notStored = notStoredResult(db, links, { id: audnDecision.matchedEntryId!, entry_id: audnDecision.matchedEntryEntryId! },
-      'the text matched this stored entry');
+      'the text matched this stored entry', contentHash);
     return { ...placeLinksKey(reinforced, notStored), ...duplicateNotes };
   }
 
@@ -381,8 +385,11 @@ export async function processWritePipeline(
       ?? 'unknown';
     const entryId = `${projectIdentity}:${newSeq}`;
     // CP-stm-128: the links this entry is created with, given for its text.
-    refuseLinkToNewNumber(links, ownProject, newSeq);
-    const linkPlan = planLinks({ request: links, base: [], dropped: [], marker: contentMarker(input.content), now: linkClock(), reportCarried: false });
+    let linkPlan = noLinksPlan();
+    if (links.mode !== 'none') {
+      refuseLinkToNewNumber(links, ownProject, newSeq);
+      linkPlan = planLinks({ request: links, base: [], dropped: [], marker: contentMarker(input.content), now: linkClock(), reportCarried: false });
+    }
     const linkColumn = linkPlan.value !== null ? ', links' : '';
 
     // Foreign writes observe the target clock inside this transaction. Local and

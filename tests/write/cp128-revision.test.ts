@@ -160,9 +160,65 @@ describe('A3: supersede', () => {
       [C1.citation, true], [F2.file, true], [C4.citation, false]]);
     expect(targets(out.links?.removed)).toEqual(['cp106:50']);
   });
+  test('audit S2: an explicit empty list leaves the successor with none, each named removed; the predecessor keeps its links', async () => {
+    const e = await three();
+    const before = rawLinks(db, e);
+    const out = await supersede(db, e, { new_content: 'The successor claim.', links: [] });
+    expect(rawLinks(db, out.new_entry_id)).toBeNull();
+    expect(out.links?.removed?.map(item => [item.target, item.why])).toEqual([
+      [C1.citation, 'left out of the list'], [F2.file, 'left out of the list'], ['cp106:50', 'left out of the list']]);
+    expect(out.links?.carried).toBeUndefined();
+    expect(rawLinks(db, e)).toBe(before);
+  });
 });
 
 describe('A3: merge', () => {
+  test('audit S2: an explicit empty list leaves the merged entry with none; every union link and the source link named', async () => {
+    const a = (await create(db, 'Source A.', [C1])).entry_id;                               // 101
+    const b = (await create(db, 'Source B.', [C4, { rel: 'relies_on', entry: 'cp106:101' }])).entry_id; // 102
+    const out = await merge(db, [a, b], { links: [] });
+    expect(rawLinks(db, out.new_entry_id)).toBeNull();
+    expect(out.links?.removed?.map(item => [item.target, item.why])).toEqual([
+      ['cp106:101', 'points at a merged source'], [C1.citation, 'left out of the list'], [C4.citation, 'left out of the list']]);
+  });
+  test('audit S2: different_subject with a links list: only the list, given for the merged text; the union is named removed', async () => {
+    const a = (await create(db, 'Source A.', [C1])).entry_id;
+    const b = (await create(db, 'Source B.', [C4])).entry_id;
+    const recordedA = linksOf(db, a)[0].recorded;
+    const out = await merge(db, [a, b], { different_subject: true, links: [C1, F2] });
+    const links = linksOf(db, out.new_entry_id);
+    expect(links.map(link => link.text ?? link.path)).toEqual([C1.citation, F2.file]);
+    expect(links.every(link => link.given_for === contentMarker('A merged text.'))).toBe(true);
+    // A new subject: a link given again is a new judgment, `added` with this write's date (ruling 2).
+    expect(links[0].recorded).not.toBe(recordedA);
+    expect(targets(out.links?.added)).toEqual([C1.citation, F2.file]);
+    expect(out.links?.removed?.map(item => [item.target, item.why])).toEqual([[C4.citation, 'different subject']]);
+  });
+  test('audit S2: different_subject with links_change: a remove names nothing held; an add is a new link', async () => {
+    const a = (await create(db, 'Source A.', [C1])).entry_id;
+    const b = (await create(db, 'Source B.', [C4])).entry_id;
+    const out = await merge(db, [a, b], { different_subject: true, links_change: { remove: [{ citation: C4.citation }], add: [F2] } });
+    expect(linksOf(db, out.new_entry_id).map(link => link.path)).toEqual([F2.file]);
+    expect(out.links?.not_held).toEqual([{ target: C4.citation, kind: 'citation' }]);
+    expect(targets(out.links?.added)).toEqual([F2.file]);
+    expect(out.links?.removed?.map(item => [item.target, item.why])).toEqual([[C1.citation, 'different subject'], [C4.citation, 'different subject']]);
+  });
+  test('audit S2: the merge copy is chosen by instant, not by text; equal instants keep the first listed source\'s copy', async () => {
+    const pair = async (first: string, second: string, tag: string) => {
+      const a = (await create(db, `Source A ${tag}.`, [{ ...C1, checked: first, note: 'first' }])).entry_id;
+      const b = (await create(db, `Source B ${tag}.`, [{ ...C1, checked: second, note: 'second' }])).entry_id;
+      return linksOf(db, (await merge(db, [a, b], { content: `Merged ${tag}.` })).new_entry_id)[0];
+    };
+    // 09:00-06:00 is 15:00Z, later than 14:30Z, though it sorts first as text.
+    expect(await pair('2026-11-11T09:00-06:00', '2026-11-11T14:30Z', 'offsets')).toMatchObject({ checked: '2026-11-11T09:00-06:00', note: 'first' });
+    expect(await pair('2026-11-11T14:30Z', '2026-11-11T09:00-06:00', 'reversed')).toMatchObject({ checked: '2026-11-11T09:00-06:00', note: 'second' });
+    // A fractional second decides.
+    expect(await pair('2026-11-11T15:00:00.250Z', '2026-11-11T15:00:00.100Z', 'fraction')).toMatchObject({ note: 'first' });
+    expect(await pair('2026-11-11T15:00:00.100Z', '2026-11-11T15:00:00.250Z', 'fraction2')).toMatchObject({ note: 'second' });
+    // Equal instants written with different offsets: the first listed source's copy, its own spelling.
+    expect(await pair('2026-11-11T09:00-06:00', '2026-11-11T15:00Z', 'equal')).toMatchObject({ checked: '2026-11-11T09:00-06:00', note: 'first' });
+    expect(await pair('2026-11-11T15:00Z', '2026-11-11T09:00-06:00', 'equal2')).toMatchObject({ checked: '2026-11-11T15:00Z', note: 'first' });
+  });
   test('no links argument: the union carries, less links to a merged source, every link carried', async () => {
     const a = (await create(db, 'Source A.', [C1, F2])).entry_id;                       // 101
     const b = (await create(db, 'Source B.', [C4, { rel: 'relies_on', entry: 'cp106:101' }, F2])).entry_id; // 102
@@ -288,6 +344,31 @@ describe('A3: corrections and remove matching', () => {
     expect(out.links).toEqual({ given: [{ rel: 'conflicts_with', target: QA.file, kind: 'file', recorded: linksOf(db, e)[0].recorded }] });
     expect(out.version).toBe(version);
     expect(out.fields_changed).toEqual([]);
+  });
+  test('ruling 4: a carried link given again unchanged is a stored change: the version bumps, the change is journaled, the link is given', async () => {
+    for (const [i, args] of [{ links_change: { add: [C1] } }, { links: [C1, C4] }].entries()) {
+      const e = (await create(db, `An account, number ${i}.`, [C1, C4])).entry_id;
+      await update(db, e, { content: `The account, revised (${i}).` });
+      await update(db, e, { links_change: { remove: [{ citation: C4.citation }], add: [C4] } });
+      const [c1Before] = linksOf(db, e);
+      expect(carried(db, e, c1Before)).toBe(true);
+      const raw = rawLinks(db, e);
+      const version = db.query<{ v: number }, [string]>('SELECT version AS v FROM state_entries WHERE entry_id = ?').get(e)!.v;
+      const out = await update(db, e, args);
+      const [c1After] = linksOf(db, e);
+      expect(out.version).toBe(version + 1);
+      expect(out.fields_changed).toEqual(['links']);
+      expect(c1After).toEqual({ ...c1Before, given_for: contentMarker(`The account, revised (${i}).`) });
+      expect(carried(db, e, c1After)).toBe(false);
+      expect(out.links?.given?.[0]).toEqual({ rel: 'relies_on', target: C1.citation, kind: 'citation', recorded: c1Before.recorded });
+      expect(out.links?.carried).toBeUndefined();
+      const rows = db.query('SELECT field_changed, old_value, new_value FROM state_history WHERE id = ?').all(out.history_id);
+      expect(rows).toEqual([{ field_changed: 'links', old_value: raw, new_value: rawLinks(db, e) }]);
+      // Given again a second time, nothing stored differs, the marker included: an empty write.
+      const repeat = await update(db, e, args);
+      expect(repeat.version).toBe(version + 1);
+      expect(repeat.fields_changed).toEqual([]);
+    }
   });
 });
 

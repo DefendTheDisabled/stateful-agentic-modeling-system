@@ -7,6 +7,10 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { LINK_MESSAGES as M } from '../../src/core/entry-links.js';
+import { createOpenCodeTools } from '../../src/plugin/tools.js';
+import { SessionManager } from '../../src/plugin/session.js';
+import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
+import { pendingObservationHost, pendingSessionOperations } from '../../src/host/v2/tools.js';
 import { OTHER, NEWCO, OWN, create, update, supersede, merge, linksOf, registry, refuses, writerDb, steppingClock, resetClock, id } from './cp128-fixture.js';
 
 let db: Database;
@@ -100,6 +104,27 @@ describe('A2: each refusal row of §3.1, in its §3.5 text, with nothing changed
       "links item 2: 'cp106:102' is an entry this one replaces; its successor already leads back to it, so mention it in the text if it matters.");
     // The number the write itself takes (the successor's) is the entry itself.
     await refuses(db, () => supersede(db, a, { links: [{ rel: 'relies_on', entry: 'cp106:103' }] }), 'links item 1: an entry cannot link to itself.');
+    await refuses(db, () => merge(db, [a, b], { links: [{ rel: 'relies_on', entry: 'cp106:103' }] }), 'links item 1: an entry cannot link to itself.');
+  });
+
+  test('audit S2: through the real sams_write, a link to the number the new entry takes is refused (ruling 1), nothing stored', async () => {
+    const tools = createOpenCodeTools({ db, readDb: db, embeddingProvider: null, sessionManager: new SessionManager(), federationDb: null,
+      projectPath: '/cp128', sessionDb: null, resolvedConfig: CONFIG_DEFAULTS, sessionOperations: pendingSessionOperations,
+      observationHost: pendingObservationHost } as never);
+    const ctx = { sessionID: 'ses_cp128', agent: 'state-manager', messageID: 'msg', abort: new AbortController().signal } as never;
+    // The handler's own bookkeeping (outside the write) may record the call; the entry tables and the number may not change.
+    const state = () => JSON.stringify([db.query('SELECT * FROM state_entries').all(), db.query('SELECT * FROM state_history').all(),
+      db.query("SELECT value FROM project_meta WHERE key = 'entry_sequence'").get()]);
+    const before = state();
+    const out = JSON.parse(await tools.sams_write.execute({ type: 'observation', content: 'Links to itself by its coming number.',
+      links: [ok, { rel: 'relies_on', entry: 'cp106:101' }] } as never, ctx));
+    expect(out.error).toContain('links item 2: an entry cannot link to itself.');
+    expect(state()).toBe(before);
+    // The next number, which this write does not take, is a well-formed link to an entry not yet written: stored.
+    const stored = JSON.parse(await tools.sams_write.execute({ type: 'observation', content: 'Links to the entry after it.',
+      links: [{ rel: 'relies_on', entry: 'cp106:102' }] } as never, ctx));
+    expect(stored.entry_id).toMatch(/:101$/);
+    expect(linksOf(db, stored.entry_id)[0]).toMatchObject({ project: OWN, n: 102 });
   });
 
   test('a file path that leaves the project; a line suffix, by script on the cases this project writes and near misses', async () => {
@@ -123,7 +148,8 @@ describe('A2: each refusal row of §3.1, in its §3.5 text, with nothing changed
 
   test('`checked` must be a time with its UTC offset; a bare time or a date alone is refused', async () => {
     const e = (await create(db, 'Entry one.')).entry_id;
-    const message = (p: string) => `${p}: \`checked\` must be a time with its UTC offset, such as '2026-11-11T09:30-06:00'. It records when the source was verified to say this, not when you wrote the link. If only the date is known, leave \`checked\` out and put the date in \`note\`. Whose verification it was goes in \`note\`.`;
+    // Session 5's wording (ISC 19341, Nov 16 12:54), superseding the brief's item 5 text.
+    const message = (p: string) => `${p}: \`checked\` must be a time with its UTC offset or Z, such as '2026-11-11T09:30-06:00': when the source was verified to say this, not when you wrote the link. If the verification gave no time or no offset, do not supply one; leave \`checked\` out and put what it gave, and whose it was, in \`note\`.`;
     for (const checked of ['2026-11-11T09:30', '2026-11-11', 'yesterday', '2026-02-30T09:30Z', '2026-11-11T25:00Z', '11/11/2026 09:30 -06:00']) {
       await refuses(db, () => update(db, e, { links: [{ rel: 'relies_on', citation: 'C.', checked }] }), message('links item 1'));
     }
@@ -154,7 +180,7 @@ describe('A2: each refusal row of §3.1, in its §3.5 text, with nothing changed
     await refuses(db, () => update(db, e, { links: ['x'] }), 'links item 1: a link is an object with `rel` and one of `entry`, `file` or `citation`.');
     await refuses(db, () => update(db, e, { links: [{ rel: 'relies_on', citation: 7 }] }), 'links item 1: `citation` must be text.');
     await refuses(db, () => update(db, e, { links: [{ citation: 'C.' }] }),
-      'links item 1: give `rel`, `relies_on` or `conflicts_with`. A relationship that needs its own reasoning is written as an entry that relies on both ends.');
+      'links item 1: give `rel`: `relies_on` or `conflicts_with`. A relationship that needs its own reasoning is written as an entry that relies on both ends.');
     await refuses(db, () => update(db, e, { links_change: [ok] }), '`links_change` is an object with `add`, a list of links to add, and `remove`, a list of links to drop.');
     await refuses(db, () => update(db, e, { links_change: { adds: [ok] } }), '`links_change`: unknown field `adds`. It has `add` and `remove`.');
   });
@@ -245,6 +271,40 @@ describe('A2: held links first (v1.2 rulings §1)', () => {
     await refuses(db, () => supersede(db, a, { links: [{ rel: 'relies_on', entry: 'nowhere:4' }] }, fed), text);
     await refuses(db, () => merge(db, [a, b], { links: [{ rel: 'relies_on', entry: 'nowhere:4' }] }, fed), text);
     fed.close();
+  });
+  test('ruling 5: a remove naming an address the registry read and found no project for is reported not held; the rest of the write is stored', async () => {
+    const fed = registry([[OTHER, 'other-project']]);
+    const nowhere = { entry: 'nowhere:4' };
+    const a = (await create(db, 'Entry A.', [ok], fed)).entry_id;
+    const b = (await create(db, 'Entry B.', [ok], fed)).entry_id;
+    const updated = await update(db, a, { content: 'Entry A, changed.',
+      links_change: { remove: [nowhere, { entry: 'Other-Project:2', rel: 'relies_on' }], add: [{ rel: 'conflicts_with', entry: 'other-project:3' }] } }, fed);
+    expect(updated.links?.not_held).toEqual([{ target: 'nowhere:4', kind: 'entry' }, { target: 'Other-Project:2', kind: 'entry', rel: 'relies_on' }]);
+    expect(updated.links?.added).toEqual([{ rel: 'conflicts_with', target: 'other-project:3', kind: 'entry' }]);
+    expect(updated.fields_changed).toEqual(expect.arrayContaining(['content', 'links']));
+    expect(linksOf(db, a).map(link => link.n ?? link.text)).toEqual([ok.citation, 3]);
+    const superseded = await supersede(db, a, { links_change: { remove: [{ ...nowhere, rel: 'conflicts_with', quote: 'q' }] } }, fed);
+    expect(superseded.links?.not_held).toEqual([{ target: 'nowhere:4', kind: 'entry', rel: 'conflicts_with', quote: 'q' }]);
+    expect(linksOf(db, superseded.new_entry_id)).toHaveLength(2);
+    const merged = await merge(db, [superseded.new_entry_id, b], { links_change: { remove: [nowhere] } }, fed);
+    expect(merged.links?.not_held).toEqual([{ target: 'nowhere:4', kind: 'entry' }]);
+    fed.close();
+  });
+  test('ruling 5 keeps the refusals where the system cannot answer, or the address would be stored', async () => {
+    const shared = registry([[NEWCO, 'dup'], ['c0000000-0000-4000-8000-0000000000cc', 'dup']]);
+    const e = (await create(db, 'Entry one.', [ok], shared)).entry_id;
+    const unresolvable = (p: string, address: string) => `${p}: '${address}' names no project SAMS can resolve. Use '<project>:<number>' with this project's name or the name of one registered project; a name two active projects share cannot be resolved.`;
+    // A name two active projects share: the registry cannot say which.
+    await refuses(db, () => update(db, e, { links_change: { remove: [{ entry: 'dup:3' }] } }, shared), unresolvable('links_change.remove item 1', 'dup:3'));
+    // A malformed address: a format refusal, made before the registry is read.
+    await refuses(db, () => update(db, e, { links_change: { remove: [{ entry: 'nowhere' }] } }, shared), unresolvable('links_change.remove item 1', 'nowhere'));
+    // An add, beside a remove the ruling now accepts, is still refused: storing it is not harmless.
+    await refuses(db, () => update(db, e, { links_change: { remove: [{ entry: 'nowhere:4' }], add: [{ rel: 'relies_on', entry: 'nowhere:4' }] } }, shared),
+      unresolvable('links_change.add item 1', 'nowhere:4'));
+    // The registry cannot be read.
+    await refuses(db, () => update(db, e, { links_change: { remove: [{ entry: 'nowhere:4' }] } }, null),
+      "links_change.remove item 1: 'nowhere:4' names another project, and the list of registered projects cannot be read now. Nothing was stored. Try again, or leave the link out and cite the entry in the text.");
+    shared.close();
   });
   test('a merge whose sources hold one written form under two projects refuses that address, naming both ID forms; each form is then accepted', async () => {
     const one = registry([[OTHER, 'shared-name']]);
