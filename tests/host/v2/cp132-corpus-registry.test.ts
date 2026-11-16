@@ -54,6 +54,21 @@ test('two activations in one process are both counted; each Cleanup removes only
   expect(after.estimated_mib).toBeLessThan(total.estimated_mib);
 });
 
+test('a project two activations both retain counts twice; an activation with no corpus adds zero', async () => {
+  const a = world('cp132-dup-a'), b = world('cp132-dup-b');
+  populate(a.db, 'cp132-dup'); populate(b.db, 'cp132-dup'); // the same project, retained once in each activation
+  const ownA = owlCorpusStatus(a.db), ownB = owlCorpusStatus(b.db), total = service(a.db);
+  expect(ownA.projects).toBe(1); expect(ownB.projects).toBe(1);
+  const entries = [...getOwlCorpusRegistry()!.entries.values()];
+  expect(total.projects).toBe(entries.reduce((n, entry) => n + entry.measure().projects, 0));
+  expect(total.projects).toBeGreaterThanOrEqual(2); // both copies, not one per project name
+  expect(total.estimated_mib).toBeGreaterThanOrEqual(Number(ownA.estimated_mib) + Number(ownB.estimated_mib) - 0.02);
+  const empty = world('cp132-dup-empty'), withEmpty = service(empty.db);
+  expect(withEmpty.activations).toBe(total.activations + 1);
+  expect(withEmpty.projects).toBe(total.projects);
+  expect(withEmpty.estimated_mib).toBe(total.estimated_mib);
+});
+
 test('a draining activation stays counted until its owned resources close', async () => {
   const activation = new Activation('cp132-drain', () => {}, 5), host = capabilities(activation, () => {});
   const db = createTestDb().db; seedProjectMeta(db); host.bindSearchCaches!(db);
