@@ -6,6 +6,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { LINKED_FROM_SQL } from '../../src/core/entry-links.js';
+import { LINKING_ENTRY_SQL, LINKING_FILE_SQL } from '../../src/read/navigation.js';
 import { LINKED_FROM_SCOPE } from '../../src/plugin/read-output-text.js';
 import { updateEntry } from '../../src/write/tools.js';
 import { create, update, supersede, merge, linksOf, writerDb, steppingClock, resetClock, provider, registry, OTHER } from './cp128-fixture.js';
@@ -141,5 +142,20 @@ describe('A4: a linked_from query that fails', () => {
     expect(db.query<{ content: string }, [string]>('SELECT content FROM state_entries WHERE entry_id = ?').get(target)!.content)
       .toBe('Changed despite the fault.');
     expect(linksOf(db, target)).toEqual([]);
+  });
+});
+
+describe('the linking-entry statements read the partial index of linked current entries', () => {
+  // Found by A11's first run: with `type IN (...)` the planner chose the type index and read every current entry's
+  // `links` past its content, 16 ms per write at 5,000 entries with none linked; through the partial index, 0.4 ms.
+  test('linked_from and both reverse lookups of sams_links: the plan names idx_entries_links_current, not the type index', async () => {
+    const target = (await create(db, 'The target.')).entry_id;
+    await create(db, 'Relies on it.', [to(target)]);
+    const plans = [[LINKED_FROM_SQL, '[1]'], [LINKING_ENTRY_SQL, '["cp106:1"]'], [LINKING_FILE_SQL, 'a.md']].map(([sql, param]) =>
+      db.query<{ detail: string }, [string]>(`EXPLAIN QUERY PLAN ${sql}`).all(param).map(row => row.detail).join(' | '));
+    for (const plan of plans) {
+      expect(plan).toContain('idx_entries_links_current');
+      expect(plan).not.toContain('idx_entries_current_type');
+    }
   });
 });

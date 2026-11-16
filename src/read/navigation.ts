@@ -228,6 +228,24 @@ function hasLinksColumn(db: Database): boolean {
 }
 
 const TYPE_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
+/**
+ * The two linking-entry statements of a reverse lookup: by entry (the keys are `<project form, lower case>:<n>`) and
+ * by file path. As with `LINKED_FROM_SQL`, the unary `+` on `type` lets the planner read the partial index of linked
+ * current entries instead of every current entry.
+ */
+export const LINKING_ENTRY_SQL = `
+      SELECT se.id, se.entry_id, se.content, se.invalid_at, se.links, j.value AS link
+      FROM state_entries se, json_each(se.links) j
+      WHERE se.links IS NOT NULL AND se.invalid_at IS NULL AND +se.type IN (${TYPE_LIST})
+        AND json_extract(j.value, '$.kind') = 'entry'
+        AND (lower(json_extract(j.value, '$.project')) || ':' || json_extract(j.value, '$.n')) IN (SELECT value FROM json_each(?))
+      ORDER BY se.id, j.key`;
+export const LINKING_FILE_SQL = `
+      SELECT se.id, se.entry_id, se.content, se.invalid_at, se.links, j.value AS link
+      FROM state_entries se, json_each(se.links) j
+      WHERE se.links IS NOT NULL AND se.invalid_at IS NULL AND +se.type IN (${TYPE_LIST})
+        AND json_extract(j.value, '$.kind') = 'file' AND json_extract(j.value, '$.path') = ?
+      ORDER BY se.id, j.key`;
 const numberOf = (entryId: string) => Number(entryId.slice(entryId.lastIndexOf(':') + 1));
 const display = (project: Project, entryId: string) => `${project.name}:${numberOf(entryId)}`;
 const byProjectThenNumber = (a: { project: Project; row: { entry_id: string } }, b: { project: Project; row: { entry_id: string } }) =>
@@ -564,13 +582,7 @@ class Call {
       }
     }
     if (!owner.size) return [];
-    const rows = project.db.query<EntryRow & { link: string }, [string]>(`
-      SELECT se.id, se.entry_id, se.content, se.invalid_at, se.links, j.value AS link
-      FROM state_entries se, json_each(se.links) j
-      WHERE se.links IS NOT NULL AND se.invalid_at IS NULL AND se.type IN (${TYPE_LIST})
-        AND json_extract(j.value, '$.kind') = 'entry'
-        AND (lower(json_extract(j.value, '$.project')) || ':' || json_extract(j.value, '$.n')) IN (SELECT value FROM json_each(?))
-      ORDER BY se.id, j.key`).all(JSON.stringify([...owner.keys()]));
+    const rows = project.db.query<EntryRow & { link: string }, [string]>(LINKING_ENTRY_SQL).all(JSON.stringify([...owner.keys()]));
     return rows.map(row => {
       const link = JSON.parse(row.link) as StoredLink;
       const who = owner.get(`${String(link.project).toLowerCase()}:${link.n}`)!;
@@ -580,12 +592,7 @@ class Call {
 
   /** The current entries of one project whose file links name `path` (normalised, as stored). */
   fileLinking(project: Project, path: string): Found[] {
-    const rows = project.db.query<EntryRow & { link: string }, [string]>(`
-      SELECT se.id, se.entry_id, se.content, se.invalid_at, se.links, j.value AS link
-      FROM state_entries se, json_each(se.links) j
-      WHERE se.links IS NOT NULL AND se.invalid_at IS NULL AND se.type IN (${TYPE_LIST})
-        AND json_extract(j.value, '$.kind') = 'file' AND json_extract(j.value, '$.path') = ?
-      ORDER BY se.id, j.key`).all(path);
+    const rows = project.db.query<EntryRow & { link: string }, [string]>(LINKING_FILE_SQL).all(path);
     const file: LevelEntry = { project, row: { id: 0, entry_id: path, content: '', invalid_at: null, links: null } };
     return rows.map(row => ({ project, row, link: JSON.parse(row.link) as StoredLink, names: file }));
   }

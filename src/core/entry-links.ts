@@ -812,12 +812,14 @@ export const LINKED_FROM_LISTED = 10;
 /**
  * The linking entries' one statement (§3.3): current entries of an active type whose stored links name one of the given
  * entry numbers. The project is matched afterwards against this database's own forms, so a database with no linking
- * row pays no project lookup.
+ * row pays no project lookup. The unary `+` on `type` keeps the planner off the type index, so that it reads the partial
+ * index of linked current entries (`idx_entries_links_current`); otherwise it walks every current entry and reads its
+ * `links` past the content (5,000 entries, none linked: 16 ms against 0.4 ms).
  */
 export const LINKED_FROM_SQL = `SELECT se.entry_id AS entry_id, json_extract(j.value, '$.rel') AS rel,
   json_extract(j.value, '$.project') AS project, json_extract(j.value, '$.n') AS n
   FROM state_entries se, json_each(se.links) j
-  WHERE se.links IS NOT NULL AND se.invalid_at IS NULL AND se.type IN (${ENTRY_TYPES.map(type => `'${type}'`).join(', ')})
+  WHERE se.links IS NOT NULL AND se.invalid_at IS NULL AND +se.type IN (${ENTRY_TYPES.map(type => `'${type}'`).join(', ')})
     AND json_extract(j.value, '$.kind') = 'entry'
     AND json_extract(j.value, '$.n') IN (SELECT value FROM json_each(?))`;
 
