@@ -7,7 +7,8 @@ const root = resolve(import.meta.dir, '../../..');
 // Independent v1-only control: the same five n21 no-ff merges, with no v2 changes (480d94cc), plus CP-stm-125 v0.5 E's
 // reviewed shared-code session-access.ts hunk as one commit (control/cp107-n21-cp125v05; porter ISC 18264).
 // CP-stm-132: re-pinned to 64c2ab50 plus exactly CP-132's mcp-bridge.ts hunk (control/cp107-cp132; porter ISC 19252).
-const BUILD_N = '9056965635a41c19356e1b510b123631bbd2c614';
+// CP-stm-108 purge fix: control 90569656 plus only the session-embeddings.ts purged-legacy guard (control/cp107-cp108-purge).
+const BUILD_N = '037d193d4e6d5b417d3c45e9d44a1d0ebac4184a';
 export const protectedFiles = ['src/plugin-entry.ts', 'src/opencode-plugin.d.ts', 'src/plugin/config-hook.ts',
   'src/plugin/configured-roster.ts', 'src/plugin/liveness.ts', 'src/plugin/installer.ts', 'src/plugin/signal-registry.ts',
   'src/session/stored-history.ts', 'src/session/notice-marker.ts', 'src/session/session-access.ts',
