@@ -263,4 +263,19 @@ describe('CP-132 files: requestSpaceWithScope', () => {
     expect('request' in fileSearchRegime(w.homes.get(OTHER)!.db, w.fed, OTHER, null, { space: 'nomic' })).toBe(false);
     expect(FILE_SEARCH_OBSERVATION_PAYLOAD_VERSION).toBe(3);
   });
+
+  test('an off-space home in scope sets nothing when the call\'s filters exclude its files (the status files sentence\'s condition)', async () => {
+    const w = await world({});
+    arrange(w.homes.get(LOCAL)!.db, 'files', 'active'); arrange(w.homes.get(GOOD)!.db, 'files', 'active'); // OTHER: legacy files table
+    const file = (id: string, category: string) => w.homes.get(id)!.db.query(
+      "INSERT INTO project_file_manifest(file_path,file_hash,file_mtime,file_size,file_category) VALUES (?, 'h', 0, 1, ?)").run(`${category}.md`, category);
+    file(LOCAL, 'spec'); file(GOOD, 'spec'); file(OTHER, 'config');
+    const p = queryProvider(), seen: FileRequestSpace[] = [];
+    const run = (input: Record<string, unknown>) => executeFileSearchAsync(w.local, { query: 'quillon', cross_project: true, ...input } as never, p,
+      { project_id: LOCAL }, w.fed, undefined, undefined, request => seen.push(request));
+    await run({ file_category: 'spec' }); // OTHER is in scope but has no matching file: the 8B request, no off_space
+    expect(seen.at(-1)).toEqual({ space: 'qwen3-8b' });
+    await run({}); // the same scope, OTHER's file now matches: nomic, with OTHER off-space
+    expect(seen.at(-1)!.space).toBe('nomic'); expect(seen.at(-1)!.off_space!.map(h => h.project_id)).toEqual([OTHER]);
+  });
 });

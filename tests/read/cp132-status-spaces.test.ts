@@ -67,7 +67,7 @@ describe('CP-132 federationSearchSpaces', () => {
       'Entries of 2 federation projects are not on Qwen3-8B, which 2 of 4 readable projects use: back (nomic), cli (nomic). '
         + 'A multi-project sams_search that includes any of them uses no Qwen3-8B meaning for any project it searches: nomic meaning where available, otherwise words only.',
       'Files of 2 federation projects are not on Qwen3-8B, which 2 of 4 readable projects use: back (nomic), cli (nomic). '
-        + 'A multi-project file_search that includes any of them uses no Qwen3-8B meaning for any project it searches: nomic meaning where available, otherwise words only.',
+        + 'A multi-project file_search in which any of them has files matching its filters uses no Qwen3-8B meaning for any project it searches: nomic meaning where available, otherwise words only.',
       'Space metadata of 1 federation project could not be read for this status: gone (Project database not found: gone). '
         + 'A multi-project sams_search that cannot open one of them uses no Qwen3-8B meaning for any project.',
     ]);

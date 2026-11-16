@@ -1,6 +1,7 @@
 /**
- * CP-stm-132 Part C: a v2 session_search that searched other projects' sessions says they were matched by words only.
- * Disclosure only: P7 formats, IndexNotReady/withheld behaviour and every result set are unchanged.
+ * CP-stm-132 Part C: a v2 session_search that searched other projects' sessions says they were searched by words only.
+ * Disclosure only: P7 formats, IndexNotReady/withheld behaviour and every result set are unchanged; the clause's bytes count
+ * toward the page budget like any note clause (a page at the budget defers its last row to the next page).
  * Author: Partner-Opus (ses_e1c8cbb72ffe61oLYOCOvMhinV) 2026-11-16T02:32-06:00
  *
  *   bun run test -- tests/host/v2/cp132-session-disclosure.test.ts
@@ -18,6 +19,7 @@ import { CONFIG_DEFAULTS } from '../../../src/plugin/config.js';
 import { meaningCue, withSemanticUnavailable, WORD_ONLY_CUE } from '../../../src/embedding/visibility.js';
 import { presentSessionSearch } from '../../../src/plugin/session-search-page.js';
 import { READ_NOTE_SESSION_SEARCH } from '../../../src/plugin/read-output-text.js';
+import { formatLinedOutput } from '../../../src/plugin/search-output.js';
 import { migratedDb } from '../../fixtures/cp108-families.js';
 import { ensureSessionFTS } from '../../session/session-test-helpers.js';
 import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
@@ -89,5 +91,26 @@ describe('CP-132 meaningCue: the remote-sessions clause', () => {
     const ownOnly = JSON.parse(presentSessionSearch({ results: [row] }, {}, options).text);
     expect(ownOnly.note).toBe(READ_NOTE_SESSION_SEARCH);
     expect('words_only_projects' in ownOnly).toBe(false);
+  });
+  // Audit M1 (2026-11-16T03-30_review_cp132-min-audit-gpt.md): the clause's bytes count toward the page's byte budget, like
+  // every note clause, so only a page already at the budget defers its last row to the next page, with next_offset saying so.
+  test('the clause fits inside the byte budget: identical rows with room; at the old fit boundary one row moves to the next page', () => {
+    const finish = (value: Record<string, unknown>) => formatLinedOutput(withSemanticUnavailable(value, null), ['results']);
+    const page = (n: number, extra: Record<string, unknown>) => {
+      const rows = Array.from({ length: n }, (_, i) => ({ session_id: 'ses_fixture', message_index: i, role: 'assistant',
+        content_excerpt: 'x'.repeat(280), score: 1 / (i + 1), match_type: 'keyword', project_name: 'remote' }));
+      const presented = presentSessionSearch({ results: rows, ...extra }, {}, { offset: 0, limit: n, budget: 49_152, finish });
+      expect(Buffer.byteLength(presented.text)).toBeLessThanOrEqual(49_152);
+      return JSON.parse(presented.text) as { results: Array<{ message_index: number }>; next_offset: number | null; page: string };
+    };
+    // Room left: the same rows, page line and continuation as without the clause.
+    const roomy = page(100, {}), roomyRemote = page(100, { words_only_projects: ['remote'] });
+    expect(roomyRemote.results).toEqual(roomy.results); expect(roomyRemote.page).toBe(roomy.page);
+    expect(roomyRemote.next_offset).toBe(roomy.next_offset);
+    // At the boundary: one row fewer, and next_offset starts the next page at exactly the deferred row (none skipped).
+    const full = page(200, {}), fullRemote = page(200, { words_only_projects: ['remote'] });
+    expect(fullRemote.results.length).toBe(full.results.length - 1);
+    expect(fullRemote.results).toEqual(full.results.slice(0, -1));
+    expect(fullRemote.next_offset).toBe(fullRemote.results.length);
   });
 });

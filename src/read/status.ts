@@ -266,13 +266,16 @@ export function federationSearchSpaces(fed: Database, own: { uuid: string | null
       off_space: off.map(member => ({ project: member.name, project_id: member.id, active_space: member[key] })) };
   };
   const entries = consumer('state', id => owlParamsForSpace(id) !== null), files = consumer('files', llamaRequestSpace);
-  for (const [noun, tool, part] of [['Entries', 'sams_search', entries], ['Files', 'file_search', files]] as const) {
+  // Entries: every home in a sams_search's scope sets its space. Files: only homes whose files match the call's filters do
+  // (files/search.ts), so the files sentence names that condition (audit S3).
+  for (const [noun, call, part] of [['Entries', 'sams_search that includes any of them', entries],
+    ['Files', 'file_search in which any of them has files matching its filters', files]] as const) {
     if (!part.off_space.length || part.space === null) continue;
     const model = modelName(part.space);
     anomalies.push(`${noun} of ${part.off_space.length} federation project${part.off_space.length === 1 ? ' are' : 's are'} not on ${model}, `
       + `which ${part.on_space} of ${readable.length} readable projects use: `
-      + `${part.off_space.map(member => `${member.project} (${modelName(member.active_space)})`).join(', ')}. A multi-project ${tool} `
-      + `that includes any of them uses no ${model} meaning for any project it searches: nomic meaning where available, otherwise words only.`);
+      + `${part.off_space.map(member => `${member.project} (${modelName(member.active_space)})`).join(', ')}. A multi-project ${call} `
+      + `uses no ${model} meaning for any project it searches: nomic meaning where available, otherwise words only.`);
   }
   if (unreadable.length) anomalies.push(`Space metadata of ${unreadable.length} federation project${unreadable.length === 1 ? '' : 's'} `
     + `could not be read for this status: ${unreadable.map(member => `${member.name} (${member.unreadable})`).join('; ')}.`
