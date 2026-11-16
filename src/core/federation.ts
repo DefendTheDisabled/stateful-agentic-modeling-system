@@ -1079,6 +1079,8 @@ export interface ResolvedTargetProject {
   dbPath: string;
   projectName: string;
   projectId: string;
+  /** CP-stm-128 §3.2: the project's registered folder, where a write's file links to it are checked. */
+  path: string;
 }
 
 /** Open cross-project write target connections, one per target file, each shared by the calls holding it (acquireTargetDb). */
@@ -1108,6 +1110,7 @@ export function resolveTargetProject(
     dbPath,
     projectName: row.name,
     projectId: row.id,
+    path: row.path,
   };
 }
 

@@ -73,6 +73,7 @@ import type {
   FileSearchOutput,
 } from '../types.js';
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../write/tools.js';
+import { handlerObservationContext, observeWriteLinks } from '../write/link-observations.js';
 import { parseMigrationSource } from '../write/migration-source.js';
 import { LINK_RELATIONS, RELATION_TEXTS } from '../core/entry-links.js';
 import { hybridSearch, searchOffset, type DeliveredEntryState, type EntryPresentationFacts, type OwlSinkOut, type SearchCallObservation, type StateSearchPage } from '../read/search.js';
@@ -880,7 +881,9 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           deps.federationDb,
           projectUuid,
         );
-        return JSON.stringify(result);
+        // CP-stm-128 §3.2: observations on the links this write gave; never fails the stored write.
+        return JSON.stringify(await observeWriteLinks(result,
+          () => handlerObservationContext(deps, (args as { target_project?: string }).target_project)));
       } catch (e: unknown) {
         // CP-022.11: Only catch business errors; let unexpected errors propagate
         if (isBusinessError(e)) {
@@ -931,7 +934,9 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           sessionContext,
           deps.federationDb,
         );
-        return JSON.stringify(result);
+        // CP-stm-128 §3.2: observations on the links this write gave; never fails the stored write.
+        return JSON.stringify(await observeWriteLinks(result,
+          () => handlerObservationContext(deps, (args as { target_project?: string }).target_project)));
       } catch (e: unknown) {
         // CP-022.11: Only catch business errors; let unexpected errors propagate
         if (isBusinessError(e)) {
@@ -985,7 +990,9 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           deps.federationDb,
           projectUuid,
         );
-        return JSON.stringify(result);
+        // CP-stm-128 §3.2: observations on the links this write gave; never fails the stored write.
+        return JSON.stringify(await observeWriteLinks(result,
+          () => handlerObservationContext(deps, (args as { target_project?: string }).target_project)));
       } catch (e: unknown) {
         // CP-022.11: Only catch business errors; let unexpected errors propagate
         if (isBusinessError(e)) {
@@ -1027,7 +1034,8 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
           sessionContext,
           deps.federationDb, // CP-stm-128: link addresses naming another project
         );
-        return JSON.stringify(result);
+        // CP-stm-128 §3.2: observations on the links this write gave; never fails the stored write.
+        return JSON.stringify(await observeWriteLinks(result, () => handlerObservationContext(deps, undefined)));
       } catch (e: unknown) {
         // CP-022.11: Only catch business errors; let unexpected errors propagate
         if (isBusinessError(e)) {

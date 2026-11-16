@@ -34,7 +34,7 @@ import { readSessionCounter } from '../core/session-clock.js';
 import { maintainWrittenCoverage } from './search-coverage-maintenance.js';
 import { readJournalImage, journalTimestamp, journalImageChanges, stampWriteId } from './history.js';
 import { contentMarker, linkClock, noLinksPlan, notStoredResult, parseLinkRequest, placeLinksKey, planLinks, refuseLinkToNewNumber,
-  requireLinksColumn, resolveLinkRequest } from '../core/entry-links.js';
+  requireLinksColumn, resolveLinkRequest, finishLinks } from '../core/entry-links.js';
 import { ownProjectForms } from '../core/citations.js';
 
 interface WritePipelineOptions {
@@ -251,7 +251,8 @@ export async function processWritePipeline(
       hashMatch.version, 1.0, 'Exact content hash match (SHA-256)',
       actorType, actorId, directorSessionId, sessionContext);
     // CP-stm-128: nothing is stored; the result names the submitted links the stored entry lacks, holds with other
-    // `checked`/`note`, or holds only as carried (this is the same text: ruling 6 of 2026-11-16).
+    // `checked`/`note`, or holds only as carried (a normalized-hash duplicate: ruling 6 of 2026-11-16; the stored text can
+    // differ from the submitted text, so the marker is computed from the stored row's content).
     return placeLinksKey(reinforced, notStoredResult(db, links, hashMatch, 'the text matched this stored entry', contentHash));
   }
 
@@ -515,7 +516,7 @@ export async function processWritePipeline(
       warnings: summary.warnings,
       ...(embeddingNote ? { embedding: embeddingNote } : {}),
       ...duplicateNotes,
-    }, linkPlan.result);
+    }, finishLinks(linkPlan, undefined, { entry_id: entryId, version: 1 })); // a create lists no linking entries (§3.3)
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;

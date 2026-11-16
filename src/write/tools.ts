@@ -77,8 +77,9 @@ import { requireEntryId } from '../read/tools.js';
 import { findReplacement } from '../core/replacement.js';
 import { readSessionCounter } from '../core/session-clock.js';
 import { readJournalImage, journalTimestamp, journalImageChanges, stampWriteId, RETIREMENT_FIELD_ORDER, type JournalImage } from './history.js';
-import { contentMarker, entryNumber, linkClock, mergeUnion, noLinksPlan, parseLinkRequest, parseStoredLinks, placeLinksKey, planLinks,
-  readStoredLinks, requireLinksColumn, resolveLinkRequest, type LinkPlan, type RemovedWhy, type StoredLink } from '../core/entry-links.js';
+import { contentMarker, entryNumber, finishLinks, linkClock, linkedFrom, mergeUnion, noLinksPlan, parseLinkRequest, parseStoredLinks,
+  placeLinksKey, planLinks, readStoredLinks, requireLinksColumn, resolveLinkRequest, type LinkPlan, type RemovedWhy,
+  type StoredLink } from '../core/entry-links.js';
 import { ownProjectForms } from '../core/citations.js';
 
 
@@ -538,12 +539,13 @@ export async function updateEntry(
       if (current.version !== input.version) throw new VersionConflictError(input.entry_id, input.version, current.version);
       db.exec('ROLLBACK');
       return placeLinksKey<UpdateOutput>({ entry_id: input.entry_id, version: entry.version, fields_changed: [], history_id: 0,
-        ...(warnings.length ? { warnings } : {}) }, linkPlan?.result);
+        ...(warnings.length ? { warnings } : {}) }, finishLinks(linkPlan, undefined, { entry_id: input.entry_id, version: entry.version }));
     }
 
-    // CP-stm-128 (audit S1): when `links` is the update's only stored change, no column the full-text index reads is
-    // set, and its column-scoped update trigger (base DDL; migration 9) does not fire. The index is then left alone:
-    // no trigger drop, no manual sync, no recreate. Every other update keeps the path below unchanged.
+    // CP-stm-128 (audit S1): true when the update's change list is exactly ['links']; an update that also supplies a
+    // summary takes the ordinary path, even when the summary is unchanged. Then no column the full-text index reads is
+    // set, its column-scoped update trigger (base DDL; migration 9) does not fire, and the index is left alone: no
+    // trigger drop, no manual sync, no recreate. Every other update keeps the path below unchanged.
     const linksOnly = fieldsChanged.length === 1 && fieldsChanged[0] === 'links';
 
     // Temporarily disable FTS5 update trigger to avoid SQLITE_CORRUPT_VTAB
@@ -646,6 +648,13 @@ export async function updateEntry(
 
     db.exec('COMMIT');
 
+    // CP-stm-128 §3.3: the linking entries, first after COMMIT, when the text changed, the status became disputed or
+    // eliminated, or a links argument added or removed an identity. linkedFrom never throws (a failure is a fault word).
+    const statusFlagged = reportedFields.includes('epistemic_status')
+      && (input.epistemic_status === 'disputed' || input.epistemic_status === 'eliminated');
+    const linked = contentChanged || statusFlagged || (linkRequest.mode !== 'none' && !!linkPlan?.identitiesChanged)
+      ? linkedFrom(db, [{ entry_id: input.entry_id }]) : undefined;
+
     samsDebug.info('write', 'sams_update executed', { entryId: input.entry_id, version: newVersion, fieldsChanged: reportedFields });
 
     // Cross-project notification parity (CP-028.11)
@@ -695,7 +704,7 @@ export async function updateEntry(
       ...(embeddingNote ? { embedding: embeddingNote } : {}),
       // CP-stm-096 P9: the receipt only when edits changed the stored body.
       ...(editReceipt && contentChanged ? { content_edits: editReceipt } : {}),
-    }, linkPlan?.result);
+    }, finishLinks(linkPlan, linked, { entry_id: input.entry_id, version: newVersion }));
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
@@ -1051,6 +1060,8 @@ export async function supersedeEntry(
   }
 
   // A post-commit fault must not attempt to roll back a durable replacement or mask its own error.
+  // CP-stm-128 §3.3: every supersede lists the entries whose links name the old entry, first after COMMIT.
+  const linked = linkedFrom(db, [{ entry_id: oldEntry.entry_id }]);
   samsDebug.info('write', 'sams_supersede executed', { oldEntryId: input.entry_id, newEntryId, reason: input.reason?.substring(0, 80) });
 
   // Cross-project notification parity (CP-028.11)
@@ -1117,7 +1128,7 @@ export async function supersedeEntry(
     // CP-stm-106 G2 (Principal's ruling): the pending-embedding note precedes CP-096's receipt, which stays last.
     ...(embeddingNote ? { embedding: embeddingNote } : {}),
     ...(editReceipt ? { content_edits: editReceipt } : {}),
-  }, linkPlan.result);
+  }, finishLinks(linkPlan, linked, { entry_id: newEntryId, version: 1 }));
 }
 
 // ─── sams_merge ─────────────────────────────────────────────
@@ -1494,6 +1505,9 @@ export async function mergeEntries(
 
     db.exec('COMMIT');
 
+    // CP-stm-128 §3.3: every merge lists the entries whose links name a source, first after COMMIT (never throws).
+    const linked = linkedFrom(db, sourceEntries.map(source => ({ entry_id: source.entry_id })));
+
     samsDebug.info('write', 'sams_merge executed', { newEntryId, sourceCount: input.source_entry_ids.length, mergeGeneration });
 
     // CP-stm-128: links before embedding; the merge warning, set below, follows them.
@@ -1506,7 +1520,7 @@ export async function mergeEntries(
       ...(input.different_subject === undefined ? {} : { subject_continues: input.different_subject !== true }),
       warnings: summary.warnings,
       ...(embeddingNote ? { embedding: embeddingNote } : {}),
-    }, linkPlan.result);
+    }, finishLinks(linkPlan, linked, { entry_id: newEntryId, version: 1 }));
 
     // Attach warning if applicable
     if (warning) {

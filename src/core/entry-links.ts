@@ -20,6 +20,8 @@ import { ownProjectForms } from './citations.js';
 import { normaliseFilePath } from '../files/scope.js';
 import { eventTimeMs } from './entry-events.js';
 import { journalHasLinks } from '../write/history.js';
+import { ENTRY_TYPES } from '../types.js';
+import { LINKED_FROM_SCOPE } from '../plugin/read-output-text.js';
 
 export const LINK_RELATIONS = ['relies_on', 'conflicts_with'] as const;
 export type LinkRelation = typeof LINK_RELATIONS[number];
@@ -418,8 +420,15 @@ const parsedTargetAsWritten = (target: ParsedTarget) => target.kind === 'citatio
 // ─── Results (§3.3 Write results) ─────────────────────────────────────────────────────────────────────────────
 
 export type RemovedWhy = 'left out of the list' | 'removed by links_change' | 'different subject' | 'points at a merged source';
-export interface LinkResultItem { rel: LinkRelation; target: string; kind: LinkKind; at?: string; quote?: string }
-export interface GivenItem { rel: LinkRelation; target: string; kind: LinkKind; recorded: string }
+/** §3.2's closed outcome list, as the tool handler adds it to `added` and `given` items (write/link-observations.ts). */
+export type LinkObservationShape = Record<string, unknown>;
+export interface LinkResultItem { rel: LinkRelation; target: string; kind: LinkKind; at?: string; quote?: string; observed?: LinkObservationShape }
+export interface GivenItem { rel: LinkRelation; target: string; kind: LinkKind; recorded: string; observed?: LinkObservationShape }
+/** One linking entry, one relation and the entry it names (v1.2 rulings §3). */
+export interface LinkedFromRow { entry_id: string; rel: LinkRelation; names: string }
+export type LinkedFromResult =
+  | { count: number; entries: LinkedFromRow[]; scope: string }
+  | { not_checked: 'fault' | 'time' };
 export interface CarriedItem { rel: LinkRelation; target: string; kind: LinkKind; recorded: string; observed: { not_checked: 'carried' } }
 export interface RemovedItem extends LinkResultItem { why: RemovedWhy }
 export interface NotHeldItem { target: string; kind: LinkKind; rel?: LinkRelation; at?: string; quote?: string }
@@ -435,7 +444,10 @@ export interface LinksResult {
   removed?: RemovedItem[];
   not_held?: NotHeldItem[];
   not_stored?: NotStoredResult;
+  linked_from?: LinkedFromResult;
   more?: Record<string, number>;
+  /** Builder's placement (§3.2 "every result that reports dates says once"): present only when an observation reports `last_changed`. */
+  dates_note?: string;
 }
 
 /** §3.3 Caps: at most this many items per list; `more` counts the rest. */
@@ -463,6 +475,9 @@ function resultItem(link: StoredLink): LinkResultItem {
   return { rel: link.rel, target: echoTarget(link.kind, linkTargetAsWritten(link)), kind: link.kind,
     ...(link.at !== undefined ? { at: cutEcho(link.at) } : {}), ...(link.quote !== undefined ? { quote: cutEcho(link.quote) } : {}) };
 }
+function givenItem(link: StoredLink): GivenItem {
+  return { rel: link.rel, target: echoTarget(link.kind, linkTargetAsWritten(link)), kind: link.kind, recorded: link.recorded };
+}
 function echoNotHeld(item: NotHeldItem): NotHeldItem {
   return { target: echoTarget(item.kind, item.target), kind: item.kind, ...(item.rel !== undefined ? { rel: item.rel } : {}),
     ...(item.at !== undefined ? { at: cutEcho(item.at) } : {}), ...(item.quote !== undefined ? { quote: cutEcho(item.quote) } : {}) };
@@ -483,7 +498,7 @@ export function buildLinksResult(lists: {
   const added = capped('added', lists.added);
   if (added) out.added = added.map(resultItem);
   const given = capped('given', lists.given);
-  if (given) out.given = given.map(link => ({ rel: link.rel, target: echoTarget(link.kind, linkTargetAsWritten(link)), kind: link.kind, recorded: link.recorded }));
+  if (given) out.given = given.map(givenItem);
   const carried = capped('carried', lists.carried);
   if (carried) out.carried = carried.map(link => ({ rel: link.rel, target: echoTarget(link.kind, linkTargetAsWritten(link)), kind: link.kind,
     recorded: link.recorded, observed: { not_checked: 'carried' as const } }));
@@ -528,6 +543,10 @@ export interface LinkPlan {
   value: string | null;
   /** The result key, when there is something to report. */
   result: LinksResult | undefined;
+  /** The links this write gave (added and given), in stored order: what its tool handler observes (§3.2, D18). */
+  observe: { ordered: StoredLink[]; added: StoredLink[]; given: StoredLink[] };
+  /** Whether an identity was added or removed (a changed relation is both): a `linked_from` trigger (§3.3). */
+  identitiesChanged: boolean;
 }
 
 export interface PlanInput {
@@ -549,7 +568,7 @@ export interface PlanInput {
  * report, reached without the project lookup or the content hash a plan costs (dispositions of 2026-11-16, item 5).
  */
 export function noLinksPlan(): LinkPlan {
-  return { links: [], value: null, result: undefined };
+  return { links: [], value: null, result: undefined, observe: { ordered: [], added: [], given: [] }, identitiesChanged: false };
 }
 
 function fromResolved(item: ResolvedLink, recorded: string, marker: string): StoredLink {
@@ -632,10 +651,14 @@ export function planLinks(input: PlanInput): LinkPlan {
   const report = request.mode !== 'none' || input.reportCarried || removed.length > 0;
   const order = new Map(links.map((link, index) => [link, index]));
   const stored = (list: StoredLink[]) => [...list].sort((a, b) => order.get(a)! - order.get(b)!);
+  const addedInOrder = stored(added);
+  const givenInOrder = stored(given);
   const result = report ? buildLinksResult({
-    added: stored(added), given: stored(given), carried, removed, not_held: notHeld,
+    added: addedInOrder, given: givenInOrder, carried, removed, not_held: notHeld,
   }) : undefined;
-  return { links, value: serializeLinks(links), result };
+  return { links, value: serializeLinks(links), result,
+    observe: { ordered: stored([...added, ...given]), added: addedInOrder, given: givenInOrder },
+    identitiesChanged: added.length > 0 || removed.length > 0 };
 }
 
 /**
@@ -675,8 +698,9 @@ export function mergeUnion(sources: StoredLink[][], ownProject: string, sourceNu
 
 /**
  * `not_stored` (§3.3): the submitted links the stored or suggested entry lacks, or holds with other `checked`/`note`.
- * `storedMarker`, given only for a hash duplicate (the stored text is the submitted text), adds the links it holds only
- * as carried: the agent has just judged them against this text, and that judgment is recorded nowhere (ruling 6).
+ * `storedMarker`, given only for a normalized-hash duplicate, adds the links it holds only as carried: the agent has
+ * just judged them against this text, and that judgment is recorded nowhere (ruling 6). The stored text can differ from
+ * the submitted text (the hash ignores ISO dates and whitespace), so the marker is the stored row's content's.
  */
 export function notStoredLinks(request: ResolvedRequest, stored: StoredLink[], storedMarker: string | null = null,
 ): Array<{ rel: LinkRelation; target: string; kind: LinkKind }> {
@@ -734,7 +758,8 @@ export function refuseLinkToNewNumber(request: ResolvedRequest, ownProject: stri
 /**
  * `not_stored` for a write that stored nothing: only when a `links` list named something the matched entry lacks.
  * `submittedHash` is the write's content_hash, given on the REINFORCE outcomes: where the matched entry's content_hash
- * equals it, the match is a hash duplicate and a link it holds only as carried is listed too (ruling 6); the two
+ * equals it, the match is a normalized-hash duplicate (the stored text can differ from the submitted text, so the
+ * marker is computed from the stored row's content) and a link it holds only as carried is listed too (ruling 6); the two
  * outcomes that matched by meaning compare as before. One point read of the matched row.
  */
 export function notStoredResult(db: Database, request: ResolvedRequest, matched: { id: number; entry_id: string },
@@ -746,4 +771,104 @@ export function notStoredResult(db: Database, request: ResolvedRequest, matched:
   const marker = row && submittedHash !== undefined && row.content_hash === submittedHash ? contentMarker(row.content) : null;
   const links = notStoredLinks(request, stored, marker);
   return links.length ? buildLinksResult({ not_stored: { entry_id: matched.entry_id, why, links } }) : undefined;
+}
+
+// ─── Observation hand-off and linking entries (§3.2 Placement, §3.3 linked_from) ───────────────────────────────
+
+/** What a tool handler observes for one write: the links the write gave, in stored order, and the entry as written. */
+export interface LinksToObserve {
+  entry_id: string;
+  /** The entry's version as the write left it: a later version at the check is `not_checked: changed_again`. */
+  version: number;
+  /** Every link the write gave, in the entry's stored order (added and given together). */
+  ordered: StoredLink[];
+  added: StoredLink[];
+  given: StoredLink[];
+}
+const toObserve = new WeakMap<LinksResult, LinksToObserve>();
+/** The links a write result asks its handler to observe, if any (keyed by the result's `links` object). */
+export function linksToObserve(links: LinksResult | undefined): LinksToObserve | undefined {
+  return links ? toObserve.get(links) : undefined;
+}
+
+/** The `added` items listed from a chosen order, at most twelve, each with its observation where it has one. */
+export function listedAdded(links: StoredLink[], observed: (link: StoredLink) => LinkObservationShape | undefined): LinkResultItem[] {
+  return links.slice(0, LINK_RESULT_LIST_CAP).map(link => {
+    const seen = observed(link);
+    return { ...resultItem(link), ...(seen ? { observed: seen } : {}) };
+  });
+}
+/** The `given` items listed from a chosen order, at most twelve, each with its observation where it has one. */
+export function listedGiven(links: StoredLink[], observed: (link: StoredLink) => LinkObservationShape | undefined): GivenItem[] {
+  return links.slice(0, LINK_RESULT_LIST_CAP).map(link => {
+    const seen = observed(link);
+    return { ...givenItem(link), ...(seen ? { observed: seen } : {}) };
+  });
+}
+
+/** At most this many linking-entry rows are listed; `more.linked_from` counts the rest (§3.7). */
+export const LINKED_FROM_LISTED = 10;
+
+/**
+ * The linking entries' one statement (§3.3): current entries of an active type whose stored links name one of the given
+ * entry numbers. The project is matched afterwards against this database's own forms, so a database with no linking
+ * row pays no project lookup.
+ */
+export const LINKED_FROM_SQL = `SELECT se.entry_id AS entry_id, json_extract(j.value, '$.rel') AS rel,
+  json_extract(j.value, '$.project') AS project, json_extract(j.value, '$.n') AS n
+  FROM state_entries se, json_each(se.links) j
+  WHERE se.links IS NOT NULL AND se.invalid_at IS NULL AND se.type IN (${ENTRY_TYPES.map(type => `'${type}'`).join(', ')})
+    AND json_extract(j.value, '$.kind') = 'entry'
+    AND json_extract(j.value, '$.n') IN (SELECT value FROM json_each(?))`;
+
+export interface LinkedFromOutcome { value: LinkedFromResult; more?: number }
+
+/**
+ * §3.3 `linked_from`, run by the write functions after COMMIT: one row per linking entry, relation and named entry,
+ * in order of the linking entry's number, relation (`relies_on` first) and the named entry's number. Undefined when
+ * none is found (the key is then omitted, ruling E); `{ not_checked: 'fault' }`, with no count, when the query fails.
+ * `named` are the changed entries of this database: the updated or superseded entry, or each merge source.
+ */
+export function linkedFrom(db: Database, named: Array<{ entry_id: string }>): LinkedFromOutcome | undefined {
+  if (!named.length || !journalHasLinks(db)) return undefined;
+  try {
+    const byNumber = new Map(named.map(entry => [entryNumber(entry.entry_id), entry.entry_id]));
+    const rows = db.query<{ entry_id: string; rel: LinkRelation; project: string; n: number }, [string]>(LINKED_FROM_SQL)
+      .all(JSON.stringify([...byNumber.keys()]));
+    if (!rows.length) return undefined;
+    const own = new Set(ownProjectForms(db).prefixes.map(prefix => prefix.toLowerCase()));
+    const seen = new Set<string>();
+    const found = rows.filter(row => {
+      if (!own.has(String(row.project).toLowerCase())) return false;
+      const key = `${row.entry_id}\u0000${row.rel}\u0000${row.n}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    }).sort((a, b) => entryNumber(a.entry_id) - entryNumber(b.entry_id)
+      || LINK_RELATIONS.indexOf(a.rel) - LINK_RELATIONS.indexOf(b.rel) || a.n - b.n);
+    if (!found.length) return undefined;
+    return {
+      value: { count: found.length, scope: LINKED_FROM_SCOPE,
+        entries: found.slice(0, LINKED_FROM_LISTED).map(row => ({ entry_id: row.entry_id, rel: row.rel, names: byNumber.get(row.n)! })) },
+      ...(found.length > LINKED_FROM_LISTED ? { more: found.length - LINKED_FROM_LISTED } : {}),
+    };
+  } catch {
+    return { value: { not_checked: 'fault' } };
+  }
+}
+
+/**
+ * The write result's `links` key: the plan's lists, then `linked_from`, then `more` (§3.3's order); and, when the write
+ * gave links, the record its tool handler observes them from. `written` is the entry as the write left it.
+ */
+export function finishLinks(plan: LinkPlan | undefined, linked: LinkedFromOutcome | undefined,
+  written: { entry_id: string; version: number }): LinksResult | undefined {
+  let result = plan?.result;
+  if (linked) {
+    const { more, ...lists } = result ?? {};
+    const merged = { ...(more ?? {}), ...(linked.more ? { linked_from: linked.more } : {}) };
+    result = { ...lists, linked_from: linked.value, ...(Object.keys(merged).length ? { more: merged } : {}) };
+  }
+  if (result && plan && plan.observe.ordered.length) toObserve.set(result, { ...written, ...plan.observe });
+  return result;
 }

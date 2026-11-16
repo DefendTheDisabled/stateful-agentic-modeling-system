@@ -39,7 +39,7 @@ const versionOf = (database: Database, entryId: string) => database.query<{ v: n
 const C1 = { rel: 'relies_on' as const, citation: 'Poe R. A null result. 2022.' };
 
 describe('audit S1: a links-only update leaves the full-text index alone', () => {
-  test('every database this build opens holds the column-scoped trigger the skip relies on', () => {
+  test('a migrated writer database holds the column-scoped trigger the skip relies on', () => {
     expect(triggerSql(db)).toMatch(/AFTER UPDATE OF title, content, section, tags, triggers ON state_entries/);
   });
 

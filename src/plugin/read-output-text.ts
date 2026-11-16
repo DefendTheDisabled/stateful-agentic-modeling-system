@@ -44,6 +44,15 @@ export const READ_NOTE_UNVERIFIED_CURRENCY =
 export const READ_NOTE_LINKS =
   "Links record what the entry relies on (evidence, a premise, a method, a baseline: whatever would call for another look at the entry if it changed) and what conflicts with or counts against a claim it still makes. A link marked *carried* was not given with the entry's current text: it was kept through a revision, not stated for what the entry now says. An unmarked link was given with this text; that is its writer's statement, not a check by SAMS or by anyone since.";
 
+/** CP-stm-128 §3.5 item 14 (receipt lists): the standing `scope` of a write result's `linked_from`. */
+export const LINKED_FROM_SCOPE = 'This project only. `sams_links` with `target` and `cross_project` covers the others.';
+
+/**
+ * CP-stm-128 §3.2: said once by every result that reports dates (a write result's `links.dates_note`, `sams_links`'
+ * `coverage.dates_note`). The text is §3.6's example.
+ */
+export const LINK_DATES_NOTE = 'Dates are from recorded change history, which has gaps before CP-091.';
+
 /** `full_text` cue of every passage or summary row. */
 export const READ_PARTIAL_ROW_CUE = 'not shown: sams_get_state returns it whole';
 
