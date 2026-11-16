@@ -328,7 +328,8 @@ export async function processWritePipeline(
         version: audnDecision.matchedEntryVersion!,
       },
     };
-    // CP-stm-128: nothing is stored; the result names the submitted links the suggested entry does not hold as given.
+    // CP-stm-128: nothing is stored; the result names the submitted links the suggested entry lacks or holds with other
+    // `checked`/`note`. A link it holds only as carried counts as held here: the texts differ (ruling 6 is for hash duplicates).
     return placeLinksKey(suggested, notStoredResult(db, links,
       { id: audnDecision.matchedEntryId!, entry_id: audnDecision.matchedEntryEntryId! }, 'a merge with this entry was suggested'));
   }

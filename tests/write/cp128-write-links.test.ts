@@ -83,7 +83,9 @@ describe('A2: unknown nested keys are refused on both hosts, never stripped', ()
     // A well-formed call through v2 stores exactly what it was given.
     const ok = JSON.parse(text(await host.invoke('sams_update', { entry_id: id, version: 1,
       links_change: { add: [{ rel: 'conflicts_with', file: 'records/a.md', at: 'p. 2', quote: 'words', checked: '2026-11-16T09:00-06:00', note: 'mine' }] } }, call())));
-    expect(ok.links.added).toEqual([{ rel: 'conflicts_with', target: 'records/a.md', kind: 'file', at: 'p. 2', quote: 'words' }]);
+    // Stage 4: the handler, wrapped by the v2 host, adds its observation (no such file in the host's project folder).
+    expect(ok.links.added).toEqual([{ rel: 'conflicts_with', target: 'records/a.md', kind: 'file', at: 'p. 2', quote: 'words',
+      observed: { file: 'file_not_found' } }]);
     expect(linksOf(v2, id)[1]).toMatchObject({ at: 'p. 2', quote: 'words', checked: '2026-11-16T09:00-06:00', note: 'mine' });
   });
 });
