@@ -92,7 +92,7 @@ test('n21: the native sams_search writer records JSON payload version 5 without 
   expect(row.payload_version).toBe(6); // CP-stm-132 v6 is additive over v5
   expect(JSON.parse(row.payload_json).surface).toBe('native');
   expect(w.db.query<{ version: number; name: string }, []>('SELECT version,name FROM schema_migrations ORDER BY version DESC LIMIT 1').get())
-    .toEqual({ version: 22, name: 'cp126_served_model_attribution' });
+    .toEqual({ version: 23, name: 'cp128_state_entry_links' }); // CP-stm-128: 23 follows CP-stm-126's 22
 });
 
 test('n21 D4: assessment sections keep CP-126 wording, not the v1 transitional notes-prefix protocol', () => {

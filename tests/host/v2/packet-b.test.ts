@@ -220,12 +220,12 @@ function stamped(path: string, rows: readonly { version: number; name: string }[
 }
 test('packet b schema admission accepts known/subset/unstamped and refuses newer, foreign-slot and federation stamps', () => {
   const f = fixture('packet-b-stamps'), known = getMigrationManifest();
-  expect(known.map(row => row.version)).toEqual(Array.from({ length: 22 }, (_, i) => i + 1)); // CP-stm-126: 22
+  expect(known.map(row => row.version)).toEqual(Array.from({ length: 23 }, (_, i) => i + 1)); // CP-stm-126: 22; CP-stm-128: 23
   for (const rows of [known, known.slice(0, 2), []]) {
     const path = join(f.root, crypto.randomUUID() + '.db'), db = stamped(path, rows); db.close();
     expect(() => admitDatabase(path)).not.toThrow();
   }
-  for (const [rows, federation] of [[[{ version: 23, name: 'future' }], false], [[{ version: 999, name: 'future' }], false],
+  for (const [rows, federation] of [[[{ version: 24, name: 'future' }], false], [[{ version: 999, name: 'future' }], false],
     [[{ version: known[0].version, name: 'foreign' }], false], [known.slice(0, 1), true]] as const) {
     const path = join(f.root, crypto.randomUUID() + '.db'), db = stamped(path, rows); db.close();
     const before = tree(dirname(path));

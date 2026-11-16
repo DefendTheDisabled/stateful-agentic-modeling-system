@@ -13,6 +13,11 @@ import { SESSION_AGENTS_INDEX_DDL, SESSION_AGENTS_TABLE_DDL, SESSION_AGENTS_VIEW
 import { SERVED_MODEL_MIGRATION_NAME, SERVED_MODEL_MIGRATION_VERSION, servedModelSchemaPresent } from '../../src/core/served-model-schema.js';
 import { applyPreCp068Schema } from '../fixtures/historical-schema.js';
 import { admitDatabase } from '../../src/host/v2/admission.js';
+import { ENTRY_LINKS_MIGRATION_VERSION } from '../../src/core/entry-links-schema.js';
+
+// CP-stm-128: migration 23 follows 22. A database "at 21" here loses 23's stamp with 22's (its column stays and its
+// re-entry is exact), and the runner then applies 22 and 23.
+const AFTER_21 = [SERVED_MODEL_MIGRATION_VERSION, ENTRY_LINKS_MIGRATION_VERSION];
 
 const definition = (db: Database) => ({
   table: db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type='table' AND name='session_agents'").get()!.sql,
@@ -75,12 +80,12 @@ describe('CP-stm-126 T1: migration 22', () => {
     // v21: a migrated database whose session_agents is the canonical nine-column table, stamped 1..21.
     const v21 = fresh();
     v21.exec(`DROP VIEW agent_task_affinity; DROP TABLE session_agents; ${SESSION_AGENTS_TABLE_DDL} ${SESSION_AGENTS_VIEW_DDL}
-      ${SESSION_AGENTS_INDEX_DDL.join(' ')} DELETE FROM schema_migrations WHERE version = 22;`);
+      ${SESSION_AGENTS_INDEX_DDL.join(' ')} DELETE FROM schema_migrations WHERE version IN (22, 23);`);
     seed(v21);
     const before = baseRows(v21), affinityBefore = affinity(v21);
     expect(affinityBefore.length).toBeGreaterThan(0);
     const result = runMigrations(v21);
-    expect(result).toMatchObject({ success: true, applied: [SERVED_MODEL_MIGRATION_VERSION] });
+    expect(result).toMatchObject({ success: true, applied: AFTER_21 });
     expect(definition(v21)).toEqual(reference);
     expect(baseRows(v21)).toEqual(before);
     expect(v21.query('SELECT count(*) AS n FROM session_agents WHERE assessed_session_id IS NOT NULL OR model IS NOT NULL '
@@ -99,7 +104,7 @@ describe('CP-stm-126 T1: migration 22', () => {
 describe('CP-stm-126 T1: slot 22 bound to number and name (state-model:1460)', () => {
   const at21 = () => {
     const db = fresh();
-    db.exec('DELETE FROM schema_migrations WHERE version = 22');
+    db.exec('DELETE FROM schema_migrations WHERE version IN (22, 23)');
     return db;
   };
   test('a foreign name at 22 refuses before any migration; the true name passes', () => {
@@ -113,7 +118,7 @@ describe('CP-stm-126 T1: slot 22 bound to number and name (state-model:1460)', (
   });
   test('a later stamp without 22 refuses; 22 without its predecessor 21 refuses', () => {
     const skipped = at21();
-    skipped.query("INSERT INTO schema_migrations (version, name) VALUES (23, 'cp999_later')").run();
+    skipped.query("INSERT INTO schema_migrations (version, name) VALUES (24, 'cp999_later')").run();
     expect(runMigrations(skipped).error).toContain('CP126_MIGRATION_STAMP_MISSING');
     const orphan = fresh();
     orphan.exec('DELETE FROM schema_migrations WHERE version = 21');
@@ -124,12 +129,12 @@ describe('CP-stm-126 T1: slot 22 bound to number and name (state-model:1460)', (
   test('re-entry after the 22 stamp is removed is exact and adds nothing; a column or index in another form refuses unstamped', () => {
     const again = at21();
     const before = definition(again);
-    expect(runMigrations(again)).toMatchObject({ success: true, applied: [SERVED_MODEL_MIGRATION_VERSION] });
+    expect(runMigrations(again)).toMatchObject({ success: true, applied: AFTER_21 });
     expect(definition(again)).toEqual(before);
     // Confusable: one of the four names present, added by something else, without the others.
     const partial = fresh();
     partial.exec(`DROP VIEW agent_task_affinity; DROP TABLE session_agents; ${SESSION_AGENTS_TABLE_DDL} ${SESSION_AGENTS_VIEW_DDL}
-      ${SESSION_AGENTS_INDEX_DDL.join(' ')} DELETE FROM schema_migrations WHERE version = 22; ALTER TABLE session_agents ADD COLUMN model TEXT;`);
+      ${SESSION_AGENTS_INDEX_DDL.join(' ')} DELETE FROM schema_migrations WHERE version IN (22, 23); ALTER TABLE session_agents ADD COLUMN model TEXT;`);
     const refused = runMigrations(partial);
     expect(refused.success).toBe(false);
     expect(refused.error).toContain('CP126_COLUMN_CONFLICT');
@@ -155,7 +160,7 @@ describe('CP-stm-126 T1: a foreign 22 committed between the first check and the 
   const nine = () => {
     const db = fresh();
     db.exec(`DROP VIEW agent_task_affinity; DROP TABLE session_agents; ${SESSION_AGENTS_TABLE_DDL} ${SESSION_AGENTS_VIEW_DDL}
-      ${SESSION_AGENTS_INDEX_DDL.join(' ')} DELETE FROM schema_migrations WHERE version = 22;`);
+      ${SESSION_AGENTS_INDEX_DDL.join(' ')} DELETE FROM schema_migrations WHERE version IN (22, 23);`);
     return db;
   };
   const foreign22 = (db: Database) => db.query("INSERT INTO schema_migrations (version, name) VALUES (22, 'cp999_other')").run();
@@ -181,14 +186,14 @@ describe('CP-stm-126 T1: a foreign 22 committed between the first check and the 
 
     const quiet = nine();
     competeAtLock(quiet, () => {});
-    expect(runMigrations(quiet)).toMatchObject({ success: true, applied: [SERVED_MODEL_MIGRATION_VERSION] });
+    expect(runMigrations(quiet)).toMatchObject({ success: true, applied: AFTER_21 });
     expect(definition(quiet).columns).toContain('model');
   });
 
   test('index reconstruction refuses under its lock and leaves its targets as they were; without the stamp it rebuilds', () => {
     const gap = () => {
       const db = fresh();
-      db.exec('DELETE FROM schema_migrations WHERE version = 22; DROP TABLE session_content_fts');
+      db.exec('DELETE FROM schema_migrations WHERE version IN (22, 23); DROP TABLE session_content_fts');
       db.exec("INSERT INTO project_meta(key,value) VALUES('session_embedding_cursor','42')");
       return db;
     };
@@ -217,7 +222,8 @@ describe('CP-stm-126 T1: v2 newer-schema guard admits 22 by name', () => {
         db.close();
         return join(dir, file);
       };
-      const manifest = getMigrationManifest().map(m => [m.version, m.name] as [number, string]);
+      // CP-stm-128: the manifest through 22; 23 under a foreign name below is still refused.
+      const manifest = getMigrationManifest().filter(m => m.version <= SERVED_MODEL_MIGRATION_VERSION).map(m => [m.version, m.name] as [number, string]);
       expect(manifest.at(-1)).toEqual([SERVED_MODEL_MIGRATION_VERSION, SERVED_MODEL_MIGRATION_NAME]);
       expect(() => admitDatabase(write('ok.db', manifest))).not.toThrow();
       expect(() => admitDatabase(write('foreign.db', [...manifest.slice(0, -1), [22, 'cp999_other']]))).toThrow(/newer SAMS/);

@@ -524,6 +524,8 @@ const FROZEN_COLUMN_MESSAGES: Record<string, string> = {
   executor_session_id: '`executor_session_id` is auto-recorded by SAMS; use `director_session_id` for attribution corrections (CP-053).',
   merge_generation: '`merge_generation` is a derived lineage counter set by `sams_merge`; it is not independently editable.',
   version: '`version` is the optimistic-lock counter managed by `sams_update`; it is not independently editable.',
+  // CP-stm-128 §3.5 item 11: the allowlist already refuses `links`; this names the route.
+  links: '`links` is written through the write tools, which record the change, check the targets and compare the links against the ones already there. Edit it with `sams_update`: a `links` list for the whole set, or `links_change` to add or remove. Not SQL.',
 };
 
 /** Dangerous SQL keywords that are ALWAYS rejected */

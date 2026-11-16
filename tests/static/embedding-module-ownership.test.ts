@@ -540,8 +540,12 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // four nullable session_agents columns and one partial index via served-model-schema.ts after genuine 21, with the
     // pre-lock/under-lock slot/name guard (servedModelSlotConflict). CP-062's own no-DDL claim below is unchanged.
     // Previous pin c1b53053..
+    // Re-pinned by CP-stm-128 C1 (sams-3.x line): migration 23 cp128_state_entry_links (slot confirmed by the porter, ISC
+    // 18352/19309), one nullable state_entries column and one partial index via entry-links-schema.ts after genuine 22, with
+    // the pre-lock/under-lock slot/name guard (entryLinksSlotConflict); its apply also forgets the per-connection journal
+    // image form (forgetJournalImageForm). CP-062's own no-DDL claim below is unchanged. Previous pin 9432102e..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('9432102ecb712f3e3d46d337f8f29be42ee908270127174eb154ae0fafa8b50d');
+      .toBe('28e4697efd4617ae77b2bd59105aa1ca0c3db1aed282983b2084e2592fa05e1f');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:
@@ -630,8 +634,11 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // predecessor 21, before reconstruction and under its existing lock (servedModelSlotConflict, read-only, declared in
     // served-model-schema.ts; state-model:1460). Migration 22's columns and index are not in schema.ts (state-model:2143).
     // No new table, index, trigger or DDL text. Previous pin 45fc803e..
+    // Re-pinned by CP-stm-128 C1 (sams-3.x line): ensureIndexTables also refuses a foreign or skipped slot 23 before
+    // reconstruction and under its existing lock (entryLinksSlotConflict, read-only, declared in entry-links-schema.ts).
+    // Migration 23's column and index are not in schema.ts. No new table, index, trigger or DDL text. Previous pin 9600ed7c..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('9600ed7ce488d44b53240f76ab8ae53f39010399b05132140a63924dc2bfd869');
+      .toBe('722603f0797a836c786dc8d8182092a64ef541e99836895da5832768347113e4');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {

@@ -24,6 +24,7 @@ import {
 import { resetFileSourceReadiness } from '../files/source-state.js';
 import { applyVectorSwitchSchema, vectorSwitchSlotConflict } from './vector-switch-schema.js';
 import { servedModelSlotConflict } from './served-model-schema.js';
+import { entryLinksSlotConflict } from './entry-links-schema.js';
 // CP-stm-108: importing the module registers the compiled per-space families before any trigger definition is read.
 import { createSpaceFamilySet, isLegacyConsumerTable, namedConsumerTables, removeObsoleteSpaceFamilyStatusTriggers,
   spaceFamilySetForTable } from '../embedding/space-families.js';
@@ -1361,7 +1362,10 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
     if (vectorSwitchConflict) return { ...empty(), outcome: 'refused', error: vectorSwitchConflict };
     // CP-stm-126: slot 22 likewise (state-model:1460), so a database another build stamped at 22 is left as it was.
     const servedModelConflict = servedModelSlotConflict(db);
-    return servedModelConflict ? { ...empty(), outcome: 'refused', error: servedModelConflict } : null;
+    if (servedModelConflict) return { ...empty(), outcome: 'refused', error: servedModelConflict };
+    // CP-stm-128: slot 23 likewise, so a database another build stamped at 23 is left as it was.
+    const entryLinksConflict = entryLinksSlotConflict(db);
+    return entryLinksConflict ? { ...empty(), outcome: 'refused', error: entryLinksConflict } : null;
   };
 
   const layoutNeedsRepair = (names: Set<string>): boolean => names.has('project_file_manifest') && names.has('project_files')

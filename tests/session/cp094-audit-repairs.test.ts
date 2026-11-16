@@ -539,7 +539,7 @@ describe('migration 16 counts as E only under its own name', () => {
       // behind it, then CP-stm-113 20 and CP-stm-108 21; a pre-16 database applies all six.
       expect(run.applied).toEqual([SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION, CP104_HISTORY_WRITE_ID_MIGRATION_VERSION,
         VECTOR_PROVENANCE_MIGRATION_VERSION, FILE_LAYOUT_MIGRATION_VERSION, FILE_SEARCH_OBSERVATION_MIGRATION_VERSION,
-        VECTOR_SWITCH_MIGRATION_VERSION, SERVED_MODEL_MIGRATION_VERSION]); // CP-stm-126: and 22
+        VECTOR_SWITCH_MIGRATION_VERSION, SERVED_MODEL_MIGRATION_VERSION, 23]); // CP-stm-126: and 22; CP-stm-128: and 23
       expect(catalogShape(none)).toBe('present');
       expect(cursor(none)).toBeNull(); // the one reset for the changed domain
     } finally { none.close(); }
