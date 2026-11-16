@@ -165,6 +165,22 @@ h4Test('H4 singleton broken variant: replacement has the same printed schema/nam
   } finally { Object.defineProperty(globalThis, slot, original); }
 });
 
+// CP-stm-132 D (porter ISC 19256): the OWL corpus registry is one of the probe's singleton slots.
+h4Test('H4 singleton broken variant: the OWL corpus registry replaced by an identical-schema clone', async () => {
+  const f = fixture('cp132-h4-corpus-registry'); const a = await activate(f, f.directory);
+  const slot = Symbol.for('dtd.sams.owl-corpus-registry.v1');
+  const original = Object.getOwnPropertyDescriptor(globalThis, slot)!;
+  expect(original.value.entries.has(a.activation.owner)).toBe(true); // installed at activation setup, before the probe
+  // Unchanged: the slot comparison holds, so the key is not FAIL (UNESTABLISHED only because no broker was exercised).
+  receipt('corpus-registry-unchanged', 'singleton', 'UNESTABLISHED', await check('singleton', a.activation));
+  const clone = { schema: original.value.schema, entries: new Map(original.value.entries) };
+  expect([clone.schema, [...clone.entries.keys()]]).toEqual([original.value.schema, [...original.value.entries.keys()]]);
+  try {
+    Object.defineProperty(globalThis, slot, { ...original, value: clone });
+    receipt('corpus-registry-replacement', 'singleton', false, await check('singleton', a.activation));
+  } finally { Object.defineProperty(globalThis, slot, original); }
+});
+
 h4Test('H4 resources broken variant: disposed is true but the real DB remains usable', async () => {
   const f = fixture('cp107-h4-resource'); const a = await activate(f, f.directory);
   await check('resources', a.activation); // capture the actual running watcher before disposal

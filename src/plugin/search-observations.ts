@@ -12,6 +12,7 @@ import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { samsDebug } from '../core/debug.js';
 import type { OwlSinkOut } from '../read/search.js';
+import type { ScopeSpaceRecord } from '../core/scope-space.js';
 import type { SearchOutput } from '../types.js';
 import { tryBeginImmediate } from '../core/short-busy.js';
 import { SEARCH_OBSERVATION_PAYLOAD_VERSION } from '../core/search-observation-schema.js';
@@ -294,6 +295,8 @@ export function recordSearchObservation(site: ObservationSite, input: {
   regime?: string | null;
   /** Classified reason for the selected fallback; no query text, worker error text or timing is recorded. */
   regimeReason?: { readonly reason: string; readonly detail?: string };
+  /** CP-stm-132 (payload v6): the call's scope-space record (SearchCallObservation.scope_space); project IDs and space IDs only. */
+  scopeSpace?: ScopeSpaceRecord;
   /** An unreadable home's role/qualification metadata caused the disclosed non-8B default. */
   spaceMetadataUnavailable?: SearchOutput['space_metadata_unavailable'];
   /** CP-stm-114 (payload v3): the OWL delivery facts (`owlDeliveryOf`); absent on error responses and outside the OWL regimes. */
@@ -336,6 +339,7 @@ export function recordSearchObservation(site: ObservationSite, input: {
     family: input.family, route: input.route,
     ...(input.regime ? { regime: input.regime } : {}),
     ...(input.regimeReason ? { regime_reason: input.regimeReason } : {}),
+    ...(input.scopeSpace ? { scope_space: input.scopeSpace } : {}),
     ...(input.spaceMetadataUnavailable?.length ? { space_metadata_unavailable: input.spaceMetadataUnavailable } : {}),
     targets: input.targets.map(t => ({ project_id: t.project_id, ...(t.observation ? { ...t.observation, page: undefined } : { observation: null }) })),
     // An error response listed nothing to the caller: its computed page is kept as undelivered evidence, outside `page`,

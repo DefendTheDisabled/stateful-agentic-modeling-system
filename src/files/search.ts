@@ -15,8 +15,9 @@ import { withSearchReadSnapshot } from '../read/search-experiment.js';
 import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
 import { requestSpaceId } from '../embedding/space-readers.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
-import { anyNomicFamily, consumerReadTable, defaultReaderSpaceResolver, requestSpaceFor,
+import { anyNomicFamily, consumerReadTable, defaultReaderSpaceResolver, requestSpaceWithScope,
   type ReaderSpaceResolver, type RequestSpace } from '../embedding/space-readers.js';
+import type { ScopeSpaceRecord } from '../core/scope-space.js';
 import type { SearchHomeContext, SearchProject, SearchScope, SearchListOutcomes } from '../core/search-scope.js';
 import { fileSourceReadContext, fileReadFlags, type FileReadManifest } from './source-read.js';
 import { turnBetweenTargets, yieldToLoop } from '../core/loop-yield.js';
@@ -76,15 +77,20 @@ function embedFileQuery(embeddingProvider: EmbeddingProvider, query: string): Pr
 export interface FileRequestSpace {
   readonly space: RequestSpace;
   readonly fallback?: { readonly to: 'nomic' | 'words'; readonly reason: string; readonly detail?: string };
+  /** CP-stm-132 (file payload v3): when the searched homes were not all active in one llama space, the readable homes not
+   * active in the space most of them were in (each with its own active space ID; null when none is recorded). */
+  readonly off_space?: ScopeSpaceRecord['off_space'];
 }
 
 /** CP-stm-108 §12.7, one query space per request: the 8B only when every home's files consumer is active in
  * it and its query vector arrives within the provider's wait; otherwise nomic for every home. Unswitched
  * homes take today's single nomic call. With no nomic family left anywhere, the 8B loss is the call's result. */
 async function embedFileRequest(
-  dbs: readonly Database[], embeddingProvider: EmbeddingProvider, query: string, resolver?: ReaderSpaceResolver,
+  homes: readonly { readonly db: Database; readonly projectId: string }[], embeddingProvider: EmbeddingProvider, query: string,
+  resolver?: ReaderSpaceResolver,
 ): Promise<{ result: QueryVectorResult } & FileRequestSpace> {
-  const space = requestSpaceFor(dbs, 'files'), spaceId = requestSpaceId(space);
+  const dbs = homes.map(home => home.db);
+  const { space, scope } = requestSpaceWithScope(homes, 'files'), spaceId = requestSpaceId(space);
   if (spaceId) {
     const served = (resolver ?? defaultReaderSpaceResolver(embeddingProvider))(spaceId);
     const result: QueryVectorResult = served.provider ? await embedFileQuery(served.provider, query)
@@ -95,7 +101,8 @@ async function embedFileRequest(
     if (!anyNomicFamily(dbs, 'files')) return { result: { ...result, vector: null }, space, fallback: { to: 'words', ...missed } };
     return { result: await embedFileQuery(embeddingProvider, query), space: 'nomic', fallback: { to: 'nomic', ...missed } };
   }
-  return { result: await embedFileQuery(embeddingProvider, query), space: 'nomic' };
+  // CP-stm-132: a mixed scope always lands here (its homes' active spaces differ, so the request is nomic, as before).
+  return { result: await embedFileQuery(embeddingProvider, query), space: 'nomic', ...(scope ? { off_space: scope.off_space } : {}) };
 }
 
 export interface FileProjectSearchOptions {
@@ -347,7 +354,7 @@ export async function executeFileSearchAsync(
   if (!searchScopeMode(params).report) {
     if (!embeddingProvider) return searchFileProject(db, params, context.project_id, null, config, { sourceRoot: context.root });
     if (!sanitizeFTS5Query(params.query) || !hasMatchingManifest(db, manifestFilterSql(params))) return { results: [], total_matches: 0, truncated: false };
-    const { result, ...request } = await embedFileRequest([db], embeddingProvider, params.query, spaceResolver);
+    const { result, ...request } = await embedFileRequest([{ db, projectId: context.project_id }], embeddingProvider, params.query, spaceResolver);
     onRequestSpace?.(request);
     return { ...searchFileProject(db, params, context.project_id, result.vector, config,
       { filterAlreadyChecked: true, querySpace: result.space, sourceRoot: context.root, requestSpace: request.space }), ...queryLossFields(result) };
@@ -359,7 +366,8 @@ export async function executeFileSearchAsync(
     // Inference exceptions remain call-level errors, outside every list/project catch.
     const request = embeddingProvider && targets.some(target => target.matches)
       // Only homes whose filters match are searched, so only they decide the request's space.
-      ? await embedFileRequest(targets.filter(target => target.matches).map(target => target.db), embeddingProvider, params.query, spaceResolver) : null;
+      ? await embedFileRequest(targets.filter(target => target.matches).map(target => ({ db: target.db, projectId: target.project.result_id })),
+        embeddingProvider, params.query, spaceResolver) : null;
     if (request) { const { result: _result, ...space } = request; onRequestSpace?.(space); }
     return await finishFileSearchTurning(db, targets, scope, params, request?.result ?? { vector: null, space: null }, config, request?.space);
   } finally { for (const target of targets) if (target.remote) target.db.close(); }

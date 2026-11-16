@@ -15,6 +15,7 @@ import { consumerFamilies, readVectorConsumer } from './space-families.js';
 import { providerForSpace } from './space-query.js';
 import { calibrationForSpace, type SpaceCalibration } from './space-calibration.js';
 import { LLAMA_SPACES, QWEN3_8B_SPACE, type MeaningSkipReason } from './vector-space.js';
+import { mixedScopeSpace, type ScopeSpaceRecord } from '../core/scope-space.js';
 
 /** Same shape as the drains' resolver (lifecycle/space-migration.ts); injectable for tests. */
 export type ReaderSpaceResolver = (spaceId: string) =>
@@ -29,6 +30,8 @@ function requestForId(id: string | null | undefined): RequestSpace {
   return id === QWEN3_8B_SPACE.spaceId ? 'qwen3-8b'
     : LLAMA_SPACES.some(space => space.spaceId === id) ? id as RequestSpace : 'nomic';
 }
+/** CP-stm-132: the active space is one a request can select by itself (a llama space), not nomic's. */
+export function llamaRequestSpace(id: string | null | undefined): boolean { return requestForId(id) !== 'nomic'; }
 export function requestSpaceId(space: RequestSpace): string | null {
   return space === 'qwen3-8b' ? QWEN3_8B_SPACE.spaceId
     : LLAMA_SPACES.find(model => model.spaceId === space)?.spaceId ?? null;
@@ -47,6 +50,16 @@ export function consumerActiveIn8B(db: Database, consumer: VectorConsumer): bool
 export function requestSpaceFor(dbs: readonly Database[], consumer: VectorConsumer): RequestSpace {
   const ids = dbs.map(db => readVectorConsumer(db, consumer)?.active_space);
   return ids.length > 0 && ids.every(id => id === ids[0]) ? requestForId(ids[0]) : 'nomic';
+}
+
+/** CP-stm-132: requestSpaceFor's answer from the same one read per home, with the scope-space record when two or more
+ * homes did not share one llama space (mixedScopeSpace; diagnostics only, the answer is unchanged). */
+export function requestSpaceWithScope(homes: readonly { readonly db: Database; readonly projectId: string }[],
+  consumer: VectorConsumer): { space: RequestSpace; scope: ScopeSpaceRecord | null } {
+  const ids = homes.map(home => readVectorConsumer(home.db, consumer)?.active_space);
+  const space = ids.length > 0 && ids.every(id => id === ids[0]) ? requestForId(ids[0]) : 'nomic';
+  return { space, scope: mixedScopeSpace(homes.map((home, i) => ({ projectId: home.projectId, active: ids[i] ?? null,
+    qualified: llamaRequestSpace(ids[i]) }))) };
 }
 
 /** A reader of one home with no request to agree on (start index, stored-to-stored checks): the consumer's active space. */

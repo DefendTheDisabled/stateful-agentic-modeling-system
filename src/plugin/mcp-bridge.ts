@@ -413,6 +413,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
             presentation: error === null ? page?.facts ?? null : null, observationId,
             regime: observation.regime ?? null,
             regimeReason: observation.regime_reason,
+            scopeSpace: observation.scope_space,
             spaceMetadataUnavailable: result?.space_metadata_unavailable,
             owl: error === null && page ? owlDeliveryOf(owlSink, Array.isArray(page.value.results) ? page.value.results : []) : null,
             timing: searchMs === null ? null : searchTiming(searchMs, observation.query_vector_ms, error === null ? presentMs : null),
@@ -649,7 +650,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'session_search',
-      description: 'Search for content within OpenCode session messages (hybrid FTS5 + semantic). Times are UTC.',
+      description: "Search for content within OpenCode session messages: by words and, when available, meaning in this project's sessions; by words only in other projects' sessions. Times are UTC.",
       inputSchema: {
         type: 'object',
         properties: {

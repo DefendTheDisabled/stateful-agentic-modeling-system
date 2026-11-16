@@ -68,7 +68,8 @@ export function fileSearchRegime(db: Database, federationDb: Database | null | u
     finally { remote?.close(); }
   });
   // CP-stm-108: the call's query space and any 8B fallback, recorded when some searched home is switched to the 8B.
-  const switched = request && projects.some(project => 'read' in project);
+  // CP-stm-132 (payload 3): also when the request carries `off_space`, so a mixed scope is recorded whichever model set it.
+  const switched = request && (projects.some(project => 'read' in project) || !!request.off_space?.length);
   return { plugin_version: SAMS_PACKAGE_VERSION, ranking_family: SEARCH_RANKING_FAMILY, sampled: 'after_output',
     ...(switched ? { request } : {}), projects };
 }

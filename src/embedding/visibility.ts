@@ -86,6 +86,11 @@ export function meaningCue(result: unknown, provider: EmbeddingProvider | null =
   for (const remote of value.sources?.searched ?? []) if (remote.meaning) {
     clauses.push(`${remote.project}: meaning ${remote.meaning.status} (${remote.meaning.reason}: ${VECTOR_REASON_PHRASES[remote.meaning.reason]}).`);
   }
+  // CP-stm-132 C: session_search searches other projects' sessions by words only (host/v2/session-index-search.ts).
+  const remoteSessions = (result as { words_only_projects?: unknown }).words_only_projects;
+  const names = Array.isArray(remoteSessions) ? remoteSessions.filter((name): name is string => typeof name === 'string' && name !== '') : [];
+  if (names.length) clauses.push(`Sessions of ${names.length > 3 ? `${names.length} other projects` : listWords(names)} were searched `
+    + "by words only; meaning search, when available, covers this project's sessions only.");
   return clauses.length ? `${clauses.join(' ')} ${WORD_ONLY_CUE}` : undefined;
 }
 

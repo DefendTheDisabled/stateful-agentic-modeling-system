@@ -89,7 +89,7 @@ test('n21: the native sams_search writer records JSON payload version 5 without 
   const w = await world();
   await w.host.invoke('sams_search', { query: 'n21 unmatched native fixture' }, call());
   const row = w.db.query<{ payload_version: number; payload_json: string }, []>('SELECT payload_version,payload_json FROM search_observations').get()!;
-  expect(row.payload_version).toBe(5);
+  expect(row.payload_version).toBe(6); // CP-stm-132 v6 is additive over v5
   expect(JSON.parse(row.payload_json).surface).toBe('native');
   expect(w.db.query<{ version: number; name: string }, []>('SELECT version,name FROM schema_migrations ORDER BY version DESC LIMIT 1').get())
     .toEqual({ version: 22, name: 'cp126_served_model_attribution' });

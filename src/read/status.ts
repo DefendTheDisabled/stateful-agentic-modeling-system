@@ -1,5 +1,5 @@
 /** CP-stm-084: on-demand integrity/curation observations, with no repair or consumption. */
-import type { Database } from 'bun:sqlite';
+import { Database as SqliteDatabase, type Database } from 'bun:sqlite';
 import type { EmbeddingProvider, StatusInput, ProjectStatusReport, StatusHostView, SessionIndexRunHealth, SessionScopeStatus } from '../types.js';
 import { catalogShape, getOnce } from '../session/session-directory.js';
 import { countUnclassifiedSessions, readScopeProgress } from '../session/session-classification.js';
@@ -27,11 +27,15 @@ import { FILE_SEARCH_OBSERVATION_REVIEW_BYTES } from '../constants.js';
 import type { SamsConfig } from '../plugin/config.js';
 import { projectConsole, fitBody, clip, CONSOLE_MAX_DAYS, CONSOLE_FULL_PROJECTS, CONSOLE_PROJECT_MAX_BYTES } from '../console/console.js';
 import { engineServiceAvailability, gpuStatus, gpuStatusSetupAction, legacyFamilyRole, spaceModelLines, vectorStatus, type SpaceStatusContext } from './embedding-status.js';
-import { defaultSelectionStatusText } from '../embedding/visibility.js';
+import { defaultSelectionStatusText, modelName } from '../embedding/visibility.js';
 import { readDefaultSelectionFacts } from '../embedding/default-selection.js';
 import { dirname } from 'node:path';
 import { fileIndexStatus } from './file-index-status.js';
 import { unembeddableCounts } from '../embedding/unembeddable.js';
+import { readVectorConsumer } from '../embedding/space-families.js';
+import { llamaRequestSpace } from '../embedding/space-readers.js';
+import { owlParamsForSpace } from './search-owl-production.js';
+import { majorityQualifiedSpace } from '../core/scope-space.js';
 import type { FileScopeConfig } from '../files/scope.js';
 
 export interface StatusDeps {
@@ -220,6 +224,60 @@ function fileObservationStatus(db: Database, local: boolean, deps: StatusDeps): 
   } finally { stmt.finalize(); }
   return { retained, ...(local ? { limits: fileSearchRetentionLimits(deps.resolvedConfig), this_process: { ...fileSearchObservationProcessCounters } } : {}),
     observation: 'Logical payload bytes only. Active days are UTC dates with a SAMS session; rows/day spans the oldest retained row through now. Process counts cover only this process. Raising a retention limit does not restore deleted rows.' };
+}
+
+/** CP-stm-132: the busy wait for one federation project's metadata read in the space inventory (ms). */
+export const SPACE_INVENTORY_BUSY_MS = 100;
+/** Registry admission and existence (resolveRegisteredReadProject), then a plain read-only open: the inventory reads one
+ * ordinary table, so no extension is loaded. Throws when the project cannot be opened. */
+function openInventoryMember(fed: Database, id: string): Database {
+  const project = resolveRegisteredReadProject(fed, id);
+  const member = new SqliteDatabase(project.dbPath, { readonly: true });
+  try { member.exec('PRAGMA query_only = ON'); member.exec(`PRAGMA busy_timeout = ${SPACE_INVENTORY_BUSY_MS}`); return member; }
+  catch (error) { member.close(); throw error; }
+}
+type InventoryMember = { id: string; name: string; state: string | null; files: string | null } | { id: string; name: string; unreadable: string };
+/**
+ * CP-stm-132 minimum Part A: per searched consumer (entries, files), the qualified space most active federation projects
+ * are active in and the projects that are not; and the projects whose space metadata could not be read. Report-only: a
+ * snapshot at this status call from each project's vector_consumers row; a project that cannot be read is listed and never
+ * fails the report. Sessions are not compared: no multi-project session search reads another project's vectors.
+ */
+export function federationSearchSpaces(fed: Database, own: { uuid: string | null; db: Database }, anomalies: string[],
+  open: (fed: Database, id: string) => Database = openInventoryMember): Record<string, unknown> | 'unknown' {
+  let projects: Array<{ id: string; name: string }>;
+  try { projects = fed.query<{ id: string; name: string }, []>('SELECT id, name FROM projects WHERE active = 1 ORDER BY name, id').all(); }
+  catch { return 'unknown'; }
+  const members: InventoryMember[] = projects.map(project => {
+    let remote: Database | undefined;
+    try {
+      const db = project.id === own.uuid ? own.db : (remote = open(fed, project.id));
+      return { ...project, state: readVectorConsumer(db, 'state')?.active_space ?? null, files: readVectorConsumer(db, 'files')?.active_space ?? null };
+    } catch (error) { return { ...project, unreadable: message(error).replace(/^Validation error on field '[^']*': /, '') }; }
+    finally { remote?.close(); }
+  });
+  const readable = members.filter((member): member is Extract<InventoryMember, { state: string | null }> => !('unreadable' in member));
+  const unreadable = members.filter((member): member is Extract<InventoryMember, { unreadable: string }> => 'unreadable' in member);
+  const consumer = (key: 'state' | 'files', qualified: (id: string) => boolean) => {
+    const counted = (member: (typeof readable)[number]) => member[key] !== null && qualified(member[key]!);
+    const space = majorityQualifiedSpace(readable.map(member => ({ projectId: member.id, active: member[key], qualified: counted(member) })));
+    const off = space === null ? [] : readable.filter(member => !(counted(member) && member[key] === space));
+    return { space, on_space: space === null ? 0 : readable.length - off.length,
+      off_space: off.map(member => ({ project: member.name, project_id: member.id, active_space: member[key] })) };
+  };
+  const entries = consumer('state', id => owlParamsForSpace(id) !== null), files = consumer('files', llamaRequestSpace);
+  for (const [noun, tool, part] of [['Entries', 'sams_search', entries], ['Files', 'file_search', files]] as const) {
+    if (!part.off_space.length || part.space === null) continue;
+    const model = modelName(part.space);
+    anomalies.push(`${noun} of ${part.off_space.length} federation project${part.off_space.length === 1 ? ' are' : 's are'} not on ${model}, `
+      + `which ${part.on_space} of ${readable.length} readable projects use: `
+      + `${part.off_space.map(member => `${member.project} (${modelName(member.active_space)})`).join(', ')}. A multi-project ${tool} `
+      + `that includes any of them uses no ${model} meaning for any project it searches: nomic meaning where available, otherwise words only.`);
+  }
+  if (unreadable.length) anomalies.push(`Space metadata of ${unreadable.length} federation project${unreadable.length === 1 ? '' : 's'} `
+    + `could not be read for this status: ${unreadable.map(member => `${member.name} (${member.unreadable})`).join('; ')}.`
+    + (entries.space !== null ? ` A multi-project sams_search that cannot open one of them uses no ${modelName(entries.space)} meaning for any project.` : ''));
+  return { entries, files, unreadable: unreadable.map(member => ({ project: member.name, project_id: member.id, reason: member.unreadable })) };
 }
 
 /** coverageStoreCondition's checks through prepared/finalized statements (see searchStatus). */
@@ -600,6 +658,9 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
         let ledger: ReturnType<typeof federationLedgerSummary> | 'unknown' = 'unknown';
         try { if (ledgerDb) ledger = federationLedgerSummary(ledgerDb); } catch { ledger = 'unknown'; }
         (report.federation as Record<string, unknown>).ledger = ledger;
+        // CP-stm-132 minimum Part A: report-only inventory of the federation's search spaces.
+        (report.federation as Record<string, unknown>).search_spaces = ledgerDb
+          ? federationSearchSpaces(ledgerDb, { uuid, db }, anomalies) : 'unknown';
       }
     } else report.federation = 'unknown';
   }

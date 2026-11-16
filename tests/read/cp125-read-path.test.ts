@@ -137,11 +137,11 @@ describe('CP-stm-125 B: phase-1 corpus use on a cross-project call', () => {
     expect(o2.targets.map((t: any) => t.observation.owl_corpus.state)).toEqual(['trusted', 'trusted', 'trusted']);
     // stored as payload v5 with both keys on every target
     const db = w.home();
-    expect(SEARCH_OBSERVATION_PAYLOAD_VERSION).toBe(5);
+    expect(SEARCH_OBSERVATION_PAYLOAD_VERSION).toBe(6); // CP-stm-132 v6 is additive over v5
     expect(recordSearchObservation({ db, sessionDb: null, ownerProjectUuid: HOME, executorSessionId: 'ses_cp125', executorMessageId: null, observedAgentId: 't', surface: 'native', hostCallId: null },
       { args: INPUT(), effectiveMaxResults: 6, family: 'owl', route: 'ranked', targets: o1.targets, results: [], totalMatches: 0, text: '', errorCode: null, startedAtMs: Date.now() })).toBe(true);
     const row = db.query<{ v: number; p: string }, []>('SELECT payload_version AS v, payload_json AS p FROM search_observations ORDER BY event_seq DESC LIMIT 1').get()!;
-    expect(row.v).toBe(5);
+    expect(row.v).toBe(6);
     const stored = JSON.parse(row.p).targets;
     expect(stored.map((t: any) => t.owl_corpus_phase1?.state)).toEqual(['cold', 'cold', 'cold']);
     expect(stored.map((t: any) => t.owl_corpus?.state)).toEqual(['trusted', 'trusted', 'trusted']);

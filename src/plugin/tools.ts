@@ -1378,6 +1378,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         presentation: errorCode === null ? page?.facts ?? null : null, observationId,
         regime: observation.regime ?? null,
         regimeReason: observation.regime_reason,
+        scopeSpace: observation.scope_space,
         spaceMetadataUnavailable: observed?.space_metadata_unavailable,
         owl: page && errorCode === null ? owlDeliveryOf(owlSink, Array.isArray(page.value.results) ? page.value.results : []) : null,
         timing: searchMs === null ? null : searchTiming(searchMs, observation.query_vector_ms, page && errorCode === null ? presentMs : null),
@@ -1603,7 +1604,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.session_search = {
-    description: 'Search for content within OpenCode session messages (hybrid FTS5 + semantic). Times are UTC.',
+    description: "Search for content within OpenCode session messages: by words and, when available, meaning in this project's sessions; by words only in other projects' sessions. Times are UTC.",
     args: {
       query: z.string().describe('Search query string'),
       session_id: z.string().optional().describe('Search within specific session only'),

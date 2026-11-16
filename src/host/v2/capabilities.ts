@@ -36,7 +36,8 @@ export const INDEXING_INACTIVE = 'Session indexing is not yet available on OpenC
 
 /** Native history readers are separate. Never run the v1 discovery, indexer or tripwire. */
 export function capabilities(activation: Activation, configureDebug: (config: SamsConfig) => void): SamsHostCapabilities {
-  const corpus = createOwlCorpusCache(), memo = createPageMemoCache();
+  // CP-stm-132 D: registered in the realm's corpus registry under this activation; its release at Cleanup removes the entry.
+  const corpus = createOwlCorpusCache(activation.owner), memo = createPageMemoCache();
   activation.own('search-caches', () => { releaseOwlCorpusCache(corpus); releasePageMemoCache(memo); });
   return {
     bindSearchCaches: db => { bindOwlCorpusCache(db, corpus); bindPageMemoCache(db, memo); },

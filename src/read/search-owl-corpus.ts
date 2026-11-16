@@ -102,8 +102,43 @@ const BUDGET_EVICTED = new Set<string>();
 /** Optional v2 lifetime: one retained corpus/timer set per activation; v1 keeps its module scope. */
 export interface OwlCorpusCache {
   files: Map<string, FileState>; evicted: Set<string>; timer: ReturnType<typeof setTimeout> | null;
+  /** CP-stm-132 D: the owning activation's key in the realm registry; absent for a cache no activation registered. */
+  readonly owner?: string;
 }
-export const createOwlCorpusCache = (): OwlCorpusCache => ({ files: new Map(), evicted: new Set(), timer: null });
+/** CP-stm-132 D: one live cache's retained-corpus estimate, measured by the module copy that owns the cache. */
+export interface OwlCorpusFigures { readonly projects: number; readonly estimatedBytes: number; readonly archivedBytes: number }
+/**
+ * CP-stm-132 D: the realm's registry of live activation corpus caches. On v2 every activation evaluates this module afresh,
+ * so module state sees one activation; this guarded realm slot lets sams_status sum every live activation's retained-corpus
+ * estimate. Each entry is the owning activation's (keyed by its owner), measured by its own module copy, and removed when that
+ * activation's cache is released at its Cleanup ('search-caches'); a draining activation stays counted until then. No timer,
+ * handler or import-time install: getOwlCorpusRegistry installs it only if absent, at activation setup or the co-tenancy probe.
+ */
+export interface OwlCorpusRegistry {
+  readonly schema: 1;
+  readonly entries: Map<string, { readonly cache: object; readonly measure: () => OwlCorpusFigures }>;
+}
+const REGISTRY_SLOT = Symbol.for('dtd.sams.owl-corpus-registry.v1');
+const isRegistry = (value: unknown): value is OwlCorpusRegistry => typeof value === 'object' && value !== null
+  && (value as { schema?: unknown }).schema === 1 && (value as { entries?: unknown }).entries instanceof Map;
+/** The realm's registry, installed if the slot is empty. Null when the slot holds another value: it is never replaced, and
+ * no figure is reported in its place (sams_status says the total is unknown). */
+export function getOwlCorpusRegistry(): OwlCorpusRegistry | null {
+  const realm = globalThis as unknown as Record<symbol, unknown>;
+  const existing = realm[REGISTRY_SLOT];
+  if (existing === undefined) {
+    const fresh: OwlCorpusRegistry = { schema: 1, entries: new Map() };
+    Object.defineProperty(realm, REGISTRY_SLOT, { value: fresh, writable: true, configurable: true });
+    return fresh;
+  }
+  return isRegistry(existing) ? existing : null;
+}
+/** `owner`: the activation that owns the cache (v2 capabilities); registers it in the realm registry under that key. */
+export function createOwlCorpusCache(owner?: string): OwlCorpusCache {
+  const cache: OwlCorpusCache = { files: new Map(), evicted: new Set(), timer: null, ...(owner !== undefined ? { owner } : {}) };
+  if (owner !== undefined) getOwlCorpusRegistry()?.entries.set(owner, { cache, measure: () => cacheFigures(cache) });
+  return cache;
+}
 const DEFAULT_CACHE: OwlCorpusCache = { files: FILES, evicted: BUDGET_EVICTED, timer: null };
 const OWNED_CACHE = new WeakMap<Database, OwlCorpusCache>();
 export function bindOwlCorpusCache(db: Database, cache: OwlCorpusCache): void { OWNED_CACHE.set(db, cache); }
@@ -113,6 +148,11 @@ export function inheritOwlCorpusCache(source: Database | undefined | null, targe
 export function releaseOwlCorpusCache(cache: OwlCorpusCache): void {
   if (cache.timer) clearTimeout(cache.timer);
   cache.timer = null; cache.files.clear(); cache.evicted.clear();
+  // Only this cache's own entry: a key reused by another cache is never removed by this release.
+  if (cache.owner !== undefined) {
+    const registry = getOwlCorpusRegistry();
+    if (registry?.entries.get(cache.owner)?.cache === cache) registry.entries.delete(cache.owner);
+  }
 }
 const cacheFor = (db?: Database): OwlCorpusCache => db && OWNED_CACHE.get(db) || DEFAULT_CACHE;
 /** Retained cache budgets, applied to the resident estimate; in-flight query working memory is reported separately. */
@@ -248,13 +288,41 @@ export interface OwlCorpusCallTelemetry {
 }
 /** CP-stm-120 M2: an OWL pass that ranked without the retained corpus (replay, a caller's transaction, a shadowing TEMP table, mode off). */
 export interface OwlCorpusUncached { state: 'uncached' }
+function cacheFigures(cache: OwlCorpusCache): OwlCorpusFigures {
+  let estimatedBytes = 0, archivedBytes = 0;
+  for (const file of cache.files.values()) { estimatedBytes += retainedBytes(file); archivedBytes += archBytes(file); }
+  return { projects: cache.files.size, estimatedBytes, archivedBytes };
+}
+/**
+ * CP-stm-132 D: every live registered activation's retained-corpus estimate, summed from raw bytes and rounded once. A corpus
+ * two activations both retain (one as its home, one as a remote) counts twice: both copies are resident. An estimate of
+ * retained corpus bytes, not measured process memory (RSS). An entry whose measurement throws makes the total unknown.
+ */
+function allActivations(cache: OwlCorpusCache): Record<string, unknown> | undefined {
+  if (cache === DEFAULT_CACHE || cache.owner === undefined) return undefined;
+  const registry = getOwlCorpusRegistry();
+  if (!registry) return { unknown: 'registry_slot_incompatible' };
+  if (registry.entries.get(cache.owner)?.cache !== cache) return { unknown: 'activation_not_registered' };
+  let projects = 0, estimated = 0, archived = 0, largest = 0;
+  try {
+    for (const entry of registry.entries.values()) {
+      const figures = entry.measure();
+      projects += figures.projects; estimated += figures.estimatedBytes; archived += figures.archivedBytes;
+      largest = Math.max(largest, figures.estimatedBytes);
+    }
+  } catch { return { unknown: 'measure_failed' }; }
+  return { scope: 'live_activations', measure: 'retained_corpus_estimate', activations: registry.entries.size, projects,
+    estimated_mib: mib(estimated), archived_mib: mib(archived), largest_activation_mib: mib(largest) };
+}
 /** CP-stm-120 M2: this process's retained OWL corpora, for sams_status (estimates, not measured memory). */
 export function owlCorpusStatus(db?: Database): Record<string, unknown> {
   const cache = cacheFor(db), files = cache.files;
   let total = 0, largest = 0, archived = 0;
   for (const file of files.values()) { const b = retainedBytes(file); total += b; largest = Math.max(largest, b); archived += archBytes(file); }
   const s = OWL_CORPUS.stats;
+  const service = allActivations(cache);
   return { ...(cache === DEFAULT_CACHE ? {} : { retention_scope: 'activation', counters_scope: 'loaded_module' }),
+    ...(service ? { all_activations: service } : {}),
     projects: files.size, estimated_mib: mib(total), largest_mib: mib(largest), archived_mib: mib(archived),
     budgets: { project_mib: mib(projectBudget), total_mib: mib(totalBudget) },
     // A cold call is never trusted (its file's epoch is 0), so `validated` counts cold and revalidated calls.

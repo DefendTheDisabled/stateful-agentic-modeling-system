@@ -3,6 +3,7 @@ import { join, relative, isAbsolute } from 'node:path';
 import type { SAMSPluginState } from '../../plugin/index.js';
 import { normalizeRegistryPath, singleFlightHolder } from '../../core/single-flight-registry.js';
 import { getEmbeddingRealmGuard } from '../../write/embedding-process-guard.js';
+import { getOwlCorpusRegistry } from '../../read/search-owl-corpus.js';
 import { isSamsRuntimeReady } from '../../plugin/runtime-readiness.js';
 import { hasAdoptedLifecycleAuthority, readMigrationStatus } from '../../plugin/lifecycle-authority.js';
 import { activeBackupJobIds } from '../../lifecycle/backup-launcher.js';
@@ -27,7 +28,8 @@ type Shared = { facts: Map<Activation, Facts>; slots: ReadonlyArray<readonly [sy
   readinessLast?: Map<string, PeerReadiness>; readinessBefore?: Map<string, PeerReadiness> };
 const FACTS = Symbol.for('dtd.sams.v2.cotenancy.facts');
 const SLOTS = ['dtd.sams.embedding-health.v1', 'dtd.sams.embedding-realm-guard.v1',
-  'dtd.sams.single-flight-registry', 'dtd.sams.v2.settlement.v1', 'dtd.sams.v2.outage-router.v1'];
+  'dtd.sams.single-flight-registry', 'dtd.sams.v2.settlement.v1', 'dtd.sams.v2.outage-router.v1',
+  'dtd.sams.owl-corpus-registry.v1'];
 
 /** Test-only observations. No Map means no slots, timers, files, registrations or log writes. */
 export function registerCotenancyProbe(activation: Activation, state: SAMSPluginState, home: string): void {
@@ -38,6 +40,7 @@ export function registerCotenancyProbe(activation: Activation, state: SAMSPlugin
   // These accessors install-if-absent at SETUP, never on replacement-module import.
   singleFlightHolder('file-index', state.projectPath);
   getEmbeddingRealmGuard();
+  getOwlCorpusRegistry(); // CP-stm-132 D (porter ISC 19256)
   const shared = registry as Assertions & { [FACTS]?: Shared };
   const first: Shared = shared[FACTS] ??= { facts: new Map(),
     slots: SLOTS.map(key => [Symbol.for(key), realm[Symbol.for(key)]] as const),

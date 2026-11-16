@@ -40,8 +40,18 @@ import type { Database } from 'bun:sqlite';
  * phase-1 key is never written, so its absence there says nothing; from version 5 absence means phase 1 built no row
  * models for the target (a local call, a pass without a query vector, or a failed pass). Every version-4 key keeps its
  * meaning; a reader of version-4 keys reads version 5 unless it requires the version to be exactly 4.
+ * 6 (CP-stm-132 minimum Part A, JSON payload only; no DDL; additive): a ranked call whose two or more homes did not share one
+ * qualified OWL space (some home's space metadata could not be read, or some readable home was active in a qualified space
+ * another was not) carries `regime_reason` { reason: 'scope_space_mixed' } and `scope_space` { space, set_by, off_space,
+ * unreadable }: `space` the qualified space the most readable homes were active in (null when none was; a tie goes to the
+ * lower space ID), `set_by` the project IDs active in it, `off_space` [{ project_id, space }] the readable homes active
+ * elsewhere (space: their active space ID, null when none is recorded), `unreadable` [{ project_id, reason }] the homes
+ * whose space metadata could not be read (the reason codes of `space_metadata_unavailable`). The regime is unchanged:
+ * such a call takes 'b2c-nomic' or 'b2c-words' as before, and each target keeps its own `regime_reason` (a nomic query miss
+ * included), so on these calls the call-level reason no longer repeats a target's. A scope of homes that were all readable
+ * with none in a qualified space (pre-model nomic) is not mixed and carries neither key. Every version-5 key keeps its meaning.
  */
-export const SEARCH_OBSERVATION_PAYLOAD_VERSION = 5;
+export const SEARCH_OBSERVATION_PAYLOAD_VERSION = 6;
 export const SEARCH_OBSERVATION_SIZE_ESTIMATE = 'design §3: 4–8 KiB/search at N≈8, excluding fetch, SQLite page/index overhead and backup copies';
 
 const DDL = [

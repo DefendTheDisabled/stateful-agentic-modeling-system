@@ -42,6 +42,9 @@ export async function searchIndexedSessions(state: SAMSPluginState, host: Databa
     scopes: unknown[] = [],
     withheld: Array<{ project: string; sessions: number; reasons: Record<string, number> }> = [],
     results: Awaited<ReturnType<typeof sessionSearchDetailed>>['results'] = [];
+  // CP-stm-132 C: disclosure only. Other projects whose sessions this call searched (read succeeded), by words only: their
+  // reads get no embedding provider. It changes no ranking or result set.
+  const wordsOnly: string[] = [];
   let singleScope: unknown;
   let meaning: Record<string, unknown> = {};
   const read = async (db: Database, name: string, own: boolean) => {
@@ -97,6 +100,7 @@ export async function searchIndexedSessions(state: SAMSPluginState, host: Databa
       db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000');
       db.query('PRAGMA schema_version').get();
       await read(db, name, false);
+      wordsOnly.push(name);
     } finally {
       db.close();
     }
@@ -132,5 +136,6 @@ export async function searchIndexedSessions(state: SAMSPluginState, host: Databa
     ...(resolved.scope === 'all' ? { partial_failures: failures } : {}),
     ...(scopes.length ? { index_scope: scopes } : singleScope ? { index_scope: singleScope } : {}),
     ...(withheld.length ? { withheld_sessions: withheld } : {}),
+    ...(wordsOnly.length ? { words_only_projects: wordsOnly } : {}),
   };
 }

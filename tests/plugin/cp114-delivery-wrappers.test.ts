@@ -65,6 +65,8 @@ interface Plan {
   throwAfter?: boolean;
   /** The ranker's `space_metadata_unavailable` fault annotation, added to the search output as the OWL planner adds it. */
   fault?: Array<{ project_id: string; reason: string }>;
+  /** CP-stm-132: the call's scope-space record, as the federated dispatcher fills it on a mixed scope. */
+  scopeSpace?: NonNullable<searchModule.SearchCallObservation['scope_space']>;
 }
 const owlPlan = (seeded: Seeded, lane = seeded.holders.length, over: Partial<Plan> = {}): Plan => ({
   regime: 'owl',
@@ -92,6 +94,7 @@ function install(plan: Plan) {
     if (observation) {
       observation.regime = plan.regime as never;
       if (plan.regimeReason) observation.regime_reason = plan.regimeReason as never;
+      if (plan.scopeSpace) observation.scope_space = plan.scopeSpace;
       const owl = plan.regime.startsWith('owl');
       if (owl) observation.family = 'owl';
       for (const target of observation.targets) {
@@ -210,7 +213,7 @@ describe('CP-114 delivery: A2 payload version 3', () => {
     install(owlPlan(seeded));
     const page = JSON.parse(await search(PASSAGES));
     const [event] = searchEvents();
-    expect(event!.payload_version).toBe(5); // CP-stm-120 v4 and CP-stm-125 v5 are additive over v3
+    expect(event!.payload_version).toBe(6); // CP-stm-120 v4, CP-stm-125 v5 and CP-stm-132 v6 are additive over v3
     expect(event!.payload).toMatchObject({ regime: 'owl', family: 'owl', route: 'ranked', surface: 'native', total_matches: 3, error_code: null });
     expect(event!.payload.owl).toEqual({ exact: 'none', lane: { size: 2, selected: 2, delivered: 2, omitted: 0, rows: [
        { lane: true, canonical_id: seeded.holders[0]!.id, target: LOCAL_ID, lane_rank: 1, span: [2300, 2360], delivered: true, form: 'span', score: 0.39, cos_eff: 0.44, piece: 1, pieces: 2 },
@@ -224,6 +227,27 @@ describe('CP-114 delivery: A2 payload version 3', () => {
     expect(event!.payload.page[1]).toMatchObject({ owl_window: { kind: 'head', piece: 0 } });
     expect('passage_span' in event!.payload.page[1]).toBe(false);
     expect(event!.payload.targets[0]).toMatchObject({ project_id: LOCAL_ID, regime: 'owl', owl: { exact: 'none', space: 'test-8b' } });
+  });
+
+  test('CP-132 A-W: both surfaces carry scope_space and the call reason of a mixed scope; a plain call carries neither', async () => {
+    const seeded = await seed();
+    const record = { space: 'Qwen3-Embedding-8B/q8_0/tq1@test', set_by: [LOCAL_ID], off_space: [{ project_id: 'cli-uuid', space: null }],
+      unreadable: [{ project_id: 'gone-uuid', reason: 'unavailable' }] };
+    install({ regime: 'b2c-nomic', regimeReason: { reason: 'scope_space_mixed' }, scopeSpace: record });
+    const native = JSON.parse(await search(PASSAGES)), bridge = JSON.parse(JSON.stringify(await bridged(PASSAGES)));
+    expect(noRef(native)).toEqual(noRef(bridge)); // the record is A2 only: neither page shows it
+    expect(JSON.stringify(native)).not.toContain('scope_space');
+    for (const surface of ['native', 'mcp_bridge']) {
+      const event = searchEvents().find(e => e.payload.surface === surface)!;
+      expect(event.payload_version).toBe(6);
+      expect(event.payload).toMatchObject({ regime: 'b2c-nomic', regime_reason: { reason: 'scope_space_mixed' }, scope_space: record });
+    }
+    spies.splice(0).forEach(spy => spy.mockRestore());
+    install({ regime: 'b2c-nomic' });
+    await search(PASSAGES); await bridged(PASSAGES);
+    for (const event of searchEvents().slice(2)) {
+      expect('scope_space' in event.payload).toBe(false); expect('regime_reason' in event.payload).toBe(false);
+    }
   });
 
   test('the bridge records the same facts with its own surface', async () => {
@@ -342,7 +366,7 @@ describe('CP-114 delivery: calls the OWL facts must not touch', () => {
     expect(meta!.payload).toMatchObject({ route: 'metadata', error_code: null });
     expect(byId!.payload).toMatchObject({ route: 'exact_id', error_code: null });
     expect(byId!.payload.page.map((p: any) => [p.canonical_id, p.rank])).toEqual([[seeded.ranked[1]!, 1]]);
-    for (const e of [meta!, byId!]) { expect(e.payload_version).toBe(5); expect('regime' in e.payload || 'owl' in e.payload).toBe(false); }
+    for (const e of [meta!, byId!]) { expect(e.payload_version).toBe(6); expect('regime' in e.payload || 'owl' in e.payload).toBe(false); }
   });
 
   test('the database objects are unchanged: version 3 adds no table, column or view', () => {

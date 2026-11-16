@@ -6,7 +6,8 @@ import ts from 'typescript';
 const root = resolve(import.meta.dir, '../../..');
 // Independent v1-only control: the same five n21 no-ff merges, with no v2 changes (480d94cc), plus CP-stm-125 v0.5 E's
 // reviewed shared-code session-access.ts hunk as one commit (control/cp107-n21-cp125v05; porter ISC 18264).
-const BUILD_N = '64c2ab501c4b8c9ffa4c21d652ae75b5fdee0a23';
+// CP-stm-132: re-pinned to 64c2ab50 plus exactly CP-132's mcp-bridge.ts hunk (control/cp107-cp132; porter ISC 19252).
+const BUILD_N = '9056965635a41c19356e1b510b123631bbd2c614';
 export const protectedFiles = ['src/plugin-entry.ts', 'src/opencode-plugin.d.ts', 'src/plugin/config-hook.ts',
   'src/plugin/configured-roster.ts', 'src/plugin/liveness.ts', 'src/plugin/installer.ts', 'src/plugin/signal-registry.ts',
   'src/session/stored-history.ts', 'src/session/notice-marker.ts', 'src/session/session-access.ts',

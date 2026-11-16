@@ -5,8 +5,12 @@ import { FILE_LAYOUT_MIGRATION_NAME, FILE_LAYOUT_MIGRATION_VERSION } from './fil
 /** Written in each row's own `payload_version`, which is authoritative per row (the meta singleton's is its creation
  * version). 2 (CP-stm-125 F): each `regime.projects[]` member's `embedding` is renamed `vec_project_files_space_records`,
  * the same object: table vec_project_files' CP-106 space records, not a record of what the call searched (file-search-regime.ts
- * describes `request.space` and per-home `read`). Nothing else changes from 1. */
-export const FILE_SEARCH_OBSERVATION_PAYLOAD_VERSION = 2;
+ * describes `request.space` and per-home `read`). Nothing else changes from 1.
+ * 3 (CP-stm-132 minimum Part A; additive): when the searched homes were not all active in one llama space, so the request
+ * fell to nomic because they differ, `regime.request.off_space` [{ project_id, space }] lists the readable homes not active in
+ * the llama space most of them were in (space: the home's own active files space ID; null when none is recorded); `request`
+ * is then recorded even when no searched home is active in the 8B. Every version-2 key keeps its meaning. */
+export const FILE_SEARCH_OBSERVATION_PAYLOAD_VERSION = 3;
 /** ISC 12818 registry: after genuine CP-111 19; CP-108 moves to 21. Never derive from local MAX. */
 export const FILE_SEARCH_OBSERVATION_MIGRATION_VERSION = 20;
 export const FILE_SEARCH_OBSERVATION_MIGRATION_NAME = 'cp113_file_search_observations';

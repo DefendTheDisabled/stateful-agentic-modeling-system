@@ -80,6 +80,7 @@ import { pageMemoFor, inheritPageMemoCache, type PageMemo } from './search-page-
 import type { SuccessorReads } from './search-successor.js';
 import { OwlCosineReuse, owlMeaningVerdict, prepareStateSearch, productionOwlCosines, requireOwlParamsForSpace, stateSearchRegimeReason,
   type OwlProductionInput, type StateSearchPlan, type StateSearchRegime, type StateSearchRegimeReason } from './search-owl-production.js';
+import type { ScopeSpaceRecord } from '../core/scope-space.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
 import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
 import { readStateVectors } from '../embedding/state-vectors.js';
@@ -478,6 +479,9 @@ export interface SearchCallObservation {
   regime?: StateSearchRegime;
   regime_reason?: StateSearchRegimeReason;
   route: 'inactive_type' | 'exact_id' | 'metadata' | 'no_word_query' | 'ranked' | null;
+  /** CP-stm-132 (payload v6): on a call whose homes did not share one qualified OWL space, which homes set the space and
+   * which did not (with regime_reason 'scope_space_mixed'). Never read by ranking. */
+  scope_space?: ScopeSpaceRecord;
   targets: Array<{ project_id: string; observation: SearchTargetObservation | null }>;
   /** CP-stm-120 M2: milliseconds this call waited for query vectors (summed when planning tried more than one space); absent: none requested. */
   query_vector_ms?: number;
@@ -561,7 +565,7 @@ export async function hybridSearch(
 ): Promise<SearchOutput> {
   const cc = resolveCcProfile(tuning); // The existing hook rejects invalid profiles before I/O.
   const family = resolveSearchFamily(tuning);
-  if (observation) { observation.family = family; observation.route = null; observation.targets = []; delete observation.regime; delete observation.regime_reason; delete observation.query_vector_ms; }
+  if (observation) { observation.family = family; observation.route = null; observation.targets = []; delete observation.regime; delete observation.regime_reason; delete observation.scope_space; delete observation.query_vector_ms; }
   // These are per-call output containers, not cursors. A reused holder must not
   // carry an earlier OWL lane/regime into an address, metadata or legacy call.
   if (page) { delete page.owl; delete page.regime; delete page.laneParents; }
@@ -651,7 +655,13 @@ export async function hybridSearch(
     });
     plan = await prepareStateSearch(homes, embeddingProvider, input.query!, vectorWaitInto(observation));
     if (page) page.regime = plan.regime;
-    if (observation) { observation.regime = plan.regime; if (plan.regimeReason) observation.regime_reason = plan.regimeReason; if (plan.owl) observation.family = 'owl'; }
+    if (observation) {
+      observation.regime = plan.regime;
+      // CP-stm-132: a mixed scope is why the call left OWL, so it is the call's reason; each target keeps its own (a nomic miss included).
+      if (plan.scopeSpace) { observation.regime_reason = { reason: 'scope_space_mixed' }; observation.scope_space = plan.scopeSpace; }
+      else if (plan.regimeReason) observation.regime_reason = plan.regimeReason;
+      if (plan.owl) observation.family = 'owl';
+    }
   }
   // Query inference is call-level, outside every project's failure catch.
   const queryResult = plan?.query ?? (queryMode && embeddingProvider

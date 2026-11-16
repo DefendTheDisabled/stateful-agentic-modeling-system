@@ -71,7 +71,7 @@ describe('CP113 wrappers', () => {
         const on = await call();
         expect(events(db)).toHaveLength(1);
         const row = events(db)[0], p = payload(db);
-        expect(row).toMatchObject({ owner_project_uuid: UUID, executor_session_id: 'child', root_session_id: 'root', payload_version: 2 }); // CP-stm-125 F
+        expect(row).toMatchObject({ owner_project_uuid: UUID, executor_session_id: 'child', root_session_id: 'root', payload_version: 3 }); // CP-stm-125 F; CP-stm-132 v3 adds request.off_space
         expect(JSON.parse(row.root_evidence_json)).toMatchObject({ status: 'root', chain: ['child', 'root'] });
         expect(row.executor_message_id).toBe(surface === 'native' ? 'message' : null);
         expect(row.observed_agent_id).toBe(surface === 'native' ? 'partner-gpt' : null);
