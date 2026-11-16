@@ -375,6 +375,18 @@ export type OversizedReadObserver = (read: OversizedMessageRead) => void;
 const vecRowidsShadowPresent = new WeakMap<Database, true>();
 
 /**
+ * CP-stm-108: whether the legacy nomic sessions table exists. It is gone once the sessions
+ * consumer's legacy family is purged (finalisation, `space-switch.ts` `purge_retained`); the
+ * active family's coverage is then tracked by its own triggers and the coverage log, so legacy
+ * deletes become no-ops and legacy presence is no consistency criterion (cf. files/indexer.ts).
+ * Read each call: a purge can drop the table under a live connection.
+ */
+const legacySessionTablePresent = (samsDb: Database): boolean =>
+  samsDb.query<{ ok: number }, []>(
+    `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'vec_session_messages'`
+  ).get() !== null;
+
+/**
  * Whether `vec_session_messages` holds a vector at `id`. Reads the rowids shadow table when it
  * exists (cached per connection once found), else falls back to the vec0 lookup. Throws as
  * the underlying query does; callers treat an unreadable table as inconsistent, not empty.
@@ -673,7 +685,10 @@ function analyzeIndexState(
   }
 
   let vecConsistent = true;
-  if (vecAvailable && contentMatches) {
+  // CP-stm-108: after the legacy family's purge there is no legacy vector to be consistent with.
+  // Treating its absence as inconsistent would replace every row each pass, deleting the active
+  // family's vectors with it.
+  if (vecAvailable && contentMatches && legacySessionTablePresent(samsDb)) {
     for (const row of existingRows) {
       if (row.embedding_status !== 'complete') continue;
       try {
@@ -732,7 +747,7 @@ function deleteVecRow(samsDb: Database, rowid: number, vecAvailable: boolean): v
   // which is exactly the case where the early return below would otherwise strand it.
   samsDb.query("DELETE FROM vector_provenance WHERE vec_table = 'vec_session_messages' AND vec_rowid = ?").run(rowid);
   removeSpaceFamilyVectors(samsDb, 'sessions', [rowid]); // CP-stm-108: every per-space sessions family present
-  if (!vecAvailable) return;
+  if (!vecAvailable || !legacySessionTablePresent(samsDb)) return; // CP-stm-108: purged legacy family
   samsDb.query<void, [number]>(SESSION_INDEX_SQL.vecDeleteById).run(rowid);
 }
 

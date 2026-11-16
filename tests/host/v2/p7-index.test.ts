@@ -23,6 +23,7 @@ import { bindEmbeddingRecovery } from '../../../src/lifecycle/embedding-recovery
 import { chunkMessage } from '../../../src/session/session-embeddings.js';
 import { ProvenanceMockEmbeddingProvider, GPU_ATTR, unit } from '../../fixtures/cp106-writer-fixture.js';
 import { registerEvents } from '../../../src/host/v2/events.js';
+import { reconcileVectorConsumers } from '../../../src/lifecycle/space-switch.js';
 import type { Context } from '@sams/opencode-v2';
 
 const cleanups:Array<()=>Promise<void>>=[];
@@ -1103,4 +1104,31 @@ for (const interrupted of ['reconcile-retirement', 'reset-before-adoption']) tes
   const progress = indexProgress(f.db)!;
   expect(progress).toMatchObject({ state: 'reconciled', absent_session_chunks:0,
     excluded: {s:'absence is not established in the producing/imported store'} });
+});
+
+test('CP-108 purge: a session excluded by the dropped legacy table recovers at the next startup pass, with no manual step', async () => {
+  const f = fixture(); seedSession(f.host, 's');
+  seedMessage(f.host, 's', 1, 'user', { text: 'QUESTION' }, 'u'); seedMessage(f.host, 's', 2, 'assistant', assistant('ANSWER'), 'a');
+  f.host.exec("INSERT INTO event_sequence VALUES ('s',2); INSERT INTO _acf_session_history VALUES ('s','life',-1)");
+  f.old('s', 0, 'QUESTION', 'user'); f.old('s', 1, 'ANSWER');
+  const runner = createSessionIndexer(f.state, f.activation, () => f.host); runner.start('startup'); await runner.whenIdle();
+  expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled', excluded: {} });
+  // Finalisation retires nomic's space: the retained nomic sessions family is purged.
+  const nomicId = f.db.query<{ space_id: string }, []>("SELECT space_id FROM vector_table_spaces WHERE vec_table='vec_session_messages'").get()!.space_id;
+  reconcileVectorConsumers(f.db, { backstopFederation: { kind: 'none' }, selection: { gpuSpace: Q.spaceId, retiredSpaces: [nomicId] },
+    mode: 'gpu', canServe: () => true, vecLoaded: true });
+  expect(f.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vec_session_messages'").get()).toBeNull();
+  // A window on the defective build then excluded the session, exactly as live project_meta records it (2026-11-16) ...
+  const progress = indexProgress(f.db)!;
+  progress.excluded = { s: 'SQLiteError: no such table: vec_session_messages' };
+  f.db.query('UPDATE project_meta SET value=? WHERE key=?').run(JSON.stringify(progress), P7_KEY);
+  // ... and a message arrived while it was excluded.
+  seedMessage(f.host, 's', 3, 'user', { text: 'AFTERPURGE' }, 'late'); f.host.exec("UPDATE event_sequence SET seq=3 WHERE aggregate_id='s'");
+  // The fixed build's next activation runs its ordinary startup pass (server.ts schedules start('startup')).
+  const next = new Activation(f.root + '#fixed'); cleanups.push(next.cleanup);
+  const fixed = createSessionIndexer(f.state, next, () => f.host); fixed.start('startup'); await fixed.whenIdle();
+  expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled' });
+  expect(indexProgress(f.db)!.excluded).toEqual({}); // toMatchObject's {} would match any exclusion
+  expect((await searchIndexedSessions(f.state, f.host, { query: 'AFTERPURGE' })).results[0]?.message_index).toBe(2);
+  expect(f.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vec_session_messages'").get()).toBeNull();
 });
