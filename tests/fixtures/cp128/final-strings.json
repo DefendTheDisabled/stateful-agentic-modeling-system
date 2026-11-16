@@ -1,0 +1,237 @@
+{
+  "about": "CP-stm-128's model-visible strings after part B, for stage 6. Taken by script from proposal §3.5 (v1.2.3), session 5's overlay (replacements.json) and the brief's two part-B drafts; nothing retyped. Tool-text constants: one constant per string, used by both the native tool (tools.ts, z...describe(X)) and the definition scaffold (mcp-bridge.ts, description: X), so the two renderings are one value. Constant names follow the builder's worktree at 23b67a40 where it has them; the rest are suggestions.",
+  "revisions": {
+    "preLandingBase": "ae16d6ca8c3c31a683ec44f41188613a9365d2fc",
+    "firstLanding": "3e026bae2ea8756d512b294e6ed50532cd03060b",
+    "tip": "8657711f77f953de24fe5775661d4e952591cc20"
+  },
+  "checkedWording": {
+    "source": "session 5, ISC 19341, as held in the proposal's v1.2.3 note",
+    "field": "`checked`, when the target was verified to say this, by you or in a verification the request reports (whose it was goes in `note`): a time with its UTC offset or `Z`, as that verification gave it; leave `checked` out if it gave no time or no offset;",
+    "refusal": "links item 2: `checked` must be a time with its UTC offset or Z, such as '2026-11-11T09:30-06:00': when the source was verified to say this, not when you wrote the link. If the verification gave no time or no offset, do not supply one; leave `checked` out and put what it gave, and whose it was, in `note`.",
+    "missingRel": "give `rel`: `relies_on` or `conflicts_with`. A relationship that needs its own reasoning is written as an entry that relies on both ends."
+  },
+  "a13ControlArm": {
+    "about": "A13's control arm: the sams_write links text with the brief's plain field wording instead of session 5's",
+    "WRITE_LINKS_DESCRIPTION": "What this entry relies on, and what conflicts with it: your judgment, recorded, not inferred by SAMS. Each link has `rel` — `relies_on`, or `conflicts_with` for a source that does not fit with a claim the entry still makes, or counts against it — and exactly one target: `entry` (`<project>:<n>`), `file` (a path in this project), or `citation` (a source outside the project, written as you would cite it). Optional: `at`, where in the target (a page, section, line, paragraph or timestamp); `quote`, words taken from the target; `checked`, the time, with its UTC offset, the target was verified to say this, by you or in a verification the request reports (whose it was goes in `note`); `note`, a few words on why it bears. SAMS records them, reports whether a quote is present in the file and whether a cited entry is still current, and never judges that a source supports the entry."
+  },
+  "toolTexts": {
+    "WRITE_LINKS_DESCRIPTION": {
+      "text": "What this entry relies on, and what conflicts with it: your judgment, recorded, not inferred by SAMS. Each link has `rel` — `relies_on`, or `conflicts_with` for a source that does not fit with a claim the entry still makes, or counts against it — and exactly one target: `entry` (`<project>:<n>`), `file` (a path in this project), or `citation` (a source outside the project, written as you would cite it). Optional: `at`, where in the target (a page, section, line, paragraph or timestamp); `quote`, words taken from the target; `checked`, when the target was verified to say this, by you or in a verification the request reports (whose it was goes in `note`): a time with its UTC offset or `Z`, as that verification gave it; leave `checked` out if it gave no time or no offset; `note`, a few words on why it bears. SAMS records them, reports whether a quote is present in the file and whether a cited entry is still current, and never judges that a source supports the entry.",
+      "uses": [
+        "sams_write.links"
+      ]
+    },
+    "UPDATE_LINKS_DESCRIPTION": {
+      "text": "Each link as on `sams_write`; the whole set, as on `sams_supersede`.",
+      "uses": [
+        "sams_update.links"
+      ]
+    },
+    "SUPERSEDE_LINKS_DESCRIPTION": {
+      "text": "Each link as on `sams_write`. This list is the entry's whole set of links, so it must hold every one you are keeping, not only the one you are adding, and the result names each link it removed. Giving it says the links hold for the text you are writing, so judge each one you keep against that text. To add or remove a link without saying anything about the others, use `links_change` instead. Omit both and the entry keeps the links it has; where the text changed, they are shown as carried. Declaring a different subject carries nothing.",
+      "uses": [
+        "sams_supersede.links"
+      ]
+    },
+    "SUPERSEDE_LINKS_CHANGE_DESCRIPTION": {
+      "text": "Add or remove links without saying anything about the others. `add`: links to add, replacing any link with the same relation, target, place and quote. `remove`: links to drop, each named by its target; add `rel`, `at` or `quote` to drop only the links to that target that match, otherwise every link to it goes. Any you do not hold are reported. Removals apply first, so to correct a link, remove it and add the corrected one. Links you do not name keep their dates, and where the text changed they are shown as carried. Cannot be given together with `links`.",
+      "uses": [
+        "sams_supersede.links_change"
+      ]
+    },
+    "AS_ON_SUPERSEDE_DESCRIPTION": {
+      "text": "As on `sams_supersede`.",
+      "uses": [
+        "sams_update.links_change",
+        "sams_merge.links",
+        "sams_merge.links_change"
+      ]
+    }
+  },
+  "samsLinks": {
+    "description": "Follow the links agents record on entries, `relies_on` and `conflicts_with`. Ask one of: `entry_id`, what that entry relies on, and with `depth`, what those sources rely on in turn; `target`, which entries rely on or conflict with a given entry or project file; `gaps`, entries in a scope that record nothing they rely on, that record a conflict, or whose links were carried through a revision without being given again. Every result states what it covered and what it left out.",
+    "args": {
+      "entry_id": "An entry, '<project>:<n>'. Returns what it relies on and what it conflicts with.",
+      "target": "An entry or a path in the project. Returns the entries whose links name it.",
+      "quote": "Words to narrow a target lookup: links whose own quote contains them or lies within them, and links that quote nothing.",
+      "gaps": "A scope to look through: type, section, tags, as on sams_search. With problems: true it also reads the files and lists entries whose links report a problem — a quote not found, a target missing, an entry replaced since it was checked.",
+      "depth": "Steps to follow along relies_on, 1 to 8, default 1. Works forward from entry_id and backward from target. Each step is listed with its level.",
+      "check_files": "With entry_id or target, read the files now to check quoted words. Default false: links are returned without a file check, reported as not checked.",
+      "project_ids": "As on sams_search.",
+      "project_group": "As on sams_search.",
+      "cross_project": "As on sams_search.",
+      "output_cursor": "From continue_with."
+    },
+    "existingConstants": {
+      "output_cursor": "READ_FROM_CONTINUE_WITH (src/plugin/read-output-text.ts); its text is the value above"
+    }
+  },
+  "samsSearchClause": {
+    "text": "Search does not read the links agents record on entries; `sams_links` lists them.",
+    "places": [
+      {
+        "file": "src/plugin/tools.ts",
+        "line": 1262,
+        "literalQuote": "'",
+        "sentenceBefore": "With query: ' + SEARCH_RANKING_DESCRIPTION + ' A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\\'s UUID).",
+        "anchor": "A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete.",
+        "insertAfterAnchor": " Search does not read the links agents record on entries; `sams_links` lists them.",
+        "sentenceAfter": "project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project."
+      },
+      {
+        "file": "src/plugin/mcp-bridge.ts",
+        "line": 318,
+        "literalQuote": "'",
+        "sentenceBefore": "When query is provided: ' + SEARCH_RANKING_DESCRIPTION + ' A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\\'s UUID).",
+        "anchor": "A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete.",
+        "insertAfterAnchor": " Search does not read the links agents record on entries; `sams_links` lists them.",
+        "sentenceAfter": "project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project."
+      }
+    ]
+  },
+  "readNoteLinks": "Links record what the entry relies on (evidence, a premise, a method, a baseline: whatever would call for another look at the entry if it changed) and what conflicts with or counts against a claim it still makes. A link marked *carried* was not given with the entry's current text: it was kept through a revision, not stated for what the entry now says. An unmarked link was given with this text; that is its writer's statement, not a check by SAMS or by anyone since.",
+  "samsSqlFrozenColumnMessage": "`links` is written through the write tools, which record the change, check the targets and compare the links against the ones already there. Edit it with `sams_update`: a `links` list for the whole set, or `links_change` to add or remove. Not SQL.",
+  "writeToolRefusals": [
+    {
+      "rule": "Unknown relation",
+      "message": "links item 2: `rel` must be `relies_on` or `conflicts_with`, not `supports`. A relationship that needs its own reasoning is written as an entry that relies on both ends."
+    },
+    {
+      "rule": "Missing `rel`",
+      "message": "links item 2: give `rel`: `relies_on` or `conflicts_with`. A relationship that needs its own reasoning is written as an entry that relies on both ends.",
+      "changed": "session 5, ISC 19341 (new row; the builder wrote it)"
+    },
+    {
+      "rule": "No target",
+      "message": "links item 2: give exactly one of entry, file or citation."
+    },
+    {
+      "rule": "More than one target",
+      "message": "links item 2: has both file and citation; give exactly one. A source outside the project is a citation; a path inside it is a file."
+    },
+    {
+      "rule": "Unknown field",
+      "message": "links item 2: unknown field `lines`. A link has `rel`, one of `entry`, `file` or `citation`, and optionally `at`, `quote`, `checked`, `note`."
+    },
+    {
+      "rule": "Empty field",
+      "message": "links item 2: `quote` is empty. Leave a field out when there is nothing to put in it."
+    },
+    {
+      "rule": "Entry's project not resolvable",
+      "message": "links item 2: 'statemodel:9999' names no project SAMS can resolve. Use '<project>:<number>' with this project's name or the name of one registered project; a name two active projects share cannot be resolved."
+    },
+    {
+      "rule": "Entry address held under two projects (a merge only)",
+      "message": "links item 2: 'old-name:12' is held by the entries being merged as links to two projects. Name the one you mean by its project ID: '<project-id-1>:12' or '<project-id-2>:12'."
+    },
+    {
+      "rule": "Other projects cannot be read",
+      "message": "links item 2: 'opencode-pr:1714' names another project, and the list of registered projects cannot be read now. Nothing was stored. Try again, or leave the link out and cite the entry in the text."
+    },
+    {
+      "rule": "Entry is this entry",
+      "message": "links item 2: an entry cannot link to itself."
+    },
+    {
+      "rule": "Entry is one this write replaces",
+      "message": "links item 2: 'state-model:1700' is an entry this one replaces; its successor already leads back to it, so mention it in the text if it matters."
+    },
+    {
+      "rule": "File leaves the project",
+      "message": "links item 2: '../other/notes.md' is outside the project. A source outside the project is a citation, written as you would cite it."
+    },
+    {
+      "rule": "File has a line suffix",
+      "message": "links item 2: put the place in `at`, not on the path: file 'src/tools.ts', at '284'."
+    },
+    {
+      "rule": "`checked` not a time",
+      "message": "links item 2: `checked` must be a time with its UTC offset or Z, such as '2026-11-11T09:30-06:00': when the source was verified to say this, not when you wrote the link. If the verification gave no time or no offset, do not supply one; leave `checked` out and put what it gave, and whose it was, in `note`.",
+      "changed": "session 5, ISC 19341"
+    },
+    {
+      "rule": "Same link twice",
+      "message": "links items 2 and 5 are the same link: same relation, target, place and quote. Give it once."
+    },
+    {
+      "rule": "Malformed `remove` item",
+      "message": "links_change.remove item 1: name the target with exactly one of entry, file or citation. `rel`, `at` and `quote` may narrow it; no other field is read."
+    },
+    {
+      "rule": "Both write paths given",
+      "message": "Give `links` or `links_change`, not both. `links` states the entry's whole set; `links_change` adds or removes without saying anything about the others."
+    }
+  ],
+  "samsLinksRefusals": [
+    {
+      "rule": "None, or more than one, of the three questions",
+      "message": "Give exactly one of `entry_id`, `target` or `gaps`."
+    },
+    {
+      "rule": "`depth` out of range",
+      "message": "`depth` is 1 to 8."
+    },
+    {
+      "rule": "`depth` with `gaps`",
+      "message": "`depth` follows links from `entry_id` or `target`; `gaps` lists entries and follows nothing."
+    },
+    {
+      "rule": "`quote` without `target`",
+      "message": "`quote` narrows a `target` lookup; give `target` with it."
+    },
+    {
+      "rule": "A file `target` across several projects",
+      "message": "A path belongs to one project. Name the project with `project_ids`, or leave project selection out for this project."
+    },
+    {
+      "rule": "`target` is not an entry or a project path",
+      "message": "`target` takes an entry ('<project>:<n>') or a path in the project. An outside source is cited in more than one form, so it cannot be looked up here; `sams_search` finds entries whose text names it."
+    },
+    {
+      "rule": "Entry not found, or its project unreachable (1 of 2)",
+      "message": "No entry 'state-model:9999'."
+    },
+    {
+      "rule": "Entry not found, or its project unreachable (2 of 2)",
+      "message": "'opencode-pr:1714' is in a project that cannot be read now."
+    },
+    {
+      "rule": "The time limit cut a result that spans parts",
+      "message": "This lookup did not finish within its time limit, and a result in several parts cannot be cut part-way. Narrow it: a smaller scope, fewer projects or a lower depth."
+    }
+  ],
+  "instructionRegions": [
+    {
+      "id": "item 9 (Links paragraph, T03/T05/T06 applied)",
+      "file": "src/templates/agent/state-manager.md",
+      "insertedRelativeToAnchor": "before",
+      "anchor": "\r\n\r\n**Cascade review**:",
+      "text": "\r\n\r\n**Links**: An entry may record what it relies on (evidence, a premise, a method, a baseline: whatever would call for another look at the entry if it changed) and what conflicts with or counts against a claim it still makes, where preserving that would help a later reader review it. List a source only if the request supplies it or you have read it yourself and it bears on the entry; do not invent a relation to a document you have not read. Routing is not reliance: a pointer to the entry that owns a topic stays prose, and the project status cites its fronts' entries in its text without links to them. Put the place in `at` and the words in question in `quote` when you have them. Links add to the citations in an entry's text, including the source citations item 3 keeps in a limit; they do not replace them. A material conflict or qualification belongs in the entry's body (item 7), not only in a link or its `note`. In your report, name each link a revision dropped and each `conflicts_with` link you added; count the rest."
+    },
+    {
+      "id": "item 10 (cascade sentence)",
+      "file": "src/templates/agent/state-manager.md",
+      "insertedRelativeToAnchor": "after",
+      "anchor": "write it as an entry of its own and point the citer there.",
+      "text": " The write's `linked_from` lists the entries in this project whose links name the one you changed (`more` when there are others); review them with the citers. A link to a replaced entry stays valid and shows its successor; move one only after judging that the successor bears on the citing entry as the original did, and say so in your report."
+    },
+    {
+      "id": "item 12 (directors' sentence)",
+      "file": "src/templates/skills/sams-state-update/SKILL.md",
+      "insertedRelativeToAnchor": "after",
+      "anchor": "Cite entries as `<project>:<n>` and code as repository path and line, so the citation is found when the cited entry changes.",
+      "text": " When a statement you are asking to have recorded rests on a particular passage, give the source with it: the file or entry, where in it, and the words you relied on. A report that cites the passage carries where it came from; only what you supply with the statement is recorded as what the entry relies on."
+    }
+  ],
+  "sizes": {
+    "writeToolTextsStateManagerOnly": {
+      "before": 2098,
+      "after": 2212
+    },
+    "everyAgentToolText": 1428,
+    "stateManagerAgentFileAddedOverTip": 1377,
+    "skillAddedOverTip": 307
+  }
+}
