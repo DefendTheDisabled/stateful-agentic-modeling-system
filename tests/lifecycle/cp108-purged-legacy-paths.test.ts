@@ -53,11 +53,8 @@ function index(db: Database, messageIndex: number, fullText: string) {
     embeddingProvider: fake8b(), vecAvailable: true, mode: 'replace-if-changed' });
 }
 
-/**
- * A project whose state, files and sessions consumers are active in the 8B with nomic retained and both
- * current, then finalised: nomic's space retired, every retained nomic family purged.
- */
-async function purgedProject() {
+/** A project whose state, files and sessions consumers are active in the 8B with nomic retained, both current. */
+async function switchedProject() {
   const db = migratedDb(); opened.push(db);
   ensureSessionFTS(db);
   const root = createIsolatedTestDir('cp108-purged-'); dirs.push(root);
@@ -85,13 +82,20 @@ async function purgedProject() {
   const provider = fake8b();
   await drainSpaceFamilies(db, provider, { owner: 't', resolver: resolverFor(provider) });
   expect([has8b(db, 'state', entry), has8b(db, 'files', chunk.id), has8b(db, 'sessions', message!)]).toEqual([true, true, true]);
-  // Finalisation: nomic's space retired; each retained nomic family is purged at the next reconcile.
   const nomicId = db.query<{ space_id: string }, []>("SELECT space_id FROM vector_table_spaces WHERE vec_table='vec_session_messages'")
     .get()!.space_id;
-  reconcileVectorConsumers(db, env([nomicId]));
-  for (const consumer of CONSUMERS) expect(readVectorConsumer(db, consumer)).toMatchObject({ active_table: set8b(consumer).lead, retained_table: null });
-  for (const table of LEGACY) expect(tableExists(db, table)).toBe(false);
-  return { db, root, provider, entry, chunk, message: message!, file, nomicId };
+  /** Finalisation: nomic's space retired; each retained nomic family is purged at the next reconcile. */
+  const purge = () => {
+    reconcileVectorConsumers(db, env([nomicId]));
+    for (const consumer of CONSUMERS) expect(readVectorConsumer(db, consumer)).toMatchObject({ active_table: set8b(consumer).lead, retained_table: null });
+    for (const table of LEGACY) expect(tableExists(db, table)).toBe(false);
+  };
+  return { db, root, provider, entry, chunk, message: message!, file, nomicId, purge };
+}
+async function purgedProject() {
+  const project = await switchedProject();
+  project.purge();
+  return project;
 }
 
 test('after the nomic purge: new, changed and unchanged session messages index without touching the dropped legacy table', async () => {
@@ -145,5 +149,18 @@ test('after the nomic purge: the currency audit finds nothing in a dropped legac
   }
   expect(provenance()).toBe(1);
   expect(has8b(db, 'sessions', message)).toBe(true);
+  expect(db.query('SELECT embedding_status FROM session_message_embeddings WHERE id=?').get(message)).toEqual({ embedding_status: 'complete' });
+});
+
+test('a purge during the currency audit (between slices) does not requeue rows or withdraw active provenance', async () => {
+  const { db, message, purge } = await switchedProject();
+  const provenance = () => db.query<{ n: number }, [string, number]>('SELECT count(*) AS n FROM vector_provenance WHERE vec_table=? AND vec_rowid=?')
+    .get(set8b('sessions').lead, message)!.n;
+  // The audit passes its up-front check while the table exists; finalisation purges it at the audit's first yield.
+  let purged = false;
+  const result = await auditVectorCurrency(db, 'vec_session_messages', { sliceSize: 1, yield: async () => { if (!purged) { purged = true; purge(); } } });
+  expect(purged).toBe(true);
+  expect(result).toMatchObject({ missingProvenance: 0, queuedMissingProvenance: 0 });
+  expect(provenance()).toBe(1);
   expect(db.query('SELECT embedding_status FROM session_message_embeddings WHERE id=?').get(message)).toEqual({ embedding_status: 'complete' });
 });
