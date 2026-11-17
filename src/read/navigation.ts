@@ -24,7 +24,7 @@ import { ValidationError } from '../errors.js';
 import {
   contentMarker, linkTargetAsWritten, lookupRegistry, type LinkRelation, type StoredLink,
 } from '../core/entry-links.js';
-import { ownProjectForms, resolveOwnNumbers } from '../core/citations.js';
+import { ownIdForms, ownProjectForms, resolveOwnNumbers } from '../core/citations.js';
 import { findReplacements } from '../core/replacement.js';
 import { openSearchProject, resolveSearchScope, type SearchProject } from '../core/search-scope.js';
 import { normaliseFilePath } from '../files/scope.js';
@@ -188,111 +188,146 @@ interface Project extends EntryHome {
   label: string;
 }
 
-function projectOf(db: Database, id: string, fallbackName: string, root: string | null, names: ProjectNames): Project {
+function projectOf(db: Database, id: string, fallbackName: string, root: string | null, names: ProjectNames, keys?: Set<string>): Project {
   const forms = ownProjectForms(db);
-  const keys = [...new Set([id, forms.canonical, ...(forms.uuid ? [forms.uuid] : [])].filter(Boolean).map(key => key.toLowerCase()))];
+  const ids = keys ? [...keys] : [...new Set([id, forms.canonical, ...(forms.uuid ? [forms.uuid] : [])].filter(Boolean).map(key => key.toLowerCase()))];
   const name = forms.name || fallbackName;
   // `targets`: each entry target read in this project is read once per call and reused (audit F6).
-  return { db, forms, id, name, root, hasLinks: hasLinksColumn(db), keys, targets: new Map(),
+  return { db, forms, id, name, root, hasLinks: hasLinksColumn(db), keys: ids, targets: new Map(),
     prefix: names.prefix(id), label: names.label(id, name) };
 }
 
+/** The caller's own project as the two lookups see it (final read, H2): raw-input aliases, and the ID forms a stored link uses. */
+interface HomeIdentity {
+  /** Every own form an address prefix may give (UUID, project ID, name, canonical form), lower-cased: input only. */
+  aliases: Set<string>;
+  /** The ID forms a stored link's `project` takes for this project (`ownIdForms`), lower-cased. */
+  ids: Set<string>;
+  /** The caller's own current name, and the ID form its own links are stored under. */
+  name: string;
+  canonical: string;
+}
+
+/** What an address prefix names: the caller's own project, a registered project by ID, or why neither. */
+type PrefixAnswer = { home: true } | { id: string } | null | 'unreachable' | { ambiguous: string[] };
+
 /**
- * How a project is named in the output (ruling of 20:21 on re-read 2, R1, replacing 18:34's written-spelling patch):
- * every entry address is printed from a stored project ID and number, never from the spelling a link was written with,
- * so that an address the tool prints, given back, reaches the entry the link stores.
- * - The caller's own project prints under its own current name, as every other tool prints its own entries; that name
- *   reaches it first when given back (`byPrefix`), even where another registered project shares it (R2).
- * - Another project prints under its registry name when the registry can be read and that name, given back, resolves
- *   to that project alone (the same lookup `byPrefix` makes) and is not one of the caller's own forms; otherwise under
- *   its ID.
- * Coverage labels give the name, and `<name> (<id>)` for a project printed by ID. One answer per project per call.
+ * The one resolution of an address prefix (final read, section 2). The caller's own forms come first, so its own name
+ * reaches its own project even where another registered project shares it (rule 25); otherwise the one active
+ * registered project of that name or ID, which is the caller's own when its ID is one of the caller's ID forms. null
+ * when the registry was read and names none; the matching IDs when it gives the prefix to more than one; 'unreachable'
+ * when it cannot answer. The input path (`resolveAddress`) and the printing check (`ProjectNames`) both call it.
+ */
+function resolvePrefix(prefix: string, home: HomeIdentity, federationDb: Database | null | undefined): PrefixAnswer {
+  if (home.aliases.has(prefix.toLowerCase())) return { home: true };
+  const answer = lookupRegistry(federationDb, prefix);
+  if (answer.status === 'unresolved') return null;
+  if (answer.status === 'ambiguous') return { ambiguous: answer.ids };
+  if (answer.status !== 'resolved') return 'unreachable';
+  return home.ids.has(answer.id.toLowerCase()) ? { home: true } : { id: answer.id };
+}
+
+/**
+ * How a project is named in the output (final read, section 2, replacing the earlier rules): an entry address the tool
+ * prints, given back as `entry_id` by the same caller, reaches the entry the stored link names, by project ID and number.
+ * The prefix is the first of these that the input path reads back as that same project, through the address pattern and
+ * then `resolvePrefix`, compared by project ID:
+ * 1. its name: the caller's own current name for its own project; the registry's name for another;
+ * 2. its ID: for its own project, the ID form its own links are stored under; for another, its registry ID.
+ * Where neither reads back it is printed by that ID, which then does not reach it from this caller (a stated limit).
+ * A project's identity is its stored ID, compared only with IDs (H2): the caller's own name is an input alias, not an
+ * ID. Coverage labels give the name, and `<name> (<id>)` for a project printed by ID. One answer per project per call.
  */
 class ProjectNames {
-  readonly #prefixes = new Map<string, { prefix: string; name: string | null }>();
-  constructor(
-    private readonly federationDb: Database | null | undefined,
-    private readonly home: { keys: Set<string>; prefixes: Set<string>; name: string },
-  ) {}
+  readonly #answers = new Map<string, { prefix: string; name: string | null }>();
+  constructor(private readonly federationDb: Database | null | undefined, private readonly home: HomeIdentity) {}
+  /** Whether `<prefix>:<n>`, given back as `entry_id`, reaches the project `target` (the caller's own, or a registry ID). */
+  #readsBack(prefix: string, target: { home: true } | { id: string }): boolean {
+    if (!ENTRY_ADDRESS.test(`${prefix}:1`)) return false;
+    const answer = resolvePrefix(prefix, this.home, this.federationDb);
+    if (answer === null || answer === 'unreachable' || 'ambiguous' in answer) return false;
+    if ('home' in answer) return 'home' in target;
+    return 'id' in target && answer.id.toLowerCase() === target.id.toLowerCase();
+  }
   /** The prefix an entry address of the project with this stored ID is printed with, and the name known for it. */
   #answer(id: string): { prefix: string; name: string | null } {
     const key = id.toLowerCase();
-    if (this.home.keys.has(key)) return { prefix: this.home.name, name: this.home.name };
-    let answer = this.#prefixes.get(key);
-    if (answer === undefined) {
+    let answer = this.#answers.get(key);
+    if (answer !== undefined) return answer;
+    if (this.home.ids.has(key)) {
+      const prefix = [this.home.name, this.home.canonical].find(form => !!form && this.#readsBack(form, { home: true }));
+      answer = { prefix: prefix ?? (this.home.canonical || id), name: this.home.name || null };
+    } else {
       answer = { prefix: id, name: null };
       try {
         const row = this.federationDb?.query<{ id: string; name: string | null }, [string]>(
           'SELECT id, name FROM projects WHERE active = 1 AND lower(id) = lower(?)').get(id);
         if (row) {
-          answer = { prefix: row.id, name: row.name || null };
-          if (row.name && !this.home.prefixes.has(row.name.toLowerCase())) {
-            const back = lookupRegistry(this.federationDb, row.name);
-            if (back.status === 'resolved' && back.id.toLowerCase() === row.id.toLowerCase()) answer = { prefix: row.name, name: row.name };
-          }
+          const prefix = [row.name, row.id].find(form => !!form && this.#readsBack(form, { id: row.id }));
+          answer = { prefix: prefix ?? row.id, name: row.name || null };
         }
       } catch { answer = { prefix: id, name: null }; }
-      this.#prefixes.set(key, answer);
     }
+    this.#answers.set(key, answer);
     return answer;
   }
   prefix(id: string): string { return this.#answer(id).prefix; }
   /** A coverage label: the printed name, or `<name> (<id>)` for a project printed by ID; `fallbackName` where the registry gives none. */
   label(id: string, fallbackName?: string | null): string {
     const { prefix, name } = this.#answer(id);
-    if (prefix.toLowerCase() !== id.toLowerCase()) return prefix;                  // printed by name
     const known = name ?? fallbackName ?? null;
-    return known && known.toLowerCase() !== id.toLowerCase() ? `${known} (${prefix})` : prefix;
+    if (known && prefix.toLowerCase() === known.toLowerCase()) return prefix;          // printed by name
+    return known && known.toLowerCase() !== prefix.toLowerCase() ? `${known} (${prefix})` : prefix;
   }
 }
 
 class Projects {
   readonly home: Project;
   readonly names: ProjectNames;
-  readonly #byKey = new Map<string, Project | null>();
+  readonly #identity: HomeIdentity;
+  /** Projects by stored ID (lower-cased): the caller's own ID forms, and registered projects opened in this call (H2: never by an input alias). */
+  readonly #byId = new Map<string, Project | null>();
   readonly #leases: Database[] = [];
   constructor(private readonly ctx: LinksContext) {
     const forms = ownProjectForms(ctx.db);
-    const homeKeys = [forms.canonical, ...forms.prefixes].filter(Boolean).map(key => key.toLowerCase());
-    this.names = new ProjectNames(ctx.federationDb,
-      { keys: new Set(homeKeys), prefixes: new Set(forms.prefixes.map(prefix => prefix.toLowerCase())), name: forms.name || forms.canonical || 'local' });
-    this.home = projectOf(ctx.db, forms.canonical, 'local', ctx.projectPath ?? null, this.names);
-    for (const prefix of this.home.forms.prefixes) this.#byKey.set(prefix.toLowerCase(), this.home);
-    this.#byKey.set(this.home.id.toLowerCase(), this.home);
+    const ids = ownIdForms(ctx.db, forms);
+    this.#identity = {
+      aliases: new Set([forms.canonical, ...forms.prefixes].filter(Boolean).map(key => key.toLowerCase())),
+      ids, name: forms.name, canonical: forms.canonical,
+    };
+    this.names = new ProjectNames(ctx.federationDb, this.#identity);
+    this.home = projectOf(ctx.db, forms.canonical, 'local', ctx.projectPath ?? null, this.names, ids);
+    for (const id of ids) this.#byId.set(id, this.home);
   }
   /**
-   * The project an address prefix names: this project's forms, else the one active registered project of that name or
-   * ID. null when the registry was read and names none; the matching IDs when it gives the name to more than one
-   * project; 'unreachable' when it cannot answer (no registry, unreadable) or the project's database cannot be opened.
+   * The project an address prefix names (`resolvePrefix`), opened: this project, or the one active registered project
+   * of that name or ID. null when the registry was read and names none; the matching IDs when it gives the name to more
+   * than one project; 'unreachable' when it cannot answer (no registry, unreadable) or the database cannot be opened.
    */
   byPrefix(prefix: string): Project | null | 'unreachable' | { ambiguous: string[] } {
-    const known = this.#byKey.get(prefix.toLowerCase());
-    if (known !== undefined) return known ?? 'unreachable';
-    const answer = lookupRegistry(this.ctx.federationDb, prefix);
-    if (answer.status === 'unresolved') return null;
-    if (answer.status === 'ambiguous') return { ambiguous: answer.ids };
-    if (answer.status !== 'resolved') return 'unreachable';
-    const project = this.byId(answer.id);
-    return project ?? 'unreachable';
+    const answer = resolvePrefix(prefix, this.#identity, this.ctx.federationDb);
+    if (answer === null || answer === 'unreachable' || 'ambiguous' in answer) return answer;
+    if ('home' in answer) return this.home;
+    return this.byId(answer.id) ?? 'unreachable';
   }
   /** A stored link's project, by its ID: this project, or a registered one opened once per call; null when unreadable. */
   byId(id: string): Project | null {
     const key = id.toLowerCase();
-    if (this.#byKey.has(key)) return this.#byKey.get(key) ?? null;
+    if (this.#byId.has(key)) return this.#byId.get(key) ?? null;
     let project: Project | null = null;
     try {
       const row = this.ctx.federationDb?.query<{ id: string; name: string; path: string; db_relative: string }, [string]>(
         'SELECT id, name, path, db_relative FROM projects WHERE active = 1 AND lower(id) = lower(?)').get(id);
       if (row) project = this.open({ ...row, home: false, given: row.id, result_id: row.id, root: row.path });
     } catch { project = null; }
-    this.#byKey.set(key, project);
+    this.#byId.set(key, project);
     return project;
   }
   /** A project of a search scope: the home, or a lease; null when its database cannot be opened. */
   open(scoped: SearchProject): Project | null {
     if (scoped.home) return this.home;
     const key = scoped.id.toLowerCase();
-    if (this.#byKey.has(key)) return this.#byKey.get(key) ?? null;
+    if (this.#byId.has(key)) return this.#byId.get(key) ?? null;
     let project: Project | null = null;
     try {
       const lease = openSearchProject(scoped, this.ctx.federationDb ?? undefined);
@@ -301,7 +336,7 @@ class Projects {
         project = projectOf(lease.db, scoped.id, scoped.name, scoped.path ?? null, this.names);
       }
     } catch { project = null; }
-    this.#byKey.set(key, project);
+    this.#byId.set(key, project);
     return project;
   }
   close(): void { for (const db of this.#leases.splice(0)) { try { db.close(); } catch { /* best effort */ } } }

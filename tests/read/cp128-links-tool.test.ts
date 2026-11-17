@@ -21,6 +21,8 @@ import { nodeLocatorFs, type LocatorFs } from '../../src/files/locator-check.js'
 import { followLinks, isProblem, LINKS_COVERAGE_INCONCLUSIVE, LINKS_LIMITS, LINKS_TOOL_MESSAGES, setLinksDefaultsForTests } from '../../src/read/navigation.js';
 import { lookupRegistry } from '../../src/core/entry-links.js';
 import { findReplacements } from '../../src/core/replacement.js';
+import { fetchedLinksPart } from '../../src/read/links-display.js';
+import { observeWriteLinks } from '../../src/write/link-observations.js';
 import { writeEntry } from '../../src/write/tools.js';
 import { LINK_DATES_NOTE, LINKS_PART_HEADER } from '../../src/plugin/read-output-text.js';
 import { federationFixture, seed } from '../fixtures/cp084.js';
@@ -895,4 +897,248 @@ describe('Re-read 2 (R1 to R3, rulings of 20:21): every entry address from the s
     expect(pick((await links({ target: a(successor) })).rows, ['from', 'earlier_version_of'])).toEqual([{ from: a(onOrigin), earlier_version_of: a(successor) }]);
     expect(pick((await links({ target: a(merged) })).rows, ['from', 'earlier_version_of'])).toEqual([{ from: a(onMergedFrom), earlier_version_of: a(merged) }]);
   });
+});
+
+describe('Final read (H1, H2; dispositions of 21:36): an address the tool prints reaches the stored project and number', () => {
+  const HOME = 'c1060000-0000-4000-8000-000000000001';
+  const REC = '2026-11-16T12:00:00Z';
+  const homeName = (name: string) => db.run("UPDATE project_meta SET value = ? WHERE key = 'project_name'", [name]);
+  const storedLinks = (target: Database, entryId: string) =>
+    target.query<{ links: string | null }, [string]>('SELECT links FROM state_entries WHERE entry_id = ?').get(entryId)!.links;
+  const setLinks = (target: Database, entryId: string, list: object[]) =>
+    target.run('UPDATE state_entries SET links = ? WHERE entry_id = ?', [JSON.stringify(list), entryId]);
+  const marker = (pid: string, num: number, rel = 'relies_on') => ({ rel, kind: 'citation', text: `M:${pid}:${num}`, note: `M:${pid}:${num}`, recorded: REC });
+  /** A stored entry link from `holder` to `<pid>:<num>`; its note names both ends, so a row shows what it must reach. */
+  const entryLink = (holder: string, pid: string, num: number, rel = 'relies_on', extra: Record<string, unknown> = {}, notePid = pid) =>
+    ({ rel, kind: 'entry', project: pid, n: num, written: `${pid}:${num}`, note: `L:${holder}>${notePid}:${num}:${rel}`, recorded: REC, ...extra });
+  /** A registered project `id` named `name` (registry and its own database); entries `numbers`, each holding its marker. */
+  function project(fx: ReturnType<typeof federationFixture>, folder: string, id: string, name: string, numbers: number[]) {
+    const p = fx.project(folder, id);
+    applyEntryLinksSchema(p.db);
+    fx.fed.run('UPDATE projects SET name = ? WHERE id = ?', [name, id]);
+    p.db.run("UPDATE project_meta SET value = ? WHERE key = 'project_name'", [name]);
+    for (const num of numbers) seed(p.db, num, { entry_id: `${id}:${num}`, content: `Entry ${num} of ${name}.`, links: JSON.stringify([marker(id, num)]) });
+    return p;
+  }
+  /** The citations an address reaches when given back as `entry_id` (its marker), or the refusal. */
+  async function reach(address: string, fed: Database, caller: Database = db): Promise<string> {
+    try {
+      const { result } = await followLinks({ db: caller, projectPath: root, federationDb: fed }, { entry_id: address });
+      return result.rows.filter(row => row.kind === 'citation').map(row => row.target).join('|');
+    } catch (error) { return `error: ${(error as Error).message}`; }
+  }
+  const printedTarget = async (holder: string, fed: Database) => (await links({ entry_id: a(holder) }, fed)).rows[0].target;
+
+  test('H1: a name the address pattern does not admit prints by ID, which reaches the project; an admitted name prints as before', async () => {
+    const fx = federationFixture();
+    try {
+      const target = (await create(db, 'The home target.', [{ rel: 'relies_on', citation: 'Marker home' }])).entry_id;
+      const holder = (await create(db, 'Relies on the home target by UUID.', [{ rel: 'relies_on', entry: `${HOME}:${n(target)}` }])).entry_id;
+      project(fx, 'p-other', 'a1000000-0000-4000-8000-0000000000a1', 'Other Notes', [7]);
+      project(fx, 'p-scratch', 'b1000000-0000-4000-8000-0000000000b1', '_scratch', [7]);
+      project(fx, 'p-plain', 'c2000000-0000-4000-8000-0000000000c2', 'plain-notes', [7]);
+      const onOther = (await create(db, 'Relies on Other Notes 7.', [{ rel: 'relies_on', entry: 'a1000000-0000-4000-8000-0000000000a1:7' }], fx.fed)).entry_id;
+      const onScratch = (await create(db, 'Relies on _scratch 7.', [{ rel: 'relies_on', entry: 'b1000000-0000-4000-8000-0000000000b1:7' }], fx.fed)).entry_id;
+      const onPlain = (await create(db, 'Relies on plain-notes 7.', [{ rel: 'relies_on', entry: 'plain-notes:7' }], fx.fed)).entry_id;
+      const holders = [holder, onOther, onScratch, onPlain];
+      const stored = holders.map(entry => storedLinks(db, entry));
+      // The caller's own project, under a name with a space, one with a leading underscore, and the admitted control.
+      for (const [name, prefix, label] of [['Case Notes', HOME, `Case Notes (${HOME})`], ['_home', HOME, `_home (${HOME})`], ['Case-Notes', 'Case-Notes', 'Case-Notes']]) {
+        homeName(name);
+        const printed = await printedTarget(holder, fx.fed);
+        expect(printed).toBe(`${prefix}:${n(target)}`);
+        expect(await reach(printed, fx.fed)).toBe('Marker home');
+        const subject = await links({ entry_id: printed }, fx.fed);
+        expect(subject.entry.entry_id).toBe(printed);
+        expect(subject.coverage.projects_searched).toEqual([label]);
+      }
+      // Other projects: a name with a space and one with a leading underscore print by ID; the ordinary name prints as it is.
+      homeName('cp106');
+      const expected: Array<[string, string]> = [[onOther, 'a1000000-0000-4000-8000-0000000000a1:7'], [onScratch, 'b1000000-0000-4000-8000-0000000000b1:7'], [onPlain, 'plain-notes:7']];
+      for (const [entry, address] of expected) {
+        expect(await printedTarget(entry, fx.fed)).toBe(address);
+        expect(await reach(address, fx.fed)).toBe(`M:${address.startsWith('plain') ? 'c2000000-0000-4000-8000-0000000000c2:7' : address}`);
+      }
+      const reverse = await links({ target: 'a1000000-0000-4000-8000-0000000000a1:7', cross_project: true }, fx.fed);
+      expect(reverse.coverage.projects_searched).toEqual(expect.arrayContaining(
+        ['cp106', 'Other Notes (a1000000-0000-4000-8000-0000000000a1)', '_scratch (b1000000-0000-4000-8000-0000000000b1)', 'plain-notes']));
+      expect(holders.map(entry => storedLinks(db, entry))).toEqual(stored);
+    } finally { fx.close(); }
+  });
+
+  test('H2: with the caller named after another project\'s ID, that project is still reached by its name and through the links that name it', async () => {
+    const fx = federationFixture();
+    const R = 'a1000000-0000-4000-8000-0000000000a1';
+    try {
+      const own = (await create(db, 'The home entry.', [{ rel: 'relies_on', citation: 'Marker home' }])).entry_id;
+      const number = n(own);
+      const remote = project(fx, 'p-beta', R, 'beta', [number]);
+      const remoteMarker = `M:${R}:${number}`;
+      const check = async (callerNamedR: boolean) => {
+        expect(await reach(`beta:${number}`, fx.fed)).toBe(remoteMarker);
+        const holder = (await create(db, 'Relies on beta.', [{ rel: 'relies_on', entry: `beta:${number}` }], fx.fed)).entry_id;
+        expect(JSON.parse(storedLinks(db, holder)!)[0]).toMatchObject({ project: R, n: number, written: `beta:${number}` });
+        const printed = await printedTarget(holder, fx.fed);
+        expect(printed).toBe(`beta:${number}`);
+        expect(await reach(printed, fx.fed)).toBe(remoteMarker);
+        // Raw `R:n` keeps the own-form precedence: the caller's own project when it is named R.
+        expect(await reach(`${R}:${number}`, fx.fed)).toBe(callerNamedR ? 'Marker home' : remoteMarker);
+        return holder;
+      };
+      const before = await check(false); // the control: a conventional caller name
+      homeName(R);
+      const holder = await check(true);
+      // Typed by the caller named R, `R:n` is its own entry: stored under its own ID.
+      const ownHolder = (await create(db, 'Relies on R n, the home entry.', [{ rel: 'relies_on', entry: `${R}:${number}` }], fx.fed)).entry_id;
+      expect(JSON.parse(storedLinks(db, ownHolder)!)[0]).toMatchObject({ project: HOME, n: number });
+      // Section 3, the wider look. A fetch gives target_now only for the caller's own entries, by ID.
+      const row = (entry: string) => db.query<Record<string, unknown>, [string]>('SELECT * FROM state_entries WHERE entry_id = ?').get(entry)!;
+      const fetched = (entry: string) => (fetchedLinksPart(db, row(entry)) as unknown as { items: Array<Record<string, unknown>> }).items[0];
+      expect(fetched(holder).target_now).toBeUndefined();
+      expect(fetched(ownHolder).target_now).toEqual({ entry: 'current' });
+      // The checks a write makes, and sams_links' observations, read the remote: its entry is disputed, the caller's is not.
+      remote.db.run("UPDATE state_entries SET epistemic_status = 'disputed' WHERE entry_id = ?", [`${R}:${number}`]);
+      const written = await create(db, 'Relies on beta again.', [{ rel: 'relies_on', entry: `beta:${number}` }], fx.fed);
+      const observedAtWrite = await observeWriteLinks(written, () => ({ home: db, root, federationDb: fx.fed }));
+      expect((observedAtWrite as any).links.added[0].observed).toMatchObject({ entry: 'current', status: 'disputed' });
+      expect((await links({ entry_id: a(holder) }, fx.fed)).rows[0].observed).toMatchObject({ entry: 'current', status: 'disputed' });
+      expect((await links({ entry_id: a(ownHolder) }, fx.fed)).rows[0].observed).not.toHaveProperty('status');
+      // linked_from on a change to the caller's entry lists only the link stored under the caller's ID.
+      const changed = await update(db, own, { content: 'The home entry, revised.' }, fx.fed);
+      expect((changed as any).links.linked_from.entries.map((entry: any) => entry.entry_id)).toEqual([ownHolder]);
+      // And a reverse lookup of the caller's entry finds only that link.
+      expect((await links({ target: a(own), cross_project: true }, fx.fed)).rows.map((r: any) => r.from)).toEqual([`${R}:${n(ownHolder)}`]);
+      expect(JSON.parse(storedLinks(db, before)!)[0]).toMatchObject({ project: R, n: number });
+    } finally { fx.close(); }
+  });
+
+  test('the caller\'s ID forms include the prefix its entries are keyed by: a project without a UUID finds the links others store under its registry ID', async () => {
+    const fx = federationFixture();
+    try {
+      const dev = fx.project('p-dev', 'dev-like-id');
+      applyEntryLinksSchema(dev.db);
+      dev.db.run("DELETE FROM project_meta WHERE key = 'project_uuid'");
+      dev.db.run("INSERT INTO project_meta(key, value) VALUES ('project_id', 'dev-like-id') ON CONFLICT(key) DO UPDATE SET value = excluded.value");
+      dev.db.run("UPDATE project_meta SET value = 'dev-like-notes' WHERE key = 'project_name'");
+      fx.fed.run("UPDATE projects SET name = 'dev-like-notes' WHERE id = 'dev-like-id'");
+      seed(dev.db, 5, { entry_id: 'dev-like-id:5', content: 'An entry of a project without a UUID.', links: JSON.stringify([marker('dev-like-id', 5)]) });
+      // The write path stores a link to it under its registry ID, whatever spelling names it.
+      const holder = (await create(db, 'Relies on dev-like-notes 5.', [{ rel: 'relies_on', entry: 'dev-like-notes:5' }], fx.fed)).entry_id;
+      const stored = JSON.parse(storedLinks(db, holder)!)[0];
+      expect(stored).toMatchObject({ project: 'dev-like-id', n: 5 });
+      // A registered project on disk holds that link; the project without a UUID, as the caller, finds it.
+      const other = project(fx, 'p-other', 'a1000000-0000-4000-8000-0000000000a1', 'other', [7]);
+      setLinks(other.db, 'a1000000-0000-4000-8000-0000000000a1:7', [marker('a1000000-0000-4000-8000-0000000000a1', 7), stored]);
+      const { result } = await followLinks({ db: dev.db, projectPath: dev.path, federationDb: fx.fed }, { target: 'dev-like-id:5', cross_project: true });
+      expect(result.rows.map(row => row.from)).toEqual(['other:7']);
+      expect(await reach('other:7', fx.fed, dev.db)).toBe('M:a1000000-0000-4000-8000-0000000000a1:7');
+    } finally { fx.close(); }
+  });
+
+  test('property: every entry address printed in forward, reverse and gaps results reaches its stored project and number, or is a listed limit', async () => {
+    const fx = federationFixture();
+    const P = {
+      caseNotes: 'd1000000-0000-4000-8000-0000000000d1', scratch: 'd2000000-0000-4000-8000-0000000000d2', cafe: 'd3000000-0000-4000-8000-0000000000d3',
+      twinA: 'd4000000-0000-4000-8000-0000000000d4', twinB: 'd5000000-0000-4000-8000-0000000000d5', gammaNamed: 'd8000000-0000-4000-8000-0000000000d8',
+      plain: 'da000000-0000-4000-8000-0000000000da', remoteR: 'dc000000-0000-4000-8000-0000000000dc', unlisted: 'dd000000-0000-4000-8000-0000000000dd',
+    };
+    try {
+      // The caller's entries: a target and its successor, a holder of every kind of link, an entry with no relies_on.
+      const first = (await create(db, 'The home target, first version.')).entry_id;
+      const tNew = (await supersede(db, first, { new_content: 'The home target, revised.' })).new_entry_id as string;
+      const census = (await create(db, 'A home entry that relies on nothing.')).entry_id;
+      const hh = (await create(db, 'The home holder.')).entry_id;
+      const tn = n(tNew);
+      setLinks(db, first, [marker(HOME, n(first))]);
+      setLinks(db, tNew, [marker(HOME, tn)]);
+      setLinks(db, census, [marker(HOME, n(census), 'conflicts_with')]);
+      // Other projects: a name with a space, a leading underscore, a non-ASCII letter; two sharing a name; a name equal to
+      // another project's ID (and that project, with a non-UUID ID); the pair of L1; an ordinary name; the project named R
+      // with the caller's entry number; a project without a UUID whose name differs from its project ID.
+      const p1 = project(fx, 'p1', P.caseNotes, 'Case Notes', [7, 8, 9]);
+      project(fx, 'p2', P.scratch, '_scratch', [7]);
+      const p3 = project(fx, 'p3', P.cafe, 'Café', [7, 8]);
+      project(fx, 'p4', P.twinA, 'twin', [7]);
+      project(fx, 'p5', P.twinB, 'twin', [7]);
+      const pA = project(fx, 'p6', 'alpha', 'beta', [7, 9]);
+      project(fx, 'p7', 'beta', 'alpha', [7]);
+      project(fx, 'p8', P.gammaNamed, 'gamma-id', [7]);
+      project(fx, 'p9', 'gamma-id', 'delta', [7]);
+      project(fx, 'p10', P.plain, 'plain', [7]);
+      project(fx, 'p12', P.remoteR, 'remote-r', [tn]);
+      const nu = project(fx, 'p13', 'nu-id', 'NU Notes', [5, 6]);
+      nu.db.run("DELETE FROM project_meta WHERE key = 'project_uuid'");
+      nu.db.run("INSERT INTO project_meta(key, value) VALUES ('project_id', 'nu-id') ON CONFLICT(key) DO UPDATE SET value = excluded.value");
+      // Replacements: 7 replaced by 8 in Case Notes and Café.
+      for (const [p, id] of [[p1, P.caseNotes], [p3, P.cafe]] as const) {
+        const seven = p.db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ?').get(`${id}:7`)!.id;
+        p.db.run("UPDATE state_entries SET invalid_at = '2026-11-16T13:00:00Z' WHERE id = ?", [seven]);
+        p.db.run('UPDATE state_entries SET supersedes_id = ? WHERE entry_id = ?', [seven, `${id}:8`]);
+      }
+      const old = { checked: '2026-01-01T00:00:00Z' }; // checked before the replacement: a problem
+      setLinks(db, hh, [marker(HOME, n(hh)),
+        ...[P.caseNotes, P.cafe].map(pid => entryLink(hh, pid, 7, 'relies_on', old)),
+        ...[P.scratch, P.twinA, P.twinB, 'alpha', P.gammaNamed, 'gamma-id', P.plain, P.unlisted, 'nu-id'].map(pid => entryLink(hh, pid, pid === 'nu-id' ? 5 : 7)),
+        entryLink(hh, P.remoteR, tn), entryLink(hh, HOME, tn),
+        entryLink(hh, P.scratch, 7, 'conflicts_with'), entryLink(hh, P.gammaNamed, 7, 'conflicts_with')]);
+      setLinks(p1.db, `${P.caseNotes}:9`, [marker(P.caseNotes, 9), entryLink(`${P.caseNotes}:9`, HOME, n(first)), entryLink(`${P.caseNotes}:9`, P.plain, 7, 'conflicts_with')]);
+      setLinks(pA.db, 'alpha:9', [marker('alpha', 9), entryLink('alpha:9', P.plain, 7, 'conflicts_with')]);
+      // The project without a UUID: one own link (stored under its name, the canonical form) and the caller's link above.
+      setLinks(nu.db, 'nu-id:5', [marker('nu-id', 5), entryLink('nu-id:5', 'NU Notes', 6, 'relies_on', {}, 'NU Notes')]);
+      const holders: Array<[Database, string]> = [[db, hh], [p1.db, `${P.caseNotes}:9`], [pA.db, 'alpha:9'], [nu.db, 'nu-id:5']];
+      const stored = holders.map(([target, entry]) => storedLinks(target, entry));
+      const successors = new Map([[`${P.caseNotes}:7`, 8], [`${P.cafe}:7`, 8], [`${HOME}:${n(first)}`, tn]]);
+      const split = (address: string): [string, number] => [address.slice(0, address.lastIndexOf(':')), Number(address.slice(address.lastIndexOf(':') + 1))];
+      // The listed limits (section 5): both projects of L1 (A, which the caller's holder names, and B, which a gaps listing
+      // shows), a project the registry does not list, and the own links of a project without a UUID, stored under its name.
+      const LIMITS = new Set(['alpha', 'beta', P.unlisted, 'nu notes']);
+      for (const callerName of ['Home Notes', P.remoteR]) {
+        homeName(callerName);
+        const checks: Array<{ printed: string; pid: string; num: number; field: string }> = [];
+        const ctx = { db, projectPath: root, federationDb: fx.fed };
+        const calls: Array<[Record<string, unknown>, [string, number] | null]> = [
+          [{ entry_id: a(hh), depth: 2 }, [HOME, n(hh)]], [{ entry_id: `${P.caseNotes}:9` }, [P.caseNotes, 9]],
+          [{ target: a(tNew), cross_project: true }, [HOME, tn]], [{ gaps: {}, cross_project: true }, null], [{ gaps: { problems: true }, cross_project: true }, null],
+        ];
+        for (const [args, subject] of calls) {
+          const { result } = await followLinks(ctx, args as never);
+          const header = (result.entry ?? result.target) as Record<string, string> | undefined;
+          if (header?.entry_id && subject) checks.push({ printed: header.entry_id, pid: subject[0], num: subject[1], field: 'header' });
+          for (const row of result.rows) {
+            const note = row.note;
+            if (note?.startsWith('M:')) { const [pid, num] = split(note.slice(2)); checks.push({ printed: row.from, pid, num, field: 'from' }); }
+            else if (note?.startsWith('L:')) {
+              const [h, t] = note.slice(2).split('>');
+              const [hp, hn] = split(h); checks.push({ printed: row.from, pid: hp, num: hn, field: 'from' });
+              const [tp, tnum] = split(t.slice(0, t.lastIndexOf(':')));
+              if (row.kind === 'entry') checks.push({ printed: row.target!, pid: tp, num: tnum, field: 'target' });
+              const observed = row.observed as Record<string, unknown> | undefined;
+              for (const key of ['successor', 'current_successor'] as const) {
+                if (typeof observed?.[key] === 'string') checks.push({ printed: observed[key] as string, pid: tp, num: successors.get(`${tp}:${tnum}`)!, field: key });
+              }
+            } else if (row.gap === 'no relies_on') checks.push({ printed: row.from, pid: HOME, num: n(census), field: 'census' });
+            else throw new Error(`a row the fixture does not explain: ${JSON.stringify(row)}`);
+            if (row.earlier_version_of && subject) checks.push({ printed: row.earlier_version_of, pid: subject[0], num: subject[1], field: 'earlier_version_of' });
+          }
+        }
+        const limitsMet = new Set<string>();
+        for (const check of checks) {
+          const reached = await reach(check.printed, fx.fed);
+          const expected = `M:${check.pid}:${check.num}`;
+          if (LIMITS.has(check.pid.toLowerCase())) {
+            limitsMet.add(check.pid.toLowerCase());
+            expect({ ...check, ok: reached.startsWith('error: ') || reached === expected }).toEqual({ ...check, ok: true });
+            if (check.pid === 'alpha') expect(reached).toContain('more than one registered project');
+          } else {
+            expect({ ...check, reached }).toEqual({ ...check, reached: expected });
+          }
+        }
+        expect([...limitsMet].sort()).toEqual([...LIMITS].sort());
+        for (const field of ['header', 'from', 'target', 'successor', 'current_successor', 'earlier_version_of', 'census']) {
+          expect({ field, seen: checks.some(check => check.field === field) }).toEqual({ field, seen: true });
+        }
+      }
+      expect(holders.map(([target, entry]) => storedLinks(target, entry))).toEqual(stored);
+    } finally { fx.close(); }
+  }, 120_000);
 });

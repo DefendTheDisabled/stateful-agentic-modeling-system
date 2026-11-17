@@ -41,6 +41,18 @@ export function ownProjectForms(db: Database): OwnProjectForms {
   return { name, uuid, canonical: uuid ?? name, prefixes };
 }
 
+/**
+ * CP-stm-128 (final read, H2): this database's own ID forms, lower-cased. A stored link's `project` is an ID, and these
+ * are the values it takes for this project: the canonical prefix its own links are stored under, its UUID, and the
+ * prefix its entries are keyed by (the UUID, else `project_id`, as the writer keys them; registration uses the same ID).
+ * Its name is an alias for raw input and is compared with input only; it is an ID here only where it is one of these.
+ */
+export function ownIdForms(db: Database, forms: OwnProjectForms = ownProjectForms(db)): Set<string> {
+  const keyed = forms.uuid
+    ?? db.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key = 'project_id'").get()?.value ?? null;
+  return new Set([forms.canonical, forms.uuid, keyed].filter((value): value is string => !!value).map(value => value.toLowerCase()));
+}
+
 export interface OwnAddressRow {
   id: number; entry_id: string; type: string; invalid_at: string | null; epistemic_status: string; injection_priority: string;
 }

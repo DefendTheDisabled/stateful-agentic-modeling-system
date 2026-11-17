@@ -16,7 +16,7 @@
 import { createHash } from 'node:crypto';
 import type { Database } from 'bun:sqlite';
 import { ValidationError } from '../errors.js';
-import { ownProjectForms } from './citations.js';
+import { ownIdForms, ownProjectForms } from './citations.js';
 import { normaliseFilePath } from '../files/scope.js';
 import { eventTimeMs } from './entry-events.js';
 import { journalHasLinks } from '../write/history.js';
@@ -841,7 +841,7 @@ export function linkedFrom(db: Database, named: Array<{ entry_id: string }>): Li
     const rows = db.query<{ entry_id: string; rel: LinkRelation; project: string; n: number }, [string]>(LINKED_FROM_SQL)
       .all(JSON.stringify([...byNumber.keys()]));
     if (!rows.length) return undefined;
-    const own = new Set(ownProjectForms(db).prefixes.map(prefix => prefix.toLowerCase()));
+    const own = ownIdForms(db); // a stored ID compared with ID forms only, never with the name (final read, H2)
     const seen = new Set<string>();
     const found = rows.filter(row => {
       if (!own.has(String(row.project).toLowerCase())) return false;

@@ -11,7 +11,7 @@
  */
 import type { Database } from 'bun:sqlite';
 import { contentMarker, parseStoredLinks, type LinkKind, type LinkRelation, type StoredLink } from '../core/entry-links.js';
-import { ownProjectForms, resolveOwnNumbers, type OwnAddressRow } from '../core/citations.js';
+import { ownIdForms, ownProjectForms, resolveOwnNumbers, type OwnAddressRow } from '../core/citations.js';
 import { findReplacements, type Replacement } from '../core/replacement.js';
 
 /** Where an entry of this project that a link names stands now. Its keys are structure; `entry`'s values are words. */
@@ -72,7 +72,7 @@ export function fetchedLinksPart(home: Database, row: Record<string, unknown>): 
 function targetsNow(home: Database, links: StoredLink[]): Map<number, TargetNow> {
   const out = new Map<number, TargetNow>();
   const forms = ownProjectForms(home);
-  const own = new Set(forms.prefixes.map(prefix => prefix.toLowerCase()));
+  const own = ownIdForms(home, forms); // a stored ID compared with ID forms only, never with the name (final read, H2)
   const indices = links.map((link, index) => ({ link, index }))
     .filter(({ link }) => link.kind === 'entry' && link.n !== undefined && own.has(String(link.project).toLowerCase()));
   if (!indices.length || !forms.canonical) return out;

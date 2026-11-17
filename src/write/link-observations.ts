@@ -21,7 +21,7 @@ import type { Database } from 'bun:sqlite';
 import {
   linksToObserve, listedAdded, listedGiven, type LinksResult, type LinksToObserve, type StoredLink,
 } from '../core/entry-links.js';
-import { ownProjectForms, resolveOwnNumbers, type OwnProjectForms } from '../core/citations.js';
+import { ownIdForms, ownProjectForms, resolveOwnNumbers, type OwnProjectForms } from '../core/citations.js';
 import { findReplacements, type Replacement } from '../core/replacement.js';
 import { eventTimeMs } from '../core/entry-events.js';
 import { openSearchProject } from '../core/search-scope.js';
@@ -161,7 +161,7 @@ async function observe(pending: LinksToObserve, ctx: LinkObservationContext): Pr
   const files: FileCheckSession = fileCheckSession(ctx.root, ctx.fs ?? testDefaults.fs ?? await nodeLocatorFs(), now,
     ctx.limits ?? testDefaults.limits ?? WRITE_FILE_CHECK_LIMITS);
   const homeForms = ownProjectForms(ctx.home);
-  const own = new Set(homeForms.prefixes.map(prefix => prefix.toLowerCase()));
+  const own = ownIdForms(ctx.home, homeForms); // a stored ID compared with ID forms only, never with the name (final read, H2)
   const ownHome: EntryHome = { db: ctx.home, forms: homeForms, targets: new Map() };
   const homes = new Map<string, EntryHome | null>();
   const leases: Database[] = [];
