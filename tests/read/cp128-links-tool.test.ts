@@ -20,6 +20,7 @@ import { registerProject } from '../../src/core/federation.js';
 import { nodeLocatorFs, type LocatorFs } from '../../src/files/locator-check.js';
 import { followLinks, isProblem, LINKS_COVERAGE_INCONCLUSIVE, LINKS_LIMITS, LINKS_TOOL_MESSAGES, setLinksDefaultsForTests } from '../../src/read/navigation.js';
 import { lookupRegistry } from '../../src/core/entry-links.js';
+import { findReplacements } from '../../src/core/replacement.js';
 import { writeEntry } from '../../src/write/tools.js';
 import { LINK_DATES_NOTE, LINKS_PART_HEADER } from '../../src/plugin/read-output-text.js';
 import { federationFixture, seed } from '../fixtures/cp084.js';
@@ -766,5 +767,132 @@ describe('Audit of 4db8dc80 (F1 to F5) and the rulings of 18:34', () => {
     expect((await links({ gaps: { section: 'Chosen' } })).rows.map((row: any) => row.from)).toEqual([a(inSection)]);
     expect((await links({ gaps: { tags: ['marked'] } })).rows.map((row: any) => row.from)).toEqual([a(tagged)]);
     expect((await links({ gaps: {} })).rows).toHaveLength(3);
+  });
+});
+
+describe('Re-read 2 (R1 to R3, rulings of 20:21): every entry address from the stored identity', () => {
+  const HOME = 'c1060000-0000-4000-8000-000000000001';
+  const UA = 'a1000000-0000-4000-8000-0000000000a1';
+  const UB = 'b1000000-0000-4000-8000-0000000000b1';
+  const UC = 'c2000000-0000-4000-8000-0000000000c2';
+  const idOf = (entryId: string) => db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ?').get(entryId)!.id;
+  /** A registered project whose entry `n` holds one citation link, `marker`, so that following an address shows which project it reached. */
+  function marked(fx: ReturnType<typeof federationFixture>, folder: string, uuid: string, n: number, marker: string) {
+    const project = fx.project(folder, uuid);
+    applyEntryLinksSchema(project.db);
+    seed(project.db, n, { entry_id: `${uuid}:${n}`, content: `Entry ${n} of ${folder}.`,
+      links: JSON.stringify([{ rel: 'relies_on', kind: 'citation', text: marker, recorded: '2026-11-16T12:00:00Z' }]) });
+    return project;
+  }
+  /** Gives a registered project a new name, in the registry and in its own database, as a rename does. */
+  function rename(fx: ReturnType<typeof federationFixture>, project: { db: Database }, uuid: string, name: string) {
+    fx.fed.run('UPDATE projects SET name = ? WHERE id = ?', [name, uuid]);
+    project.db.run("UPDATE project_meta SET value = ? WHERE key IN ('project_name', 'project_id')", [name]);
+  }
+  const storedLinks = (entryId: string) => db.query<{ links: string }, [string]>('SELECT links FROM state_entries WHERE entry_id = ?').get(entryId)!.links;
+  /** Follow the holder; then follow the target address it printed; return what was printed and the marker reached. */
+  async function followPrinted(holder: string, fed: Database) {
+    const row = (await links({ entry_id: a(holder) }, fed)).rows[0];
+    const reached = JSON.parse(await raw({ entry_id: row.target }, fed));
+    return { printed: row.target, observed: row.observed, reached: reached.error ?? reached.rows.map((link: any) => link.target) };
+  }
+
+  test('R1: a target renamed after its link was written, and its old name then given to another project, prints an address that reaches it', async () => {
+    const fx = federationFixture();
+    try {
+      const A = marked(fx, 'alpha', UA, 7, 'Marker A');
+      const holder = (await create(db, 'Relies on alpha 7.', [{ rel: 'relies_on', entry: 'alpha:7' }], fx.fed)).entry_id;
+      const before = storedLinks(holder);
+      expect(JSON.parse(before)[0]).toMatchObject({ project: UA, n: 7, written: 'alpha:7' });
+      rename(fx, A, UA, 'beta');
+      const B = marked(fx, 'alpha-later', UB, 7, 'Marker B');
+      rename(fx, B, UB, 'alpha');
+      const out = await followPrinted(holder, fx.fed);
+      expect(out.printed).toBe('beta:7');
+      expect(out.observed).toMatchObject({ entry: 'current' });
+      expect(out.reached).toEqual(['Marker A']);
+      // The old spelling, given back, now names the other project: the reason it is never printed.
+      expect((await links({ entry_id: 'alpha:7' }, fx.fed)).rows.map((link: any) => link.target)).toEqual(['Marker B']);
+      // Reverse from A's printed address finds the holder; nothing stored changed.
+      expect((await links({ target: 'beta:7' }, fx.fed)).rows.map((row: any) => row.from)).toEqual([a(holder)]);
+      expect(storedLinks(holder)).toBe(before);
+    } finally { fx.close(); }
+  });
+
+  test('R1 controls: a rename with the old name left unused; a rename into a name two projects share', async () => {
+    const fx = federationFixture();
+    try {
+      const A = marked(fx, 'alpha', UA, 7, 'Marker A');
+      const C = marked(fx, 'gamma', UC, 7, 'Marker C');
+      const onA = (await create(db, 'Relies on alpha 7.', [{ rel: 'relies_on', entry: 'alpha:7' }], fx.fed)).entry_id;
+      const onC = (await create(db, 'Relies on gamma 7.', [{ rel: 'relies_on', entry: 'gamma:7' }], fx.fed)).entry_id;
+      const stored = [storedLinks(onA), storedLinks(onC)];
+      // A renamed; its old name stays unused.
+      rename(fx, A, UA, 'beta');
+      expect(await followPrinted(onA, fx.fed)).toMatchObject({ printed: 'beta:7', reached: ['Marker A'] });
+      // C renamed into a name A now holds: both are printed by ID, and each ID reaches its own project.
+      rename(fx, C, UC, 'beta');
+      expect(await followPrinted(onA, fx.fed)).toMatchObject({ printed: `${UA}:7`, reached: ['Marker A'] });
+      expect(await followPrinted(onC, fx.fed)).toMatchObject({ printed: `${UC}:7`, reached: ['Marker C'] });
+      expect((await links({ entry_id: a(onA) }, fx.fed)).coverage.projects_searched).toEqual(['cp106']);
+      expect([storedLinks(onA), storedLinks(onC)]).toEqual(stored);
+    } finally { fx.close(); }
+  });
+
+  test('R2: the caller\'s own name reaches its own project although another registered project shares it; the other one prints by ID', async () => {
+    const fx = federationFixture();
+    try {
+      // The home is registered under its own name, and so is a second project.
+      registerProject(fx.fed, HOME, root, 'cp106');
+      const own = (await create(db, 'The home entry.')).entry_id;
+      const number = n(own);
+      const twin = marked(fx, 'cp106-twin', UB, number, 'Marker twin');
+      rename(fx, twin, UB, 'cp106');
+      expect(lookupRegistry(fx.fed, 'cp106')).toMatchObject({ status: 'ambiguous' });
+      await update(db, own, { links_change: { add: [{ rel: 'relies_on', citation: 'Marker home' }] } }, fx.fed);
+      // The twin's entry relies on the home entry, by the home's ID.
+      twin.db.run('UPDATE state_entries SET links = ? WHERE entry_id = ?', [JSON.stringify([
+        { rel: 'relies_on', kind: 'entry', project: HOME, n: number, written: `${HOME}:${number}`, recorded: '2026-11-16T12:00:00Z' }]), `${UB}:${number}`]);
+      // Forward and reverse by the shared name select the home.
+      expect((await links({ entry_id: `cp106:${number}` }, fx.fed)).rows.map((link: any) => link.target)).toEqual(['Marker home']);
+      const reverse = await links({ target: `cp106:${number}`, cross_project: true }, fx.fed);
+      expect(reverse.target.entry_id).toBe(`cp106:${number}`);
+      // The twin's row is printed by its ID, and its label carries the ID; the home keeps its name.
+      expect(reverse.rows.map((row: any) => row.from)).toEqual([`${UB}:${number}`]);
+      expect(reverse.coverage.projects_searched).toEqual(expect.arrayContaining(['cp106', `cp106 (${UB})`]));
+      // Both IDs select their own entries.
+      expect((await links({ entry_id: `${HOME}:${number}` }, fx.fed)).rows.map((link: any) => link.target)).toEqual(['Marker home']);
+      expect((await links({ entry_id: `${UB}:${number}` }, fx.fed)).rows.map((link: any) => link.target)).toEqual([`cp106:${number}`]);
+      // A home link to the twin prints the twin's ID, which reaches it.
+      const holder = (await create(db, 'Relies on the twin.', [{ rel: 'relies_on', entry: `${UB}:${number}` }], fx.fed)).entry_id;
+      expect(await followPrinted(holder, fx.fed)).toMatchObject({ printed: `${UB}:${number}`, reached: [`cp106:${number}`] });
+      // With the home not registered, the registry gives the name to the twin alone; it still prints by ID, because the
+      // caller's own name, given back, reaches the caller's own project first.
+      fx.fed.run('UPDATE projects SET active = 0 WHERE id = ?', [HOME]);
+      expect(lookupRegistry(fx.fed, 'cp106')).toMatchObject({ status: 'resolved', id: UB });
+      expect(await followPrinted(holder, fx.fed)).toMatchObject({ printed: `${UB}:${number}`, reached: [`cp106:${number}`] });
+    } finally { fx.close(); }
+  });
+
+  test('R3: an inactive version replaced by a current entry is not an earlier version of it, by supersede or by witnessed merge', async () => {
+    const origin = (await create(db, 'A retained row of an inactive type.')).entry_id;
+    const onOrigin = (await create(db, 'Relies on the retained row.', [to(origin)])).entry_id;
+    const successor = (await create(db, 'A current entry that replaced it.')).entry_id;
+    const mergedFrom = (await create(db, 'Another retained row of an inactive type.')).entry_id;
+    const onMergedFrom = (await create(db, 'Relies on the other retained row.', [to(mergedFrom)])).entry_id;
+    const merged = (await create(db, 'A current entry merged from it.')).entry_id;
+    db.run("UPDATE state_entries SET type = 'context_consolidated', invalid_at = datetime('now') WHERE entry_id IN (?, ?)", [origin, mergedFrom]);
+    db.run('UPDATE state_entries SET supersedes_id = ? WHERE entry_id = ?', [idOf(origin), successor]);
+    db.run('UPDATE state_entries SET metadata = ? WHERE entry_id = ?', [JSON.stringify({ merge_sources: [mergedFrom] }), merged]);
+    db.run('INSERT INTO state_lineage (synthesized_state_entry_id, source_state_entry_id) VALUES (?, ?)', [idOf(merged), idOf(mergedFrom)]);
+    // Core replacement gives neither inactive origin a successor.
+    const replacements = findReplacements(db, [idOf(origin), idOf(mergedFrom)]);
+    expect([...replacements.values()]).toEqual([{ immediate: null, current: null }, { immediate: null, current: null }]);
+    expect((await links({ target: a(successor) })).rows).toEqual([]);
+    expect((await links({ target: a(merged) })).rows).toEqual([]);
+    // Control: with the origins active, both are earlier versions.
+    db.run("UPDATE state_entries SET type = 'observation' WHERE entry_id IN (?, ?)", [origin, mergedFrom]);
+    expect(pick((await links({ target: a(successor) })).rows, ['from', 'earlier_version_of'])).toEqual([{ from: a(onOrigin), earlier_version_of: a(successor) }]);
+    expect(pick((await links({ target: a(merged) })).rows, ['from', 'earlier_version_of'])).toEqual([{ from: a(onMergedFrom), earlier_version_of: a(merged) }]);
   });
 });

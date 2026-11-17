@@ -167,8 +167,10 @@ describe('the linking-entry statements read the partial index of linked current 
     await create(db, 'Conflicts with the first and quotes a file.', [{ rel: 'conflicts_with', entry: `cp106:${n(first)}` }, { rel: 'relies_on', file: 'a.md', quote: 'x' }]);
     const retired = (await create(db, 'Will be replaced.', [to(first)])).entry_id;
     await supersede(db, retired, { new_content: 'Its successor, relying on the second.', links: [to(second)] });
-    const inactive = (await create(db, 'An entry of a type that does not hold links in reads.', [to(first)])).entry_id;
-    db.run("UPDATE state_entries SET type = 'agent_state' WHERE entry_id = ?", [inactive]);
+    // `context_consolidated` is a type the schema still allows for retained rows but no read treats as active
+    // (`agent_state`, used here before re-read 2, is an active type and proved nothing about exclusion).
+    const inactive = (await create(db, 'An entry of a type that does not hold links in reads.', [to(first), { rel: 'relies_on', file: 'a.md' }])).entry_id;
+    db.run("UPDATE state_entries SET type = 'context_consolidated' WHERE entry_id = ?", [inactive]);
     await create(db, 'Holds nothing.');
     const cases: Array<[string, string]> = [
       [LINKED_FROM_SQL, JSON.stringify([n(first), n(second)])],
@@ -178,6 +180,9 @@ describe('the linking-entry statements read the partial index of linked current 
     const run = () => cases.map(([sql, param]) => db.query(sql).all(param));
     const withIndex = run();
     for (const rows of withIndex) expect(rows.length).toBeGreaterThan(0);
+    // The inactive holder names both targets and the file, and no statement returns it: the exclusion itself.
+    const holders = (rows: unknown[]) => rows.map(row => (row as { entry_id: string }).entry_id);
+    for (const rows of withIndex) expect(holders(rows)).not.toContain(inactive);
     db.exec('DROP INDEX idx_entries_links_current');
     expect(db.query<{ detail: string }, [string]>(`EXPLAIN QUERY PLAN ${LINKED_FROM_SQL}`).all('[1]').map(row => row.detail).join(' | '))
       .not.toContain('idx_entries_links_current');
@@ -187,5 +192,6 @@ describe('the linking-entry statements read the partial index of linked current 
     const asSet = (rows: unknown[]) => rows.map(row => JSON.stringify(row)).sort();
     expect(asSet(without[0])).toEqual(asSet(withIndex[0]));
     expect(without.slice(1)).toEqual(withIndex.slice(1));
+    for (const rows of without) expect(holders(rows)).not.toContain(inactive);
   });
 });

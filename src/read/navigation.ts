@@ -182,9 +182,9 @@ interface Project extends EntryHome {
   hasLinks: boolean;
   /** The lower-cased forms a stored link may carry as its `project`: registry ID, canonical form, UUID. */
   keys: string[];
-  /** The prefix its entry addresses are printed with: its name, or its UUID when the registry gives the name to more than one project. */
+  /** The prefix its entry addresses are printed with (`ProjectNames`): the caller's own name, else a registry name that resolves back to it alone, else its ID. */
   prefix: string;
-  /** Its label in coverage lists: its name, or `<name> (<uuid>)` when the name is not unique in the registry. */
+  /** Its label in coverage lists: the printed name, or `<name> (<id>)` when it is printed by ID. */
   label: string;
 }
 
@@ -192,35 +192,58 @@ function projectOf(db: Database, id: string, fallbackName: string, root: string 
   const forms = ownProjectForms(db);
   const keys = [...new Set([id, forms.canonical, ...(forms.uuid ? [forms.uuid] : [])].filter(Boolean).map(key => key.toLowerCase()))];
   const name = forms.name || fallbackName;
-  const uuid = forms.uuid ?? id;
   // `targets`: each entry target read in this project is read once per call and reused (audit F6).
   return { db, forms, id, name, root, hasLinks: hasLinksColumn(db), keys, targets: new Map(),
-    prefix: names.prefix(name, uuid), label: names.label(name, uuid) };
+    prefix: names.prefix(id), label: names.label(id, name) };
 }
 
 /**
- * How a project is named in the output (ruling of 18:34 on audit F4): every printed address must reach one entry when
- * given back to a tool. A name the registry gives to exactly one active project prints as itself; a name it gives to
- * more than one prints as the project's UUID in addresses and as `<name> (<uuid>)` in coverage lists, whether or not
- * the other project is in this output. Without a readable registry a name counts as unique.
+ * How a project is named in the output (ruling of 20:21 on re-read 2, R1, replacing 18:34's written-spelling patch):
+ * every entry address is printed from a stored project ID and number, never from the spelling a link was written with,
+ * so that an address the tool prints, given back, reaches the entry the link stores.
+ * - The caller's own project prints under its own current name, as every other tool prints its own entries; that name
+ *   reaches it first when given back (`byPrefix`), even where another registered project shares it (R2).
+ * - Another project prints under its registry name when the registry can be read and that name, given back, resolves
+ *   to that project alone (the same lookup `byPrefix` makes) and is not one of the caller's own forms; otherwise under
+ *   its ID.
+ * Coverage labels give the name, and `<name> (<id>)` for a project printed by ID. One answer per project per call.
  */
 class ProjectNames {
-  readonly #shared = new Map<string, boolean>();
-  constructor(private readonly federationDb: Database | null | undefined) {}
-  shared(name: string): boolean {
-    const key = name.toLowerCase();
-    let answer = this.#shared.get(key);
+  readonly #prefixes = new Map<string, { prefix: string; name: string | null }>();
+  constructor(
+    private readonly federationDb: Database | null | undefined,
+    private readonly home: { keys: Set<string>; prefixes: Set<string>; name: string },
+  ) {}
+  /** The prefix an entry address of the project with this stored ID is printed with, and the name known for it. */
+  #answer(id: string): { prefix: string; name: string | null } {
+    const key = id.toLowerCase();
+    if (this.home.keys.has(key)) return { prefix: this.home.name, name: this.home.name };
+    let answer = this.#prefixes.get(key);
     if (answer === undefined) {
+      answer = { prefix: id, name: null };
       try {
-        answer = (this.federationDb?.query<{ n: number }, [string]>(
-          'SELECT count(DISTINCT id) AS n FROM projects WHERE active = 1 AND lower(name) = lower(?)').get(name)?.n ?? 0) > 1;
-      } catch { answer = false; }
-      this.#shared.set(key, answer);
+        const row = this.federationDb?.query<{ id: string; name: string | null }, [string]>(
+          'SELECT id, name FROM projects WHERE active = 1 AND lower(id) = lower(?)').get(id);
+        if (row) {
+          answer = { prefix: row.id, name: row.name || null };
+          if (row.name && !this.home.prefixes.has(row.name.toLowerCase())) {
+            const back = lookupRegistry(this.federationDb, row.name);
+            if (back.status === 'resolved' && back.id.toLowerCase() === row.id.toLowerCase()) answer = { prefix: row.name, name: row.name };
+          }
+        }
+      } catch { answer = { prefix: id, name: null }; }
+      this.#prefixes.set(key, answer);
     }
     return answer;
   }
-  prefix(name: string, uuid: string): string { return this.shared(name) ? uuid : name; }
-  label(name: string, uuid: string | undefined): string { return uuid && this.shared(name) ? `${name} (${uuid})` : name; }
+  prefix(id: string): string { return this.#answer(id).prefix; }
+  /** A coverage label: the printed name, or `<name> (<id>)` for a project printed by ID; `fallbackName` where the registry gives none. */
+  label(id: string, fallbackName?: string | null): string {
+    const { prefix, name } = this.#answer(id);
+    if (prefix.toLowerCase() !== id.toLowerCase()) return prefix;                  // printed by name
+    const known = name ?? fallbackName ?? null;
+    return known && known.toLowerCase() !== id.toLowerCase() ? `${known} (${prefix})` : prefix;
+  }
 }
 
 class Projects {
@@ -229,8 +252,11 @@ class Projects {
   readonly #byKey = new Map<string, Project | null>();
   readonly #leases: Database[] = [];
   constructor(private readonly ctx: LinksContext) {
-    this.names = new ProjectNames(ctx.federationDb);
-    this.home = projectOf(ctx.db, ownProjectForms(ctx.db).canonical, 'local', ctx.projectPath ?? null, this.names);
+    const forms = ownProjectForms(ctx.db);
+    const homeKeys = [forms.canonical, ...forms.prefixes].filter(Boolean).map(key => key.toLowerCase());
+    this.names = new ProjectNames(ctx.federationDb,
+      { keys: new Set(homeKeys), prefixes: new Set(forms.prefixes.map(prefix => prefix.toLowerCase())), name: forms.name || forms.canonical || 'local' });
+    this.home = projectOf(ctx.db, forms.canonical, 'local', ctx.projectPath ?? null, this.names);
     for (const prefix of this.home.forms.prefixes) this.#byKey.set(prefix.toLowerCase(), this.home);
     this.#byKey.set(this.home.id.toLowerCase(), this.home);
   }
@@ -457,18 +483,17 @@ class Call {
   }
 
   /**
-   * A link's target as the row prints it: as written, except an entry address whose written project name the registry
-   * gives to more than one project, which prints with the stored project's UUID so that it reaches one entry.
+   * A link's target as the row prints it: a file or citation as written; an entry address from the stored project ID
+   * and number (`ProjectNames`), never from the written spelling, which a rename can leave naming another project.
    */
   targetShown(link: StoredLink): string {
-    const written = linkTargetAsWritten(link);
-    if (link.kind !== 'entry' || !link.written) return written;
-    return this.projects.names.shared(projectWritten(link)) ? `${String(link.project)}:${link.n}` : written;
+    if (link.kind !== 'entry') return linkTargetAsWritten(link);
+    return `${this.projects.names.prefix(String(link.project))}:${link.n}`;
   }
 
-  /** A project named by a link that could not be read, labelled as coverage lists label it. */
+  /** A project named by a link that could not be read, labelled as coverage lists label it (by its stored ID). */
   unreachableLabel(link: StoredLink): string {
-    return this.projects.names.label(projectWritten(link), String(link.project));
+    return this.projects.names.label(String(link.project));
   }
 
   /** One link's row fields, as written; `carried` when its marker is not the current text's `marker`. */
@@ -614,12 +639,12 @@ class Call {
     const selected: Array<{ key: string; label: string }> = [];
     for (const scoped of scope.projects) {
       const project = this.projects.open(scoped);
-      const label = project?.label ?? this.projects.names.label(scoped.name, scoped.id);
+      const label = project?.label ?? this.projects.names.label(scoped.id, scoped.name);
       selected.push({ key: scoped.id.toLowerCase(), label });
       if (project) open.push(project); else this.unreachable.add(label);
     }
     for (const missing of scope.not_searched) {
-      const label = missing.project !== undefined ? this.projects.names.label(String(missing.project), missing.project_id) : String(missing.given);
+      const label = missing.project_id ? this.projects.names.label(missing.project_id, missing.project ?? null) : String(missing.project ?? missing.given);
       selected.push({ key: missing.project_id ? missing.project_id.toLowerCase() : `given:${missing.given}`, label });
       this.unreachable.add(label);
     }
@@ -731,9 +756,9 @@ class Call {
     const db = entry.project.db;
     const self = db.query<{ type: string; supersedes_id: number | null; metadata: string | null }, [number]>(
       'SELECT type, supersedes_id, metadata FROM state_entries WHERE id = ?');
-    const byId = db.query<{ id: number; entry_id: string }, [number]>('SELECT id, entry_id FROM state_entries WHERE id = ?');
-    const sources = db.query<{ id: number; entry_id: string }, [number]>(`
-      SELECT se.id, se.entry_id FROM state_lineage sl JOIN state_entries se ON se.id = sl.source_state_entry_id
+    const byId = db.query<{ id: number; entry_id: string; type: string }, [number]>('SELECT id, entry_id, type FROM state_entries WHERE id = ?');
+    const sources = db.query<{ id: number; entry_id: string; type: string }, [number]>(`
+      SELECT se.id, se.entry_id, se.type FROM state_lineage sl JOIN state_entries se ON se.id = sl.source_state_entry_id
       WHERE sl.synthesized_state_entry_id = ? AND sl.source_state_entry_id IS NOT NULL ORDER BY se.id`);
     const out = new Map<number, string>();
     const queue = [entry.row.id];
@@ -743,13 +768,16 @@ class Call {
       const id = queue.shift()!;
       const row = self.get(id);
       if (!row || !isActiveEntryType(row.type)) continue;
-      const before: Array<{ id: number; entry_id: string }> = [];
+      const before: Array<{ id: number; entry_id: string; type: string }> = [];
       if (row.supersedes_id !== null) { const parent = byId.get(row.supersedes_id); if (parent) before.push(parent); }
       const witnessed = mergeSourcesOf(row.metadata);
       if (witnessed.size) for (const source of sources.all(id)) if (witnessed.has(source.entry_id)) before.push(source);
       before.sort((a, b) => a.id - b.id);
       for (const version of before) {
         if (visited.has(version.id)) continue;
+        // A parent of an inactive type is not an earlier version: core/replacement.ts gives an inactive origin no
+        // successor, so it is tested before it is admitted or counted, not only before it is expanded (re-read 2, R3).
+        if (!isActiveEntryType(version.type)) { visited.add(version.id); continue; }
         // The bound applies to each version found, so one merge of many sources cannot pass it (F5).
         if (out.size >= LINK_HISTORY_ROWS) { cut = true; break; }
         visited.add(version.id);
@@ -860,5 +888,3 @@ function mergeSourcesOf(metadata: string | null): Set<string> {
     return new Set(Array.isArray(sources) ? sources.filter((s: unknown): s is string => typeof s === 'string') : []);
   } catch { return new Set(); }
 }
-/** The project an entry link names, as its writer wrote it where known, for coverage. */
-const projectWritten = (link: StoredLink) => link.written ? link.written.slice(0, link.written.lastIndexOf(':')) : String(link.project);
