@@ -309,8 +309,8 @@ function renderEntry(entry: ExportEntryRow): string {
 }
 
 /**
- * CP-stm-128: the links block. Each line gives the relation, the target's kind and the target as written, `at`, `quote`
- * and `checked` where given, and `carried` where the link was not given for the entry's current text. A stored value
+ * CP-stm-128: the links block. Each line gives the relation, the target's kind and the target as written, `at`, `quote`,
+ * `checked` and `note` where given, and `carried` where the link was not given for the entry's current text. A stored value
  * that is not a list of links (an edit outside SAMS) is said to be unreadable rather than skipped.
  */
 function renderLinks(entry: ExportEntryRow): string {
@@ -324,6 +324,7 @@ function renderLinks(entry: ExportEntryRow): string {
     if (link.at !== undefined) parts.push(`at: ${link.at}`);
     if (link.quote !== undefined) parts.push(`quote: "${link.quote}"`);
     if (link.checked !== undefined) parts.push(`checked: ${link.checked}`);
+    if (link.note !== undefined) parts.push(`note: ${link.note}`);
     if (link.given_for !== marker) parts.push('carried');
     return `- ${parts.join('; ')}`;
   });

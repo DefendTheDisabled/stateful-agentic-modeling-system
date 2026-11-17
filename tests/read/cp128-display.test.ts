@@ -42,13 +42,18 @@ describe('A6: sams_get_state', () => {
     expect(keys.slice(keys.indexOf('cited_not_current'), keys.indexOf('content') + 1)).toEqual(['cited_not_current', 'links', 'content']);
     expect(entry.links).toEqual({ items: [
       { rel: 'relies_on', kind: 'citation', citation: C1.citation, recorded: entry.links.items[0].recorded, carried: true },
-      { rel: 'conflicts_with', kind: 'file', file: F2.file, at: F2.at, quote: F2.quote, checked: F2.checked, recorded: entry.links.items[1].recorded, carried: true },
+      { rel: 'conflicts_with', kind: 'file', file: F2.file, at: F2.at, quote: F2.quote, checked: F2.checked, note: F2.note, recorded: entry.links.items[1].recorded, carried: true },
       { rel: 'relies_on', kind: 'entry', entry: 'CP106:101', recorded: entry.links.items[2].recorded, carried: true,
         target_now: { entry: 'replaced', via: 'supersede', successor: 'cp106:102', current_successor: 'cp106:102' } },
       { rel: 'relies_on', kind: 'citation', citation: 'Given now.', recorded: entry.links.items[3].recorded },
     ] });
-    // No file observation, no stored marker, no note on a fetch (§3.8, v1.1 rulings F).
-    expect(JSON.stringify(entry.links)).not.toMatch(/observed|given_for|"note"/);
+    // No file observation and no stored marker on a fetch (§3.8, v1.1 rulings F).
+    expect(JSON.stringify(entry.links)).not.toMatch(/observed|given_for/);
+    // The link's `note` is shown where it has one (ruling of 20:14: a writer giving a held link again replaces it, so a
+    // fetch that hid it would let it be dropped unseen), placed as sams_links rows place it: after `checked`, before
+    // `recorded`. A link without one has no `note` key at all.
+    expect(Object.keys(entry.links.items[1])).toEqual(['rel', 'kind', 'file', 'at', 'quote', 'checked', 'note', 'recorded', 'carried']);
+    for (const index of [0, 2, 3]) expect(Object.keys(entry.links.items[index])).not.toContain('note');
   });
 
   test('target_now matches findReplacements for this project\'s entries: current, disputed, replaced by merge, not found; none for other targets', async () => {
@@ -194,7 +199,7 @@ describe('A7: export', () => {
     const linkedPart = section(linked);
     expect(linkedPart).toContain(['Links:',
       `- relies_on citation ${C1.citation}; carried`,
-      `- conflicts_with file ${F2.file}; at: ${F2.at}; quote: "${F2.quote}"; checked: ${F2.checked}; carried`,
+      `- conflicts_with file ${F2.file}; at: ${F2.at}; quote: "${F2.quote}"; checked: ${F2.checked}; note: ${F2.note}; carried`,
       '- relies_on entry cp106:101; carried',
       '- relies_on citation Given now.',
       '', 'An entry with links, revised.'].join('\n'));

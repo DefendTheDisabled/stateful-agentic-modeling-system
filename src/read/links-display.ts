@@ -3,8 +3,9 @@
  * set; nothing is stored about the read, and no file is read or observed (a fetch makes no file observation: v1.1
  * rulings F). Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
  *
- * A link shows its relation, its target as written, `at` and `quote` where given, the writer's `checked` where given,
- * `recorded`, `carried` where it applies, and for an entry of the fetched entry's own project `target_now`, resolved in
+ * A link shows its relation, its target as written, `at` and `quote` where given, the writer's `checked` and `note` where
+ * given (a writer who gives a held link again replaces both, so a fetch that hid `note` would let it be dropped unseen:
+ * ruling of 20:14), `recorded`, `carried` where it applies, and for an entry of the fetched entry's own project `target_now`, resolved in
  * that entry's home database as CP-100 resolves cited IDs (resolveOwnNumbers, findReplacements). Another project's
  * entry, a file and a citation get no `target_now`: `sams_links` checks those.
  */
@@ -22,7 +23,7 @@ export type TargetNow =
 export interface FetchedLink {
   rel: LinkRelation; kind: LinkKind;
   entry?: string; file?: string; citation?: string;
-  at?: string; quote?: string; checked?: string;
+  at?: string; quote?: string; checked?: string; note?: string;
   recorded: string;
   carried?: true;
   target_now?: TargetNow;
@@ -60,7 +61,8 @@ export function fetchedLinksPart(home: Database, row: Record<string, unknown>): 
       const now = targets.get(index);
       return { rel: link.rel, kind: link.kind, ...asWritten(link),
         ...(link.at !== undefined ? { at: link.at } : {}), ...(link.quote !== undefined ? { quote: link.quote } : {}),
-        ...(link.checked !== undefined ? { checked: link.checked } : {}), recorded: link.recorded,
+        ...(link.checked !== undefined ? { checked: link.checked } : {}),
+        ...(link.note !== undefined ? { note: link.note } : {}), recorded: link.recorded,
         ...(link.given_for !== marker ? { carried: true as const } : {}), ...(now ? { target_now: now } : {}) };
     }),
   };
