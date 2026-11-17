@@ -8,6 +8,8 @@ import type { ClaimTable, ClaimTracker } from './settlement.js';
 import { embeddingClaimLease } from './settlement.js';
 import { createOwlCorpusCache, bindOwlCorpusCache, releaseOwlCorpusCache } from '../../read/search-owl-corpus.js';
 import { createPageMemoCache, bindPageMemoCache, releasePageMemoCache } from '../../read/search-page-memo.js';
+import type { FileWatchFactory } from '../../files/watcher.js';
+import { watchProjectFiles } from './file-watcher.js';
 
 export interface SamsHostCapabilities {
   resolvedConfig?: SamsConfig;
@@ -22,6 +24,7 @@ export interface SamsHostCapabilities {
   abort?: AbortController;
   run?: OwnedRun;
   schedule?: Activation['schedule'];
+  watchFiles?: FileWatchFactory;
   liveClaims?: (dbPath: string, table: ClaimTable) => readonly number[];
   claim?: ClaimTracker;
   claimLease?: (dbPath: string, table: ClaimTable) => string;
@@ -42,6 +45,7 @@ export function capabilities(activation: Activation, configureDebug: (config: Sa
   return {
     bindSearchCaches: db => { bindOwlCorpusCache(db, corpus); bindPageMemoCache(db, memo); },
     owner: activation.owner, abort: activation.abort, run: activation.run, schedule: activation.schedule.bind(activation), configureDebug,
+    watchFiles: (project, scope, events) => watchProjectFiles(project, scope, events, activation.record),
     sessionRuntime: () => ({
       db: null, path: null, projectId: null,
       // Dormant legacy latch for shared internals; the typed native status view replaces it.

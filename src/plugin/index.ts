@@ -919,6 +919,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       signal: backgroundAbort.signal,
       embeddingLifetime: host ? { signal: backgroundAbort.signal, claim: host.claim } : undefined,
       runOwned: host ? (kind, work) => runOwned(kind, work, host.claimLease ? [host.claimLease(dbPath, 'project_files')] : []) : undefined,
+      watchFiles: host?.watchFiles,
       schedule: host ? (kind, delay, work) => schedule(kind, delay, work, host.claimLease ? [host.claimLease(dbPath, 'project_files')] : []) : undefined,
       onPendingEmbeddings: () => getEmbeddingRecovery(db)?.resume('startup'),
       // Set on state asynchronously (mutable reference — CP-022.13)
