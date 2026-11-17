@@ -20,7 +20,7 @@ import { samsDebug } from '../core/debug.js';
 import { EMBEDDING_BATCH_SIZE } from '../constants.js';
 import type { EmbeddingProvider } from '../types.js';
 import { onSingleFlightRelease, tryAcquireSingleFlight } from '../core/single-flight-registry.js';
-import { FileWatcher } from './watcher.js';
+import { FileWatcher, type FileWatchFactory } from './watcher.js';
 import type { OwnedRun } from '../host/v2/activation.js';
 import { backfillFileEmbeddings, cleanupFileSourceFamilies, type FileSourceFamilyOps } from './indexer.js';
 import { FileScope } from './scope.js';
@@ -61,6 +61,7 @@ export interface FileIndexStartupDeps {
   backfillDelayMs?: number;
   /** CP107: optional host lifetime; defaults preserve the standalone/v1 path. */
   runOwned?: OwnedRun;
+  watchFiles?: FileWatchFactory;
   embeddingLifetime?: import('../host/v2/settlement.js').EmbeddingLifetime;
   schedule?: (kind: string, delay: number, work: () => void | Promise<unknown>) => unknown;
   /** CP-stm-106: plugin recovery owns continuation when supplied; no parallel startup drain. */
@@ -131,6 +132,7 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttemp
       authorityPatterns: config.file_authority_patterns,
       vecAvailable: deps.vecAvailable,           // CP-049 C-05 — gate the embed drain
       runOwned: deps.runOwned,
+      watchFiles: deps.watchFiles,
       embeddingLifetime: deps.embeddingLifetime,
       signal,
       scope,
