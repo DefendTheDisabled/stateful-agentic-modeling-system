@@ -2,10 +2,10 @@
 /**
  * CP-stm-126 C8: the history port's operator CLI. Per project and independently: plan, apply, verify, compensate, and the
  * regroup of old blended profiles. Every evidence file is create-only. Running it against real project databases needs
- * Sean's go (state-model:2149, :1189); write commands refuse a database outside OpenCode's Temp root unless the operator
- * names the plan's digest with --confirm-real.
+ * Sean's go (state-model:2149, :1189); write commands refuse a database outside OpenCode's Temp root and the configured
+ * OPENCODE_WORK_DIR unless the operator names the plan's digest with --confirm-real.
  */
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { closeExactSnapshotConnection, openExistingDatabaseForExactSnapshot, openExistingDatabaseReadOnlyForVerification }
   from '../migration/exact-snapshot.js';
@@ -54,9 +54,13 @@ const one = (args: Args, name: string, required = true): string => {
 export const TEMP_ROOT = resolve(process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Temp', 'opencode') : join(process.env.TMPDIR ?? '/tmp', 'opencode'));
 /** Write commands refuse a real database unless the operator names the plan digest (the real run is Sean's go). */
 export function assertWritable(path: string, plan: PortPlan, confirm: string, tempRoot = TEMP_ROOT): void {
-  const inside = resolve(path).toLowerCase().startsWith(`${tempRoot.toLowerCase()}\\`) || resolve(path).startsWith(`${tempRoot}/`);
+  const roots = [tempRoot, process.env.OPENCODE_WORK_DIR].filter((root): root is string => !!root);
+  const inside = roots.some(root => {
+    const rel = relative(resolve(root), resolve(path));
+    return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  });
   if (!inside && confirm !== plan.digest) {
-    throw new PortRefusedError(`${path} is outside ${tempRoot}: a real database. Writing it needs Sean's go; then pass --confirm-real ${plan.digest}`);
+    throw new PortRefusedError(`${path} is outside ${roots.join(' or ')}: a real database. Writing it needs Sean's go; then pass --confirm-real ${plan.digest}`);
   }
 }
 
