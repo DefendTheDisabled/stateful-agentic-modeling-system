@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-11-11T08:24-06:00 — CP-stm-125 F: file-search observation payload version 2 renames the regime's per-project `embedding` object; the selected query space is not proof of a meaning read. Earlier history is in Git.
+Edited by: Partner-Opus 2026-11-16T22:03-06:00 — CP-stm-128: `links` row in the state_entries column table (session 5's wording, ISC 19511)
 
 ## Purpose
 
@@ -51,6 +51,7 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | `created_session_index` | INTEGER | This project's session index at creation; a write from another project records this project's current count |
 | `last_useful_accessed_session_index` | INTEGER | Session index of last useful access |
 | `compact_summary` | TEXT | Stored representation for ranked-index/recent-change lines and yielded model entries; write it as State-Manager's Summaries guidance describes |
+| `links` | TEXT | JSON array of the links the entry records, or NULL when it records none, so `links IS NOT NULL` selects the entries that hold links. Each element has `rel`, `kind` (`entry`, `file`, `citation`) and its target: for an entry, `project` (that project's ID) and `n`, so `project || ':' || n` is the target's `entry_id`; for a file, `path`; for a citation, `text`; `written` keeps an entry or file target as it was given. Whether a link is carried, and what a check of its target finds, are not stored: `sams_links` and `sams_get_state` work them out. Written only through the write tools' `links` and `links_change` |
 
 ### `state_history` — Write Audit Trail
 
