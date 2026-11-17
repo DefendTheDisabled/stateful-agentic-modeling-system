@@ -63,7 +63,7 @@ async function start(f: ReturnType<typeof home>, directory: string, options: obj
 
 test('packet c inside root activates canonical templates and all tools', async () => {
   const f = home('packet-c-inside'), { h, state } = await start(f, f.directory, { projectRoots: [f.directory] });
-  expect(state?.db).toBeDefined(); expect(h.tools.size).toBe(17); /* CP-stm-126 adds sams_assessment */
+  expect(state?.db).toBeDefined(); expect(h.tools.size).toBe(18); /* CP-stm-126 adds sams_assessment; CP-stm-128 sams_links */
   expect(h.registeredAgents.has('state-manager')).toBe(true); expect(h.registeredSkills.size).toBe(6);
   expect(h.rpcEvents).toEqual([]);
 });
@@ -94,7 +94,7 @@ test('packet c planted outside database bytes and adjacent files stay exact', as
 test('packet c case-variant inside root activates and nonexistent-prefix matching folds Windows case', async () => {
   const f = home('packet-c-case');
   const directory = process.platform === 'win32' ? f.directory.toUpperCase() : f.directory;
-  const { h } = await start(f, directory, { projectRoots: [f.directory] }); expect(h.tools.size).toBe(17); /* CP-stm-126 adds sams_assessment */
+  const { h } = await start(f, directory, { projectRoots: [f.directory] }); expect(h.tools.size).toBe(18); /* CP-stm-126 adds sams_assessment; CP-stm-128 sams_links */
   if (process.platform === 'win32') {
     const future = join(f.root, 'FutureRoot');
     expect(projectRootsPolicy({ projectRoots: [future.toLowerCase()] }).allows(join(future.toUpperCase(), 'child'))).toBe(true);
@@ -116,7 +116,7 @@ test('packet c empty roots are a valid off-everywhere choice with the info carri
 });
 test('packet c absent option preserves unrestricted native activation', async () => {
   const f = home('packet-c-default'), { h, state } = await start(f, f.directory, {});
-  expect(state?.db).toBeDefined(); expect(h.tools.size).toBe(17); /* CP-stm-126 adds sams_assessment */ expect(h.rpcEvents).toEqual([]);
+  expect(state?.db).toBeDefined(); expect(h.tools.size).toBe(18); /* CP-stm-126 adds sams_assessment; CP-stm-128 sams_links */ expect(h.rpcEvents).toEqual([]);
 });
 
 test('packet c database junction escaping an allowed folder is refused before SQLite opens it', async () => {
@@ -155,7 +155,7 @@ test('packet c home pins all path settings and reports ignored custom/project ke
   });
   try {
     const { h, state } = await start(f, f.directory, { projectRoots: [f.directory], federationRoot: false });
-    expect(state?.federationDb).toBeNull(); expect(h.tools.size).toBe(17); /* CP-stm-126 adds sams_assessment */
+    expect(state?.federationDb).toBeNull(); expect(h.tools.size).toBe(18); /* CP-stm-126 adds sams_assessment; CP-stm-128 sams_links */
     expect(HOME_PATH_CONFIG_KEYS.slice().sort()).toEqual(['backup_path', 'federation_root', 'file_authority_patterns', 'file_exclude_patterns', 'file_include_patterns']);
     for (const key of HOME_PATH_CONFIG_KEYS) expect(state!.resolvedConfig[key]).toEqual(expectedHome[key]);
     const report = (await invoke(h, 'sams_status', {})).projects[0];
@@ -268,7 +268,7 @@ for (const path of ['new-sibling-project', '_agent-worktrees/repo/task/worktree'
 test(`C3 parent coverage activates ${path} with the separately pinned federation`, async () => {
   const f = home('cutover-parent-project'), directory = join(f.root, path); mkdirSync(directory, { recursive: true });
   const { h, state } = await start(f, directory, cutoverOptions(f.root));
-  expect(state?.db).toBeDefined(); expect(h.tools.size).toBe(17);
+  expect(state?.db).toBeDefined(); expect(h.tools.size).toBe(18); /* CP-stm-128 adds sams_links */
   expect(h.registeredAgents.has('state-manager')).toBe(true); expect(h.registeredSkills.size).toBe(6);
   expect(state!.federationDb?.filename).toBe(join(f.root, '.sams/federation.db')); expect(h.rpcEvents).toEqual([]);
 });
@@ -328,7 +328,7 @@ for (const exists of [true, false]) test(`C3 explicit sibling federation is its 
   const f = home('cutover-federation-sibling'), root = join(f.root, 'federation');
   if (exists) mkdirSync(root);
   const { h, state } = await start(f, f.directory, { projectRoots: [f.directory], federationRoot: root });
-  expect(state?.db).toBeDefined(); expect(h.tools.size).toBe(17);
+  expect(state?.db).toBeDefined(); expect(h.tools.size).toBe(18); /* CP-stm-128 adds sams_links */
   expect(state!.resolvedConfig.federation_root).toBe(root);
   if (exists) {
     expect(state!.federationDb?.filename).toBe(join(root, '.sams', 'federation.db'));
