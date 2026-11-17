@@ -18,6 +18,7 @@ import { registerProject } from '../../src/core/federation.js';
 import { readSnapshotData } from '../../src/injection/snapshot-data.js';
 import { nodeLocatorFs, type LocatorFs } from '../../src/files/locator-check.js';
 import { observeWriteLinks, setLinkObservationDefaultsForTests, isCleanObservation } from '../../src/write/link-observations.js';
+import { followLinks } from '../../src/read/navigation.js';
 import { LINK_DATES_NOTE } from '../../src/plugin/read-output-text.js';
 import { federationFixture, seed, OTHER } from '../fixtures/cp084.js';
 import { create, update, supersede, linksOf, writerDb, steppingClock, resetClock, OWN } from './cp128-fixture.js';
@@ -147,6 +148,53 @@ describe('Audit M1: after_check reads the whole history, not its newest 200 rows
     for (let i = 0; i < 200; i++) await update(db, target, { epistemic_status: i % 2 === 0 ? 'disputed' : 'hypothesis' });
     const out = await write('Relies on a target whose status keeps changing.', [{ rel: 'relies_on', entry: `cp106:${numberOf(target)}`, checked: '2026-01-01T00:00:00Z' }]);
     expect(out.links.added[0].observed).toMatchObject({ entry: 'current', after_check: ['revised', 'status_changed'] });
+  });
+});
+
+describe('Audit F6: last_changed is the latest event by instant over the whole history; each target is read once a call', () => {
+  test('a revision dated Jan 5, then 200 later status changes dated Jan 3: last_changed is Jan 5, with and without checked', async () => {
+    const target = (await create(db, 'A target written under a clock that went back.')).entry_id;
+    await update(db, target, { content: 'The revision of January 5.' });
+    for (let i = 0; i < 200; i++) await update(db, target, { epistemic_status: i % 2 === 0 ? 'disputed' : 'hypothesis' });
+    const id = db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ?').get(target)!.id;
+    db.run("UPDATE state_entries SET created_at = '2026-01-01 09:00:00' WHERE id = ?", [id]);
+    db.run("UPDATE state_history SET created_at = '2026-01-05 09:00:00' WHERE state_entry_id = ? AND field_changed = 'content'", [id]);
+    db.run("UPDATE state_history SET created_at = '2026-01-03 09:00:00' WHERE state_entry_id = ? AND field_changed <> 'content'", [id]);
+    // Session start dates it by instant, not by sequence.
+    expect(startDate(target)).toBe('2026-01-05');
+    const out = await write('Relies on the target, checked and unchecked.', [
+      { rel: 'relies_on', entry: `cp106:${numberOf(target)}`, at: 'unchecked' },
+      { rel: 'relies_on', entry: `cp106:${numberOf(target)}`, at: 'checked', checked: '2026-01-04T00:00:00Z' },
+    ]);
+    const byAt = new Map(out.links.added.map((item: any) => [item.at, item.observed]));
+    expect(byAt.get('unchecked')).toEqual({ entry: 'current', last_changed: '2026-01-05' });
+    expect(byAt.get('checked')).toEqual({ entry: 'current', last_changed: '2026-01-05', after_check: ['revised'] });
+  });
+
+  test('three links to one target: its history is read once, in a write and in sams_links', async () => {
+    const target = (await create(db, 'One target, named three times.')).entry_id;
+    await update(db, target, { content: 'The target, revised.' });
+    const statements: string[] = [];
+    const proxy = new Proxy(db, {
+      get(object, key) {
+        const value = (object as unknown as Record<PropertyKey, unknown>)[key];
+        if (typeof value !== 'function') return value;
+        if (key === 'query' || key === 'prepare') return (sql: string) => { statements.push(String(sql)); return (value as Function).call(object, sql); };
+        return (value as Function).bind(object);
+      },
+    });
+    const historyReads = () => statements.filter(sql => sql.includes('FROM state_history sh JOIN state_entries se')).length;
+    const three = ['first', 'second', 'third'].map(at => ({ rel: 'relies_on', entry: `cp106:${numberOf(target)}`, at }));
+    const handler = createOpenCodeTools({ db: proxy, readDb: proxy, embeddingProvider: null, sessionManager: new SessionManager(), federationDb: fx.fed,
+      projectPath: root, sessionDb: null, resolvedConfig: CONFIG_DEFAULTS, sessionOperations: pendingSessionOperations,
+      observationHost: pendingObservationHost } as never) as any;
+    const out = JSON.parse(await handler.sams_write.execute({ type: 'observation', content: 'Names one target three times.', skip_audn: true, links: three }, ctx));
+    expect(out.links.added.map((item: any) => item.observed.entry)).toEqual(['current', 'current', 'current']);
+    expect(historyReads()).toBe(1);
+    statements.length = 0;
+    const listed = await followLinks({ db: proxy, projectPath: root, federationDb: null }, { entry_id: `cp106:${numberOf(out.entry_id)}` });
+    expect(listed.result.rows).toHaveLength(3);
+    expect(historyReads()).toBe(1);
   });
 });
 

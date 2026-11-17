@@ -150,6 +150,39 @@ export function describeItems(ranges: ItemRange[], label: (i: number) => Record<
   };
 }
 
+/**
+ * A describe callback that names a part's items by range (CP-stm-128, `sams_links`): the first and the last item the
+ * part holds, each with its `here`, then how many items came before and how many remain, as `describeItems` counts
+ * them. Its size does not grow with the number of items in the part. `ranges` are in order and do not overlap.
+ */
+export function describeItemRange(
+  ranges: ItemRange[], label: (i: number) => Record<string, unknown>,
+  keys: { items: string; first: string; last: string; earlier: string; later: string },
+): PartDescribe {
+  /** The index of the first range for which `test` holds (ranges are ordered); ranges.length when none. */
+  const firstWhere = (test: (r: ItemRange) => boolean): number => {
+    let lo = 0;
+    let hi = ranges.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (test(ranges[mid])) hi = mid; else lo = mid + 1;
+    }
+    return lo;
+  };
+  return (o, e) => {
+    const first = firstWhere(r => r.end > o);
+    const after = firstWhere(r => r.start >= e);
+    const earlier = first;
+    const later = ranges.length - after;
+    const item = (i: number) => ({ ...label(i), here: overlapOf(ranges[i], o, e)! });
+    return {
+      ...(after > first ? { [keys.items]: { [keys.first]: item(first), [keys.last]: item(after - 1) } } : {}),
+      ...(earlier ? { [keys.earlier]: earlier } : {}),
+      ...(later ? { [keys.later]: later } : {}),
+    };
+  };
+}
+
 /** The `here` value of an item range in a delivered window. */
 export function overlapOf(r: ItemRange, o: number, e: number): 'whole' | 'begins' | 'continues' | 'ends' | null {
   if (r.end <= o || r.start >= e) return null;

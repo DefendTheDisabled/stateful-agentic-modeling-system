@@ -3,8 +3,9 @@
  * Planted corpora on the migrated writer fixture (project cp106, numbers from 101) and, for other projects, the cp084
  * federation fixture. Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
  */
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
+import * as crypto from 'node:crypto';
 import { copyFileSync, mkdtempSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,10 +18,12 @@ import { SAMS_WRITE_TOOLS } from '../../src/constants.js';
 import { applyEntryLinksSchema } from '../../src/core/entry-links-schema.js';
 import { registerProject } from '../../src/core/federation.js';
 import { nodeLocatorFs, type LocatorFs } from '../../src/files/locator-check.js';
-import { followLinks, isProblem, LINKS_LIMITS, LINKS_TOOL_MESSAGES, setLinksDefaultsForTests } from '../../src/read/navigation.js';
-import { LINK_DATES_NOTE } from '../../src/plugin/read-output-text.js';
+import { followLinks, isProblem, LINKS_COVERAGE_INCONCLUSIVE, LINKS_LIMITS, LINKS_TOOL_MESSAGES, setLinksDefaultsForTests } from '../../src/read/navigation.js';
+import { lookupRegistry } from '../../src/core/entry-links.js';
+import { writeEntry } from '../../src/write/tools.js';
+import { LINK_DATES_NOTE, LINKS_PART_HEADER } from '../../src/plugin/read-output-text.js';
 import { federationFixture, seed } from '../fixtures/cp084.js';
-import { create, update, supersede, merge, writerDb, steppingClock, resetClock, OTHER } from '../write/cp128-fixture.js';
+import { create, update, supersede, merge, writerDb, steppingClock, resetClock, provider, OTHER } from '../write/cp128-fixture.js';
 
 let db: Database;
 let root: string;
@@ -199,6 +202,93 @@ describe('A10: reverse', () => {
     expect(result.levels).toEqual([{ level: 1, entries: 120, links: 120 }]);
     expect(parts.filter(part => part.includes('"operation"'))).toHaveLength(1);
     expect(parts[0]).toContain('"operation"');
+    const second = JSON.parse(parts[1].slice(0, parts[1].indexOf('\n'))).output_part;
+    expect(second.rows.first).toMatchObject({ level: 1, target: a(target) });
+    // A reverse listing's parts carry no link-row count: that count belongs to gaps listings.
+    for (const part of parts) expect(JSON.parse(part.slice(0, part.indexOf('\n'))).output_part).not.toHaveProperty(LINKS_PART_HEADER.linkRowsLater);
+  });
+
+  test('gaps (ruling of 18:34): rows naming a link come first; each non-final part counts the link rows still to come, zero included', async () => {
+    const plain = (await create(db, 'A target.')).entry_id;
+    for (let i = 0; i < 60; i++) await create(db, `Census entry ${i}, linking nothing.`);
+    for (let i = 0; i < 60; i++) await create(db, `Conflict holder ${i}.`, [against(plain, { note: `a conflict of some length, number ${i}` })]);
+    const budget = 3_000;
+    const { parts, whole } = await allParts({ gaps: {} }, budget);
+    const rows = JSON.parse(whole).rows;
+    const linkRows = rows.filter((row: any) => row.gap !== 'no relies_on').length;
+    expect(linkRows).toBe(60);
+    // Order: every link row before every census row; each run by entry number.
+    expect(rows.slice(0, linkRows).every((row: any) => row.gap === 'conflicts_with')).toBe(true);
+    expect(rows.slice(linkRows).every((row: any) => row.gap === 'no relies_on')).toBe(true);
+    const numbers = (list: any[]) => list.map(row => n(row.from));
+    expect(numbers(rows.slice(0, linkRows))).toEqual([...numbers(rows.slice(0, linkRows))].sort((x, y) => x - y));
+    expect(numbers(rows.slice(linkRows))).toEqual([...numbers(rows.slice(linkRows))].sort((x, y) => x - y));
+    expect(n(rows[0].from)).toBeGreaterThan(n(rows[linkRows].from)); // the link rows' entries were written last
+    // The count, against the rows' byte ranges found here.
+    const starts: number[] = [];
+    let at = 0;
+    for (const line of whole.split('\n')) {
+      if (line.startsWith('{"from":')) starts.push(at);
+      at += Buffer.byteLength(line) + 1;
+    }
+    const counts = parts.slice(0, -1).map(part => {
+      const header = JSON.parse(part.slice(0, part.indexOf('\n'))).output_part;
+      const e = Number((header.bytes as string).split(' of ')[0].split('-')[1]);
+      expect(header[LINKS_PART_HEADER.linkRowsLater]).toBe(starts.slice(0, linkRows).filter(start => start >= e).length);
+      return header[LINKS_PART_HEADER.linkRowsLater];
+    });
+    expect(counts[0]).toBeGreaterThan(0);
+    expect(counts.at(-1)).toBe(0);
+    expect(JSON.parse(parts.at(-1)!.slice(0, parts.at(-1)!.indexOf('\n'))).output_part).not.toHaveProperty(LINKS_PART_HEADER.linkRowsLater);
+  });
+
+  test('b2: a part names its rows by range (first and last, how many before, how many remain), so a part of many short rows is full', async () => {
+    for (let i = 0; i < 400; i++) await create(db, `Plain ${i}.`);
+    const budget = 4_000;
+    const { parts, whole } = await allParts({ gaps: {} }, budget);
+    const rows = JSON.parse(whole).rows;
+    expect(rows).toHaveLength(400);
+    // The rows' byte ranges in the whole text, found here independently of the handler: one line per row.
+    const ranges: Array<{ start: number; end: number }> = [];
+    let at = 0;
+    for (const line of whole.split('\n')) {
+      const length = Buffer.byteLength(line);
+      if (line.startsWith('{"from":')) ranges.push({ start: at, end: at + length });
+      at += length + 1;
+    }
+    expect(ranges).toHaveLength(400);
+    const total = Buffer.byteLength(whole);
+    // A full part's body is the budget less a header of fixed size; naming every row would leave about a kilobyte.
+    expect(parts.length).toBeLessThanOrEqual(Math.ceil(total / (budget - 1_000)) + 1);
+    for (const [k, part] of parts.entries()) {
+      const head = part.slice(0, part.indexOf('\n'));
+      const header = JSON.parse(head).output_part;
+      expect(Buffer.byteLength(head)).toBeLessThan(1_000);
+      const [o, e] = (header.bytes as string).split(' of ')[0].split('-').map(Number);
+      expect(header.bytes).toBe(`${o}-${e} of ${total}`);
+      if (k < parts.length - 1) {
+        expect(header.how).toBe(LINKS_PART_HEADER.how);
+        expect(Buffer.byteLength(part)).toBeGreaterThan(budget * 0.75);
+        expect(header[LINKS_PART_HEADER.linkRowsLater]).toBe(0); // printed at zero, on gaps parts only
+      } else {
+        expect(header).not.toHaveProperty(LINKS_PART_HEADER.linkRowsLater);
+      }
+      const here = (r: { start: number; end: number }) =>
+        r.start >= o && r.end <= e ? 'whole' : r.start >= o ? 'begins' : r.end <= e ? 'ends' : 'continues';
+      const overlapping = ranges.map((r, i) => [r, i] as const).filter(([r]) => r.end > o && r.start < e);
+      const earlier = ranges.filter(r => r.end <= o).length;
+      const later = ranges.filter(r => r.start >= e).length;
+      expect(header.rows_earlier).toBe(earlier || undefined);
+      expect(header.rows_later).toBe(later || undefined);
+      if (!overlapping.length) { expect(header.rows).toBeUndefined(); continue; }
+      const [firstRange, first] = overlapping[0];
+      const [lastRange, last] = overlapping.at(-1)!;
+      expect(header.rows).toEqual({
+        first: { from: rows[first].from, gap: rows[first].gap, here: here(firstRange) },
+        last: { from: rows[last].from, gap: rows[last].gap, here: here(lastRange) },
+      });
+    }
+    expect(JSON.parse(parts[1].slice(0, parts[1].indexOf('\n'))).output_part.rows_earlier).toBeGreaterThan(0);
   });
 });
 
@@ -224,13 +314,14 @@ describe('A10: gaps', () => {
     const out = await links({ gaps: {}, check_files: true });
     expect(out.ignored).toEqual({ check_files: true });
     expect(calls).toEqual([]);
+    // Ruling of 18:34: the rows naming a link first, for the whole call; the census of entries with no relies_on after.
     expect(pick(out.rows, ['from', 'gap', 'rel', 'target', 'carried'])).toEqual([
-      { from: a(plain), gap: 'no relies_on' },
-      { from: a(conflicts), gap: 'no relies_on' },
       { from: a(conflicts), gap: 'conflicts_with', rel: 'conflicts_with', target: a(plain) },
-      { from: a(carriedOne), gap: 'no relies_on' },
       { from: a(carriedOne), gap: 'conflicts_with', rel: 'conflicts_with', target: 'records/letter.md', carried: true },
       { from: a(carriedOne), gap: 'carried', rel: 'conflicts_with', target: 'records/letter.md', carried: true },
+      { from: a(plain), gap: 'no relies_on' },
+      { from: a(conflicts), gap: 'no relies_on' },
+      { from: a(carriedOne), gap: 'no relies_on' },
       { from: 'cp106:109', gap: 'no relies_on' },
     ]);
     expect(out.rows.some((row: any) => row.from === a(cites))).toBe(false);
@@ -505,5 +596,175 @@ describe('A12: the tool surface', () => {
     // The core itself, as the scaffold calls it.
     await expect((async () => followLinks({ db, projectPath: root, federationDb: null }, misspelt as never))())
       .rejects.toThrow(LINKS_TOOL_MESSAGES.gapsUnknownField('typ'));
+  });
+});
+
+describe('Audit of 4db8dc80 (F1 to F5) and the rulings of 18:34', () => {
+  const idOf = (entryId: string) => db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ?').get(entryId)!.id;
+
+  test('F1: an earlier version is one the target replaced (a supersede, or a merge its witness names); a split source is not', async () => {
+    const source = (await create(db, 'A source that stays current.')).entry_id;
+    const split = (await writeEntry(db, { type: 'observation', content: 'A focused atom split from the source.', skip_audn: true,
+      source_entry_id: source } as never, provider(), undefined, null)).entry_id;
+    await create(db, 'Relies on the source.', [to(source)]);
+    // The split's provenance edge exists and the source stays current: the case the walk must not read as a replacement.
+    expect(db.query('SELECT count(*) AS c FROM state_lineage WHERE synthesized_state_entry_id = ? AND source_state_entry_id = ?')
+      .get(idOf(split), idOf(source))).toEqual({ c: 1 });
+    expect(db.query('SELECT invalid_at FROM state_entries WHERE entry_id = ?').get(source)).toEqual({ invalid_at: null });
+    expect((await links({ target: a(split) })).rows).toEqual([]);
+    // Beside it, the two replacements: a supersede and a merge.
+    const old = (await create(db, 'An old version.')).entry_id;
+    const onOld = (await create(db, 'Relies on the old version.', [to(old)])).entry_id;
+    const next = (await supersede(db, old, { new_content: 'The new version.' })).new_entry_id;
+    expect(pick((await links({ target: a(next) })).rows, ['from', 'earlier_version_of'])).toEqual([{ from: a(onOld), earlier_version_of: a(next) }]);
+    const first = (await create(db, 'The first merge source.')).entry_id;
+    const second = (await create(db, 'The second merge source.')).entry_id;
+    const onSecond = (await create(db, 'Relies on the second merge source.', [to(second)])).entry_id;
+    const merged = (await merge(db, [first, second])).new_entry_id;
+    expect(pick((await links({ target: a(merged) })).rows, ['from', 'earlier_version_of'])).toEqual([{ from: a(onSecond), earlier_version_of: a(merged) }]);
+  });
+
+  test('F5: the 200-version bound holds inside one merge of 201 sources; the cut is reported', async () => {
+    const sources: string[] = [];
+    for (let i = 0; i < 201; i++) sources.push((await create(db, `Merge source ${i}.`)).entry_id);
+    const target = (await create(db, 'A target merged from 201 sources.')).entry_id;
+    // Lineage rows and the system-owned witness, as a merge writes them (no mechanism makes one of this size).
+    db.run('UPDATE state_entries SET metadata = ? WHERE entry_id = ?', [JSON.stringify({ merge_sources: sources }), target]);
+    for (const source of sources) db.run('INSERT INTO state_lineage (synthesized_state_entry_id, source_state_entry_id) VALUES (?, ?)', [idOf(target), idOf(source)]);
+    const onFirst = (await create(db, 'Relies on the first source.', [to(sources[0])])).entry_id;
+    const onLast = (await create(db, 'Relies on the 201st source.', [to(sources[200])])).entry_id;
+    const out = await links({ target: a(target) });
+    expect(out.rows.map((row: any) => row.from)).toEqual([a(onFirst)]);
+    expect(out.rows.some((row: any) => row.from === a(onLast))).toBe(false);
+    expect(out.coverage.history_cut_short).toBe(1);
+  });
+
+  test('F2: gaps with problems counts what it does not list as a problem, by outcome; unreachable projects are named, at depth 1 too', async () => {
+    writeFileSync(join(root, 'records', 'big.md'), 'x'.repeat(64));
+    writeFileSync(join(root, 'records', 'lossy.md'), new Uint8Array([0x6f, 0x6e, 0x6c, 0x79, 0xff, 0x20, 0x6f, 0x6e, 0x63, 0x65]));
+    const fx = federationFixture();
+    registerProject(fx.fed, 'dddddddd-0000-4000-8000-0000000000dd', join(root, 'gone'), 'gone-project');
+    try {
+      const target = (await create(db, 'A target with the same words twice: same words.')).entry_id;
+      // Each holder is otherwise gap-free: a relies_on link, no conflict, nothing carried.
+      const holders = [
+        await create(db, 'Relies on a project that cannot be read.', [{ rel: 'relies_on', entry: 'gone-project:4' }], fx.fed),
+        await create(db, 'Quotes a file too large to read.', [{ rel: 'relies_on', file: 'records/big.md', quote: 'x' }]),
+        await create(db, 'Quotes words a file holds twice.', [{ rel: 'relies_on', file: 'records/letter.md', quote: 'We received' }]),
+        await create(db, 'Quotes words an entry holds twice.', [to(target, { quote: 'same words' })]),
+        await create(db, 'Quotes a file read with a lossy decode.', [{ rel: 'relies_on', file: 'records/lossy.md', quote: 'only' }]),
+        await create(db, 'Cites an outside source.', [{ rel: 'relies_on', citation: 'Poe R. A null result. 2022.' }]),
+        await create(db, 'Relies on a current entry, cleanly.', [to(target)]),
+      ].map(written => a(written.entry_id));
+      const out = await followLinks({ db, projectPath: root, federationDb: fx.fed,
+        limits: { ...LINKS_LIMITS, files: { ...LINKS_LIMITS.files, maxFileBytes: 60 } } }, { gaps: { problems: true } });
+      expect(out.result.rows.filter(row => holders.includes(row.from))).toEqual([]);
+      expect(out.result.coverage[LINKS_COVERAGE_INCONCLUSIVE]).toEqual({ lossy_decode: 1, not_checkable: 1, present_more_than_once: 2, too_large: 1 });
+      expect(out.result.coverage.unreachable).toEqual(['gone-project']);
+      expect(out.result.coverage.not_checked).toEqual({});
+      // Without problems nothing is observed, so nothing is counted and the key is absent.
+      expect((await links({ gaps: {} }, fx.fed)).coverage).not.toHaveProperty(LINKS_COVERAGE_INCONCLUSIVE);
+      // A forward call at depth 1 names the project it could not read.
+      expect((await links({ entry_id: holders[0] }, fx.fed)).coverage.unreachable).toEqual(['gone-project']);
+    } finally { fx.close(); }
+  });
+
+  test('F3: a file looked up in one selected project is headed with that project, even when it cannot be read or does not resolve', async () => {
+    const fx = federationFixture();
+    registerProject(fx.fed, 'eeeeeeee-0000-4000-8000-0000000000ee', join(root, 'missing'), 'other');
+    try {
+      const known = await links({ target: 'records/letter.md', project_ids: ['other'] }, fx.fed);
+      expect(known.target).toEqual({ file: 'records/letter.md', project: 'other' });
+      expect(known.rows).toEqual([]);
+      expect(known.coverage.unreachable).toEqual(['other']);
+      const unresolved = await links({ target: 'records/letter.md', project_ids: ['nope'] }, fx.fed);
+      expect(unresolved.target).toEqual({ file: 'records/letter.md', project: 'nope' });
+      expect(unresolved.coverage.unreachable).toEqual(['nope']);
+    } finally { fx.close(); }
+  });
+
+  test('F4: same-name projects are told apart by the registry; an address printed for one reaches it; the one-project count is by ID', async () => {
+    const fx = federationFixture();
+    const T1 = 'f1000000-0000-4000-8000-0000000000f1';
+    const T2 = 'f2000000-0000-4000-8000-0000000000f2';
+    // The fixture names a project's folder after it, so the two are made apart and then given one name.
+    const one = fx.project('twin-a', T1);
+    const two = fx.project('twin-b', T2);
+    fx.fed.run("UPDATE projects SET name = 'twin' WHERE id IN (?, ?)", [T1, T2]);
+    for (const project of [one, two]) project.db.run("UPDATE project_meta SET value = 'twin' WHERE key IN ('project_name', 'project_id')");
+    try {
+      const target = (await create(db, 'Relied on from two projects of one name.')).entry_id;
+      for (const [project, uuid] of [[one, T1], [two, T2]] as const) {
+        applyEntryLinksSchema(project.db);
+        seed(project.db, 7, { entry_id: `${uuid}:7`, content: `Entry 7 of ${uuid}.`, links: JSON.stringify([
+          { rel: 'relies_on', kind: 'entry', project: 'c1060000-0000-4000-8000-000000000001', n: n(target), written: a(target), recorded: '2026-11-16T12:00:00Z' }]) });
+      }
+      const out = await links({ target: a(target), cross_project: true }, fx.fed);
+      expect(out.rows.map((row: any) => row.from).sort()).toEqual([`${T1}:7`, `${T2}:7`]);
+      expect(out.coverage.projects_searched).toEqual(expect.arrayContaining([`twin (${T1})`, `twin (${T2})`]));
+      // Each printed address, given back, reaches its own entry.
+      for (const row of out.rows) {
+        const back = await links({ entry_id: row.from }, fx.fed);
+        expect(back.entry.entry_id).toBe(row.from);
+        expect(back.rows.map((link: any) => link.target)).toEqual([a(target)]);
+      }
+      // A link written with the shared name prints with its stored project's ID.
+      const holder = (await create(db, 'Relies on the first twin.', [{ rel: 'relies_on', entry: `${T1}:7` }], fx.fed)).entry_id;
+      db.run('UPDATE state_entries SET links = json_replace(links, \'$[0].written\', \'twin:7\') WHERE entry_id = ?', [holder]);
+      expect((await links({ entry_id: a(holder) }, fx.fed)).rows[0].target).toBe(`${T1}:7`);
+      // The shared name given as input is refused, naming both IDs (session 5's text).
+      const refused = JSON.parse(await raw({ entry_id: 'twin:7' }, fx.fed));
+      expect(refused).toMatchObject({ code: 'VALIDATION', field: 'entry_id' });
+      expect(refused.error).toContain(LINKS_TOOL_MESSAGES.ambiguousName('twin:7', 'twin', [T1, T2], '7'));
+      expect(LINKS_TOOL_MESSAGES.ambiguousName('twin:7', 'twin', [T1, T2], '7')).toBe(
+        `'twin:7': more than one registered project is named 'twin'. Name the one you mean by its project ID: '${T1}:7' or '${T2}:7'.`);
+      // A file target in a selection naming two projects of one name is refused, though neither can be read.
+      one.db.close(); two.db.close();
+      for (const uuid of [T1, T2]) fx.fed.run('UPDATE projects SET path = ? WHERE id = ?', [join(root, `nowhere-${uuid}`), uuid]);
+      expect(JSON.parse(await raw({ target: 'records/letter.md', project_ids: ['twin'] }, fx.fed)))
+        .toMatchObject({ field: 'target', error: expect.stringContaining(LINKS_TOOL_MESSAGES.pathAcrossProjects) });
+    } finally { fx.close(); }
+  });
+
+  test('the resolver adds the matching IDs to its ambiguous answer and changes nothing else', () => {
+    const fx = federationFixture();
+    try {
+      registerProject(fx.fed, 'b2000000-0000-4000-8000-0000000000b2', join(root, 'b'), 'pair');
+      registerProject(fx.fed, 'b1000000-0000-4000-8000-0000000000b1', join(root, 'a'), 'pair');
+      registerProject(fx.fed, 'c1000000-0000-4000-8000-0000000000c1', join(root, 'c'), 'single');
+      expect(lookupRegistry(fx.fed, 'PAIR')).toEqual({ status: 'ambiguous', ids: ['b1000000-0000-4000-8000-0000000000b1', 'b2000000-0000-4000-8000-0000000000b2'] });
+      expect(lookupRegistry(fx.fed, 'single')).toEqual({ status: 'resolved', id: 'c1000000-0000-4000-8000-0000000000c1' });
+      expect(lookupRegistry(fx.fed, 'none')).toEqual({ status: 'unresolved' });
+      expect(lookupRegistry(null, 'pair')).toEqual({ status: 'unreadable' });
+    } finally { fx.close(); }
+  });
+
+  test('F7: one content hash per displayed entry, however many of its links a call shows', async () => {
+    const target = (await create(db, 'A target.')).entry_id;
+    const holder = (await create(db, 'Holds four links, one a conflict.', [to(target, { at: 'p1' }), to(target, { at: 'p2' }),
+      against(target, { at: 'p3' }), { rel: 'relies_on', file: 'records/letter.md', quote: 'March 3' }])).entry_id;
+    await update(db, holder, { content: 'Holds four links, now carried.' });
+    await create(db, 'Holds one link.', [to(target)]);
+    const hashes = async (args: Record<string, unknown>) => {
+      const spy = spyOn(crypto, 'createHash');
+      try {
+        await followLinks({ db, projectPath: root, federationDb: null }, args as never);
+        return spy.mock.calls.filter(call => call[0] === 'sha256').length;
+      } finally { spy.mockRestore(); }
+    };
+    expect(await hashes({ entry_id: a(holder) })).toBe(1);
+    expect(await hashes({ target: a(target) })).toBe(2); // two linking entries, five links between them
+    expect(await hashes({ gaps: { problems: true } })).toBe(2); // two linked entries; the others hold no links
+  });
+
+  test('gaps scope: section and tags change the listing', async () => {
+    const inSection = (await create(db, 'In the chosen section.')).entry_id;
+    const tagged = (await create(db, 'Tagged.')).entry_id;
+    await create(db, 'Elsewhere.');
+    db.run("UPDATE state_entries SET section = 'Chosen' WHERE entry_id = ?", [inSection]);
+    db.run("UPDATE state_entries SET tags = '[\"marked\"]' WHERE entry_id = ?", [tagged]);
+    expect((await links({ gaps: { section: 'Chosen' } })).rows.map((row: any) => row.from)).toEqual([a(inSection)]);
+    expect((await links({ gaps: { tags: ['marked'] } })).rows.map((row: any) => row.from)).toEqual([a(tagged)]);
+    expect((await links({ gaps: {} })).rows).toHaveLength(3);
   });
 });

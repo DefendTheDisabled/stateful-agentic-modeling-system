@@ -35,7 +35,7 @@ import {
 import { observeEntry, LINK_HISTORY_ROWS, type EntryHome, type LinkObservation } from '../write/link-observations.js';
 import { isCurrentStartRow } from '../injection/snapshot-data.js';
 import { entryFilterSql } from './search.js';
-import { ENTRY_TYPES, type SearchInput } from '../types.js';
+import { ENTRY_TYPES, isActiveEntryType, type SearchInput } from '../types.js';
 import { LINK_DATES_NOTE } from '../plugin/read-output-text.js';
 
 // ─── Texts (§3.5 item 14, `sams_links`' refusals) ───────────────────────────────────────────────────────────────
@@ -50,10 +50,24 @@ export const LINKS_TOOL_MESSAGES = {
   noEntry: (address: string) => `No entry '${address}'.`,
   unreachable: (address: string) => `'${address}' is in a project that cannot be read now.`,
   timeLimit: 'This lookup did not finish within its time limit, and a result in several parts cannot be cut part-way. Narrow it: a smaller scope, fewer projects or a lower depth.',
-  // Builder's text, not §3.5's (the Principal's reversal of stage-5 choice 9; wording to session 5): a key `gaps` does not
-  // declare is refused, because a dropped filter answers a wider question than the one asked.
+  // Builder's text, not §3.5's (the Principal's reversal of stage-5 choice 9), accepted by session 5 (ISC 19482): a key
+  // `gaps` does not declare is refused, because a dropped filter answers a wider question than the one asked.
   gapsUnknownField: (field: string) => `\`gaps\`: unknown field \`${field}\`. It has \`type\`, \`section\`, \`tags\` and \`problems\`.`,
+  // Session 5's text (ISC 19482, item 6): a project name the registry gives to more than one project, given as input.
+  // Its example names two IDs; three or more are listed "'a', 'b' or 'c'" (the builder's extension).
+  ambiguousName: (address: string, name: string, ids: string[], n: string) => {
+    const options = ids.map(id => `'${id}:${n}'`);
+    const listed = options.length < 2 ? options.join('') : `${options.slice(0, -1).join(', ')} or ${options.at(-1)}`;
+    return `'${address}': more than one registered project is named '${name}'. Name the one you mean by its project ID: ${listed}.`;
+  },
 } as const;
+
+/**
+ * The coverage key of a gaps listing with `problems` that counts links whose outcome is not a problem and is not plain
+ * (see `countInconclusive`): in each case counted, the check could not say whether there is a problem. Session 5's
+ * name (ISC 19482), replacing the 18:34 working name `not_listed`.
+ */
+export const LINKS_COVERAGE_INCONCLUSIVE = 'inconclusive';
 
 /** The fields `gaps` declares; any other is refused, by the tool's schema and again here for callers that bypass it. */
 export const GAPS_FIELDS = ['type', 'section', 'tags', 'problems'] as const;
@@ -168,33 +182,69 @@ interface Project extends EntryHome {
   hasLinks: boolean;
   /** The lower-cased forms a stored link may carry as its `project`: registry ID, canonical form, UUID. */
   keys: string[];
+  /** The prefix its entry addresses are printed with: its name, or its UUID when the registry gives the name to more than one project. */
+  prefix: string;
+  /** Its label in coverage lists: its name, or `<name> (<uuid>)` when the name is not unique in the registry. */
+  label: string;
 }
 
-function projectOf(db: Database, id: string, fallbackName: string, root: string | null): Project {
+function projectOf(db: Database, id: string, fallbackName: string, root: string | null, names: ProjectNames): Project {
   const forms = ownProjectForms(db);
   const keys = [...new Set([id, forms.canonical, ...(forms.uuid ? [forms.uuid] : [])].filter(Boolean).map(key => key.toLowerCase()))];
-  return { db, forms, id, name: forms.name || fallbackName, root, hasLinks: hasLinksColumn(db), keys };
+  const name = forms.name || fallbackName;
+  const uuid = forms.uuid ?? id;
+  // `targets`: each entry target read in this project is read once per call and reused (audit F6).
+  return { db, forms, id, name, root, hasLinks: hasLinksColumn(db), keys, targets: new Map(),
+    prefix: names.prefix(name, uuid), label: names.label(name, uuid) };
+}
+
+/**
+ * How a project is named in the output (ruling of 18:34 on audit F4): every printed address must reach one entry when
+ * given back to a tool. A name the registry gives to exactly one active project prints as itself; a name it gives to
+ * more than one prints as the project's UUID in addresses and as `<name> (<uuid>)` in coverage lists, whether or not
+ * the other project is in this output. Without a readable registry a name counts as unique.
+ */
+class ProjectNames {
+  readonly #shared = new Map<string, boolean>();
+  constructor(private readonly federationDb: Database | null | undefined) {}
+  shared(name: string): boolean {
+    const key = name.toLowerCase();
+    let answer = this.#shared.get(key);
+    if (answer === undefined) {
+      try {
+        answer = (this.federationDb?.query<{ n: number }, [string]>(
+          'SELECT count(DISTINCT id) AS n FROM projects WHERE active = 1 AND lower(name) = lower(?)').get(name)?.n ?? 0) > 1;
+      } catch { answer = false; }
+      this.#shared.set(key, answer);
+    }
+    return answer;
+  }
+  prefix(name: string, uuid: string): string { return this.shared(name) ? uuid : name; }
+  label(name: string, uuid: string | undefined): string { return uuid && this.shared(name) ? `${name} (${uuid})` : name; }
 }
 
 class Projects {
   readonly home: Project;
+  readonly names: ProjectNames;
   readonly #byKey = new Map<string, Project | null>();
   readonly #leases: Database[] = [];
   constructor(private readonly ctx: LinksContext) {
-    this.home = projectOf(ctx.db, ownProjectForms(ctx.db).canonical, 'local', ctx.projectPath ?? null);
+    this.names = new ProjectNames(ctx.federationDb);
+    this.home = projectOf(ctx.db, ownProjectForms(ctx.db).canonical, 'local', ctx.projectPath ?? null, this.names);
     for (const prefix of this.home.forms.prefixes) this.#byKey.set(prefix.toLowerCase(), this.home);
     this.#byKey.set(this.home.id.toLowerCase(), this.home);
   }
   /**
    * The project an address prefix names: this project's forms, else the one active registered project of that name or
-   * ID. null when the registry was read and names none; 'unreachable' when it cannot answer (no registry, unreadable,
-   * a name two projects share) or the project's database cannot be opened.
+   * ID. null when the registry was read and names none; the matching IDs when it gives the name to more than one
+   * project; 'unreachable' when it cannot answer (no registry, unreadable) or the project's database cannot be opened.
    */
-  byPrefix(prefix: string): Project | null | 'unreachable' {
+  byPrefix(prefix: string): Project | null | 'unreachable' | { ambiguous: string[] } {
     const known = this.#byKey.get(prefix.toLowerCase());
     if (known !== undefined) return known ?? 'unreachable';
     const answer = lookupRegistry(this.ctx.federationDb, prefix);
     if (answer.status === 'unresolved') return null;
+    if (answer.status === 'ambiguous') return { ambiguous: answer.ids };
     if (answer.status !== 'resolved') return 'unreachable';
     const project = this.byId(answer.id);
     return project ?? 'unreachable';
@@ -222,7 +272,7 @@ class Projects {
       const lease = openSearchProject(scoped, this.ctx.federationDb ?? undefined);
       if (lease) {
         this.#leases.push(lease.db);
-        project = projectOf(lease.db, scoped.id, scoped.name, scoped.path ?? null);
+        project = projectOf(lease.db, scoped.id, scoped.name, scoped.path ?? null, this.names);
       }
     } catch { project = null; }
     this.#byKey.set(key, project);
@@ -257,9 +307,12 @@ export const LINKING_FILE_SQL = `
         AND json_extract(j.value, '$.kind') = 'file' AND json_extract(j.value, '$.path') = ?
       ORDER BY se.id, j.key`;
 const numberOf = (entryId: string) => Number(entryId.slice(entryId.lastIndexOf(':') + 1));
-const display = (project: Project, entryId: string) => `${project.name}:${numberOf(entryId)}`;
+const display = (project: Project, entryId: string) => `${project.prefix}:${numberOf(entryId)}`;
+const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+/** Project name, then (for two projects of one name) project ID, then entry number. */
 const byProjectThenNumber = (a: { project: Project; row: { entry_id: string } }, b: { project: Project; row: { entry_id: string } }) =>
-  a.project.name < b.project.name ? -1 : a.project.name > b.project.name ? 1 : numberOf(a.row.entry_id) - numberOf(b.row.entry_id);
+  compare(a.project.name, b.project.name) || compare(a.project.id.toLowerCase(), b.project.id.toLowerCase())
+  || numberOf(a.row.entry_id) - numberOf(b.row.entry_id);
 
 /** A stored value read for display: null when it cannot be read (only edits outside SAMS make one). */
 function readLinks(value: string | null): StoredLink[] | null {
@@ -306,6 +359,9 @@ class Call {
   readonly linksUnavailable = new Set<string>();
   readonly searched = new Set<string>();
   readonly sessions = new Map<string, FileCheckSession>();
+  readonly markers = new Map<string, string>();
+  /** Gaps with `problems`: outcomes §3.4 excludes from problems, counted so an empty listing says what it holds (F2). */
+  readonly inconclusive = new Map<string, number>();
   readonly fs: LocatorFs;
   cutByTime = false;
   datesReported = false;
@@ -332,6 +388,27 @@ class Call {
 
   count(reason: string): void { this.notChecked.set(reason, (this.notChecked.get(reason) ?? 0) + 1); }
 
+  /**
+   * §3.4: outcomes that are not problems are "counted in coverage where they apply" (audit F2; ruling of 18:34). A gaps
+   * listing with `problems` counts under `LINKS_COVERAGE_INCONCLUSIVE`, by outcome word, each link whose check found:
+   * its file `too_large`; its quote `present_more_than_once` (in a file or in an entry); its file read with
+   * `lossy_decode` (a link both repeated and lossy counts under both); a citation, `not_checkable`. A project that could
+   * not be read is named under `unreachable` (observeEntryLink); `not_checked` reasons are counted under `not_checked`.
+   * Clean outcomes are not counted.
+   */
+  countInconclusive(observed: LinkObservation): void {
+    const words: string[] = [];
+    if ('file' in observed) {
+      if (observed.file === 'too_large' || observed.file === 'present_more_than_once') words.push(observed.file);
+      if ('lossy_decode' in observed && observed.lossy_decode) words.push('lossy_decode');
+    } else if ('entry' in observed && 'quote' in observed && observed.quote === 'present_more_than_once') {
+      words.push('present_more_than_once');
+    } else if ('citation' in observed) {
+      words.push('not_checkable');
+    }
+    for (const word of words) this.inconclusive.set(word, (this.inconclusive.get(word) ?? 0) + 1);
+  }
+
   /** A file link checked against its entry's project folder, under the call's one file cap and clock. */
   async checkFile(project: Project, link: StoredLink): Promise<LinkObservation> {
     if (this.timeSpent()) { this.count('time'); return { not_checked: 'time' }; }
@@ -354,11 +431,11 @@ class Call {
     }
   }
 
-  /** An entry link's observation, read in the project its stored ID names. */
+  /** An entry link's observation, read in the project its stored ID names; a project that cannot be read is named. */
   observeEntryLink(link: StoredLink): LinkObservation {
     if (this.timeSpent()) { this.count('time'); return { not_checked: 'time' }; }
     const project = this.projects.byId(String(link.project));
-    if (!project) return { entry: 'project_unreachable' };
+    if (!project) { this.unreachable.add(this.unreachableLabel(link)); return { entry: 'project_unreachable' }; }
     try {
       const observed = observeEntry(project, link, () => this.timeSpent());
       if ('not_checked' in observed) this.count(observed.not_checked);
@@ -370,11 +447,34 @@ class Call {
     }
   }
 
-  /** One link's row fields, as written; `carried` when its marker is not the current text's. */
-  linkFields(link: StoredLink, content: string | null): Omit<LinksRow, 'level' | 'from' | 'gap'> {
-    const marker = content === null ? null : contentMarker(content);
+  /** An entry's content marker, computed once per entry in a call (§3.4: one hash per displayed entry; audit F7). */
+  marker(project: Project, row: { id: number; content: string | null }): string | null {
+    if (row.content === null) return null;
+    const key = entryKey(project, row.id);
+    let marker = this.markers.get(key);
+    if (marker === undefined) { marker = contentMarker(row.content); this.markers.set(key, marker); }
+    return marker;
+  }
+
+  /**
+   * A link's target as the row prints it: as written, except an entry address whose written project name the registry
+   * gives to more than one project, which prints with the stored project's UUID so that it reaches one entry.
+   */
+  targetShown(link: StoredLink): string {
+    const written = linkTargetAsWritten(link);
+    if (link.kind !== 'entry' || !link.written) return written;
+    return this.projects.names.shared(projectWritten(link)) ? `${String(link.project)}:${link.n}` : written;
+  }
+
+  /** A project named by a link that could not be read, labelled as coverage lists label it. */
+  unreachableLabel(link: StoredLink): string {
+    return this.projects.names.label(projectWritten(link), String(link.project));
+  }
+
+  /** One link's row fields, as written; `carried` when its marker is not the current text's `marker`. */
+  linkFields(link: StoredLink, marker: string | null): Omit<LinksRow, 'level' | 'from' | 'gap'> {
     return {
-      rel: link.rel, kind: link.kind, target: linkTargetAsWritten(link),
+      rel: link.rel, kind: link.kind, target: this.targetShown(link),
       ...(link.at !== undefined ? { at: link.at } : {}), ...(link.quote !== undefined ? { quote: link.quote } : {}),
       ...(link.checked !== undefined ? { checked: link.checked } : {}), ...(link.note !== undefined ? { note: link.note } : {}),
       recorded: link.recorded, ...(marker !== null && link.given_for !== marker ? { carried: true as const } : {}),
@@ -403,6 +503,9 @@ class Call {
     const at = address.lastIndexOf(':');
     const project = this.projects.byPrefix(address.slice(0, at));
     if (project === 'unreachable') throw new ValidationError(LINKS_TOOL_MESSAGES.unreachable(address), field);
+    if (project && 'ambiguous' in project) {
+      throw new ValidationError(LINKS_TOOL_MESSAGES.ambiguousName(address, address.slice(0, at), project.ambiguous, address.slice(at + 1)), field);
+    }
     if (!project) throw new ValidationError(LINKS_TOOL_MESSAGES.noEntry(address), field);
     const number = String(Number(address.slice(at + 1)));
     const found = resolveOwnNumbers(project.db, project.forms, [number]).get(number);
@@ -454,18 +557,18 @@ class Call {
       const next = new Map<string, { entry: LevelEntry; from: LevelEntry[] }>();
       let linkCount = 0;
       for (const entry of level) {
-        this.searched.add(entry.project.name);
-        if (!entry.project.hasLinks) { this.linksUnavailable.add(entry.project.name); continue; }
+        this.searched.add(entry.project.label);
+        if (!entry.project.hasLinks) { this.linksUnavailable.add(entry.project.label); continue; }
         for (const link of this.links(entry)) {
           linkCount++;
           const observed = link.kind === 'entry' ? this.observeEntryLink(link)
             : link.kind === 'citation' ? { citation: 'not_checkable' as const }
             : this.input.check_files ? await this.checkFile(entry.project, link)
             : (this.count('not_requested'), { not_checked: 'not_requested' as const });
-          rows.push({ level: n, from: display(entry.project, entry.row.entry_id), ...this.linkFields(link, entry.row.content), observed });
+          rows.push({ level: n, from: display(entry.project, entry.row.entry_id), ...this.linkFields(link, this.marker(entry.project, entry.row)), observed });
           if (n === depth || link.kind !== 'entry' || link.rel !== 'relies_on') continue;
           const target = this.projects.byId(String(link.project));
-          if (!target) { this.unreachable.add(projectWritten(link)); continue; }
+          if (!target) { this.unreachable.add(this.unreachableLabel(link)); continue; }
           const found = resolveOwnNumbers(target.db, target.forms, [String(link.n)]).get(String(link.n));
           if (!found) continue;
           const key = entryKey(target, found.id);
@@ -497,19 +600,30 @@ class Call {
 
   // ─── Reverse ────────────────────────────────────────────────────────────────────────────────────────────────
 
-  /** The projects a reverse lookup or gaps reads: `sams_search`'s selection; those that cannot be read named. */
-  scopeProjects(): Project[] {
+  /**
+   * The projects a reverse lookup or gaps reads: `sams_search`'s selection; those that cannot be read named. `selected`
+   * is every project the selection named, in order, whether or not it could be read: keyed by project ID (a name that
+   * resolved to no project by the name as given), labelled by name (audit F3, F4: the count of projects is by ID).
+   */
+  scopeProjects(): { open: Project[]; selected: Array<{ key: string; label: string }> } {
     const forms = this.projects.home.forms;
     const scope = resolveSearchScope(this.ctx.db, this.input,
       { project_id: forms.name || 'local', ...(forms.uuid ? { project_uuid: forms.uuid } : {}), ...(this.ctx.projectPath ? { root: this.ctx.projectPath } : {}) },
       this.ctx.federationDb);
-    for (const missing of scope.not_searched) this.unreachable.add(String(missing.project ?? missing.given));
-    const out: Project[] = [];
+    const open: Project[] = [];
+    const selected: Array<{ key: string; label: string }> = [];
     for (const scoped of scope.projects) {
       const project = this.projects.open(scoped);
-      if (project) out.push(project); else this.unreachable.add(scoped.name);
+      const label = project?.label ?? this.projects.names.label(scoped.name, scoped.id);
+      selected.push({ key: scoped.id.toLowerCase(), label });
+      if (project) open.push(project); else this.unreachable.add(label);
     }
-    return out;
+    for (const missing of scope.not_searched) {
+      const label = missing.project !== undefined ? this.projects.names.label(String(missing.project), missing.project_id) : String(missing.given);
+      selected.push({ key: missing.project_id ? missing.project_id.toLowerCase() : `given:${missing.given}`, label });
+      this.unreachable.add(label);
+    }
+    return { open, selected };
   }
 
   async reverse(target: string): Promise<LinksOutcome> {
@@ -517,8 +631,8 @@ class Call {
     const path = isEntry ? null : normaliseFilePath(target);
     if (!isEntry && path === null) throw new ValidationError(LINKS_TOOL_MESSAGES.notATarget, 'target');
     const start = isEntry ? this.resolveAddress(target, 'target') : null;
-    const open = this.scopeProjects();
-    if (path !== null && open.length + this.unreachable.size > 1) throw new ValidationError(LINKS_TOOL_MESSAGES.pathAcrossProjects, 'target');
+    const { open, selected } = this.scopeProjects();
+    if (path !== null && new Set(selected.map(project => project.key)).size > 1) throw new ValidationError(LINKS_TOOL_MESSAGES.pathAcrossProjects, 'target');
 
     const depth = this.input.depth ?? 1;
     const rows: LinksRow[] = [];
@@ -535,8 +649,8 @@ class Call {
       // of the level before that rely on what they name.
       const found: Found[] = [];
       for (const project of open) {
-        this.searched.add(project.name);
-        if (!project.hasLinks) { this.linksUnavailable.add(project.name); continue; }
+        this.searched.add(project.label);
+        if (!project.hasLinks) { this.linksUnavailable.add(project.label); continue; }
         if (n === 1 && path !== null) found.push(...this.fileLinking(project, path));
         else found.push(...this.linking(project, named, n === 1 ? earlier : new Map()));
       }
@@ -561,7 +675,7 @@ class Call {
             : this.input.check_files ? await this.checkFile(item.project, item.link)
             : (this.count('not_requested'), { not_checked: 'not_requested' as const });
           rows.push({
-            level: n, from: display(item.project, item.row.entry_id), ...this.linkFields(item.link, item.row.content),
+            level: n, from: display(item.project, item.row.entry_id), ...this.linkFields(item.link, this.marker(item.project, item.row)),
             ...(item.earlierOf ? { earlier_version_of: item.earlierOf } : {}), ...(observed ? { observed } : {}),
           });
         }
@@ -572,7 +686,8 @@ class Call {
     }
     const result: LinksResult = {
       operation: 'reverse',
-      target: start ? this.subject(start) : { file: path, project: (open[0] ?? this.projects.home).name },
+      // A file target is looked up in the one project the selection named, named here even when it could not be read.
+      target: start ? this.subject(start) : { file: path, project: selected[0]?.label ?? null },
       coverage: this.coverage(this.input.quote !== undefined ? { left_out_by_quote: leftByQuote } : {}), levels,
       ...(truncated.length ? { truncated } : {}), first_page_only: true, rows,
     };
@@ -607,26 +722,42 @@ class Call {
     return rows.map(row => ({ project, row, link: JSON.parse(row.link) as StoredLink, names: file }));
   }
 
-  /** The numbers of the versions an entry replaced (supersede chain and merge sources), walked back at most 200. */
+  /**
+   * The numbers of the versions an entry replaced, walked back at most 200: the inverse of the replacement rule
+   * (core/replacement.ts): the entry it supersedes, and a lineage source its own `metadata.merge_sources` names. Other
+   * lineage (a split's or a derivation's source, which stays current) is provenance, not an earlier version.
+   */
   earlierVersions(entry: LevelEntry): Map<number, string> {
+    const db = entry.project.db;
+    const self = db.query<{ type: string; supersedes_id: number | null; metadata: string | null }, [number]>(
+      'SELECT type, supersedes_id, metadata FROM state_entries WHERE id = ?');
+    const byId = db.query<{ id: number; entry_id: string }, [number]>('SELECT id, entry_id FROM state_entries WHERE id = ?');
+    const sources = db.query<{ id: number; entry_id: string }, [number]>(`
+      SELECT se.id, se.entry_id FROM state_lineage sl JOIN state_entries se ON se.id = sl.source_state_entry_id
+      WHERE sl.synthesized_state_entry_id = ? AND sl.source_state_entry_id IS NOT NULL ORDER BY se.id`);
     const out = new Map<number, string>();
     const queue = [entry.row.id];
     const visited = new Set<number>(queue);
-    while (queue.length) {
-      if (out.size >= LINK_HISTORY_ROWS) { this.historyCut++; break; }
+    let cut = false;
+    while (queue.length && !cut) {
       const id = queue.shift()!;
-      const before = entry.project.db.query<{ id: number; entry_id: string }, [number, number]>(`
-        SELECT id, entry_id FROM state_entries WHERE id = (SELECT supersedes_id FROM state_entries WHERE id = ?)
-        UNION SELECT se.id, se.entry_id FROM state_lineage sl JOIN state_entries se ON se.id = sl.source_state_entry_id
-          WHERE sl.synthesized_state_entry_id = ? AND sl.source_state_entry_id IS NOT NULL
-        ORDER BY id`).all(id, id);
-      for (const row of before) {
-        if (visited.has(row.id)) continue;
-        visited.add(row.id);
-        out.set(numberOf(row.entry_id), display(entry.project, row.entry_id));
-        queue.push(row.id);
+      const row = self.get(id);
+      if (!row || !isActiveEntryType(row.type)) continue;
+      const before: Array<{ id: number; entry_id: string }> = [];
+      if (row.supersedes_id !== null) { const parent = byId.get(row.supersedes_id); if (parent) before.push(parent); }
+      const witnessed = mergeSourcesOf(row.metadata);
+      if (witnessed.size) for (const source of sources.all(id)) if (witnessed.has(source.entry_id)) before.push(source);
+      before.sort((a, b) => a.id - b.id);
+      for (const version of before) {
+        if (visited.has(version.id)) continue;
+        // The bound applies to each version found, so one merge of many sources cannot pass it (F5).
+        if (out.size >= LINK_HISTORY_ROWS) { cut = true; break; }
+        visited.add(version.id);
+        out.set(numberOf(version.entry_id), display(entry.project, version.entry_id));
+        queue.push(version.id);
       }
     }
+    if (cut) this.historyCut++;
     return out;
   }
 
@@ -638,13 +769,16 @@ class Call {
       ...(scopeInput.section !== undefined ? { section: scopeInput.section } : {}),
       ...(scopeInput.tags !== undefined ? { tags: scopeInput.tags } : {}),
     } as SearchInput);
+    // Ruling of 18:34: the rows that name a link (conflicts_with, carried, problem) come first, for the whole call; the
+    // census of entries recording no relies_on follows. Each run: projects in scope order, then entry number.
     const rows: LinksRow[] = [];
+    const census: LinksRow[] = [];
     const byType: Record<string, number> = {};
     const leftOut = { record: 0, ruled_out: 0, status_superseded: 0 };
     let inScope = 0;
-    for (const project of this.scopeProjects()) {
-      this.searched.add(project.name);
-      if (!project.hasLinks) { this.linksUnavailable.add(project.name); continue; }
+    for (const project of this.scopeProjects().open) {
+      this.searched.add(project.label);
+      if (!project.hasLinks) { this.linksUnavailable.add(project.label); continue; }
       const entries = project.db.query<{ id: number; entry_id: string; type: string; links: string | null; invalid_at: string | null;
         injection_priority: string; epistemic_status: string; content: string | null }, (string | number)[]>(`
         SELECT se.id, se.entry_id, se.type, se.links, se.invalid_at, se.injection_priority, se.epistemic_status,
@@ -662,21 +796,22 @@ class Call {
         byType[entry.type] = (byType[entry.type] ?? 0) + 1;
         const from = display(project, entry.entry_id);
         const links = this.links({ project, row: { id: entry.id, entry_id: entry.entry_id, content: entry.content ?? '', invalid_at: null, links: entry.links } });
-        if (!links.some(link => link.rel === 'relies_on')) rows.push({ from, gap: 'no relies_on' });
-        for (const link of links) if (link.rel === 'conflicts_with') rows.push({ from, gap: 'conflicts_with', ...this.linkFields(link, entry.content) });
-        for (const link of links) {
-          const fields = this.linkFields(link, entry.content);
-          if (fields.carried) rows.push({ from, gap: 'carried', ...fields });
-        }
+        if (!links.some(link => link.rel === 'relies_on')) census.push({ from, gap: 'no relies_on' });
+        const marker = links.length ? this.marker(project, entry) : null;
+        const fields = links.map(link => this.linkFields(link, marker));
+        links.forEach((link, i) => { if (link.rel === 'conflicts_with') rows.push({ from, gap: 'conflicts_with', ...fields[i] }); });
+        links.forEach((_, i) => { if (fields[i].carried) rows.push({ from, gap: 'carried', ...fields[i] }); });
         if (!scopeInput.problems) continue;
-        for (const link of links) {
+        for (const [i, link] of links.entries()) {
           const observed = link.kind === 'entry' ? this.observeEntryLink(link)
             : link.kind === 'file' ? await this.checkFile(project, link)
             : { citation: 'not_checkable' as const };
-          if (isProblem(link, observed)) rows.push({ from, gap: 'problem', ...this.linkFields(link, entry.content), observed });
+          if (isProblem(link, observed)) rows.push({ from, gap: 'problem', ...fields[i], observed });
+          else this.countInconclusive(observed);
         }
       }
     }
+    rows.push(...census);
     const ignored = this.input.check_files !== undefined ? { check_files: this.input.check_files } : undefined;
     const result: LinksResult = {
       operation: 'gaps',
@@ -684,7 +819,10 @@ class Call {
         ...(scopeInput.type !== undefined ? { type: scopeInput.type } : {}), ...(scopeInput.section !== undefined ? { section: scopeInput.section } : {}),
         ...(scopeInput.tags !== undefined ? { tags: scopeInput.tags } : {}), problems: scopeInput.problems === true,
       },
-      coverage: this.coverage({ entries_in_scope: inScope, by_type: byType, left_out: leftOut }),
+      coverage: this.coverage({
+        entries_in_scope: inScope, by_type: byType, left_out: leftOut,
+        ...(scopeInput.problems ? { [LINKS_COVERAGE_INCONCLUSIVE]: Object.fromEntries([...this.inconclusive].sort(([a], [b]) => compare(a, b))) } : {}),
+      }),
       ...(ignored ? { ignored } : {}), first_page_only: true, rows,
     };
     return { result, cutByTime: this.cutByTime };
@@ -715,5 +853,12 @@ export function quoteMatches(linkQuote: string | undefined, words: string): bool
 }
 
 const entryKey = (project: Project, id: number) => `${project.id.toLowerCase()}\u0000${id}`;
+/** The entry IDs a merged entry's system-owned witness names (core/replacement.ts reads the same field); empty if none. */
+function mergeSourcesOf(metadata: string | null): Set<string> {
+  try {
+    const sources = JSON.parse(metadata ?? '{}')?.merge_sources;
+    return new Set(Array.isArray(sources) ? sources.filter((s: unknown): s is string => typeof s === 'string') : []);
+  } catch { return new Set(); }
+}
 /** The project an entry link names, as its writer wrote it where known, for coverage. */
 const projectWritten = (link: StoredLink) => link.written ? link.written.slice(0, link.written.lastIndexOf(':')) : String(link.project);

@@ -22,7 +22,7 @@ import {
   linksToObserve, listedAdded, listedGiven, type LinksResult, type LinksToObserve, type StoredLink,
 } from '../core/entry-links.js';
 import { ownProjectForms, resolveOwnNumbers, type OwnProjectForms } from '../core/citations.js';
-import { findReplacements } from '../core/replacement.js';
+import { findReplacements, type Replacement } from '../core/replacement.js';
 import { eventTimeMs } from '../core/entry-events.js';
 import { openSearchProject } from '../core/search-scope.js';
 import { resolveTargetProject } from '../core/federation.js';
@@ -139,7 +139,13 @@ function apply(links: LinksResult, pending: LinksToObserve, observations: Map<St
 }
 
 /** One database an entry target is read in: the home, or a lease of another project; null when it cannot be read. */
-export interface EntryHome { db: Database; forms: OwnProjectForms }
+export interface EntryHome {
+  db: Database;
+  forms: OwnProjectForms;
+  targets?: TargetMemo;
+  /** The prefix successor addresses print with; default the project's own name (sams_links supplies its rule, F4). */
+  prefix?: string;
+}
 
 async function observe(pending: LinksToObserve, ctx: LinkObservationContext): Promise<Map<StoredLink, LinkObservation>> {
   const out = new Map<StoredLink, LinkObservation>();
@@ -156,11 +162,12 @@ async function observe(pending: LinksToObserve, ctx: LinkObservationContext): Pr
     ctx.limits ?? testDefaults.limits ?? WRITE_FILE_CHECK_LIMITS);
   const homeForms = ownProjectForms(ctx.home);
   const own = new Set(homeForms.prefixes.map(prefix => prefix.toLowerCase()));
+  const ownHome: EntryHome = { db: ctx.home, forms: homeForms, targets: new Map() };
   const homes = new Map<string, EntryHome | null>();
   const leases: Database[] = [];
   const entryHome = (project: string): EntryHome | null => {
     const key = project.toLowerCase();
-    if (own.has(key)) return { db: ctx.home, forms: homeForms };
+    if (own.has(key)) return ownHome;
     if (homes.has(key)) return homes.get(key)!;
     let found: EntryHome | null = null;
     try {
@@ -169,7 +176,7 @@ async function observe(pending: LinksToObserve, ctx: LinkObservationContext): Pr
       if (registration) {
         const lease = openSearchProject({ ...registration, home: false, given: registration.id, result_id: registration.id },
           ctx.federationDb ?? undefined);
-        if (lease) { leases.push(lease.db); found = { db: lease.db, forms: ownProjectForms(lease.db) }; }
+        if (lease) { leases.push(lease.db); found = { db: lease.db, forms: ownProjectForms(lease.db), targets: new Map() }; }
       }
     } catch { found = null; }
     homes.set(key, found);
@@ -195,19 +202,43 @@ async function observe(pending: LinksToObserve, ctx: LinkObservationContext): Pr
   return out;
 }
 
+/** What a call reads once per entry target (audit F6): its row, its change events and, once walked, its replacement. */
+interface TargetFacts {
+  row: { id: number; content: string; created_at: string; invalid_at: string | null; epistemic_status: string } | null;
+  events: TargetEvents | null;
+  route?: Replacement;
+}
+/**
+ * A home's per-call memo of its entry targets, by number: each distinct target is read once in a call (its row, its whole
+ * change history, its replacement walk) and every link naming it reuses that reading. A home object lives for one
+ * call, so the memo does too; a home without one reads afresh.
+ */
+export type TargetMemo = Map<string, TargetFacts>;
+
+function targetFacts(home: EntryHome, n: string): TargetFacts {
+  const memo = home.targets;
+  const known = memo?.get(n);
+  if (known) return known;
+  const resolved = resolveOwnNumbers(home.db, home.forms, [n]).get(n) ?? null;
+  const row = resolved ? home.db.query<NonNullable<TargetFacts['row']>, [number]>(
+    'SELECT id, content, created_at, invalid_at, epistemic_status FROM state_entries WHERE id = ?').get(resolved.id) ?? null : null;
+  const facts: TargetFacts = { row, events: row ? entryEvents(home.db, row.id, row.created_at) : null };
+  memo?.set(n, facts);
+  return facts;
+}
+
 /** The target row of an entry link, read in its home: the row the address resolves to, as resolveEntryIds resolves it. */
 export function observeEntry(home: EntryHome, link: StoredLink, timeSpent: () => boolean): EntryObservation | { not_checked: 'time' } {
-  const resolved = resolveOwnNumbers(home.db, home.forms, [String(link.n)]).get(String(link.n)) ?? null;
-  if (!resolved) return { entry: 'not_found' };
-  const row = home.db.query<{ id: number; content: string; created_at: string; invalid_at: string | null; epistemic_status: string }, [number]>(
-    'SELECT id, content, created_at, invalid_at, epistemic_status FROM state_entries WHERE id = ?').get(resolved.id)!;
+  const facts = targetFacts(home, String(link.n));
+  const row = facts.row;
+  if (!row || !facts.events) return { entry: 'not_found' };
   const checkedAt = link.checked !== undefined ? eventTimeMs(link.checked.trim()) : null;
-  const events = entryEvents(home.db, row.id, row.created_at, checkedAt);
+  const events = facts.events;
   const lastChanged = events.latest === null ? 'unknown' : new Date(events.latest).toISOString().slice(0, 10);
   const after: AfterCheck[] = [];
   if (checkedAt !== null) {
-    if (events.after.revised) after.push('revised');
-    if (events.after.status_changed) after.push('status_changed');
+    if (events.revised.some(at => at > checkedAt)) after.push('revised');
+    if (events.statusChanged.some(at => at > checkedAt)) after.push('status_changed');
     const retired = row.invalid_at !== null ? eventTimeMs(row.invalid_at) : null;
     if (retired !== null && retired > checkedAt) after.push('replaced');
   }
@@ -219,9 +250,10 @@ export function observeEntry(home: EntryHome, link: StoredLink, timeSpent: () =>
   if (row.invalid_at === null) {
     return { entry: 'current', ...(SHOWN_STATUS.has(row.epistemic_status) ? { status: row.epistemic_status as 'disputed' } : {}), ...tail };
   }
-  const route = findReplacements(home.db, [row.id], { shouldStop: timeSpent }).get(row.id);
+  const route = facts.route ?? findReplacements(home.db, [row.id], { shouldStop: timeSpent }).get(row.id);
   if (!route) return { not_checked: 'time' };
-  const display = (stored: string) => `${home.forms.name}:${stored.split(':').at(-1)}`;
+  facts.route = route;
+  const display = (stored: string) => `${home.prefix ?? home.forms.name}:${stored.split(':').at(-1)}`;
   return { entry: 'replaced', via: route.immediate?.via ?? null, successor: route.immediate ? display(route.immediate.entry_id) : null,
     current_successor: route.current ? display(route.current) : null, ...tail };
 }
@@ -233,50 +265,45 @@ function quoteOutcome(content: string, quote: string): QuoteOutcome {
 
 /** `sams_links`' walk back through an entry's earlier versions stops at this many (§3.7 History walk back). */
 export const LINK_HISTORY_ROWS = 200;
-/** `last_changed` is the newest event among a target's newest this-many history rows, as before the audit (M1). */
-const LAST_CHANGED_ROWS = 200;
+
+/** A target's change events, read once: the instants of its revisions and of its status changes, and the latest event. */
+export interface TargetEvents { latest: number | null; revised: number[]; statusChanged: number[] }
 
 /**
- * One target's change events by readSnapshotData's event rule (injection/snapshot-data.ts): created (its created_at, or
- * its initial content row), revised (a later content change), status changed (an epistemic_status change other than
- * the retirement a replacement writes).
- * - `latest` is the newest of them among the newest LAST_CHANGED_ROWS history rows, or null when none has a time.
- * - `after`, given a `checked` instant: whether any revision, and any status change, of the target's whole recorded
- *   history falls after it. The walk reads newest first and stops once both kinds are found (audit M1: a cut history
- *   could hide a kind); with no instant it reads only what `latest` needs.
+ * One target's change events by readSnapshotData's event rule (injection/snapshot-data.ts), over its whole recorded
+ * history (audit F6; no cap): created (its created_at, or else its initial content row), revised (a later content
+ * change), status changed (an epistemic_status change other than the retirement a replacement writes).
+ * - `latest` is the latest of them by instant, as session start computes it, ignoring any later than `selectedMs`
+ *   (default now); sequence order is not taken as time order. null when none has a time.
+ * - `revised` and `statusChanged` hold every such event's instant, for `after_check` against a link's `checked`.
  */
-export function entryEvents(db: Database, id: number, createdAt: string, checkedAt: number | null = null): {
-  latest: number | null; after: { revised: boolean; status_changed: boolean };
-} {
+export function entryEvents(db: Database, id: number, createdAt: string, selectedMs: number = Date.now()): TargetEvents {
   const created = eventTimeMs(createdAt);
-  let latest = created;
   let createdKnown = created !== null;
-  const after = { revised: false, status_changed: false };
+  const revised: number[] = [];
+  const statusChanged: number[] = [];
+  let latest: number | null = created !== null && created <= selectedMs ? created : null;
   const history = db.query<{ field_changed: string; created_at: string; initial_content: number; retirement_status: number }, [number]>(`
     SELECT sh.field_changed, sh.created_at,
            (sh.field_changed = 'content' AND sh.old_value IS NULL) AS initial_content,
            (sh.field_changed = 'epistemic_status' AND sh.new_value = 'superseded' AND se.invalid_at IS NOT NULL) AS retirement_status
     FROM state_history sh JOIN state_entries se ON se.id = sh.state_entry_id
     WHERE sh.state_entry_id = ? AND sh.field_changed IN ('content', 'epistemic_status') AND sh.old_value IS NOT sh.new_value
-    ORDER BY sh.sequence_number DESC
+    ORDER BY sh.sequence_number
   `);
-  let read = 0;
   for (const record of history.iterate(id)) {
-    read++;
     const at = eventTimeMs(record.created_at);
-    if (at !== null) {
-      const forLatest = read <= LAST_CHANGED_ROWS;
-      if (record.initial_content) {
-        if (!createdKnown && forLatest) { latest = latest === null ? at : Math.max(latest, at); createdKnown = true; }
-      } else if (!record.retirement_status) {
-        if (forLatest) latest = latest === null ? at : Math.max(latest, at);
-        if (checkedAt !== null && at > checkedAt) {
-          if (record.field_changed === 'content') after.revised = true; else after.status_changed = true;
-        }
+    if (at === null) continue;
+    if (record.initial_content) {
+      // Initial history witnesses creation, never a revision; it stands in only when created_at gave no time.
+      if (!createdKnown) {
+        createdKnown = true;
+        if (at <= selectedMs) latest = latest === null ? at : Math.max(latest, at);
       }
+    } else if (!record.retirement_status) {
+      (record.field_changed === 'content' ? revised : statusChanged).push(at);
+      if (at <= selectedMs) latest = latest === null ? at : Math.max(latest, at);
     }
-    const kindsSettled = checkedAt === null || (after.revised && after.status_changed);
-    if (read >= LAST_CHANGED_ROWS && kindsSettled) break;
   }
-  return { latest, after };
+  return { latest, revised, statusChanged };
 }

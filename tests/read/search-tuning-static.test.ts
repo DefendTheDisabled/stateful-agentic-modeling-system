@@ -79,7 +79,9 @@ test('CP-stm-083 static: full native/bridge state/file descriptions and input su
   // CP-stm-128 stage 3 re-pin: READ_NOTE_LINKS (proposal §3.5 item 6) added; nothing else in the file changed. Previous pin e2a4d7bd..
   // CP-stm-128 stage 4 re-pin: LINKED_FROM_SCOPE (§3.5 item 14's scope sentence) and LINK_DATES_NOTE (§3.2/§3.6) added
   // after it; nothing else changed. Previous pin 8604a8e3..
-  expect(hash(text('plugin/read-output-text.ts'))).toBe('874435f66bfa6308d1131a3e3b4347ece63720e548e55320a777b0733c1cd8b0');
+  // CP-stm-128 b2 re-pin (audit of 4db8dc80, ruling of 17:32 and 18:34): LINKS_PART_HEADER, sams_links' part-header
+  // words, added before READ_HOW_MESSAGES; nothing else changed. Previous pin 874435f6..
+  expect(hash(text('plugin/read-output-text.ts'))).toBe('d7436203c11b816e73164c6500053f58efac0578d9a3e807ab0e0588c41adb67');
   for (const setting of ['idLookup', 'kFts', 'kVector', 'kImportance', 'importanceCredit', 'candidateSource', 'typeBoost', 'minListDepth', 'asOf', 'expectedEntryIds', 'SearchTuning', 'forceCoverageUncached', 'family:']) {
     for (const surface of [input, native, bridge, nativeFile, bridgeFile, text('plugin/config.ts')]) expect(surface.includes(setting)).toBe(false);
   }

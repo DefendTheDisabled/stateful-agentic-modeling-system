@@ -87,6 +87,23 @@ export const READ_FROM_CONTINUE_WITH = 'From continue_with.';
 export const READ_HOW_ENTRIES =
   'call again with exactly the arguments in continue_with. An entry marked begins or continues is incomplete here: finish it before relying on it or writing to it, even if its version is shown.';
 
+/**
+ * CP-stm-128: a `sams_links` part names its rows by range, not one by one: its first and last row, then how many rows
+ * came before it and how many remain. A listing of thousands of short rows would otherwise repeat every row in the
+ * header. `how` is its non-final parts' sentence; the other values are the header's keys. A non-final part of a gaps
+ * listing also says how many rows that name a link are still to come, zero included (`linkRowsLater`; ruling of 18:34).
+ * Builder's and the Principal's names, for session 5.
+ */
+export const LINKS_PART_HEADER = {
+  how: 'call again with exactly the arguments in continue_with. A row marked begins or continues is incomplete here.',
+  rows: 'rows',
+  first: 'first',
+  last: 'last',
+  earlier: 'rows_earlier',
+  later: 'rows_later',
+  linkRowsLater: 'link_rows_later',
+} as const;
+
 /** `how` of every non-final `session_read` part. */
 export const READ_HOW_MESSAGES =
   'call again with exactly the arguments in continue_with. A message marked begins or continues is incomplete here.';

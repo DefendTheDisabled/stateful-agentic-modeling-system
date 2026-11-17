@@ -158,4 +158,34 @@ describe('the linking-entry statements read the partial index of linked current 
       expect(plan).not.toContain('idx_entries_current_type');
     }
   });
+
+  test('each statement returns the same rows with the partial index present and absent', async () => {
+    // Linked entries of several kinds: current and retired holders, an inactive type, entry and file links, two targets.
+    const first = (await create(db, 'The first target.')).entry_id;
+    const second = (await create(db, 'The second target.')).entry_id;
+    await create(db, 'Relies on both.', [to(first), to(second), { rel: 'relies_on', file: 'a.md' }]);
+    await create(db, 'Conflicts with the first and quotes a file.', [{ rel: 'conflicts_with', entry: `cp106:${n(first)}` }, { rel: 'relies_on', file: 'a.md', quote: 'x' }]);
+    const retired = (await create(db, 'Will be replaced.', [to(first)])).entry_id;
+    await supersede(db, retired, { new_content: 'Its successor, relying on the second.', links: [to(second)] });
+    const inactive = (await create(db, 'An entry of a type that does not hold links in reads.', [to(first)])).entry_id;
+    db.run("UPDATE state_entries SET type = 'agent_state' WHERE entry_id = ?", [inactive]);
+    await create(db, 'Holds nothing.');
+    const cases: Array<[string, string]> = [
+      [LINKED_FROM_SQL, JSON.stringify([n(first), n(second)])],
+      [LINKING_ENTRY_SQL, JSON.stringify([`cp106:${n(first)}`, `c1060000-0000-4000-8000-000000000001:${n(second)}`])],
+      [LINKING_FILE_SQL, 'a.md'],
+    ];
+    const run = () => cases.map(([sql, param]) => db.query(sql).all(param));
+    const withIndex = run();
+    for (const rows of withIndex) expect(rows.length).toBeGreaterThan(0);
+    db.exec('DROP INDEX idx_entries_links_current');
+    expect(db.query<{ detail: string }, [string]>(`EXPLAIN QUERY PLAN ${LINKED_FROM_SQL}`).all('[1]').map(row => row.detail).join(' | '))
+      .not.toContain('idx_entries_links_current');
+    const without = run();
+    // LINKED_FROM_SQL has no ORDER BY (linkedFrom sorts what it returns): the same rows as a set. The two reverse
+    // statements order by entry and link position: the same rows in the same order.
+    const asSet = (rows: unknown[]) => rows.map(row => JSON.stringify(row)).sort();
+    expect(asSet(without[0])).toEqual(asSet(withIndex[0]));
+    expect(without.slice(1)).toEqual(withIndex.slice(1));
+  });
 });

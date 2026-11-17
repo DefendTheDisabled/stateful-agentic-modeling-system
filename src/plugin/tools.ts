@@ -79,12 +79,12 @@ import { LINK_RELATIONS, RELATION_TEXTS } from '../core/entry-links.js';
 import { hybridSearch, searchOffset, type DeliveredEntryState, type EntryPresentationFacts, type OwlSinkOut, type SearchCallObservation, type StateSearchPage } from '../read/search.js';
 import { owlRenderingOf, presentSearchPage, type SearchPage } from './search-page.js';
 import {
-  READ_FROM_CONTINUE_WITH, READ_HINT_CONTINUE_WITH, READ_HINT_NEXT_OFFSET,
+  READ_FROM_CONTINUE_WITH, READ_HINT_CONTINUE_WITH, READ_HINT_NEXT_OFFSET, LINKS_PART_HEADER,
   SUMMARY_USE_SITES,
   FILE_SEARCH_DESCRIPTION, FILE_SEARCH_PATH_PATTERN_DESCRIPTION, FILE_SEARCH_SECTION_HEADING_DESCRIPTION,
 } from './read-output-text.js';
 import {
-  READ_HOW_ENTRIES, READ_HOW_MESSAGES, clipTitle, describeItems, fitToolOutput, itemRanges, overlapOf, readFullTextThreshold, readOutputBudget,
+  READ_HOW_ENTRIES, READ_HOW_MESSAGES, clipTitle, describeItemRange, describeItems, fitToolOutput, itemRanges, overlapOf, readFullTextThreshold, readOutputBudget,
   lineCount, utf8Length,
 } from './read-output.js';
 import { followLinks, GAPS_FIELDS, LinksTimeLimitError, LINKS_TOOL_MESSAGES, type LinksQuery } from '../read/navigation.js';
@@ -1366,11 +1366,26 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         if (outcome.cutByTime && !onePart) throw new LinksTimeLimitError();
         const rows = outcome.result.rows;
         const ranges = itemRanges(lined, 1);
+        // A part names its rows by range (its first and last row, and how many came before and remain), so that the
+        // header stays the same size however many short rows a part holds.
+        const { how, rows: items, first, last, earlier, later, linkRowsLater } = LINKS_PART_HEADER;
+        const range = ranges.length === rows.length
+          ? describeItemRange(ranges, i => ({
+            ...(rows[i].level !== undefined ? { level: rows[i].level } : {}), from: rows[i].from,
+            ...(rows[i].gap !== undefined ? { gap: rows[i].gap } : {}),
+            ...(rows[i].target !== undefined ? { target: clipTitle(rows[i].target) } : {}),
+          }), { items, first, last, earlier, later })
+          : undefined;
+        // Gaps: the rows naming a link come first (navigation.ts); a non-final part says how many of them are still to
+        // come, zero included, so a reader after conflicts, carried links or problems knows when it can stop.
+        const linkRows = outcome.result.operation === 'gaps' ? rows.filter(row => row.gap !== 'no relies_on').length : null;
+        const total = utf8Length(lined);
         const fit = fitToolOutput(lined, {
-          budget, args: callArgs, outputCursor, how: READ_HOW_ENTRIES,
-          describe: ranges.length === rows.length
-            ? describeItems(ranges, i => ({ from: rows[i].from, ...(rows[i].target !== undefined ? { target: rows[i].target } : { gap: rows[i].gap }) }), 'rows')
-            : undefined,
+          budget, args: callArgs, outputCursor, how,
+          describe: range && (linkRows === null ? range : (o, e) => ({
+            ...range(o, e),
+            ...(e < total ? { [linkRowsLater]: ranges.slice(0, linkRows).filter(r => r.start >= e).length } : {}),
+          })),
         });
         return fit.text;
       } catch (e: unknown) {

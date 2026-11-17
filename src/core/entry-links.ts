@@ -108,7 +108,9 @@ export const LINK_MESSAGES = {
 // ─── Parsed requests ──────────────────────────────────────────────────────────────────────────────────────────
 
 /** What the registry said about an address's project name, read before the transaction and never refusing yet. */
-export type RegistryAnswer = { status: 'resolved'; id: string } | { status: 'unresolved' } | { status: 'ambiguous' } | { status: 'unreadable' };
+export type RegistryAnswer = { status: 'resolved'; id: string } | { status: 'unresolved' }
+  /** `ids`: the matching projects' IDs, in order, for a refusal that names them (sams_links; session 5, ISC 19482). */
+  | { status: 'ambiguous'; ids: string[] } | { status: 'unreadable' };
 
 interface EntryTarget { kind: 'entry'; written: string; prefix: string; n: number; own: string | null; registry: RegistryAnswer | null }
 interface FileTarget { kind: 'file'; written: string; path: string }
@@ -156,7 +158,8 @@ export function lookupRegistry(federationDb: Database | null | undefined, prefix
       'SELECT DISTINCT id FROM projects WHERE active = 1 AND (lower(id) = lower(?) OR lower(name) = lower(?))',
     ).all(prefix, prefix);
     if (rows.length === 1) return { status: 'resolved', id: rows[0].id };
-    return rows.length === 0 ? { status: 'unresolved' } : { status: 'ambiguous' };
+    return rows.length === 0 ? { status: 'unresolved' }
+      : { status: 'ambiguous', ids: rows.map(row => row.id).sort((a, b) => a < b ? -1 : a > b ? 1 : 0) };
   } catch {
     return { status: 'unreadable' };
   }
