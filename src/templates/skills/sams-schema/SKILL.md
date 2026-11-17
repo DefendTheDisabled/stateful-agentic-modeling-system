@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Partner-Opus 2026-11-16T22:03-06:00 — CP-stm-128: `links` row in the state_entries column table (session 5's wording, ISC 19511)
+Edited by: Principal-Opus 2026-11-16T23:47:29-06:00 — merge of CP-stm-128's `links` row in the state_entries column table (session 5's wording, ISC 19511) with file-search observation payload version 3 (CP-stm-132): `request` is also recorded for a mixed-space scope, with `off_space` (session 5, bd282f7d). Earlier history is in Git.
 
 ## Purpose
 
@@ -274,7 +274,7 @@ CREATE TABLE IF NOT EXISTS file_search_observation_days (
 ) STRICT;
 ```
 
-The migration/fresh-schema installer inserts the meta singleton with zero counts and the payload version current when it is created. Each raw event's own `payload_version` is authoritative. In version 2 (CP-stm-125 F) each `regime.projects[]` member's `embedding` object is named `vec_project_files_space_records`: the legacy table's CP-106 space records, not a record of what the call searched. `regime.request.space` (present when a searched home's files consumer is 8B-active) is the request's selected query space, and per home `read` maps it to the family that home retained when sampled after output; neither shows that a meaning arm ran, so read them with `regime.request.fallback` and the row's `meaning_skipped`, `semantic_unavailable` and `sources`. Rollups count errors separately from successful empty pages; `location_pages` means at least one location-form row. `cross_project_calls` means a non-local scope mode (`named` or `all`), not proof that remote results appeared.
+The migration/fresh-schema installer inserts the meta singleton with zero counts and the payload version current when it is created. Each raw event's own `payload_version` is authoritative. In version 2 (CP-stm-125 F) each `regime.projects[]` member's `embedding` object is named `vec_project_files_space_records`: the legacy table's CP-106 space records, not a record of what the call searched. `regime.request.space` (present when a searched home's files consumer is 8B-active) is the request's selected query space, and per home `read` maps it to the family that home retained when sampled after output; neither shows that a meaning arm ran, so read them with `regime.request.fallback` and the row's `meaning_skipped`, `semantic_unavailable` and `sources`. Version 3 (CP-stm-132) also records `request` when the searched homes were not all active in one space: `regime.request.off_space` [{ project_id, space }] lists the readable homes outside the space most of them were in, even when no searched home is 8B-active, so `request`'s presence alone does not show an 8B-active home. Rollups count errors separately from successful empty pages; `location_pages` means at least one location-form row. `cross_project_calls` means a non-local scope mode (`named` or `all`), not proof that remote results appeared.
 
 ### FTS5 Virtual Tables
 
