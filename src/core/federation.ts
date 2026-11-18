@@ -10,6 +10,7 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { watchStatements } from './slow-statement.js';
 import { existsSync, mkdirSync, opendirSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { applyFederationPragmas, applyConnectionPragmas, loadExtensions, FinalizingDatabase } from './database.js';
@@ -211,7 +212,7 @@ export function openFederation(
   }
 
   const dbPath = join(samsDir, 'federation.db');
-  const db = new Database(dbPath, { create: true });
+  const db = watchStatements(new Database(dbPath, { create: true }), 'federation-write');
   try {
     applyFederationPragmas(db);
     db.exec(FEDERATION_DDL);
@@ -557,7 +558,7 @@ export function readProjectIdentity(dbPath: string): FederationIdentityEvidence 
   const fingerprint = observation.fingerprint;
   let db: Database | null = null;
   try {
-    db = new Database(dbPath, { readonly: true });
+    db = watchStatements(new Database(dbPath, { readonly: true }), 'federation-identity');
     db.exec('PRAGMA query_only = ON');
     db.exec('PRAGMA busy_timeout = 250');
     const rows = db.query<{ key: string; value: string }, []>(
@@ -585,7 +586,7 @@ export function openFederationReadonly(workspaceRoot: string): Database {
 }
 
 function openPlainReadonly(path: string): Database {
-  const db = new Database(path, { readonly: true });
+  const db = watchStatements(new Database(path, { readonly: true }), 'federation-read');
   try {
     db.exec('PRAGMA query_only = ON');
     db.exec('PRAGMA busy_timeout = 2000');

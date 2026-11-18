@@ -16,6 +16,7 @@ import { existsSync, mkdirSync, readFileSync, appendFileSync, writeFileSync, unl
 import { join, dirname, resolve } from 'node:path';
 import { shouldReadGpuFacts } from '../embedding/mode.js';
 import { samsDebug } from '../core/debug.js';
+import { watchStatements } from '../core/slow-statement.js';
 import {
   openDatabase,
   openReadonly,
@@ -100,6 +101,26 @@ const registerSignalCleanup = (cleanup: () => void): (() => void) =>
   require('./signal-registry.js').registerSignalCleanup(cleanup);
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
+
+/** Additive startup accelerators, not a schema version: older stamp-23 packets admit them. */
+export function ensureEmbeddingResetIndexes(db: Database): void {
+  // The activation passes its writable project handle, never its readonly/internal readers.
+  // Also respect a caller that has made that handle query-only.
+  if (db.query<{ query_only: number }, []>('PRAGMA query_only').get()?.query_only) return;
+  for (const sql of [
+    "CREATE INDEX IF NOT EXISTS idx_files_embedding_claimed ON project_files(embedding_status) WHERE embedding_status = 'in_progress'",
+    "CREATE INDEX IF NOT EXISTS idx_entries_embedding_retry ON state_entries(embedding_status) WHERE embedding_status IN ('in_progress','failed')",
+  ]) {
+    try { withShortBusyWait(db, () => db.exec(sql)); }
+    catch (error) {
+      // A busy/read-only handle cannot install it now; the unchanged reset path below still runs.
+      // No migration stamp or completion marker prevents the next activation from retrying.
+      if (isSqliteBusy(error)) samsDebug.warn('plugin', 'Embedding reset index deferred: write lock busy');
+      else if ((error as { code?: string })?.code?.startsWith('SQLITE_READONLY')) return;
+      else samsDebug.warn('plugin', 'Embedding reset index unavailable', { error: String(error) });
+    }
+  }
+}
 
 // ─── Plugin State (Module-Level Singleton) ───────────────────
 
@@ -466,6 +487,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // ─── Reset stuck in_progress rows from crashed prior runs (CP-025 §7.5) ───
   // Must run AFTER schema migrations (tables may not exist on first run)
   // and BEFORE any setTimeout backfill timers that would process these rows.
+  ensureEmbeddingResetIndexes(db);
   try {
     // CP-stm-086 audit S2: index resets take the write lock with a short wait. When another
     // window holds it, the reset is skipped (logged below); stuck rows wait for a later start.
@@ -652,7 +674,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   const candidatePath = sessionRuntime ? null : resolveOpenCodeDbPath(environment);
   if (candidatePath && existsSync(candidatePath)) {
     try {
-      sessionDb = track(new Database(candidatePath, { readonly: true }));
+      sessionDb = track(watchStatements(new Database(candidatePath, { readonly: true }), 'opencode-v1-read'));
       sessionDb.exec('PRAGMA query_only = ON');
       sessionDb.exec('PRAGMA busy_timeout = 2000');
       sessionDbPath = candidatePath;

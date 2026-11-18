@@ -4,6 +4,7 @@
  * SQL returns text only: native session_part wins over imported inline assistant content.
  */
 import type { Database } from 'bun:sqlite';
+import { watchStatements } from '../../core/slow-statement.js';
 import { directoryCandidateSql, type SessionOwnership } from '../../session/session-directory.js';
 
 export interface IndexMessage {
@@ -29,6 +30,7 @@ const publicRow = `m.type IN ('user','synthetic','assistant','compaction') AND $
 
 export class IndexSource {
   constructor(readonly db: Database) {
+    watchStatements(db, 'opencode-v2-index');
     for (const [table, required] of Object.entries({
       session_v2: ['id', 'directory', 'time_created'],
       session_message: ['id', 'session_id', 'seq', 'type', 'data', 'time_created'],

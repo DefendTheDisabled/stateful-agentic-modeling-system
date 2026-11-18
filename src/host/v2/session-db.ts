@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { existsSync } from 'node:fs';
 import { resolveDatabasePath } from './db-path.js';
+import { watchStatements } from '../../core/slow-statement.js';
 
 /** Bulk-only dependency register. Per-session reads MUST use S9, not this handle. */
 export const BULK_COLUMNS = {
@@ -21,7 +22,7 @@ export function probeSessionDatabase(db: Database, columns: Readonly<Record<stri
 export function openSessionDatabase(path: string): Database {
   if (path === ':memory:') throw new Error("':memory:' is unavailable to an independent reader");
   if (!existsSync(path)) throw new Error(`session store file unavailable: ${path}`);
-  const opened = new Database(path, { readonly: true });
+  const opened = watchStatements(new Database(path, { readonly: true }), 'opencode-v2-read');
   try {
     opened.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 2000;');
     probeSessionDatabase(opened);
