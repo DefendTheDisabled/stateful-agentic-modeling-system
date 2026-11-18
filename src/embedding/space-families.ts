@@ -216,7 +216,7 @@ const VEC_MODULE_MISSING = /no such module|no such table|vtable constructor/i;
  * this, or it stays as an orphan that is never eligible but costs disk and scans. Returns the vectors removed and
  * whether a physical deletion had to wait for a connection with sqlite-vec.
  */
-export function removeSpaceFamilyVectors(db: Database, consumer: VectorConsumer, ids: readonly number[]): { removed: number; pending: boolean } {
+export function removeSpaceFamilyVectors(db: Database, consumer: VectorConsumer, ids: readonly (number | bigint)[]): { removed: number; pending: boolean } {
   let removed = 0, pending = false;
   if (!ids.length) return { removed, pending };
   for (const lead of presentSpaceFamilyLeads(db, consumer)) {
@@ -230,10 +230,15 @@ export function removeSpaceFamilyVectors(db: Database, consumer: VectorConsumer,
   return { removed, pending };
 }
 /** Physical vectors in the consumer's per-space families whose source row no longer exists (CP-111's file cleanup). */
-export function spaceFamilyOrphans(db: Database, consumer: VectorConsumer, sourceIds: string): Map<string, number[]> {
-  const out = new Map<string, number[]>();
+export function spaceFamilyOrphans(db: Database, consumer: VectorConsumer, sourceIds: string): Map<string, Array<number | bigint>> {
+  const out = new Map<string, Array<number | bigint>>();
   for (const lead of presentSpaceFamilyLeads(db, consumer)) {
-    out.set(lead, db.query<{ id: number }, []>(`SELECT rowid AS id FROM ${lead} WHERE rowid NOT IN (${sourceIds})`).all().map(row => row.id));
+    // Keep deletion keys exact beyond Number's safe range. Ordinary ids retain their number
+    // representation; otherwise rounding here could delete a neighbouring retained vector.
+    const statement = db.query<{ id: bigint }, []>(`SELECT rowid AS id FROM ${lead} WHERE rowid NOT IN (${sourceIds})`);
+    const rows = (statement as typeof statement & { safeIntegers(enabled: boolean): typeof statement }).safeIntegers(true).all();
+    out.set(lead, rows.map(row => row.id <= BigInt(Number.MAX_SAFE_INTEGER) && row.id >= BigInt(Number.MIN_SAFE_INTEGER)
+      ? Number(row.id) : row.id));
   }
   return out;
 }

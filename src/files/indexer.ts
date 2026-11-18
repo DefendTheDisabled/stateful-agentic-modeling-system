@@ -87,26 +87,28 @@ const result = (outcome: ProcessFileOutcome, inserted = 0, reused = 0, deleted =
 function tableExists(db: Database, name: string): boolean {
   return fileRow(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", name) !== null;
 }
-const legacyFileFamilies: FileSourceFamilyOps = {
-  remove(db, ids) {
-    let removed = 0, pending = false;
-    const physical = tableExists(db, 'vec_project_files');
-    for (const id of ids) {
-      if (physical) {
-        try { removed += fileRun(db, 'DELETE FROM vec_project_files WHERE rowid=?', id).changes; }
-        catch (error) { if (!/no such module|no such table|vtable constructor/i.test(String(error))) throw error; pending = true; }
-      }
-      for (const table of ['vector_provenance', 'vector_attribution']) if (tableExists(db, table)) {
-        fileRun(db, `DELETE FROM ${table} WHERE vec_table='vec_project_files' AND vec_rowid=?`, id);
-      }
+function removeLegacyFileVectors(db: Database, ids: readonly (number | bigint)[]): FileFamilyCleanup {
+  let removed = 0, pending = false;
+  const physical = tableExists(db, 'vec_project_files');
+  for (const id of ids) {
+    if (physical) {
+      try { removed += fileRun(db, 'DELETE FROM vec_project_files WHERE rowid=?', id).changes; }
+      catch (error) { if (!/no such module|no such table|vtable constructor/i.test(String(error))) throw error; pending = true; }
     }
-    return { removed, pending };
-  },
+    for (const table of ['vector_provenance', 'vector_attribution']) if (tableExists(db, table)) {
+      fileRun(db, `DELETE FROM ${table} WHERE vec_table='vec_project_files' AND vec_rowid=?`, id);
+    }
+  }
+  return { removed, pending };
+}
+const legacyFileFamilies: FileSourceFamilyOps = {
+  remove: removeLegacyFileVectors,
   cleanup(db) {
     if (!tableExists(db, 'vec_project_files')) return { removed: 0, pending: false };
     try {
-      const ids = fileRows<{ id: number }>(db, 'SELECT rowid AS id FROM vec_project_files WHERE rowid NOT IN (SELECT id FROM project_files)').map(row => row.id);
-      return this.remove(db, ids);
+      const ids = fileRows<{ id: string }>(db, 'SELECT CAST(rowid AS TEXT) AS id FROM vec_project_files WHERE rowid NOT IN (SELECT id+0 FROM project_files)')
+        .map(row => { const id = BigInt(row.id); return id <= BigInt(Number.MAX_SAFE_INTEGER) && id >= BigInt(Number.MIN_SAFE_INTEGER) ? Number(id) : id; });
+      return removeLegacyFileVectors(db, ids);
     } catch (error) {
       if (/no such module|no such table|vtable constructor/i.test(String(error))) return { removed: 0, pending: true };
       throw error;
@@ -128,7 +130,7 @@ const registeredFileFamilies: FileSourceFamilyOps = {
     const legacy = legacyFileFamilies.cleanup(db);
     let removed = legacy.removed, pending = legacy.pending;
     try {
-      for (const ids of spaceFamilyOrphans(db, 'files', 'SELECT id FROM project_files').values()) {
+      for (const ids of spaceFamilyOrphans(db, 'files', 'SELECT id+0 FROM project_files').values()) {
         const swept = removeSpaceFamilyVectors(db, 'files', ids); removed += swept.removed; pending ||= swept.pending;
       }
     } catch (error) {

@@ -521,7 +521,7 @@ const SESSION_FAMILY_ORPHAN_DELETE_LIMIT = 32;
  * Physical vector, provenance and work deletion commit together. Caller requires sqlite-vec and maintenance budget. */
 export function cleanupSessionFamilyOrphans(db: Database): { removed: number; remaining: number } {
   return db.transaction(() => {
-    const orphans = spaceFamilyOrphans(db, 'sessions', 'SELECT id FROM session_message_embeddings');
+    const orphans = spaceFamilyOrphans(db, 'sessions', 'SELECT id+0 FROM session_message_embeddings');
     let total = 0;
     for (const ids of orphans.values()) total += ids.length;
     let removed = 0;

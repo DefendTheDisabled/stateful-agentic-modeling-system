@@ -15,9 +15,9 @@ import { ENTRY_TYPES } from '../../src/types.js';
 const root = resolve(import.meta.dir, '../..');
 // The isolation supervisor owns these fixture roots and removes them after the child exits,
 // when Bun's unfinalized temporary migration statements cannot hold Windows file handles.
-const names = ['idx_entries_embedding_retry', 'idx_files_embedding_claimed'];
+const names = ['idx_entries_embedding_retry', 'idx_files_embedding_claimed', 'idx_files_span_cover'];
 const indexes = (db: Database) => db.query<{ name: string }, []>(
-  "SELECT name FROM sqlite_master WHERE type='index' AND name IN ('idx_entries_embedding_retry','idx_files_embedding_claimed') ORDER BY name",
+  "SELECT name FROM sqlite_master WHERE type='index' AND name IN ('idx_entries_embedding_retry','idx_files_embedding_claimed','idx_files_span_cover') ORDER BY name",
 ).all().map(row => row.name);
 
 /** Explain the shipped reset texts, not a simplified statement sharing only their WHERE clause. */
@@ -142,7 +142,24 @@ test('query-only and native readonly handles cannot install indexes; neither thr
   } finally { readonly?.close(); db.close(); }
 });
 
-test('real initializePlugin installs both indexes before reset, in the ordinary no-host route', () => {
+test('a rollback-journal exclusive writer cannot turn the index existence check into a full busy-timeout wait', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cp107-reset-schema-busy-'));
+  const path = join(directory, 'sams.db'), db = fresh(path), holder = new Database(path);
+  try {
+    db.exec('PRAGMA journal_mode=DELETE; PRAGMA busy_timeout=5000');
+    holder.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE');
+    const started = performance.now();
+    const results = ensureEmbeddingResetIndexes(db);
+    expect(performance.now() - started).toBeLessThan(1000); // opposite result from the unguarded 5 s schema read
+    expect(results).toHaveLength(3);
+    expect(results.every(row => row.status === 'deferred' && row.reason === 'busy')).toBeTrue();
+    expect(db.query('PRAGMA busy_timeout').get()).toEqual({ timeout: 5000 });
+    holder.exec('ROLLBACK');
+    expect(ensureEmbeddingResetIndexes(db).every(row => row.status === 'created')).toBeTrue();
+  } finally { if (holder.inTransaction) holder.exec('ROLLBACK'); holder.close(); db.close(); }
+});
+
+test('real initializePlugin installs all boot indexes before reset, in the ordinary no-host route', () => {
   const directory = mkdtempSync(join(tmpdir(), 'cp107-reset-startup-'));
   mkdirSync(join(directory, '.state'));
   const db = fresh(join(directory, '.state', 'sams.db'));
