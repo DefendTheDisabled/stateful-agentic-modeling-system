@@ -17,6 +17,7 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { watchStatements } from '../core/slow-statement.js';
 import { admitDatabaseFrom } from '../core/remote-admission.js';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -266,7 +267,7 @@ export function resolveActiveStateEndpoint(
     admitDatabaseFrom(federationDb, dbPath);
     if (!existsSync(dbPath)) return null;
     // READ-ONLY only: no writable handle, no PRAGMA journal_mode, no -wal/-shm sidecars.
-    remoteDb = new Database(dbPath, { readonly: true });
+    remoteDb = watchStatements(new Database(dbPath, { readonly: true }), 'project-remote-read');
   } catch {
     return null; // unavailable — fail closed
   }
@@ -358,7 +359,7 @@ export function getState(
           continue;
         }
 
-        const remoteDb = new Database(dbPath, { readonly: true });
+        const remoteDb = watchStatements(new Database(dbPath, { readonly: true }), 'project-remote-read');
         try {
           remoteDb.exec('PRAGMA busy_timeout = 2000');
           const results = resolveEntryIds(remoteDb, indices.map(index => input.entry_ids[index]));

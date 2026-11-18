@@ -1,4 +1,5 @@
 import { Database } from 'bun:sqlite';
+import { watchStatements } from '../../core/slow-statement.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { Context } from '@sams/opencode-v2';
@@ -28,7 +29,7 @@ function readMigrationStatusReadonly(root: string): MigrationStatusProbe {
     if (existsSync(`${dbPath}-journal`)) return { kind: 'unreadable' };
     const walExists = existsSync(`${dbPath}-wal`), shmExists = existsSync(`${dbPath}-shm`);
     if (walExists && !shmExists) return { kind: 'unreadable' };
-    if (walExists) db = new Database(dbPath, { readonly: true, create: false });
+    if (walExists) db = watchStatements(new Database(dbPath, { readonly: true, create: false }), 'opencode-v2-compaction');
     else {
       const image = readFileSync(dbPath);
       if (image.length < 20 || image.toString('utf8', 0, 16) !== 'SQLite format 3\u0000'

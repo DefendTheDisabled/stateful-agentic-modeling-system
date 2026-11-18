@@ -13,6 +13,7 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { watchStatements } from '../core/slow-statement.js';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
@@ -217,7 +218,7 @@ function rateRemoteRetrieval(
   admitRemoteDatabase(dbPath);
   let preflightDb: Database;
   try {
-    preflightDb = new Database(dbPath, { readonly: true });
+    preflightDb = watchStatements(new Database(dbPath, { readonly: true }), 'project-feedback-preflight');
   } catch (err) {
     throw new ValidationError(
       `Failed to open remote project database read-only (${projectRow.name}): ${err instanceof Error ? err.message : String(err)}`,
@@ -243,7 +244,7 @@ function rateRemoteRetrieval(
   let remoteDb: Database;
   try {
     admitDatabaseFrom(federationDb, dbPath);
-    remoteDb = new Database(dbPath);
+    remoteDb = watchStatements(new Database(dbPath), 'project-feedback-write');
   } catch (err) {
     throw new ValidationError(
       `Failed to open remote project database (${projectRow.name}): ${err instanceof Error ? err.message : String(err)}`,

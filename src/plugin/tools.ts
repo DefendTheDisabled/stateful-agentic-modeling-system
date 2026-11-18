@@ -31,6 +31,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { Database } from 'bun:sqlite';
+import { watchStatements } from '../core/slow-statement.js';
 // CP-070 B-04b: Mode-3 logging is a second side-effect boundary; DB-derived types are narrowed
 // here before any log, accessibility, or counter effect.
 import { isActiveEntryType } from '../types.js';
@@ -533,7 +534,7 @@ function preflightMode3Retrievals(
   const remote: Mode3RemoteBatch[] = [];
   for (const [projectId, group] of remoteGroups) {
     admitDatabaseFrom(federationDb, group.dbPath);
-    const readOnlyDb = new Database(group.dbPath, { readonly: true });
+    const readOnlyDb = watchStatements(new Database(group.dbPath, { readonly: true }), 'project-tool-read');
     try {
       readOnlyDb.exec('PRAGMA busy_timeout = 2000');
       // Cached statements belong to this transient handle and finalize even on preflight errors.
@@ -651,7 +652,7 @@ function applyRemoteMode3Batch(
 ): void {
   admitDatabaseFrom(source, batch.dbPath);
   admitRemoteDatabase(batch.dbPath);
-  const remoteDb = new Database(batch.dbPath);
+  const remoteDb = watchStatements(new Database(batch.dbPath), 'project-tool-write');
   try {
     remoteDb.exec('PRAGMA busy_timeout = 2000');
     remoteDb.exec('PRAGMA journal_mode = WAL');

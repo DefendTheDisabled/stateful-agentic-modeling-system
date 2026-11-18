@@ -20,6 +20,7 @@
  * Every change writes one operational-log line (S3); the operator's reason stays in vector_consumers.
  */
 import { Database, type SQLQueryBindings } from 'bun:sqlite';
+import { watchStatements } from '../core/slow-statement.js';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { ENTRY_TYPES, type EmbeddingProvider } from '../types.js';
@@ -151,7 +152,7 @@ function readNomicBackstopBlocker(consumer: VectorConsumer, context: BackstopFed
     for (const project of getRegisteredProjects(fed).filter(project => project.active)) {
       let peer: Database | undefined;
       try {
-        peer = new Database(join(project.path, project.db_relative), { readonly: true });
+        peer = watchStatements(new Database(join(project.path, project.db_relative), { readonly: true }), 'project-space-peer');
         peer.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000');
         const row = readVectorConsumer(peer, consumer);
         if (!row) return `project=${project.id}:unreadable`;

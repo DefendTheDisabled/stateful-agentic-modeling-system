@@ -1,7 +1,7 @@
 /** Best-effort, instance-local SQLite diagnostics. No bindings or result content enter the log. */
 import type { Database } from 'bun:sqlite';
-import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { appendFileSync, mkdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { SAMS_LOG_ROOT } from './debug.js';
 
 const watched = new WeakSet<object>();
@@ -11,6 +11,7 @@ export interface StatementTiming {
   timestamp: string;
   label: string;
   database: string;
+  project?: string;
   method: string;
   durationMs: number;
   rows: number | null;
@@ -34,7 +35,16 @@ function appendTiming(record: StatementTiming): void {
   const line = `${JSON.stringify(record)}\n`;
   let bytes = 0;
   try { bytes = statSync(path).size; } catch { /* first warning */ }
-  if (bytes + Buffer.byteLength(line) > MAX_LOG_BYTES) renameSync(path, `${path}.1`);
+  if (bytes + Buffer.byteLength(line) > MAX_LOG_BYTES) {
+    try { renameSync(path, `${path}.1`); }
+    catch {
+      // A reader may deny delete-sharing while still allowing writes. Retain a bounded log
+      // and this warning, with an explicit gap marker rather than losing every later warning.
+      writeFileSync(path, `${JSON.stringify({ timestamp: new Date().toISOString(), event: 'slow_statement_log_truncated',
+        reason: 'rotation_failed' })}\n${line}`, 'utf8');
+      return;
+    }
+  }
   appendFileSync(path, line, 'utf8');
 }
 
@@ -51,6 +61,7 @@ export function watchStatements<T extends Database>(db: T, label: string, option
     const now = options.now ?? (() => performance.now());
     const write = options.onStatement ?? appendTiming;
     const database = basename(db.filename || ':memory:');
+    const project = basename(dirname(db.filename || '')) === '.state' ? basename(dirname(dirname(db.filename))) : undefined;
 
     function timed(receiver: unknown, original: Function, args: unknown[], sql: string, method: string): any {
       let start: number | undefined, reads: number | undefined;
@@ -69,7 +80,7 @@ export function watchStatements<T extends Database>(db: T, label: string, option
           if (elapsed > threshold || (threshold === 0 && elapsed === 0)) {
             const rowMethod = ['all', 'values', 'raw'].includes(method);
             write({
-              timestamp: new Date().toISOString(), label, database, method, durationMs: elapsed,
+              timestamp: new Date().toISOString(), label, database, ...(project ? { project } : {}), method, durationMs: elapsed,
               rows: failed ? null : rowMethod ? result.length : method === 'get' ? (result == null ? 0 : 1)
                 : method === 'next' ? (result.done ? 0 : 1) : null,
               changes: !failed && (method === 'run' || method === 'exec') && result?.changes != null ? (typeof result.changes === 'bigint'
@@ -108,8 +119,14 @@ export function watchStatements<T extends Database>(db: T, label: string, option
       return statement;
     }
 
-    for (const method of ['prepare', 'query'] as const) {
-      const original = db[method];
+    // Pinned Bun 1.4.2 transaction controllers also prepare BEGIN/COMMIT/SAVEPOINT through this
+    // native-owned entry point. 1.3.14 has no such symbol and uses the public prepare instead.
+    let owned: symbol | undefined;
+    for (let prototype = Object.getPrototypeOf(db); prototype && !owned; prototype = Object.getPrototypeOf(prototype)) {
+      owned = Object.getOwnPropertySymbols(prototype).find(symbol => symbol.description === 'prepareOwned');
+    }
+    for (const method of ['prepare', 'query', ...(owned ? [owned] : [])]) {
+      const original = (db as any)[method];
       (db as any)[method] = function (...args: unknown[]) {
         return wrapStatement(original.apply(this, args as any), args[0] as string);
       };

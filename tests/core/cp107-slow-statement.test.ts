@@ -138,6 +138,23 @@ test('as(), safeIntegers(), transactions, finalization and SQL errors retain the
   } finally { db.close(); }
 });
 
+test('transaction controller BEGIN/COMMIT/SAVEPOINT/ROLLBACK calls are individually watched on both Buns', () => {
+  const { db, records } = observed();
+  try {
+    const insert = db.prepare('INSERT INTO data(body) VALUES (?)');
+    const nested = db.transaction(() => insert.run('nested'));
+    db.transaction(() => { insert.run('outer'); nested(); }).immediate();
+    const sql = records.map(row => row.sql.toUpperCase());
+    expect(sql.some(text => text.startsWith('BEGIN IMMEDIATE'))).toBeTrue();
+    expect(sql.filter(text => text.startsWith('COMMIT'))).toHaveLength(1);
+    expect(sql.some(text => text.startsWith('SAVEPOINT'))).toBeTrue();
+    expect(sql.some(text => text.startsWith('RELEASE'))).toBeTrue();
+    expect(() => db.transaction(() => { insert.run('rollback'); throw new Error('roll me back'); })()).toThrow('roll me back');
+    expect(records.some(row => row.sql.toUpperCase().startsWith('ROLLBACK'))).toBeTrue();
+    expect(db.query('SELECT COUNT(*) n FROM data').get()).toEqual({ n: 2 });
+  } finally { db.close(); }
+});
+
 test('repeated registration is idempotent; failures in log/clock/counter cannot change outcomes', () => {
   for (const seam of ['onStatement', 'now', 'sampleIo'] as const) {
     const db = new Database(':memory:');
@@ -199,6 +216,17 @@ test('default writer is always-on, one JSON line, size-capped and ignores filesy
     db.query('SELECT 1').get();
     expect(existsSync(`${path}.1`)).toBeTrue();
     expect(readFileSync(path, 'utf8').length).toBeLessThan(2_000);
+    // Rotation failure must not suppress all future records or make the cap unbounded.
+    unlinkSync(`${path}.1`);
+    mkdirSync(`${path}.1`);
+    writeFileSync(join(`${path}.1`, 'block'), 'test-owned blocker');
+    writeFileSync(path, 'x'.repeat(1_048_576));
+    db.query('SELECT 2 n').get();
+    const truncated = readFileSync(path, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    expect(truncated[0]).toMatchObject({ event: 'slow_statement_log_truncated', reason: 'rotation_failed' });
+    expect(truncated[1]).toMatchObject({ sql: 'SELECT 2 n', rows: 1 });
+    expect(readFileSync(path, 'utf8').length).toBeLessThan(2_000);
+    unlinkSync(join(`${path}.1`, 'block')); rmdirSync(`${path}.1`);
     unlinkSync(path);
     mkdirSync(path); // Real writer failure (EISDIR), not a substituted callback.
     try { expect(db.query('SELECT 1 n').get()).toEqual({ n: 1 }); }
@@ -230,5 +258,6 @@ test('real project/federation/v2 openers send slow executions to the default alw
   expect(labels.sort()).toEqual(['project-write', 'project-read', 'project-internal', 'project-existing',
     'project-target', 'federation-write', 'federation-read', 'opencode-v2-read'].sort());
   expect(records.find(row => row.label.startsWith('project-write:'))!.database).toBe('sams.db');
+  expect(records.find(row => row.label.startsWith('project-write:'))!.project).toBe(directory.split(/[\\/]/).at(-1));
   expect(records.find(row => row.label === 'opencode-v2-read')!.database).toBe('opencode-v2.db');
 });

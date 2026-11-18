@@ -1,5 +1,6 @@
 /** P7 publication boundary: never send an unreconciled home into a ranking arm. No remote writes. */
 import { Database } from 'bun:sqlite';
+import { watchStatements } from '../../core/slow-statement.js';
 import { join } from 'node:path';
 import type { SAMSPluginState } from '../../plugin/index.js';
 import type { SessionSearchParams } from '../../types.js';
@@ -95,7 +96,7 @@ export async function searchIndexedSessions(state: SAMSPluginState, host: Databa
   const remote = async (path: string, name: string) => {
     admitDatabaseFrom(fed, path);
     admitRemoteDatabase(path);
-    const db = new Database(path, { readonly: true, strict: true });
+    const db = watchStatements(new Database(path, { readonly: true, strict: true }), 'project-session-search');
     try {
       db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000');
       db.query('PRAGMA schema_version').get();
