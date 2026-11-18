@@ -16,7 +16,7 @@ import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 
 const T = '2026-10-14T12:00:00.000Z';
 const P = 'state-model';
-const known: ConfiguredRoster = { status: 'known', agents: [{ name: 'agent-a', models: ['m'] }] };
+const known: ConfiguredRoster = { status: 'known', agents: [{ name: 'agent-a', models: ['p/m'], keys: [{ model: 'p/m' }] }] };
 let db: Database;
 beforeEach(() => {
   setSystemTime(new Date(T)); db = createTestDb().db; seedProjectMeta(db, P);
@@ -124,10 +124,10 @@ describe('CP-stm-117 C1 - the hop', () => {
   });
 
   test('a seed this start shows in full does not hop; the same seed shown as a summary line does (the representation chosen)', async () => {
-    // A collaborator profile: held in full when there is room, a summary line when there is not, and (unlike the backbone,
+    // A collaborator profile (CP-stm-126: per agent:model pair): held in full when there is room, a summary line when there is not, and (unlike the backbone,
     // kept-in-view and standing sections) not an owner the cited lane counts, so only the hop can show what it cites.
     world();
-    seed(20, { type: 'agent_state', section: 'Performance Patterns', subject: 'agent-a', content: `Profile cites state-model:40. ${'x'.repeat(3000)}` });
+    seed(20, { type: 'agent_state', section: 'Performance Patterns', subject: 'agent-a:p/m', content: `Profile cites state-model:40. ${'x'.repeat(3000)}` });
     seed(40);
     const roomy = await select('About state-model:20.');
     expect(roomy.metadata.held_entry_ids).toContain(`${P}:20`);

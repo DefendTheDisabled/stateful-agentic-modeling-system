@@ -187,10 +187,11 @@ describe('CP-061 canonical state-management transition contract', () => {
 
     expect(stateUpdate).toContain('Agent Performance Dual Output');
     expect(stateUpdate).toContain('not backend dual-write');
-    expect(schema).toContain('Insert session_agents record (Dual Output Protocol)');
-    expect(schema).toContain("write_tables: ['session_agents']");
-    expect(schema).toContain('SELECT 1 FROM session_agents');
-    expect(schema).toContain('Skip INSERT if row returned');
+    // CP-stm-126 C9 replaced pattern 9's ordinary INSERT with sams_assessment, which skips repeats itself.
+    expect(schema).toContain('### 9. Record an assessment (Dual Output Protocol)');
+    expect(schema).toContain('Record with `sams_assessment` action `record`');
+    expect(schema).toContain('The tool skips a repeat of an existing row and says so.');
+    expect(schema).not.toContain("write_tables: ['session_agents']");
 
     expect(witness).toContain('TEST ONLY');
     expect(witness).toContain('There is intentionally no mode-to-side routing here');
@@ -271,9 +272,11 @@ describe('CP-061 canonical state-management transition contract', () => {
       canonicalQueryIncludesLimitOne: false,
       schemaTransportNormalization: 'none',
     });
-    expect(manager).toContain(stateManagerSelect);
-    expect(schema).toContain(schemaSelect);
-    expect(schema).toContain(schemaInsert);
+    // The frozen CP-061 contract keeps its historical queries; CP-stm-126 retired them from the live templates.
+    expect(manager).not.toContain(stateManagerSelect);
+    expect(schema).not.toContain(schemaSelect);
+    expect(schema).not.toContain(schemaInsert);
+    expect(manager).toContain('first record each assessed agent with `sams_assessment`');
     expect(contract.durableHashing).toEqual(expect.objectContaining({
       algorithm: 'sha256-normalized-lf-v1',
       parentAuditRecomputes: true,

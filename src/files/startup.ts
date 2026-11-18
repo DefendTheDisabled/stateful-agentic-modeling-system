@@ -20,7 +20,8 @@ import { samsDebug } from '../core/debug.js';
 import { EMBEDDING_BATCH_SIZE } from '../constants.js';
 import type { EmbeddingProvider } from '../types.js';
 import { onSingleFlightRelease, tryAcquireSingleFlight } from '../core/single-flight-registry.js';
-import { FileWatcher } from './watcher.js';
+import { FileWatcher, type FileWatchFactory } from './watcher.js';
+import type { OwnedRun } from '../host/v2/activation.js';
 import { backfillFileEmbeddings, cleanupFileSourceFamilies, type FileSourceFamilyOps } from './indexer.js';
 import { FileScope } from './scope.js';
 import { planFileSourceReconciliation } from './reconcile.js';
@@ -58,12 +59,26 @@ export interface FileIndexStartupDeps {
   yieldTurn?: (point: FileIndexYieldPoint) => Promise<void>;
   /** Delay before the embedding backfill starts (default 500 ms). */
   backfillDelayMs?: number;
+  /** CP107: optional host lifetime; defaults preserve the standalone/v1 path. */
+  runOwned?: OwnedRun;
+  watchFiles?: FileWatchFactory;
+  embeddingLifetime?: import('../host/v2/settlement.js').EmbeddingLifetime;
+  schedule?: (kind: string, delay: number, work: () => void | Promise<unknown>) => unknown;
   /** CP-stm-106: plugin recovery owns continuation when supplied; no parallel startup drain. */
   onPendingEmbeddings?: () => void | Promise<unknown>;
   familyOps?: FileSourceFamilyOps;
 }
 
 const defaultYield = (): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
 
 /** Run the file-index startup work once for this instance (or arrange a takeover). Never throws. */
 export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttempt = 0): Promise<FileIndexStartupOutcome> {
@@ -78,7 +93,8 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttemp
       unsubscribe();
       signal.removeEventListener('abort', unsubscribe);
       if (signal.aborted) return;
-      setTimeout(() => { void runFileIndexStartup(deps); }, 0);
+      if (deps.schedule) deps.schedule('file-takeover', 0, () => runFileIndexStartup(deps));
+      else setTimeout(() => { void runFileIndexStartup(deps); }, 0);
     });
     signal.addEventListener('abort', unsubscribe, { once: true });
     samsDebug.info('files', 'File indexing already runs in another plugin instance of this process', { projectPath });
@@ -115,6 +131,9 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttemp
       categorySuffixes: config.file_category_suffixes,
       authorityPatterns: config.file_authority_patterns,
       vecAvailable: deps.vecAvailable,           // CP-049 C-05 — gate the embed drain
+      runOwned: deps.runOwned,
+      watchFiles: deps.watchFiles,
+      embeddingLifetime: deps.embeddingLifetime,
       signal,
       scope,
       familyOps: deps.familyOps,
@@ -170,14 +189,22 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttemp
     // ─── Startup file embedding backfill (Decision 72 priority) ───
     if (deps.embeddingProvider && deps.vecAvailable) {
       const backfillEmbed = deps.embeddingProvider;
-      setTimeout(() => {
+      const owned = !!deps.schedule;
+      const lifetime = owned ? deps.embeddingLifetime : undefined;
+      const schedule = deps.schedule ?? ((_kind: string, delay: number, work: () => void | Promise<unknown>) =>
+        setTimeout(() => { void work(); }, delay));
+      schedule('file-backfill', deps.backfillDelayMs ?? 500, () => {
         if (signal.aborted) return;
         if (deps.onPendingEmbeddings) {
-          void Promise.resolve(deps.onPendingEmbeddings()).catch(error => {
+          const task = Promise.resolve(deps.onPendingEmbeddings()).catch(error => {
             if (!signal.aborted) samsDebug.warn('files', 'Pending embedding continuation failed', { error: String(error) });
           });
-        } else void runStartupFileBackfill(db, backfillEmbed, signal);
-      }, deps.backfillDelayMs ?? 500);
+          if (owned) return task;
+        } else {
+          const task = runStartupFileBackfill(db, backfillEmbed, signal, owned, lifetime);
+          if (owned) return task;
+        }
+      });
     }
     return 'completed';
   } catch (err) {
@@ -210,7 +237,8 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttemp
 }
 
 /** Startup file embedding backfill (Decision 72 priority); stops once the instance is disposed. */
-async function runStartupFileBackfill(db: Database, embed: EmbeddingProvider, signal: AbortSignal): Promise<void> {
+async function runStartupFileBackfill(db: Database, embed: EmbeddingProvider, signal: AbortSignal, cancellableWait = false,
+  lifetime?: import('../host/v2/settlement.js').EmbeddingLifetime): Promise<void> {
   try {
     let totalEmbedded = 0;
     let batchCount = 0;
@@ -223,7 +251,7 @@ async function runStartupFileBackfill(db: Database, embed: EmbeddingProvider, si
     // Process in batches until no more pending or cap reached
     while (batchCount < MAX_BATCHES) {
       if (signal.aborted) return;
-      const embedded = await backfillFileEmbeddings(db, embed, BATCH_SIZE, { signal });
+      const embedded = await backfillFileEmbeddings(db, embed, BATCH_SIZE, { signal, ...(lifetime?.claim ? { claim: lifetime.claim } : {}) });
       if (signal.aborted) return;
 
       if (embedded === 0) {
@@ -254,7 +282,8 @@ async function runStartupFileBackfill(db: Database, embed: EmbeddingProvider, si
           retryIn: RETRY_DELAY_MS,
           attempt: consecutiveEmpty,
         });
-        await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
+        if (cancellableWait) await pause(RETRY_DELAY_MS, signal);
+        else await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
         continue;
       }
 
@@ -274,7 +303,8 @@ async function runStartupFileBackfill(db: Database, embed: EmbeddingProvider, si
       // Yield event loop between batches — let message handlers and hooks
       // run without competing with the backfill. Without this, the backfill
       // monopolizes the event loop and causes noticeable latency on prompts.
-      await new Promise(resolve => setTimeout(resolve, 50));
+      if (cancellableWait) await pause(50, signal);
+      else await new Promise(resolve => setTimeout(resolve, 50));
     }
     if (signal.aborted) return;
 

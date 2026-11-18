@@ -187,7 +187,8 @@ for (const mode of ['read', 'write'] as const) {
     const registered = tools(db, { sessionManager }), before = snapshot(db);
     const input = mode === 'read'
       ? { query: 'SELECT entry_id FROM state_entries WHERE entry_id = ? AND type = ?', params: [`${UUID}:1`] }
-      : { mode, query: 'INSERT INTO session_agents(session_id,agent_id) VALUES (?,?)', params: [ctx.sessionID], write_tables: ['session_agents'] };
+      // CP-stm-126: session_agents left ordinary write mode; delegation_events UPDATE keeps an allowed write path.
+      : { mode, query: 'UPDATE delegation_events SET quality_label = ? WHERE id = ?', params: ['x'], write_tables: ['delegation_events'] };
     let returned: string | undefined, thrown: unknown;
     try { returned = await registered.sams_sql.execute(input, ctx); } catch (error) { thrown = error; }
     expect(thrown).toBeUndefined(); // Native bind failure must be returned, not escape the tool.

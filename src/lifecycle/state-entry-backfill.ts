@@ -85,7 +85,7 @@ export async function backfillStateEntryEmbeddings(
   db: Database,
   embeddingProvider: EmbeddingProvider,
   maxBatch: number = EMBEDDING_BATCH_SIZE,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; claim?: import('../host/v2/settlement.js').ClaimTracker } = {},
 ): Promise<number> {
   if (options.signal?.aborted) return 0;
   const batchSize = Math.min(maxBatch, EMBEDDING_MAX_BATCH_SIZE);
@@ -120,6 +120,8 @@ export async function backfillStateEntryEmbeddings(
   const activeClaims = claimed.filter(row => isActiveEntryType(row.type));
 
   if (activeClaims.length === 0) return 0;
+  const releaseClaim = options.claim?.(db.filename, 'state_entries', activeClaims.map(row => row.id));
+  try {
 
   samsDebug.info('lifecycle', 'State entry embedding backfill batch starting', { claimedCount: activeClaims.length });
 
@@ -132,7 +134,13 @@ export async function backfillStateEntryEmbeddings(
     await embedDrainBatch(embeddingProvider, texts, { signal: options.signal });
   // Synchronous shutdown may already have closed this connection. Leave claims in_progress
   // for the next startup reset; even a best-effort release would be a late database access.
-  if (options.signal?.aborted) return 0;
+  if (options.signal?.aborted) {
+    // v2 retains its owned handle through settlement; v1 must not touch a closed handle.
+    if (options.claim) for (const row of activeClaims) db.prepare(
+      "UPDATE state_entries SET embedding_status = 'pending' WHERE id = ? AND embedding_status = 'in_progress' AND content = ?"
+    ).run(row.id, row.content);
+    return 0;
+  }
 
   // A service failure after item-by-item vectors or refusals writes those below; the rest return to pending.
   if (serviceFailure && !refused.some(Boolean) && embeddings.every(vector => vector === null)) {
@@ -229,4 +237,5 @@ export async function backfillStateEntryEmbeddings(
 
   samsDebug.info('lifecycle', 'State entry embedding backfill batch complete', { embedded, total: activeClaims.length });
   return embedded;
+  } finally { releaseClaim?.(); }
 }

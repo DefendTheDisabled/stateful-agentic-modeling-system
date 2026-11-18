@@ -2,6 +2,7 @@
  * CP-063 Stage A — the `execution_profile` parity guard.
  *
  * Authored: Partner-Opus 2026-09-02 (CP-063 Rev 32, Stage-A ordering step 3/4).
+ * Edited by: Partner-GPT 2026-11-10T10:29-06:00 — bound closure hashing without changing its bytes or manifest format.
  * Frozen by: CP-063 §3.5.1.
  *
  * ## CLIENT-SAFE BY CONSTRUCTION — the constraint that shapes this file
@@ -41,9 +42,11 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, posix, sep } from 'node:path';
 import { isLlamaComparedCore, type LlamaComparedCore } from './llama-profile.js';
+import type { BindingId, Dtype, ExecutionProvider } from './binding-admissions.js';
+export type { Dtype, ExecutionProvider } from './binding-admissions.js';
 export { buildLlamaComparedCore, isLlamaComparedCore } from './llama-profile.js';
 export type { LlamaComparedCore, LlamaUnitItems } from './llama-profile.js';
 
@@ -60,8 +63,6 @@ export interface SessionOptionsPolicy {
   readonly intraOpNumThreads: DeclaredPolicy<number>;
 }
 
-export type ExecutionProvider = 'cpu' | 'webgpu' | 'llamacpp-cuda';
-export type Dtype = 'fp16' | 'q8' | 'q8_0';
 export type OsName = 'windows' | 'linux' | 'macos';
 export type ArchName = 'x64' | 'arm64';
 
@@ -195,26 +196,11 @@ export const PROFILE_BINDINGS: ReadonlyArray<{
 export const ENGINE_PROFILE_BINDINGS: typeof PROFILE_BINDINGS = [
   // G-PAR admits composition changes within its cosine tolerance, not bitwise identity.
   { executionProvider: 'llamacpp-cuda', dtype: 'q8_0', batchCompositionDependent: true },
+  { executionProvider: 'llamacpp-vulkan', dtype: 'q8_0', batchCompositionDependent: true },
 ];
 export const ALL_PROFILE_BINDINGS = [...PROFILE_BINDINGS, ...ENGINE_PROFILE_BINDINGS] as const;
 
-/** CP106 accepted verification plan row 12: incumbent admission is grandfathered from
- * production provenance. The larger scalar/reference/batch measurement transfers to
- * Gate 1 before any NEW binding admission; it is not claimed complete for this binding. */
-export const BINDING_ADMISSIONS = [
-  { binding: 'webgpu/fp16', mode: 'gpu', label: 'nomic-embed-text-v1.5/fp16/tp1',
-    basis: 'report80: 24 entries/12 queries vs CPU fp32 .99996/.99993; 169 stored >=.99994; one adapter/driver',
-    qualification: 'grandfathered by production provenance; new-binding measurement at Gate 1; other-vendor/driver coverage pending' },
-  { binding: 'cpu/q8', mode: 'cpu_only', label: 'nomic-embed-text-v1.5/q8/tp1',
-    basis: 'separate q8 space; incumbent deterministic scalar/batch paths',
-    qualification: 'G-PARITY-BATCH self-consistency pending; fp16-tuned thresholds uncalibrated' },
-  { binding: 'llamacpp-cuda/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-8B/q8_0/tq1',
-    basis: 'CP-stm-108 G-PAR: Q8_0 native/stored parity and shape grid',
-    qualification: 'Windows x64 b11811 only; production worker fidelity and latency gates still owed' },
-] as const;
-export function admittedBindings(mode: 'gpu' | 'cpu_only' = 'gpu'): readonly BindingId[] {
-  return BINDING_ADMISSIONS.filter(row => row.mode === mode).map(row => row.binding);
-}
+export { BINDING_ADMISSIONS, admittedBindings } from './binding-admissions.js';
 
 /**
  * The model artifact closure each binding actually loads — **binding-dependent, and it has to
@@ -295,7 +281,9 @@ export interface ProfileBinding {
  * labels for pairs this broker does not accept, and they have to be expressible so the
  * refusals that reject them are drivable.
  */
-export type BindingId = `${ExecutionProvider}/${Dtype}`;
+/** Producing labels include OS; wire/provider parsing still accepts only ALL_PROFILE_BINDINGS.
+ * CP-stm-121's Linux label deliberately has NO BINDING_ADMISSIONS row until G1 passes. */
+export type { BindingId } from './binding-admissions.js';
 
 /**
  * The unique tabled binding for a provider, or `null` when there is not exactly one.
@@ -331,7 +319,7 @@ export function bindingForProvider(provider: ExecutionProvider): ProfileBinding 
  * here and then be compared byte-for-byte somewhere else.
  */
 export function parseExecutionProvider(value: string): ExecutionProvider | null {
-  if (value !== 'cpu' && value !== 'webgpu' && value !== 'llamacpp-cuda') return null;
+  if (value !== 'cpu' && value !== 'webgpu' && value !== 'llamacpp-cuda' && value !== 'llamacpp-vulkan') return null;
   return bindingForProvider(value) === null ? null : value;
 }
 
@@ -382,7 +370,7 @@ export function parseProfileBinding(value: string): ProfileBinding | null {
   const parts = value.split('/');
   if (parts.length !== 2) return null;
   const [provider, dtype] = parts as [string, string];
-  if (provider !== 'cpu' && provider !== 'webgpu' && provider !== 'llamacpp-cuda') return null;
+  if (provider !== 'cpu' && provider !== 'webgpu' && provider !== 'llamacpp-cuda' && provider !== 'llamacpp-vulkan') return null;
   if (dtype !== 'fp16' && dtype !== 'q8' && dtype !== 'q8_0') return null;
   if (!isValidProviderDtype(provider, dtype)) return null;
   return { executionProvider: provider, dtype };
@@ -712,12 +700,19 @@ function compareUtf8Bytes(a: string, b: string): number {
  * part of the identity.
  */
 export function closureDigest(baseDirectory: string, relativePaths: readonly string[]): string {
+  // Bound transient memory independently of ONNX size; reuse the buffer across files.
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
   const lines = [...relativePaths]
     .map((p) => p.split(sep).join(posix.sep))
     .sort(compareUtf8Bytes)
     .map((rel) => {
       const abs = join(baseDirectory, rel.split(posix.sep).join(sep));
-      const hash = createHash('sha256').update(readFileSync(abs)).digest('hex');
+      const digest = createHash('sha256'), fd = openSync(abs, 'r');
+      try {
+        let length: number;
+        while ((length = readSync(fd, buffer, 0, buffer.length, null)) > 0) digest.update(buffer.subarray(0, length));
+      } finally { closeSync(fd); }
+      const hash = digest.digest('hex');
       return `${rel}:${hash}`;
     });
   return `sha256:${createHash('sha256').update(lines.join('\n'), 'utf8').digest('hex')}`;
@@ -1124,7 +1119,7 @@ export function buildComparedCore(input: BuildComparedCoreInput): OnnxComparedCo
   // `batchCompositionDependentFor` throws on an unbound pair, so this call is what rejects
   // an invalid binding. It is stated explicitly rather than left implicit because the
   // rejection is a contract of this function, not a side effect of a lookup.
-  if (input.executionProvider === 'llamacpp-cuda' || input.dtype === 'q8_0') throw new Error('engine binding needs profile v3');
+  if (input.executionProvider === 'llamacpp-cuda' || input.executionProvider === 'llamacpp-vulkan' || input.dtype === 'q8_0') throw new Error('engine binding needs profile v3');
   const batchCompositionDependent = batchCompositionDependentFor(input.executionProvider, input.dtype);
   return {
     profileVersion: '2',

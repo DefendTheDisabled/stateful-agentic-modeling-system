@@ -3,7 +3,14 @@ import type { Database } from 'bun:sqlite';
 import { FILE_INDEX_LAYOUT_VERSION } from '../constants.js';
 import { FILE_SOURCE_STATE_KEY, FILE_LAYOUT_MIGRATION_VERSION, fileLayoutColumnsPresent, missingFileLayoutGuards, FILE_VALID_SPAN_SQL } from '../core/file-layout-schema.js';
 import { fileRow, fileRun, fileWrite } from './db.js';
-import type { FileScope } from './scope.js';
+import type { FileScope, FileExclusionReason } from './scope.js';
+
+export interface FileRemovalCounts { manifests: number; chunks: number }
+export type FileRemovalReason = FileExclusionReason | 'missing';
+export interface FileIndexRemovals extends FileRemovalCounts {
+  /** Absent on pre-N+2 receipts: not recorded, never inferred as zero. */
+  by_reason?: Partial<Record<FileRemovalReason, FileRemovalCounts>>;
+}
 
 export type FileSourcePhase = 'pending' | 'reconciling' | 'ready' | 'error';
 export interface FileProducerToken {
@@ -22,7 +29,7 @@ export interface FileSourceReceipt extends FileProducerToken {
   unresolved_scope_samples: { path: string; code: string }[];
   excluded_files_observed: Record<string, number>;
   pruned_dirs: Record<string, number>;
-  removed_from_index: { manifests: number; chunks: number };
+  removed_from_index: FileIndexRemovals;
   vector_cleanup_pending: boolean;
   selected_files_observed: number | null;
   reason?: string;
@@ -142,7 +149,7 @@ export function publishFileSourceScan(db: Database, token: FileProducerToken, sc
   unresolved: { path: string; code: string }[];
   excluded_files_observed: Record<string, number>;
   pruned_dirs: Record<string, number>;
-  removed_from_index?: { manifests: number; chunks: number };
+  removed_from_index?: FileIndexRemovals;
   selected_files?: number;
 }): boolean {
   return fileWrite(db, () => {

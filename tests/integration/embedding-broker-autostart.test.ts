@@ -3,6 +3,7 @@
  *
  * Authored: Partner-Opus 2026-09-02 (CP-063 Rev 37 + the Principal's Rev-38 element-(e)
  * decision, Stage-A pass 10).
+ * Edited by: Partner-GPT 2026-11-10T02:05-06:00 — inject parsed join policy in boundary tests; preserve T30's protected-environment guard.
  *
  * ## What this file establishes, and the boundary it must not be read past
  *
@@ -37,11 +38,14 @@
  *   bun run test -- tests/integration/embedding-broker-autostart.test.ts
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { createServer, connect, type Server, type Socket } from 'node:net';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { brokerJoinOnly } from '../../src/embedding/broker/runtime-root.js';
+import * as runtimeRoots from '../../src/embedding/broker/runtime-root.js';
+import { GpuRecoveryPump } from '../../src/core/embedding-health.js';
 
 import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
 import {
@@ -102,6 +106,20 @@ const BOUND: FailureBoundConfig = { threshold: 3, windowMs: 600_000, cooldownMs:
 let root: string;
 const openSockets: Socket[] = [];
 const openServers: Server[] = [];
+const parseJoinOnly = brokerJoinOnly;
+let restoreJoinOnly: (() => void) | undefined;
+// These cases exercise the client boundary with the real parser's result. Actual
+// environment delivery is covered by the isolated root/consumer fixtures; do not
+// mutate a protected process-wide setting between clients in this test process.
+function injectJoinOnly(value: string): void {
+  restoreJoinOnly?.();
+  const spy = spyOn(runtimeRoots, 'brokerJoinOnly').mockImplementation(() => parseJoinOnly({ SAMS_BROKER_JOIN_ONLY: value }));
+  restoreJoinOnly = () => spy.mockRestore();
+}
+afterEach(() => {
+  restoreJoinOnly?.();
+  restoreJoinOnly = undefined;
+});
 
 beforeAll(() => { root = mkdtempSync(join(tmpdir(), 'cp063-autostart-')); });
 afterAll(async () => {
@@ -167,7 +185,7 @@ async function startSquatter(endpoint: string): Promise<{ connections: () => num
 }
 
 /** A peer that completes §4.4's handshake and answers one request with a real vector. */
-async function startSupervisorStandIn(endpoint: string, token: Uint8Array): Promise<void> {
+async function startSupervisorStandIn(endpoint: string, token: Uint8Array, state: 'ready' | 'draining' = 'ready', profile = PROFILE): Promise<Server> {
   const server = createServer((socket) => {
     const reader = new FrameReader('request');
     let nonceC: string | null = null;
@@ -205,8 +223,8 @@ async function startSupervisorStandIn(endpoint: string, token: Uint8Array): Prom
             buildIdentity: 'sams-test-autostart',
             singletonScope: null,
             workerGeneration: GENERATION,
-            state: 'ready',
-            executionProfile: PROFILE,
+            state,
+            executionProfile: profile,
             // Derived from `state`, never supplied: `protocol.ts` enforces non-null exactly
             // when `ready` in BOTH directions, and a fixture that published null
             // unconditionally made every `ready` arm fail as malformed health.
@@ -227,6 +245,7 @@ async function startSupervisorStandIn(endpoint: string, token: Uint8Array): Prom
   });
   openServers.push(server);
   await new Promise<void>((resolve) => { server.listen(endpoint, () => { resolve(); }); });
+  return server;
 }
 
 interface Rig {
@@ -271,6 +290,7 @@ function rig(
     autoStart?: boolean;
     beforeConnect?: (attempt: number) => void;
     repair?: (trigger: DiscoveryResult) => Promise<RepairOutcome>;
+    beforeEstablish?: () => Promise<boolean>;
     connectErrorCode?: 'EAGAIN' | 'EWOULDBLOCK' | 'ENOSYS' | 'ECONNREFUSED' | 'ENOENT';
   } = {},
 ): Rig {
@@ -301,6 +321,7 @@ function rig(
       }),
       nowMs: () => Date.now(),
       availability: seam,
+      ...(options.beforeEstablish ? { beforeEstablish: options.beforeEstablish } : {}),
       ...(options.autoStart === false ? {} : { autoStart: autoStartConfig(configOver) }),
       electOverride: async (request) => {
         const index = elections.length;
@@ -325,6 +346,130 @@ function rig(
 const QUERY = { kind: 'query' as const, texts: ['hello'], serviceClass: 'foreground' as const };
 
 /* ------------------------------------------------------------------------- */
+
+describe('CP-stm-107 S04 join-only — one client boundary for every space', () => {
+  test('strict setting: only unset, empty and 1 are admitted', () => {
+    expect(brokerJoinOnly({})).toBe(false);
+    expect(brokerJoinOnly({ SAMS_BROKER_JOIN_ONLY: '' })).toBe(false);
+    expect(brokerJoinOnly({ SAMS_BROKER_JOIN_ONLY: '1' })).toBe(true);
+    for (const value of ['0', 'false', 'true', '01', '2', ' 1', '1 ', ' ', '\0']) {
+      expect(brokerJoinOnly({ SAMS_BROKER_JOIN_ONLY: value })).toBe('invalid');
+    }
+  });
+
+  test('a: joins an authenticated live fixture and produces a vector without election or repair', async () => {
+    injectJoinOnly('1');
+    const dir = freshDir('join-only-live'), pair = publishGeneration(dir);
+    const peer = await startSupervisorStandIn(pair.endpoint, pair.token);
+    const r = rig(dir, async () => ({ status: 'blocked', reason: 'election_bound' }), {}, {
+      repair: async () => ({ status: 'not_repaired', reason: 'must-not-repair' }),
+    });
+    try {
+      expect((await r.client.embed(QUERY))[0]).toBeInstanceOf(Float32Array);
+      expect(r.events).toEqual([]); expect(r.elections).toEqual([]); expect(r.repairs).toEqual([]);
+      expect(peer.listening).toBe(true);
+    } finally { await r.client.close(); }
+  });
+
+  test('b: absent broker reports its typed reason and never reaches the spawn/election seam', async () => {
+    injectJoinOnly('1');
+    const r = rig(freshDir('join-only-absent'), async () => ({ status: 'blocked', reason: 'election_bound' }));
+    expect(await r.client.embed(QUERY)).toEqual([null]);
+    expect(r.events.map(e => e.reason)).toEqual(['broker_absent_join_only']);
+    expect(r.elections).toEqual([]); expect(r.repairs).toEqual([]); expect(r.connects()).toBe(0);
+  });
+
+  test('c: unhealthy authenticated peer is not repaired or killed and remains listening', async () => {
+    injectJoinOnly('1');
+    const dir = freshDir('join-only-unhealthy'), pair = publishGeneration(dir);
+    const peer = await startSupervisorStandIn(pair.endpoint, pair.token, 'draining');
+    const r = rig(dir, async () => ({ status: 'blocked', reason: 'election_bound' }), {}, {
+      repair: async () => { peer.close(); return { status: 'not_repaired', reason: 'destructive-fixture-control' }; },
+    });
+    expect(await r.client.embed(QUERY)).toEqual([null]);
+    expect(r.events.map(e => e.reason)).toEqual(['broker_absent_join_only']);
+    expect(r.elections).toEqual([]); expect(r.repairs).toEqual([]); expect(peer.listening).toBe(true);
+    expect(r.connects()).toBeGreaterThan(0);
+    const socket = connect(pair.endpoint); openSockets.push(socket);
+    await new Promise<void>((resolve, reject) => { socket.once('connect', resolve); socket.once('error', reject); });
+    socket.destroy();
+  });
+
+  test('suspicious unproven peer also cannot enter repair', async () => {
+    injectJoinOnly('1');
+    const dir = freshDir('join-only-suspicious'), pair = publishGeneration(dir);
+    const peer = await startSquatter(pair.endpoint);
+    const r = rig(dir, async () => ({ status: 'blocked', reason: 'election_bound' }), {}, {
+      repair: async () => ({ status: 'not_repaired', reason: 'must-not-repair' }),
+    });
+    expect(await r.client.embed(QUERY)).toEqual([null]);
+    expect(peer.connections()).toBeGreaterThan(0); expect(r.repairs).toEqual([]); expect(r.elections).toEqual([]);
+    expect(r.events.map(e => e.reason)).toEqual(['broker_absent_join_only']);
+  });
+
+  test('profile-skewed healthy peer retains refused_profile without election or repair', async () => {
+    injectJoinOnly('1');
+    const dir = freshDir('join-only-profile-skew'), pair = publishGeneration(dir);
+    const peer = await startSupervisorStandIn(pair.endpoint, pair.token, 'ready', { ...PROFILE, modelArtifactManifest: 'sha256:cc' });
+    const r = rig(dir, async () => ({ status: 'blocked', reason: 'election_bound' }), {}, {
+      repair: async () => ({ status: 'not_repaired', reason: 'must-not-repair' }),
+    });
+    expect(await r.client.embed(QUERY)).toEqual([null]);
+    expect(r.events.map(e => e.reason)).toEqual(['refused_profile']);
+    expect(r.client.lastProfileRefusal()).not.toBeNull();
+    expect(r.elections).toEqual([]); expect(r.repairs).toEqual([]); expect(peer.listening).toBe(true);
+  });
+
+  test('d: ordinary recovery pump retries absence and joins when a fixture broker appears', async () => {
+    injectJoinOnly('1');
+    const dir = freshDir('join-only-recovery');
+    const r = rig(dir, async () => ({ status: 'blocked', reason: 'election_bound' }));
+    let now = 0, pending = true, attempts = 0, timer: (() => void) | null = null;
+    const pump = new GpuRecoveryPump({
+      mode: 'gpu', now: () => now, random: () => 0, subscribe: () => () => {}, available: () => !pending,
+      readSchedule: () => ({ record: null, pendingFailure: null, needsReconciliation: false, earliestRetryAtMs: 0, recordsUnusable: false, state: 'not_started' }),
+      eligibleWork: () => pending ? 1 : 0, registerIncident: () => {},
+      setTimer: callback => { timer = callback; return 1; }, clearTimer: () => { timer = null; },
+      resumeEmbeddingDrains: async () => { attempts++; pending = (await r.client.embed({ ...QUERY, serviceClass: 'background' }))[0] === null; },
+    });
+    const fire = async () => {
+      expect(timer).not.toBeNull(); now = pump.nextFireAtMs!;
+      const callback = timer!; timer = null; callback(); await pump.whenIdle();
+    };
+    try {
+      pump.start(); await fire(); expect(attempts).toBe(1); expect(pending).toBe(true); expect(pump.armed).toBe(true);
+      const pair = publishGeneration(dir); await startSupervisorStandIn(pair.endpoint, pair.token);
+      await fire(); expect(attempts).toBe(2); expect(pending).toBe(false); expect(pump.armed).toBe(false);
+      expect(r.elections).toEqual([]); expect(r.repairs).toEqual([]);
+      expect(r.events.map(e => e.reason)).toEqual(['broker_absent_join_only']);
+    } finally { pump.dispose(); await r.client.close(); }
+  });
+
+  test('invalid setting refuses before preflight, discovery, election or repair', async () => {
+    injectJoinOnly('true');
+    const dir = freshDir('join-only-invalid'), pair = publishGeneration(dir);
+    await startSupervisorStandIn(pair.endpoint, pair.token);
+    let preflight = 0;
+    const r = rig(dir, async () => ({ status: 'blocked', reason: 'election_bound' }), {}, {
+      beforeEstablish: async () => { preflight++; return true; },
+      repair: async () => ({ status: 'not_repaired', reason: 'must-not-repair' }),
+    });
+    expect(await r.client.embed(QUERY)).toEqual([null]);
+    expect(r.events.map(e => e.reason)).toEqual(['broker_join_only_invalid']);
+    expect(preflight).toBe(0); expect(r.connects()).toBe(0); expect(r.elections).toEqual([]); expect(r.repairs).toEqual([]);
+  });
+
+  test('empty setting preserves election and repair rather than enabling join-only', async () => {
+    injectJoinOnly('');
+    const r = rig(freshDir('join-only-empty'), async () => ({ status: 'blocked', reason: 'election_bound' }));
+    await r.client.embed(QUERY); expect(r.elections).toHaveLength(1);
+    const dir = freshDir('join-only-empty-repair'); publishGeneration(dir);
+    const s = rig(dir, async () => ({ status: 'blocked', reason: 'election_bound' }), {}, {
+      repair: async () => ({ status: 'not_repaired', reason: 'observed-legacy-repair' }),
+    });
+    await s.client.embed(QUERY); expect(s.repairs).toHaveLength(1);
+  });
+});
 
 describe('CP-063 §4.3 — composition element (e): the client elects', () => {
   /**

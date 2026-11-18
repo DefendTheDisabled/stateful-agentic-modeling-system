@@ -12,6 +12,8 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { EntryType } from '../types.js';
 import { ENTRY_TYPES, isActiveEntryType } from '../types.js';
+import { contentMarker, parseStoredLinks, type StoredLink } from '../core/entry-links.js';
+import { journalHasLinks } from '../write/history.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
@@ -49,6 +51,8 @@ interface ExportEntryRow {
   invalid_at: string | null;
   injection_priority: string;
   foundational: number;
+  /** CP-stm-128: the stored links JSON; NULL for none, and NULL on a database without the column. */
+  links: string | null;
 }
 
 // ─── Section mapping ────────────────────────────────────────
@@ -114,7 +118,7 @@ export function exportToMarkdown(
   const entries = db.query<ExportEntryRow, any[]>(
     `SELECT entry_id, type, section, title, content, confidence,
             epistemic_status, tags, created_at, modified_at, invalid_at,
-            injection_priority, foundational
+            injection_priority, foundational, ${journalHasLinks(db) ? 'links' : 'NULL AS links'}
      FROM state_entries
      ${whereClause}
      ORDER BY
@@ -290,6 +294,9 @@ function renderEntry(entry: ExportEntryRow): string {
 
   md += `*${metaParts.join(' | ')}*\n\n`;
 
+  // CP-stm-128 C5 (§3.8): one line per link after the metadata line; none for an entry without links.
+  md += renderLinks(entry);
+
   // Content
   md += entry.content + '\n\n';
 
@@ -299,6 +306,29 @@ function renderEntry(entry: ExportEntryRow): string {
   }
 
   return md;
+}
+
+/**
+ * CP-stm-128: the links block. Each line gives the relation, the target's kind and the target as written, `at`, `quote`,
+ * `checked` and `note` where given, and `carried` where the link was not given for the entry's current text. A stored value
+ * that is not a list of links (an edit outside SAMS) is said to be unreadable rather than skipped.
+ */
+function renderLinks(entry: ExportEntryRow): string {
+  let links: StoredLink[];
+  try { links = parseStoredLinks(entry.links, entry.entry_id); } catch { return '*Links: unreadable*\n\n'; }
+  if (!links.length) return '';
+  const marker = contentMarker(entry.content);
+  const lines = links.map(link => {
+    const target = link.kind === 'citation' ? link.text : link.written ?? (link.kind === 'entry' ? `${link.project}:${link.n}` : link.path);
+    const parts = [`${link.rel} ${link.kind} ${target}`];
+    if (link.at !== undefined) parts.push(`at: ${link.at}`);
+    if (link.quote !== undefined) parts.push(`quote: "${link.quote}"`);
+    if (link.checked !== undefined) parts.push(`checked: ${link.checked}`);
+    if (link.note !== undefined) parts.push(`note: ${link.note}`);
+    if (link.given_for !== marker) parts.push('carried');
+    return `- ${parts.join('; ')}`;
+  });
+  return `Links:\n${lines.join('\n')}\n\n`;
 }
 
 /**

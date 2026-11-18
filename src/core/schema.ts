@@ -23,6 +23,8 @@ import {
 } from './file-layout-schema.js';
 import { resetFileSourceReadiness } from '../files/source-state.js';
 import { applyVectorSwitchSchema, vectorSwitchSlotConflict } from './vector-switch-schema.js';
+import { servedModelSlotConflict } from './served-model-schema.js';
+import { entryLinksSlotConflict } from './entry-links-schema.js';
 // CP-stm-108: importing the module registers the compiled per-space families before any trigger definition is read.
 import { createSpaceFamilySet, isLegacyConsumerTable, namedConsumerTables, removeObsoleteSpaceFamilyStatusTriggers,
   spaceFamilySetForTable } from '../embedding/space-families.js';
@@ -486,6 +488,8 @@ CREATE INDEX IF NOT EXISTS idx_manifest_status ON project_file_manifest(index_st
 CREATE INDEX IF NOT EXISTS idx_manifest_category ON project_file_manifest(file_category);
 CREATE INDEX IF NOT EXISTS idx_files_embedding_status ON project_files(embedding_status)
     WHERE embedding_status = 'pending';`;
+
+const PROJECT_FILES_INDEX_NAMES = ['idx_files_file_id', 'idx_files_section', 'idx_files_embedding_status'] as const;
 
 const SESSION_MESSAGE_EMBEDDINGS_DDL = `CREATE TABLE IF NOT EXISTS session_message_embeddings (
     id              INTEGER PRIMARY KEY,
@@ -1257,7 +1261,8 @@ export interface EnsureIndexTablesOptions {
 
 export interface EnsureIndexTablesResult {
   /**
-   * `present`: nothing missing, no write taken. `fresh`: no `schema_migrations` yet; migration 1
+   * `present`: source tables intact; missing query indexes, if any, repaired in place. An already
+   * complete schema takes no write. `fresh`: no `schema_migrations` yet; migration 1
    * creates everything. `recreated`: at least one index was rebuilt. `deferred`: an index is
    * missing but its retained vector table needs sqlite-vec, absent here; nothing was created.
    * `raced`: missing at the check, present under the lock (another window rebuilt it).
@@ -1305,8 +1310,10 @@ export interface EnsureIndexTablesResult {
  * Concurrency: the check is repeated inside `BEGIN IMMEDIATE`, so of two windows starting together
  * on a restored file one rebuilds and the other changes nothing. A window open before the file was
  * replaced is outside this contract (close every window before a restore). The lock waits up to the
- * connection's busy timeout; this write happens only when tables are missing, never on an ordinary
+ * connection's busy timeout; this write happens only when schema objects are missing, never on an ordinary
  * start. Never throws: a failure is reported, nothing changes, and the next start tries again.
+ * Migration 2 rebuilt project_files without its three query indexes. Repair those in place under
+ * the same lock, without resetting sources or publishing a source-table rebuild event.
  */
 export function ensureIndexTables(db: Database, options: EnsureIndexTablesOptions = {}): EnsureIndexTablesResult {
   const empty = (): EnsureIndexTablesResult => ({
@@ -1314,12 +1321,14 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
   });
   const result = empty();
   const present = (): Set<string> => new Set(db.query<{ name: string }, []>(
-    `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (
+    `SELECT name FROM sqlite_master WHERE type IN ('table', 'index') AND name IN (
        'schema_migrations', 'vector_attribution', 'session_index_directories',
        'session_message_embeddings', 'session_content_fts', 'project_file_manifest', 'project_files',
-       'project_files_fts', 'vec_session_messages', 'vec_project_files')`,
+       'project_files_fts', 'vec_session_messages', 'vec_project_files',
+       'idx_files_file_id', 'idx_files_section', 'idx_files_embedding_status')`,
   ).all().map(row => row.name));
   const incomplete = (names: Set<string>, unit: IndexUnit): boolean => unit.tables.some(table => !names.has(table));
+  const fileIndexesMissing = (names: Set<string>): boolean => PROJECT_FILES_INDEX_NAMES.some(name => !names.has(name));
   // CP-stm-094 E3.5: a database stamped with the catalog migration whose catalog table is gone gets
   // an empty one back (its sessions are then reclassified); chunks and vector ownership stay. The
   // stamp counts only under its own NAME: version 16 stamped by another migration is not E's, and
@@ -1350,7 +1359,13 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
     const fileObservationConflict = fileObservationSlotConflict(db);
     if (fileObservationConflict) return { ...empty(), outcome: 'refused', error: fileObservationConflict };
     const vectorSwitchConflict = vectorSwitchSlotConflict(db);
-    return vectorSwitchConflict ? { ...empty(), outcome: 'refused', error: vectorSwitchConflict } : null;
+    if (vectorSwitchConflict) return { ...empty(), outcome: 'refused', error: vectorSwitchConflict };
+    // CP-stm-126: slot 22 likewise (state-model:1460), so a database another build stamped at 22 is left as it was.
+    const servedModelConflict = servedModelSlotConflict(db);
+    if (servedModelConflict) return { ...empty(), outcome: 'refused', error: servedModelConflict };
+    // CP-stm-128: slot 23 likewise, so a database another build stamped at 23 is left as it was.
+    const entryLinksConflict = entryLinksSlotConflict(db);
+    return entryLinksConflict ? { ...empty(), outcome: 'refused', error: entryLinksConflict } : null;
   };
 
   const layoutNeedsRepair = (names: Set<string>): boolean => names.has('project_file_manifest') && names.has('project_files')
@@ -1362,7 +1377,8 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
     if (!seen.has('schema_migrations')) return { ...result, outcome: 'fresh' };
     const refused = foreignStamp();
     if (refused) return refused;
-    if (!INDEX_UNITS.some(unit => incomplete(seen, unit)) && !catalogMissing(seen) && !layoutNeedsRepair(seen)) return result;
+    if (!INDEX_UNITS.some(unit => incomplete(seen, unit)) && !catalogMissing(seen) && !layoutNeedsRepair(seen)
+      && !fileIndexesMissing(seen)) return result;
     options.beforeLock?.();
     db.exec('BEGIN IMMEDIATE');
   } catch (err) {
@@ -1379,7 +1395,8 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
     const pending = INDEX_UNITS.filter(unit => incomplete(names, unit));
     const restoreCatalog = catalogMissing(names);
     const repairFileLayout = layoutNeedsRepair(names);
-    if (pending.length === 0 && !restoreCatalog && !repairFileLayout) {
+    const repairFileIndexes = fileIndexesMissing(names);
+    if (pending.length === 0 && !restoreCatalog && !repairFileLayout && !repairFileIndexes) {
       db.exec('ROLLBACK');
       return { ...result, outcome: 'raced' };
     }
@@ -1429,6 +1446,13 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
       db.exec('UPDATE project_file_manifest SET layout_version=0 WHERE layout_version<>0');
       installFileKeywordTriggers(db);
       resetFileSourceReadiness(db, 'file_layout_schema_repaired');
+    }
+    if (repairFileIndexes && !result.deferred.includes('project_files')) db.exec(PROJECT_FILES_INDEX_DDL);
+    if (pending.length === 0 && !restoreCatalog && !repairFileLayout) {
+      // Only ordinary indexes changed. Keep any earlier, unconsumed source rebuild receipt exact:
+      // replacing it (or declaring these source tables rebuilt) would mislead family recovery.
+      db.exec('COMMIT');
+      return result;
     }
     const event = {
       at: (options.now?.() ?? new Date()).toISOString(),

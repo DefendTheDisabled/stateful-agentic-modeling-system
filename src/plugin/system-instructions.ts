@@ -29,6 +29,7 @@ import { samsDebug } from '../core/debug.js';
 import { PENDING_SUMMARY_WHERE } from '../core/summary.js';
 import { START_FIT_KEY, parseStartFit, startFitNoticeDue, readStartFitAssessments, formatStartFitNotice } from '../injection/start-fit.js';
 import { offerFor } from '../repair/queue.js';
+import { maintenanceNoticeFor } from '../lifecycle/maintenance-notice.js';
 import { ENTRY_TYPES } from '../types.js';
 import {
   hasAdoptedLifecycleAuthority,
@@ -433,6 +434,8 @@ export function buildInstructions(
 
 // ─── SystemInstructionHandler Class ──────────────────────────
 
+type InstructionParts = { stable: string; facts: string };
+
 /**
  * Stateful handler for the system.transform hook.
  *
@@ -450,12 +453,16 @@ export class SystemInstructionHandler {
   private readonly db: Database;
   /** CP-stm-104: repair offers on (the default) or off (the emergency off), from the resolved config at load. */
   private readonly repairOffers: boolean;
+  /** CP-stm-119: the Maintenance notice on (the default) or off, from the resolved config at load. */
+  private readonly maintenanceNotice: boolean;
+
   /** Text only, never lifecycle authority. Inactivity bookkeeping cannot retire a resumption. */
-  private readonly sessionSnapshots = new Map<string, { agentName: string; text: string }>();
+  private readonly sessionSnapshots = new Map<string, InstructionParts & { agentName: string }>();
 
   constructor(db: Database, config: SamsConfig) {
     this.db = db;
     this.repairOffers = config.repair_offers !== false;
+    this.maintenanceNotice = config.maintenance_notice !== false;
     // Bridge the resolved string arrays through the EXISTING raw-string parsers via
     // JSON.stringify. The default ['state-manager'] stringifies to '["state-manager"]',
     // which parseStateUpdateAgents maps to 'unconfigured', so the setup-prompt gate fires
@@ -472,6 +479,28 @@ export class SystemInstructionHandler {
    * sessionIsSubagent: derived from session.parentID !== undefined when available.
    */
   getInstructions(agentName: string, sessionIsSubagent?: boolean, sessionId?: string): string | null {
+    const parts = this.getInstructionParts(agentName, sessionIsSubagent, sessionId);
+    return parts === null ? null : parts.stable + parts.facts;
+  }
+
+  /**
+   * Rules for the v2 system part, with no session facts. Uses the same CP-stm-079
+   * snapshot and eligibility rules as v1; live authority is sampled even on hits.
+   */
+  getStableInstructions(agentName: string, sessionIsSubagent?: boolean, sessionId?: string): string | null {
+    return this.getInstructionParts(agentName, sessionIsSubagent, sessionId)?.stable ?? null;
+  }
+
+  /**
+   * The v1 fact suffix, including its leading separators, for P3's stored start.
+   * Reuses an eligible snapshot if present. Without a known role this does not
+   * capture a new snapshot; call the stable getter with known ancestry to do so.
+   */
+  getSessionStartFacts(agentName: string, sessionId: string): string | null {
+    return this.getInstructionParts(agentName, undefined, sessionId)?.facts ?? null;
+  }
+
+  private getInstructionParts(agentName: string, sessionIsSubagent?: boolean, sessionId?: string): InstructionParts | null {
     // CP-stm-079 amends CP-061 for TEXT only. Keep the authority sample live,
     // including on snapshot hits and read failures: readiness and payload gates
     // never take authority from cached prompt bytes.
@@ -479,15 +508,16 @@ export class SystemInstructionHandler {
     if (this.isExcluded(agentName)) return null; // gates precede lookup; null is never captured
     if (sessionId) {
       const snapshot = this.sessionSnapshots.get(sessionId);
-      if (snapshot?.agentName === agentName) return snapshot.text;
+      if (snapshot?.agentName === agentName) return snapshot;
     }
-    let instructions = buildInstructions(agentName, this.config, this.excludedAgents, sessionIsSubagent, this.migrationStatus);
-    if (instructions === null) return null; // excluded
+    const stable = buildInstructions(agentName, this.config, this.excludedAgents, sessionIsSubagent, this.migrationStatus);
+    if (stable === null) return null; // excluded
+    let facts = '';
 
     // Session ID injection — all non-excluded agents, BEFORE state-manager blocks
     // This is the OpenCode session ID — the same one stored in SAMS sessions table
     if (sessionId) {
-      instructions += `\n\nYour session ID: ${sessionId}`;
+      facts += `\n\nYour session ID: ${sessionId}`;
     }
 
     // Pending-summary table is part of the first eligible session snapshot (C-B2).
@@ -505,7 +535,7 @@ export class SystemInstructionHandler {
           const rows = pending
             .map(r => `| ${r.entry_id} | ${r.estimated_tokens} | ${r.title ?? '(untitled)'} |`)
             .join('\n');
-          instructions += '\n\n' +
+          facts += '\n\n' +
             `## Pending compact_summary Generation\n\n` +
             `At the start of this session, the following entries needed concise summaries. Read each via \`sams_get_state\`; ` +
             `skip any that has been invalidated or superseded, or whose \`metadata.compact_summary_source\` is no longer \`extractive\` (another session has already summarized it). ` +
@@ -525,7 +555,7 @@ export class SystemInstructionHandler {
         const parsed = parseStartFit(readProjectMetaConfig(this.db, START_FIT_KEY));
         const { pattern, due } = startFitNoticeDue(parsed.state === 'ok' ? parsed.record : null, () => readStartFitAssessments(this.db));
         const notice = due ? formatStartFitNotice(pattern) : null;
-        if (notice) instructions += '\n\n' + notice;
+        if (notice) facts += '\n\n' + notice;
       } catch (err) {
         samsDebug.warn('system-instructions', 'Start fit notice skipped (non-fatal)', {
           error: err instanceof Error ? err.message : String(err),
@@ -536,26 +566,39 @@ export class SystemInstructionHandler {
       if (this.repairOffers && sessionId) {
         try {
           const offer = offerFor(this.db, sessionId);
-          if (offer) instructions += '\n\n' + offer.notice;
+          if (offer) facts += '\n\n' + offer.notice;
         } catch (err) {
           samsDebug.warn('system-instructions', 'Repair offer skipped (non-fatal)', {
             error: err instanceof Error ? err.message : String(err),
           });
         }
       }
+      // CP-stm-119 C2: the Maintenance notice, frozen with the same snapshot after the Item to check, while the
+      // maintenance_notice switch is on (the switch controls the notice only).
+      if (this.maintenanceNotice) {
+        try {
+          const notice = maintenanceNoticeFor(this.db, sessionId);
+          if (notice) facts += '\n\n' + notice;
+        } catch (err) {
+          samsDebug.warn('system-instructions', 'Maintenance notice skipped (non-fatal)', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
     }
 
+    const parts = { stable, facts };
     // The role and lifecycle sample must be known. Identity placeholders are
     // not real agent identities (T-B5c), so their per-call guesses are not held.
     if (sessionId && statusRead.ok && sessionIsSubagent !== undefined
       && agentName !== 'unknown' && agentName !== 'primary') {
-      this.sessionSnapshots.set(sessionId, { agentName, text: instructions });
+      this.sessionSnapshots.set(sessionId, { agentName, ...parts });
       if (this.sessionSnapshots.size > 512) {
         const oldest = this.sessionSnapshots.keys().next().value;
         if (oldest !== undefined) this.sessionSnapshots.delete(oldest);
       }
     }
-    return instructions;
+    return parts;
   }
 
   /** Check if an agent is excluded from all SAMS functionality */
@@ -576,7 +619,7 @@ export class SystemInstructionHandler {
    * (DD-L3) and are NOT re-read from project_meta — re-reading them would re-introduce a
    * project_meta config read after Change 3 deletes those keys, flipping the handler to
    * 'unconfigured' (Kimi FM-3.3). Only migration_status (STATE) is refreshed. This method
-   * Called by every getInstructions() evaluation under CP-061.
+   * Called by every instruction/facts getter evaluation under CP-061.
    */
   refreshConfig(): MigrationStatusResult {
     const result = readMigrationStatusResult(this.db);

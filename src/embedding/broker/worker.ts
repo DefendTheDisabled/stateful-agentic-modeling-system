@@ -362,7 +362,7 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     // which of `FATAL_CLASSES` the entrypoint's stderr line names (§13.5.1).
     throw markFatal(new Error('worker requires a tabled profile binding; none was supplied'), 'bad_argument');
   }
-  if (requested.executionProvider === 'llamacpp-cuda') {
+  if (requested.executionProvider === 'llamacpp-cuda' || requested.executionProvider === 'llamacpp-vulkan') {
     throw markFatal(new Error('engine binding requires worker-llama'), 'bad_argument');
   }
   if (process.platform === 'linux' && requested.executionProvider !== 'cpu') {

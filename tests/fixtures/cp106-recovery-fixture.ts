@@ -28,7 +28,7 @@ export class RecoveryClock {
 
 export function recoveryRig() {
   const root = createIsolatedTestDir('cp106-recovery-');
-  const dir = join(root, 'runtime'); mkdirSync(dir);
+  const dir = join(root, 'runtime'); mkdirSync(dir, { mode: 0o700 });
   const clock = new RecoveryClock(), boot = machineBootEpochMs(clock.time);
   const seam = new AvailabilitySeam(), mirror = new BrokerRealmMirror(seam);
   let ready = false, deviceUsable = true;

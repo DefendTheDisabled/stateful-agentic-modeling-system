@@ -37,6 +37,22 @@ export const READ_NOTE_CITED_CURRENCY = "cited_not_current checks only IDs of th
 export const READ_NOTE_UNVERIFIED_CURRENCY =
   'cited_currency_unverified marks an entry whose cited IDs could not be checked; there, a missing cited_not_current does not mean none.';
 
+/**
+ * CP-stm-128 §3.5 item 6: the `links` clause of the composed `note`, once per `sams_get_state` call that returns an
+ * entry showing at least one link, carried or not (not for an entry showing only the links-unavailable marker).
+ */
+export const READ_NOTE_LINKS =
+  "Links record what the entry relies on (evidence, a premise, a method, a baseline: whatever would call for another look at the entry if it changed) and what conflicts with or counts against a claim it still makes. A link marked *carried* was not given with the entry's current text: it was kept through a revision, not stated for what the entry now says. An unmarked link was given with this text; that is its writer's statement, not a check by SAMS or by anyone since.";
+
+/** CP-stm-128 §3.5 item 14 (receipt lists): the standing `scope` of a write result's `linked_from`. */
+export const LINKED_FROM_SCOPE = 'This project only. `sams_links` with `target` and `cross_project` covers the others.';
+
+/**
+ * CP-stm-128 §3.2: said once by every result that reports dates (a write result's `links.dates_note`, `sams_links`'
+ * `coverage.dates_note`). The text is §3.6's example.
+ */
+export const LINK_DATES_NOTE = 'Dates are from recorded change history, which has gaps before CP-091.';
+
 /** `full_text` cue of every passage or summary row. */
 export const READ_PARTIAL_ROW_CUE = 'not shown: sams_get_state returns it whole';
 
@@ -70,6 +86,23 @@ export const READ_FROM_CONTINUE_WITH = 'From continue_with.';
 /** `how` of every non-final `sams_get_state` part. */
 export const READ_HOW_ENTRIES =
   'call again with exactly the arguments in continue_with. An entry marked begins or continues is incomplete here: finish it before relying on it or writing to it, even if its version is shown.';
+
+/**
+ * CP-stm-128: a `sams_links` part names its rows by range, not one by one: its first and last row, then how many rows
+ * came before it and how many remain. A listing of thousands of short rows would otherwise repeat every row in the
+ * header. `how` is its non-final parts' sentence; the other values are the header's keys. A non-final part of a gaps
+ * listing also says how many rows that name a link are still to come, zero included (`linkRowsLater`; ruling of 18:34).
+ * Builder's and the Principal's names, for session 5.
+ */
+export const LINKS_PART_HEADER = {
+  how: 'call again with exactly the arguments in continue_with. A row marked begins or continues is incomplete here.',
+  rows: 'rows',
+  first: 'first',
+  last: 'last',
+  earlier: 'rows_earlier',
+  later: 'rows_later',
+  linkRowsLater: 'link_rows_later',
+} as const;
 
 /** `how` of every non-final `session_read` part. */
 export const READ_HOW_MESSAGES =

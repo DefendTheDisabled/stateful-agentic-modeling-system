@@ -48,8 +48,11 @@ import {
 } from './session-directory.js';
 import { readScopeProgress } from './session-classification.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
-import { eligibleCutSql, QWEN3_8B_SPACE } from '../embedding/vector-space.js';
+import { eligibleCutSql } from '../embedding/vector-space.js';
+import { scopedNearest } from '../embedding/vec0-nearest.js';
+import { requestSpaceId } from '../embedding/space-readers.js';
 import { searchMeaningVerdict } from '../core/search-scope.js';
+import { admitDatabaseFrom, admitRemoteDatabase } from '../core/remote-admission.js';
 import { anyNomicFamily, consumerReadTable, defaultReaderSpaceResolver, requestSpaceFor,
   type ReaderSpaceResolver, type RequestSpace } from '../embedding/space-readers.js';
 
@@ -417,6 +420,8 @@ export function buildSessionListScope(
   }
   try {
     if (resolved.scope === 'current') return { ownership, ownIds: readOwnSessionIds(localSamsDb) };
+    admitDatabaseFrom(federationDb, resolved.samsDbPath);
+    admitRemoteDatabase(resolved.samsDbPath);
     if (!existsSync(resolved.samsDbPath)) return { error: `Target sams.db not found: ${resolved.projectName}` };
     const target = new Database(resolved.samsDbPath, { readonly: true });
     try {
@@ -907,6 +912,8 @@ export const SESSION_SCOPE_OVERFETCH = 16;
 export const SESSION_SCOPE_ALL_OWN_VARIANT: SessionScopeVariant = 'boundary';
 
 export interface SessionSearchScopeOptions {
+  /** CP107 P7: narrow, never broaden, the certified-own set. Native adapter discloses withheld sessions. */
+  excludedSessionIds?: readonly string[];
   /** Measurement/test seam: the all-own arm to use (mixed scope always filters). */
   allOwnVariant?: SessionScopeVariant;
   /** Diagnostics: which arm ran and whether all-own was proved. */
@@ -924,11 +931,13 @@ export interface SessionSearchScopeOptions {
 async function embedSessionRequest(
   samsDb: Database, embeddingProvider: EmbeddingProvider, query: string, resolver?: ReaderSpaceResolver,
 ): Promise<{ result: QueryVectorResult; space: RequestSpace }> {
-  if (requestSpaceFor([samsDb], 'sessions') === 'qwen3-8b') {
-    const served = (resolver ?? defaultReaderSpaceResolver(embeddingProvider))(QWEN3_8B_SPACE.spaceId);
+  const space = requestSpaceFor([samsDb], 'sessions'), spaceId = requestSpaceId(space);
+  if (spaceId) {
+    const served = (resolver ?? defaultReaderSpaceResolver(embeddingProvider))(spaceId);
     const result: QueryVectorResult = served.provider ? await queryVector(served.provider, query, 'session_search')
       : { vector: null, space: null, meaning_skipped: { reason: served.reason } };
-    if (result.vector || !anyNomicFamily([samsDb], 'sessions')) return { result, space: 'qwen3-8b' };
+    if (result.vector && result.space?.spaceId === spaceId) return { result, space };
+    if (!anyNomicFamily([samsDb], 'sessions')) return { result: { ...result, vector: null }, space };
   }
   return { result: await queryVector(embeddingProvider, query, 'session_search'), space: 'nomic' };
 }
@@ -994,6 +1003,16 @@ export async function sessionSearchDetailed(
   // CP-stm-094 E4: a missing or incompatible ownership catalog is an error, never unscoped search.
   const shape = catalogShape(samsDb);
   if (shape !== 'present') throw new SessionScopeUnavailableError(shape);
+  // CP-stm-125 E: a named session of which this index holds no chunk (another project's session, or none) has no result
+  // for any query, so answer before the query embedding and both arms: on a copy of state-model's index this case took
+  // 3.5 s cold and 0.5 s warm, and a field call 33.8 s. Membership is read when the call starts; the full search reads the
+  // index after the query embedding, so a first chunk indexed during that wait is not seen (accepted, CP-stm-125 §13.4).
+  // The answer is the search's empty one without query-derived meaning fields, since no meaning search ran; the tool's own
+  // availability annotations still apply. A one-shot statement adds no cached query to a short-lived connection.
+  if (params.session_id && !getOnce<{ found: number }>(samsDb,
+    'SELECT 1 AS found FROM session_message_embeddings WHERE session_id = ? LIMIT 1', params.session_id)) {
+    return { results: [], indexScope: readIndexScope(samsDb) };
+  }
 
   try {
     // The query embedding is computed BEFORE the read snapshot: no proof is reused across an await.
@@ -1054,6 +1073,11 @@ export async function sessionSearchDetailed(
         } else if (params.session_id) {
           scopeClause = 'AND session_id = ?';
           ftsParams.push(params.session_id);
+        }
+
+        if (options?.excludedSessionIds?.length) {
+          scopeClause += ' AND +rowid IN (SELECT id FROM session_message_embeddings WHERE session_id NOT IN (SELECT value FROM json_each(?)))';
+          ftsParams.push(JSON.stringify(options.excludedSessionIds));
         }
 
         // session_content_fts columns: session_id (UNINDEXED), message_id (UNINDEXED), chunk_index (UNINDEXED), content
@@ -1123,7 +1147,14 @@ export async function sessionSearchDetailed(
           const vectorScope = eligible ?? `SELECT id FROM session_message_embeddings${params.session_id ? ' WHERE session_id = ?' : ''}`;
           const admitted = eligibleCutSql(samsDb, vecTable, queryResult.space,
             vectorScope, params.session_id ? [params.session_id] : []);
-          const vecRows = samsDb.query<VecHitRow, any[]>(`
+          if (options?.excludedSessionIds?.length) {
+            admitted.sql = `SELECT id FROM session_message_embeddings WHERE id IN (${admitted.sql}) AND session_id NOT IN (SELECT value FROM json_each(?))`;
+            admitted.params.push(JSON.stringify(options.excludedSessionIds));
+          }
+          // CP-stm-125 S2: one session's admitted chunks, when few, are read by point lookups in the KNN's own order. A
+          // whole-index scope is never small, so it goes straight to the KNN without the admitted read's ~5-40 ms.
+          const vecRows: VecHitRow[] = (params.session_id ? scopedNearest(samsDb, vecTable, vecColumn, admitted, queryEmbedding, k) : null)
+            ?? samsDb.query<VecHitRow, any[]>(`
             SELECT rowid, distance FROM ${vecTable}
             WHERE ${vecColumn} MATCH ? AND rowid IN (${admitted.sql}) AND k = ?
             ORDER BY distance`).all(queryEmbedding, ...admitted.params, k);
@@ -1312,6 +1343,8 @@ export async function sessionSearchWithProject(
   }
 
   // single scope — open target project's sams.db (read-only, FTS5-only)
+  admitDatabaseFrom(federationDb, resolved.samsDbPath);
+  admitRemoteDatabase(resolved.samsDbPath);
   if (!existsSync(resolved.samsDbPath)) {
     samsDebug.warn('session-access', `Target sams.db not found at ${resolved.samsDbPath}`);
     throw new Error(`Target sams.db not found: ${resolved.projectName}`);
@@ -1416,11 +1449,17 @@ async function sessionSearchFanOut(
     if (project.id === currentUuid) continue;
 
     const dbPath = join(project.path, project.db_relative);
+    try {
+      admitDatabaseFrom(federationDb, dbPath);
+      admitRemoteDatabase(dbPath);
+    } catch (err) {
+      partial_failures.push({ project: project.name, error: err instanceof Error ? err.message : String(err) });
+      continue;
+    }
     if (!existsSync(dbPath)) {
       partial_failures.push({ project: project.name, error: `Project database not found: ${dbPath}` });
       continue;
     }
-
     try {
       const remoteDb = new Database(dbPath, { readonly: true });
       try {

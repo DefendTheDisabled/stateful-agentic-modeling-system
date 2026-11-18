@@ -15,6 +15,7 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { admitDatabaseFrom } from '../core/remote-admission.js';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type {
@@ -47,10 +48,11 @@ import { findLatestSearchSuccessor } from './search-successor.js';
 import { buildSearchReplay, SEARCH_PROJECTED_FIELDS } from './search-replay.js';
 import type { SearchReplay, SearchReconstructionTrace } from './search-replay.js';
 import {
-  resolveSearchScope, searchScopeMode, searchSources, openSearchProject,
+  resolveSearchScope, searchScopeMode, searchSources, openSearchProject as openUnboundSearchProject,
   searchProjectFailure, searchMeaningVerdict, SearchLeaseDatabase,
 } from '../core/search-scope.js';
 import type { SearchListOutcomes } from '../core/search-scope.js';
+import { turnBetweenTargets, yieldToLoop } from '../core/loop-yield.js';
 // CP-stm-087: compiled ranking family, B2c kernels, word-coverage store and A1 labels.
 import { SEARCH_RANKING_FAMILY } from '../constants.js';
 import type { SearchRankingFamily } from '../constants.js';
@@ -63,7 +65,9 @@ import {
   owlEntryModel, owlExactGroup, owlExactNeedle, owlEntryIdOrder, owlIdf, owlLaneSize, owlLaneSpan, owlNulls, owlQueryTerms, owlScoreCall,
   owlWindowSpan, OwlWindowCache, validateOwlParams, type OwlCallResult, type OwlEntryModel, type OwlEntryText, type OwlParams, type OwlRowInput,
 } from './search-owl.js';
-import { OWL_CORPUS, OwlCorpusCall, owlCorpusEnsure, owlCorpusUsable, owlPageMemoToken, type OwlCorpusRow } from './search-owl-corpus.js';
+import {
+  OWL_CORPUS, OwlCorpusCall, owlCorpusEnsure, owlCorpusSettle, owlCorpusUsable, owlPageMemoToken, inheritOwlCorpusCache, type OwlCorpusCallTelemetry, type OwlCorpusRow, type OwlCorpusUncached,
+} from './search-owl-corpus.js';
 import { callNulls, type CallNulls, type NullRow } from './search-meaning.js';
 import { coverage as coverageOf, queryTerms } from './search-coverage.js';
 import type { Idf } from './search-coverage.js';
@@ -72,13 +76,23 @@ import type { CoverageResult } from './search-coverage-postings.js';
 import { coverageStoreCondition } from '../core/search-coverage-schema.js';
 import { withResultLabels } from './search-labels.js';
 import { citedCurrencyFields, type CitedMemo, type CitedNotCurrentItem } from './cited-currency.js';
-import { pageMemoFor, type PageMemo } from './search-page-memo.js';
+import { pageMemoFor, inheritPageMemoCache, type PageMemo } from './search-page-memo.js';
 import type { SuccessorReads } from './search-successor.js';
-import { OWL_PRODUCTION_8B, OwlCosineReuse, owlMeaningVerdict, prepareStateSearch, productionOwlCosines, stateSearchRegimeReason,
+import { OwlCosineReuse, owlMeaningVerdict, prepareStateSearch, productionOwlCosines, requireOwlParamsForSpace, stateSearchRegimeReason,
   type OwlProductionInput, type StateSearchPlan, type StateSearchRegime, type StateSearchRegimeReason } from './search-owl-production.js';
+import type { ScopeSpaceRecord } from '../core/scope-space.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
 import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
 import { readStateVectors } from '../embedding/state-vectors.js';
+
+function bindSearchCaches(source: Database | null | undefined, target: Database): void {
+  inheritOwlCorpusCache(source, target); inheritPageMemoCache(source, target);
+}
+function openSearchProject(project: Parameters<typeof openUnboundSearchProject>[0], source?: Database) {
+  const lease = openUnboundSearchProject(project, source);
+  if (lease) bindSearchCaches(source, lease.db);
+  return lease;
+}
 
 
 /** Row shape from FTS5 BM25 query */
@@ -305,6 +319,12 @@ export interface SearchTargetObservation {
   tokenize_ms: number | null;
   total_matches: number;
   owl?: { exact: 'exact' | 'fallthrough' | 'none'; space: string; meaning: boolean; span_refused: number };
+  /** CP-stm-120 M2 (payload v4): an OWL pass's retained-corpus use ({ state: 'uncached' } when it ranked without the corpus); absent for other families and fallbacks. */
+  owl_corpus?: OwlCorpusCallTelemetry | OwlCorpusUncached;
+  /** CP-stm-125 B (payload v5): on a cross-project OWL call, this target's phase-1 pass over the same corpus, in the same
+   * five-key form. Phase 1 runs first, so a cold or revalidated corpus shows here and `owl_corpus` (the ranking pass)
+   * then reads 'trusted'. Absent where phase 1 built no row models for the target. */
+  owl_corpus_phase1?: OwlCorpusCallTelemetry | OwlCorpusUncached;
   page: Array<{
     entry_id: string; rank: number; final_score: number; cosine: number | null; coverage: number | null;
     word_rank: number | null; meaning_rank: number | null; physical_word: boolean | null; physical_vector: boolean | null; trigger: boolean;
@@ -441,8 +461,13 @@ type StateList = 'keyword' | 'meaning' | 'importance' | 'trigger';
 type StateContext = { session_index: number; current_phase: string | null; project_id: string; project_uuid?: string };
 
 /** Both scope paths share one query producer; only their existing readiness/order gates differ. */
-function embedStateQuery(embeddingProvider: EmbeddingProvider, query: string): Promise<QueryVectorResult> {
-  return queryVector(embeddingProvider, query, 'sams_search');
+function embedStateQuery(embeddingProvider: EmbeddingProvider, query: string, onElapsed?: (ms: number) => void): Promise<QueryVectorResult> {
+  return queryVector(embeddingProvider, query, 'sams_search', onElapsed ? { onElapsed } : {});
+}
+
+/** CP-stm-120 M2: adds a query-vector wait to the call's observation. */
+function vectorWaitInto(observation: SearchCallObservation | undefined): ((ms: number) => void) | undefined {
+  return observation ? (ms) => { observation.query_vector_ms = (observation.query_vector_ms ?? 0) + ms; } : undefined;
 }
 
 /**
@@ -454,7 +479,12 @@ export interface SearchCallObservation {
   regime?: StateSearchRegime;
   regime_reason?: StateSearchRegimeReason;
   route: 'inactive_type' | 'exact_id' | 'metadata' | 'no_word_query' | 'ranked' | null;
+  /** CP-stm-132 (payload v6): on a call whose homes did not share one qualified OWL space, which homes set the space and
+   * which did not (with regime_reason 'scope_space_mixed'). Never read by ranking. */
+  scope_space?: ScopeSpaceRecord;
   targets: Array<{ project_id: string; observation: SearchTargetObservation | null }>;
+  /** CP-stm-120 M2: milliseconds this call waited for query vectors (summed when planning tried more than one space); absent: none requested. */
+  query_vector_ms?: number;
 }
 
 /**
@@ -518,6 +548,12 @@ function addCitedCurrencyFacts(
   }
 }
 
+/** CP-stm-125 B: the target observation's sink, with that target's phase-1 corpus use added when phase 1 recorded one. */
+function withPhase1Corpus(sink: (o: SearchTargetObservation | null) => void,
+  phase1: OwlCorpusCallTelemetry | OwlCorpusUncached | undefined): (o: SearchTargetObservation | null) => void {
+  return phase1 ? o => sink(o ? { ...o, owl_corpus_phase1: phase1 } : o) : sink;
+}
+
 /** CP-stm-083 dispatcher: one address lookup, then each requested project's own pipeline. */
 export async function hybridSearch(
   db: Database, input: SearchInput, embeddingProvider?: EmbeddingProvider | null,
@@ -529,7 +565,7 @@ export async function hybridSearch(
 ): Promise<SearchOutput> {
   const cc = resolveCcProfile(tuning); // The existing hook rejects invalid profiles before I/O.
   const family = resolveSearchFamily(tuning);
-  if (observation) { observation.family = family; observation.route = null; observation.targets = []; delete observation.regime; delete observation.regime_reason; }
+  if (observation) { observation.family = family; observation.route = null; observation.targets = []; delete observation.regime; delete observation.regime_reason; delete observation.scope_space; delete observation.query_vector_ms; }
   // These are per-call output containers, not cursors. A reused holder must not
   // carry an earlier OWL lane/regime into an address, metadata or legacy call.
   if (page) { delete page.owl; delete page.regime; delete page.laneParents; }
@@ -572,9 +608,11 @@ export async function hybridSearch(
   if (observation) observation.route = queryMode ? 'ranked' : 'metadata';
   // The plain local request preserves the home pipeline's embedding order and failure behavior.
   if (!decision.report) {
+    const vectorWait = vectorWaitInto(observation);
     const out = await searchStateProject(db, input, embeddingProvider, sessionContext,
       vecAvailable, federationDb, config, delivery, tuning, observe || presentation || page
-        ? { ...(observe ? { observe: observe(projectId) } : {}), ...(presentation ? { presentation } : {}), ...(page ? { page } : {}) } : undefined);
+        ? { ...(observe ? { observe: observe(projectId) } : {}), ...(presentation ? { presentation } : {}), ...(page ? { page } : {}),
+          ...(vectorWait ? { vectorWait } : {}) } : undefined);
     if (observation && page?.regime) { observation.regime = page.regime; if (page.regime.startsWith('owl')) observation.family = 'owl'; }
     if (observation && queryMode && observation.targets.length === 0) observation.route = 'no_word_query';
     return out;
@@ -593,6 +631,7 @@ export async function hybridSearch(
   const offset = searchOffset(input);
   const held = new Map<string, { db: Database; usable: boolean }>();
   const planOpenFailures = new Map<string, 'unavailable' | 'error'>();
+  let owlDeferred = false; // CP-stm-120 M3: an OWL phase 1 ran, so this call settles the corpus budgets it deferred
   try {
   // All remote handles opened for regime selection/phase 1 are held through phase 2 and
   // closed by the same lease's finalizer, including a query or phase-1 exception.
@@ -601,7 +640,7 @@ export async function hybridSearch(
     const homes = scope.projects.map(project => {
       if (project.home) return { db, projectId: project.result_id, meaning: vecAvailable !== false };
       let lease: ReturnType<typeof openSearchProject> = null;
-      try { lease = openSearchProject(project); }
+      try { lease = openSearchProject(project, db); }
       catch (error) {
         planOpenFailures.set(project.id, 'error');
         samsDebug.warn('search', 'Project search failed', { projectId: project.id, error: error instanceof Error ? error.message : String(error) });
@@ -614,18 +653,28 @@ export async function hybridSearch(
       held.set(project.id, { db: lease.db, usable: lease.vecLoaded });
       return { db: lease.db, projectId: project.result_id, meaning: lease.vecLoaded };
     });
-    plan = await prepareStateSearch(homes, embeddingProvider, input.query!);
+    plan = await prepareStateSearch(homes, embeddingProvider, input.query!, vectorWaitInto(observation));
     if (page) page.regime = plan.regime;
-    if (observation) { observation.regime = plan.regime; if (plan.regimeReason) observation.regime_reason = plan.regimeReason; if (plan.owl) observation.family = 'owl'; }
+    if (observation) {
+      observation.regime = plan.regime;
+      // CP-stm-132: a mixed scope is why the call left OWL, so it is the call's reason; each target keeps its own (a nomic miss included).
+      if (plan.scopeSpace) { observation.regime_reason = { reason: 'scope_space_mixed' }; observation.scope_space = plan.scopeSpace; }
+      else if (plan.regimeReason) observation.regime_reason = plan.regimeReason;
+      if (plan.owl) observation.family = 'owl';
+    }
   }
   // Query inference is call-level, outside every project's failure catch.
   const queryResult = plan?.query ?? (queryMode && embeddingProvider
     && scope.projects.some(project => !project.home || vecAvailable !== false)
-    ? await embedStateQuery(embeddingProvider, input.query!) : { vector: null, space: null });
+    ? await embedStateQuery(embeddingProvider, input.query!, vectorWaitInto(observation)) : { vector: null, space: null });
   const candidates: Array<{ row: SearchResult; position: number; order: number; modified: string }> = [];
   const projectTraces: Record<string, SearchTrace> = {};
   const homeDelivery = delivery ? new Map<string, DeliveredEntryState>() : undefined;
   let totalMatches = 0;
+  // CP-stm-125 C: between two targets' passes, let the process's event loop run other work (another tool's I/O, a
+  // broker reply); the rule is turnBetweenTargets'. Each pass reads its own snapshot, as across processes already;
+  // the yield changes when other in-process work may run, not what any pass computes.
+  const betweenTargets = turnBetweenTargets(scope.projects.length, () => [db, ...[...held.values()].map(kept => kept.db)], yieldToLoop);
   // CP-stm-105 round 2 test seam (§3.6): a cross-project fused request pools the meaning nulls over every project's
   // eligible rows (phase 1, remote leases held for phase 2), then scores each project against that one record. A
   // project without test vectors makes the whole request uniform B2c (no mixed scales in the merge).
@@ -640,7 +689,7 @@ export async function hybridSearch(
       if (!vectors) { uniform = true; break; }
       let target = db;
       if (!project.home) {
-        const lease = openSearchProject(project);
+        const lease = openSearchProject(project, db);
         if (!lease) continue; // phase 2 records it as not searched
         held.set(project.id, { db: lease.db, usable: lease.vecLoaded });
         target = lease.db;
@@ -659,22 +708,25 @@ export async function hybridSearch(
   // CP-stm-114 OWL test seam (3.8): phase 1 pools the nulls, N and the exact-route decision over every project; phase 2
   // scores each project against them; the lane is chosen from the merged candidates not on the merged page. A project
   // without test vectors makes the whole request score without meaning (the uniform fallback).
-  const owlX: OwlTuning | undefined = plan?.owl ? { params: OWL_PRODUCTION_8B, production: plan.owl,
+  const owlX: OwlTuning | undefined = plan?.owl ? { params: requireOwlParamsForSpace(plan.owl.spaceId), production: plan.owl,
     meaning: plan.regime === 'owl', ...(plan.owl.query ? { cosineReuse: new OwlCosineReuse() } : {}) }
     : queryMode && tuning?.owl?.vectorsFor ? tuning.owl : undefined;
   const owlParts = new Map<string, OwlSinkOut>();
   const laneParents = new Map<string, ReadonlyMap<string, OwlLaneParent>>();
+  const phase1Corpus = new Map<string, OwlCorpusCallTelemetry | OwlCorpusUncached>(); // CP-stm-125 B
   let owlExactMode: 'exact' | 'ordinary' | undefined;
   if (OWL_PROFILE.on) xt = owlLap('x.fusion_p1', xt);
   if (owlX) {
+    owlDeferred = true;
     const union: NullRow[] = [];
     let n = 0, matches = 0;
     const uniform = !owlX.production && scope.projects.some(project => !owlX.vectorsFor!(project.result_id));
     for (const project of scope.projects) {
+      await betweenTargets();
       let target = db;
       if (!project.home) {
         const kept = held.get(project.id);
-        const lease = kept ? { db: kept.db, vecLoaded: kept.usable } : openSearchProject(project);
+        const lease = kept ? { db: kept.db, vecLoaded: kept.usable } : openSearchProject(project, db);
         if (!lease) continue; // phase 2 records it as not searched
         if (!kept) held.set(project.id, { db: lease.db, usable: lease.vecLoaded });
         target = lease.db;
@@ -685,6 +737,7 @@ export async function hybridSearch(
           uniform || owlX.production ? undefined : owlX.vectorsFor!(project.result_id));
         for (const row of p1.rows) union.push(row);
         n += p1.n; matches += p1.exactMatches;
+        if (p1.corpus) phase1Corpus.set(project.result_id, p1.corpus);
       } catch { /* phase 2's own search classifies the project's failure */ }
     }
     const needle = owlX.params.switches.exactRoute ? owlExactNeedle(input.query!) : null;
@@ -696,6 +749,7 @@ export async function hybridSearch(
   }
   if (OWL_PROFILE.on) xt = owlLap('x.owl_p1', xt);
   for (const [position, project] of scope.projects.entries()) {
+    await betweenTargets();
     const openFailure = planOpenFailures.get(project.id);
     if (openFailure) {
       (sources.not_searched ??= []).push(searchProjectFailure(project, openFailure));
@@ -709,7 +763,7 @@ export async function hybridSearch(
       let context = sessionContext;
       if (!project.home) {
         const kept = held.get(project.id);
-        const lease = kept ? { db: kept.db, vecLoaded: kept.usable } : openSearchProject(project);
+        const lease = kept ? { db: kept.db, vecLoaded: kept.usable } : openSearchProject(project, db);
         if (!lease) {
           (sources.not_searched ??= []).push(searchProjectFailure(project, 'unavailable'));
           continue;
@@ -731,7 +785,7 @@ export async function hybridSearch(
         usable, federationDb, project.home ? config : undefined, project.home ? homeDelivery : undefined,
         projectTuning ? { ...projectTuning, trace: projectTuning.trace ? trace => { projectTraces[project.result_id] = trace; } : undefined } : undefined,
         { queryResult, outcomes, metadataSortKeys: sortKeys, ...(plan ? { plan } : {}),
-          ...(observe ? { observe: observe(project.result_id) } : {}), ...(presentation ? { presentation } : {}),
+          ...(observe ? { observe: withPhase1Corpus(observe(project.result_id), phase1Corpus.get(project.result_id)) } : {}), ...(presentation ? { presentation } : {}),
           ...(projectPage ? { page: projectPage } : {}) });
       if (projectPage?.laneParents?.has(project.result_id)) laneParents.set(project.result_id, projectPage.laneParents.get(project.result_id)!);
       if (queryMode && ![...outcomes.values()].some(success => success)) {
@@ -805,7 +859,7 @@ export async function hybridSearch(
   }
   return { sources, results, total_matches: totalMatches, ...queryLossFields(queryResult),
     ...(plan?.metadataUnavailable ? { space_metadata_unavailable: plan.metadataUnavailable } : {}) };
-  } finally { for (const kept of held.values()) kept.db.close(); }
+  } finally { for (const kept of held.values()) kept.db.close(); if (owlDeferred) owlCorpusSettle(db); }
 }
 
 export interface StateProjectSearchOptions {
@@ -823,6 +877,8 @@ export interface StateProjectSearchOptions {
   observe?: (observation: SearchTargetObservation | null) => void;
   /** CP-stm-099: filled with the returned rows' presentation facts when supplied. */
   presentation?: Map<string, EntryPresentationFacts>;
+  /** CP-stm-120 M2: told each query-vector wait this project's pass makes itself (the call's timing); never read by ranking. */
+  vectorWait?: (ms: number) => void;
 }
 
 /** Production delivery alongside ranked results, not a tool/config tuning surface. */
@@ -935,7 +991,7 @@ export async function searchStateProject(
   async function embedCurrentQuery(): Promise<Float32Array | null> {
     if (options && ('queryEmbedding' in options || 'queryResult' in options)) return queryResult.vector;
     if (!embeddingProvider || vecAvailable === false) return null;
-    queryResult = await embedStateQuery(embeddingProvider, query);
+    queryResult = await embedStateQuery(embeddingProvider, query, options?.vectorWait);
     return queryResult.vector;
   }
 
@@ -1436,12 +1492,16 @@ function owlTextsById(db: Database, ids: readonly number[]): { id: number; text:
  * the pooled N, and its exact-route match count when the query is covered (eligibility, filters and replay as phase 2).
  */
 export function collectOwlPhase1(db: Database, input: SearchInput, tuning: Partial<SearchTuning> | undefined,
-  federationDb: Database | null | undefined, vectors: FusionTestVectors | undefined): { rows: NullRow[]; n: number; exactMatches: number } {
+  federationDb: Database | null | undefined, vectors: FusionTestVectors | undefined): {
+  rows: NullRow[]; n: number; exactMatches: number;
+  /** CP-stm-125 B: this pass's corpus use, read after finish() as the ranking pass's is; absent when the pass built no row models. */
+  corpus?: OwlCorpusCallTelemetry | OwlCorpusUncached } {
   const production = tuning?.owl?.production;
   const cacheOk = !!production && !db.inTransaction && OWL_CORPUS.mode !== 'off';
   if (cacheOk) owlCorpusEnsure(db);
-  const active: { corpus?: OwlCorpusCall } = {};
-  try { return withSearchReadSnapshot(db, () => {
+  const active: { corpus?: OwlCorpusCall; uncached?: true } = {};
+  let out: { rows: NullRow[]; n: number; exactMatches: number; corpus?: OwlCorpusCallTelemetry | OwlCorpusUncached };
+  try { out = withSearchReadSnapshot(db, () => {
     let pt = OWL_PROFILE.on ? performance.now() : 0;
     const replay = createSearchReplay(db, tuning, federationDb);
     const filter = entryFilterSql(input, replay);
@@ -1458,6 +1518,7 @@ export function collectOwlPhase1(db: Database, input: SearchInput, tuning: Parti
       const corpus = cacheOk && !replay && owlCorpusUsable(db)
         ? new OwlCorpusCall(db, key, project, (text, version) => owlModel(key, project, text, version), identity.id, tuning?.owl?.retention ?? 'home') : null;
       active.corpus = corpus ?? undefined;
+      if (!corpus) active.uncached = true;
       const read = corpus ? corpus.rows(stored, witnesses) : owlTextsFor(db, stored, applied).map(t => ({ ...t,
         contentSha256: createHash('sha256').update(t.text.content, 'utf8').digest('hex'), model: owlModel(key, project, t.text, t.version) }));
       const produced = productionOwlCosines(db, production, stored.map((row, i) => ({ id: row.id,
@@ -1477,7 +1538,10 @@ export function collectOwlPhase1(db: Database, input: SearchInput, tuning: Parti
     }
     if (OWL_PROFILE.on) owlLap('p1.exact', pt);
     return { rows, n: stored.length, exactMatches };
-  }); } finally { active.corpus?.finish(); }
+  }); } finally { active.corpus?.finish(false); } // CP-stm-120 M3: budgets apply after phase 2 (its pass, or the dispatcher's settle)
+  if (active.corpus) out.corpus = active.corpus.telemetry();
+  else if (active.uncached) out.corpus = { state: 'uncached' };
+  return out;
 }
 
 async function b2Search(
@@ -1527,12 +1591,12 @@ async function b2Search(
       // Planning may call either provider. Keep raw local throws in the existing L1 boundary,
       // with an attempted null query so fallback never retries the failed provider.
       attempted = true;
-      plan = await prepareStateSearch([{ db, projectId, meaning: vecAvailable !== false }], embeddingProvider, query);
+      plan = await prepareStateSearch([{ db, projectId, meaning: vecAvailable !== false }], embeddingProvider, query, options?.vectorWait);
     }
     if (plan) {
       options = { ...options, queryResult: plan.query };
       if (options.page) options.page.regime = plan.regime;
-      if (plan.owl && !tuning?.owl) tuning = { ...tuning, owl: { params: OWL_PRODUCTION_8B, production: plan.owl,
+      if (plan.owl && !tuning?.owl) tuning = { ...tuning, owl: { params: requireOwlParamsForSpace(plan.owl.spaceId), production: plan.owl,
         meaning: plan.regime === 'owl' } };
     }
     supplied = suppliedInitially || !!plan;
@@ -1541,7 +1605,7 @@ async function b2Search(
     else if (!embeddingProvider && !supplied) progress.meaning = 'no_provider';
     else {
       attempted = true;
-      if (!supplied) queryResult = await embedStateQuery(embeddingProvider!, query); // before the read snapshot
+      if (!supplied) queryResult = await embedStateQuery(embeddingProvider!, query, options?.vectorWait); // before the read snapshot
       queryEmbedding = queryResult.vector;
       progress.meaning = queryEmbedding === null ? 'embedding_unavailable' : 'not_run';
     }
@@ -1929,6 +1993,9 @@ async function b2Search(
   } finally {
     activeCorpus.value?.finish();
   }
+  // CP-stm-120 M2: the pass's corpus use, read after finish() (an L1 fallback reports none: it ranked without the corpus).
+  if (activeCorpus.value && evaluated.observation.path === 'owl-corpus') evaluated.observation.owl_corpus = activeCorpus.value.telemetry();
+  else if (evaluated.observation.coverage_store === 'owl-uncached') evaluated.observation.owl_corpus = { state: 'uncached' };
   if (evaluated.trace) tuning?.trace?.(evaluated.trace);
   if (delivery) for (const [id, state] of evaluated.delivery) delivery.set(id, state);
   // CP-083 reported mode: what this project's evaluated pass actually executed (healthy-empty is success, not failure).
@@ -1987,7 +2054,10 @@ function exactIdSearch(
       const project = resolveRemoteProjects(federationDb, projectUuid, input, db, projectId)
         .find(row => row.id === endpoint.project_id);
       if (!project) return null;
-      remoteDb = new SearchLeaseDatabase(join(project.path, project.db_relative), { readonly: true });
+      const path = join(project.path, project.db_relative);
+      admitDatabaseFrom(federationDb, path);
+      remoteDb = new SearchLeaseDatabase(path, { readonly: true });
+      bindSearchCaches(federationDb, remoteDb);
       remoteDb.exec('PRAGMA busy_timeout = 2000');
       home = remoteDb;
       homeId = project.id;
@@ -2211,7 +2281,7 @@ function metadataOnlySearch(
  * metadata filter — include_archived alone is baseline eligibility, not a request filter.
  * passesFilters remains the runtime boundary after fusion.
  */
-interface EntryFilterSql {
+export interface EntryFilterSql {
   predicates: string;
   params: (string | number)[];
   hasRequestFilter: boolean;
@@ -2219,7 +2289,8 @@ interface EntryFilterSql {
   diagnosticOnly?: boolean;
 }
 
-function entryFilterSql(input: SearchInput, replay?: SearchReplay): EntryFilterSql {
+/** Exported for `sams_links` gaps (CP-stm-128 C9), which scopes by the same filters. */
+export function entryFilterSql(input: SearchInput, replay?: SearchReplay): EntryFilterSql {
   if (replay) {
     // Every supported field is projected BEFORE every bounded arm. One JSON ID-set binding
     // shares the runtime predicate exactly, including nullable values and historical type.

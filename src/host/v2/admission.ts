@@ -1,0 +1,88 @@
+import { Database } from 'bun:sqlite';
+import { existsSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { getMigrationManifest } from '../../core/migrations.js';
+import { FEDERATION_DDL, ensureFederationProjectsShape } from '../../core/federation.js';
+import { discoverWorkspaceRoot } from '../../plugin/index.js';
+import { setRemoteDatabaseAdmission } from '../../core/remote-admission.js';
+import { SAMSError } from '../../errors.js';
+import type { SamsConfig } from '../../plugin/config.js';
+
+const known = new Map(getMigrationManifest().map(row => [row.version, row.name]));
+type SchemaObject = { type: string; name: string; tbl_name: string; sql: string | null };
+let federationShape: Map<string, SchemaObject & { columns: Set<string> }> | undefined;
+function rows<T>(db: Database, sql: string, ...bindings: string[]): T[] {
+  const statement = db.prepare(sql);
+  try { return statement.all(...bindings) as T[]; } finally { statement.finalize(); }
+}
+function refuse(): never {
+  throw new SAMSError('NEWER_SAMS_DATABASE', 'This SAMS database was migrated by a newer SAMS version; this SAMS will not open or write it.');
+}
+function admitFederationShape(db: Database): void {
+  const objects = (db: Database) => rows<SchemaObject>(db, 'SELECT type, name, tbl_name, sql FROM sqlite_master');
+  const columns = (db: Database, name: string) => rows<{ name: string }>(db,
+    'SELECT name FROM pragma_table_xinfo(?)', name).map(row => row.name);
+  // Derive the allowed shape from the actual 3.x DDL, in memory only. No second
+  // hand-maintained schema, file creation or writable target connection.
+  if (!federationShape) {
+    const model = new Database(':memory:');
+    try {
+      model.exec(FEDERATION_DDL);
+      // CP-094 installs the active-path index after the base DDL; derive that real closure too.
+      ensureFederationProjectsShape(model);
+      federationShape = new Map(objects(model).map(row => [row.name,
+        { ...row, columns: new Set(row.type === 'table' ? columns(model, row.name) : []) }]));
+    } finally { model.close(); }
+  }
+  for (const object of objects(db)) {
+    const expected = federationShape.get(object.name);
+    if (!expected || object.type !== expected.type || object.tbl_name !== expected.tbl_name) refuse();
+    if (object.type === 'table') {
+      if (columns(db, object.name).some(column => !expected.columns.has(column))) refuse();
+    } else if (object.sql !== expected.sql) refuse();
+  }
+}
+
+/** Read WAL too: immutable=1 would silently miss another window's migration stamps. */
+export function admitDatabase(path: string, federation = false): void {
+  try { statSync(path); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  const db = new Database(path, { readonly: true });
+  try {
+    db.exec('PRAGMA query_only = ON');
+    if (federation) admitFederationShape(db);
+    const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'");
+    let exists: unknown;
+    try { exists = table.get(); } finally { table.finalize(); }
+    if (!exists) return;
+    const statement = db.prepare('SELECT version, name FROM schema_migrations');
+    try {
+      for (const row of statement.all() as Array<{ version: number; name: string }>) {
+        if (federation || known.get(row.version) !== row.name) {
+          refuse();
+        }
+      }
+    } finally { statement.finalize(); }
+  } finally { db.close(); }
+}
+
+export function admitStoredSchemas(project: string, config: SamsConfig, environment: NodeJS.ProcessEnv, admitPath?: (path: string) => void): void {
+  const projectDb = join(project, '.state', 'sams.db');
+  const root = discoverWorkspaceRoot(config.federation_root, project, environment);
+  admitPath?.(projectDb);
+  if (config.backup_path) admitPath?.(config.backup_path);
+  if (root) {
+    // Contained setup pins config.federation_root to the home's absolute option (or false).
+    // That option grants this federation endpoint, not another project/storage root. Keep
+    // project DBs, backups, the registry and remote targets under their own path checks.
+    // Reopen this boundary if contained setup ever permits another selector to choose it.
+    const registry = join(root, '_dev-registry');
+    if (existsSync(registry)) admitPath?.(join(registry, '.state', 'sams.db'));
+  }
+  admitDatabase(projectDb);
+  if (root) admitDatabase(join(root, '.sams', 'federation.db'), true);
+  // Packet policy, not activation state: peer activations retain it after this one disposes.
+  setRemoteDatabaseAdmission(admitDatabase);
+}

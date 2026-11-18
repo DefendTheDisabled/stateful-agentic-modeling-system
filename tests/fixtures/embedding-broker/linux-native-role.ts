@@ -291,7 +291,9 @@ if (mode === 'launch-input-control') {
   if (!captured) throw new Error('child_guard_verification_failed');
   writePrivateLinuxRecord(join(directory, 'linux-ownership'), { ...scope,
     schema: LINUX_OWNERSHIP_SCHEMA, platform: 'linux', realmId,
-    supervisor, supervisorGeneration: 1, endpoint: join(directory, 'socket'),
+    // This is record metadata, not a bound socket. Deep external-supervisor
+    // roots can make directory/socket exceed the unchanged sockaddr_un cap.
+    supervisor, supervisorGeneration: 1, endpoint: `/tmp/cp093-record-${realmId.slice(0, 24)}.sock`,
     worker: { ...worker, generation: 'b'.repeat(32) }, workerAttempt: null, socketIdentity: null,
     guardPolicy: LINUX_GUARD_POLICY, phase: 'admitting' }, 4096);
   captured.close();

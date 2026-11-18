@@ -543,13 +543,15 @@ afterEach(() => {
 });
 
 describe('CP085 B5 — actual handler due-selection/replay boundaries (fake host, not T-H1)', () => {
+  // CP-stm-126: per agent:model pair profiles (subject `<agent>:<provider>/<model>`) and structured roster keys.
   const knownRoster: ConfiguredRoster = { status: 'known', agents: [
-    { name: 'worker', models: ['fast: p/m1', 'deep: p/m2 (high)'] },
+    { name: 'worker', models: ['fast: p/m1', 'deep: p/m2 (high)'], keys: [{ model: 'p/m1', alias: 'fast' }, { model: 'p/m2', alias: 'deep', variant: 'high' }] },
   ] };
-  function profiles(): void {
-    for (const [seq, name] of [[3, 'worker'], [4, 'disabled-worker']] as const) {
+  function profiles(subjects: readonly [string, string] = ['worker:p/m1', 'disabled-worker:p/m1']): void {
+    for (const [seq, subject] of [[3, subjects[0]], [4, subjects[1]]] as const) {
+      const name = subject.slice(0, subject.indexOf(':'));
       addEntry(seq, { title: `${name} profile`, content: `${name} evidence body`, type: 'agent_state' });
-      db.prepare("UPDATE state_entries SET section='Performance Patterns',subject_id=? WHERE id=?").run(name, entryRowId(seq));
+      db.prepare("UPDATE state_entries SET section='Performance Patterns',subject_id=? WHERE id=?").run(subject, entryRowId(seq));
     }
   }
 
@@ -562,7 +564,7 @@ describe('CP085 B5 — actual handler due-selection/replay boundaries (fake host
     const pending = await admit(handler, 'b5-admit', 'A different prompt must not refresh it', { save: false });
     expect(requests).toBe(1); expect(pending.notices).toEqual(first.notices);
     expect(first.notices[0].text).toContain('worker evidence body');
-    expect(first.notices[0].text).toContain('fast: p/m1, deep: p/m2 (high)');
+    expect(first.notices[0].text).toContain('Agent: worker · fast = m1 (p) · not yet assessed here');
     expect(first.notices[0].text).not.toContain('disabled-worker');
     oc.storeNotice('b5-admit', first.notices[0]); oc.user('b5-admit', 'Review the collaborators');
     await prepare(handler, 'b5-admit'); await prepare(handler, 'b5-admit');
@@ -616,16 +618,17 @@ describe('CP085 B5 — actual handler due-selection/replay boundaries (fake host
     await prepareOlderHost(resumed, 'b5-older'); expect(requests).toBe(3);
   });
 
-  test('absent or throwing capability produces the explicit unknown/all-profiles view, never an empty known roster', async () => {
-    profiles();
+  test('absent or throwing capability produces the explicit unknown-roster view (CP-stm-126 7.5), never an empty known roster', async () => {
+    profiles(['associate:p/m1', 'partner:p/m1']);
     for (const [sid, capability] of [['b5-absent', undefined], ['b5-failed', async () => { throw new Error('adapter failed'); }]] as const) {
       const handler = makeHandler(new SessionManager(), { acquireConfiguredRoster: capability });
       oc.createSession(sid);
       const start = await admit(handler, sid, 'Review the collaborators');
       expect(start.notices).toHaveLength(1);
       expect(start.notices[0].text).toContain('Configured agent membership is unknown');
-      expect(start.notices[0].text).toContain('worker evidence body');
-      expect(start.notices[0].text).toContain('disabled-worker evidence body');
+      expect(start.notices[0].text).toMatch(/- associate: no rated attributed assessments · per-model profiles \S+ \(m1\)/);
+      expect(start.notices[0].text).toMatch(/- partner: no rated attributed assessments · per-model profiles \S+ \(m1\)/);
+      expect(start.notices[0].text).not.toContain('evidence body');
     }
   });
 

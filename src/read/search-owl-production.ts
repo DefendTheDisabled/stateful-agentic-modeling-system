@@ -12,11 +12,26 @@ import { meaningUsable, type MeaningSkipReason, type VectorSpace } from '../embe
 import { consumerReadTable } from '../embedding/space-readers.js';
 import { OWL_ALL_ON, type OwlEntryModel, type OwlParams } from './search-owl.js';
 import { withSearchReadSnapshot } from './search-experiment.js';
+import { llamaModelForSpace } from '../embedding/llama-models.js';
+import type { RequestSpace } from '../embedding/space-readers.js';
+import { mixedScopeSpace, type ScopeSpaceHome, type ScopeSpaceRecord } from '../core/scope-space.js';
 
 export const OWL_8B_LABEL = 'Qwen3-Embedding-8B/q8_0/tq1';
 export const OWL_PRODUCTION_8B: OwlParams = Object.freeze({ lambda: 0.135, c0: 0.15, wP: 0, sigmaFloor: null,
   t: 0.3824114946927753, reference: Object.freeze({ mu: 0.36434217479078, sigma: 0.0575440949583295 }),
   switches: OWL_ALL_ON, idfScope: 'population' });
+/** The plan's exact space, not the producer string, selects the scorer constants. */
+export function owlParamsForSpace(spaceId: string): OwlParams | null {
+  const model = llamaModelForSpace(spaceId), owl = model?.owl;
+  if (!owl || model?.spaceId !== spaceId) return null;
+  return model.label === OWL_8B_LABEL ? OWL_PRODUCTION_8B : Object.freeze({ lambda: 0.135, c0: 0.15, wP: 0, sigmaFloor: null,
+    t: owl.t, reference: Object.freeze({ mu: owl.mu, sigma: owl.sigma }), switches: OWL_ALL_ON, idfScope: 'population' });
+}
+export function requireOwlParamsForSpace(spaceId: string): OwlParams {
+  const params = owlParamsForSpace(spaceId);
+  if (!params) throw new Error('CP122_UNCALIBRATED_OWL_SPACE');
+  return params;
+}
 export type StateSearchRegime = 'owl' | 'owl-words' | 'b2c-nomic' | 'b2c-words';
 export interface OwlProductionInput { readonly spaceId: string; readonly query: Float64Array | null }
 export interface StateSearchPlan {
@@ -26,9 +41,12 @@ export interface StateSearchPlan {
   readonly metadataUnavailable?: readonly SpaceMetadataUnavailable[];
   /** Why this call did not take healthy 8B OWL; retained even when nomic serves the fallback. */
   readonly regimeReason?: StateSearchRegimeReason;
+  /** CP-stm-132: the homes of a multi-home scope that did not share one qualified OWL space (diagnostics; the regime is unchanged). */
+  readonly scopeSpace?: ScopeSpaceRecord;
 }
 export interface StateSearchRegimeReason {
-  readonly reason: MeaningSkipped['reason'] | SemanticUnavailableInfo['reason'];
+  /** 'scope_space_mixed' (CP-stm-132) is a call-level reason only: the call's homes did not share one qualified OWL space. */
+  readonly reason: MeaningSkipped['reason'] | SemanticUnavailableInfo['reason'] | 'scope_space_mixed';
   readonly detail?: MeaningSkipped['detail'];
 }
 export function stateSearchRegimeReason(result: Pick<QueryVectorResult, 'meaning_skipped' | 'semantic_unavailable'>): StateSearchRegimeReason | undefined {
@@ -39,7 +57,7 @@ export function stateSearchRegimeReason(result: Pick<QueryVectorResult, 'meaning
 /** The same provenance/ten-percent rule as B2c, on the selected 8B lead family, in the caller's snapshot. */
 export function owlMeaningVerdict(db: Database, space: VectorSpace | null): { usable: boolean; meaning_skipped?: MeaningSkipped } {
   try {
-    const family = consumerReadTable(db, 'state', 'qwen3-8b');
+    const family = space ? consumerReadTable(db, 'state', space.spaceId as RequestSpace) : null;
     if (!family) return { usable: false, meaning_skipped: { reason: 'space_mismatch', scope: 'entries' } };
     const verdict = meaningUsable(db, family.table, space);
     return { usable: verdict.usable, ...(verdict.reason ? { meaning_skipped: { reason: verdict.reason, scope: 'entries',
@@ -64,10 +82,19 @@ export interface StateSearchDecision {
   readonly regime: StateSearchRegime;
   readonly owlSpaceId?: string;
   readonly metadataUnavailable?: readonly SpaceMetadataUnavailable[];
+  /** CP-stm-132: present exactly when two or more homes did not share one qualified OWL space (mixedScopeSpace). */
+  readonly scopeSpace?: ScopeSpaceRecord;
 }
 const isNomic = (space: { readonly label: string }) => space.label.startsWith('nomic-embed-text-v1.5/');
 const activeOwl = (home: StateSearchHomeStatus) => home.metadata.ok
-  ? home.metadata.spaces.find(space => space.role === 'active' && space.qualified && space.label === OWL_8B_LABEL) : undefined;
+  ? home.metadata.spaces.find(space => space.role === 'active' && space.qualified && !!owlParamsForSpace(space.spaceId)) : undefined;
+/** CP-stm-132: the same metadata the ladder reads, as the scope-space record's input. */
+export function stateScopeSpaceHome(home: StateSearchHomeStatus): ScopeSpaceHome {
+  if (!home.metadata.ok) return { projectId: home.projectId, active: null, qualified: false, unreadable: home.metadata.reason };
+  const owl = activeOwl(home);
+  return { projectId: home.projectId, active: owl?.spaceId ?? home.metadata.spaces.find(space => space.role === 'active')?.spaceId ?? null,
+    qualified: !!owl };
+}
 
 /** Pure five-branch ladder (13809/13819). Metadata cannot disappear behind an outage. */
 export function classifyStateSearch(homes: readonly StateSearchHomeStatus[], queries: { readonly owl: boolean; readonly nomic: boolean }): StateSearchDecision {
@@ -79,7 +106,10 @@ export function classifyStateSearch(homes: readonly StateSearchHomeStatus[], que
     ? homes.every(home => home.availability.available) && queries.owl ? 'owl'
       : nomicMaintained && queries.nomic ? 'b2c-nomic' : 'owl-words'
     : queries.nomic ? 'b2c-nomic' : 'b2c-words';
-  return { regime, ...(owlScope ? { owlSpaceId: space } : {}), ...(metadataUnavailable.length ? { metadataUnavailable } : {}) };
+  // CP-stm-132: reported beside the regime, never an input to it (an OWL scope never yields a record).
+  const scopeSpace = owlScope ? null : mixedScopeSpace(homes.map(stateScopeSpaceHome));
+  return { regime, ...(owlScope ? { owlSpaceId: space } : {}), ...(metadataUnavailable.length ? { metadataUnavailable } : {}),
+    ...(scopeSpace ? { scopeSpace } : {}) };
 }
 
 /** CP-108 v1.2 adapter only: metadata first; empty-row reads do not load/validate the vector cache. */
@@ -90,7 +120,7 @@ function readHome(home: StateSearchHome): StateSearchHomeStatus {
       const read = stateSpaces(home.db);
       if ('unavailable' in read) return { projectId: home.projectId, metadata: { ok: false, reason: read.unavailable }, availability: { available: false } };
       const metadata = { ok: true as const, spaces: read };
-      const space = read.find(item => item.role === 'active' && item.qualified && item.label === OWL_8B_LABEL);
+      const space = read.find(item => item.role === 'active' && item.qualified && !!owlParamsForSpace(item.spaceId));
       if (!space) return { projectId: home.projectId, metadata, availability: { available: false } };
       const stored = readStateVectors(home.db, space.spaceId, []);
       return { projectId: home.projectId, metadata, availability: stored.ok ? { available: true } : { available: false, reason: stored.reason } };
@@ -101,7 +131,7 @@ function readHome(home: StateSearchHome): StateSearchHomeStatus {
 }
 
 export async function prepareStateSearch(homes: readonly StateSearchHome[], provider: EmbeddingProvider | null | undefined,
-  text: string): Promise<StateSearchPlan> {
+  text: string, onVectorWait?: (ms: number) => void): Promise<StateSearchPlan> {
   const states = homes.map(readHome);
   const initial = classifyStateSearch(states, { owl: false, nomic: false });
   const owlSpace = initial.owlSpaceId;
@@ -111,7 +141,8 @@ export async function prepareStateSearch(homes: readonly StateSearchHome[], prov
     if (nomic && !homes.some(home => home.meaning)) return empty;
     const selected = spaceId ? providerForSpace(provider, spaceId) : { provider };
     if (!selected.provider) return { vector: null, space: null, meaning_skipped: { reason: selected.reason } };
-    const result = await queryVector(selected.provider, text, 'sams_search');
+    // CP-stm-120 M2: the wait is reported to the call's observation (the search observation's timing), never to ranking.
+    const result = await queryVector(selected.provider, text, 'sams_search', onVectorWait ? { onElapsed: onVectorWait } : {});
     if (result.vector && ((spaceId && result.space?.spaceId !== spaceId) || (nomic && (!result.space || !isNomic(result.space))))) {
       return { vector: null, space: null, meaning_skipped: { reason: 'space_mismatch' } };
     }
@@ -120,6 +151,7 @@ export async function prepareStateSearch(homes: readonly StateSearchHome[], prov
   const complete = (decision: StateSearchDecision, query: QueryVectorResult, failure: QueryVectorResult = query): StateSearchPlan => ({ regime: decision.regime, query,
     ...(stateSearchRegimeReason(failure) ? { regimeReason: stateSearchRegimeReason(failure) } : {}),
     ...(decision.metadataUnavailable ? { metadataUnavailable: decision.metadataUnavailable } : {}),
+    ...(decision.scopeSpace ? { scopeSpace: decision.scopeSpace } : {}),
     ...(decision.owlSpaceId && decision.regime.startsWith('owl') ? { owl: { spaceId: decision.owlSpaceId,
       query: decision.regime === 'owl' && query.vector ? owlUnitQuery(query.vector) : null } } : {}) });
   const storedReason = states.find(state => !state.availability.available && state.availability.reason)?.availability.reason;

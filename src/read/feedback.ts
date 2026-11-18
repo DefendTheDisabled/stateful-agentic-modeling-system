@@ -13,12 +13,14 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { watchStatements } from '../core/slow-statement.js';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
   RateRetrievalInput, RateRetrievalOutput,
   SessionContext,
 } from '../types.js';
+import { admitDatabaseFrom, admitRemoteDatabase } from '../core/remote-admission.js';
 import { samsDebug } from '../core/debug.js';
 import { UTILITY_THRESHOLD, MARGINAL_THRESHOLD } from '../constants.js';
 import type { SamsConfig } from '../plugin/config.js';
@@ -212,9 +214,11 @@ function rateRemoteRetrieval(
   // An inactive or missing remote target must leave the remote database's journal mode, -wal/-shm
   // sidecars, tables, and counters completely unchanged. Core then revalidates the resolved row
   // after the writable open and before the transaction (see rateRetrieval).
+  admitDatabaseFrom(federationDb, dbPath);
+  admitRemoteDatabase(dbPath);
   let preflightDb: Database;
   try {
-    preflightDb = new Database(dbPath, { readonly: true });
+    preflightDb = watchStatements(new Database(dbPath, { readonly: true }), 'project-feedback-preflight');
   } catch (err) {
     throw new ValidationError(
       `Failed to open remote project database read-only (${projectRow.name}): ${err instanceof Error ? err.message : String(err)}`,
@@ -239,7 +243,8 @@ function rateRemoteRetrieval(
 
   let remoteDb: Database;
   try {
-    remoteDb = new Database(dbPath);
+    admitDatabaseFrom(federationDb, dbPath);
+    remoteDb = watchStatements(new Database(dbPath), 'project-feedback-write');
   } catch (err) {
     throw new ValidationError(
       `Failed to open remote project database (${projectRow.name}): ${err instanceof Error ? err.message : String(err)}`,

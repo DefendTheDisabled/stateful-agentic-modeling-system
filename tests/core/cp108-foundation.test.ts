@@ -42,11 +42,19 @@ function fixture() {
 }
 
 describe('CP-108 W1 binding identity and preparation', () => {
-  test('one metadata table identifies Q8_0, with no 0.6B/Q5/CPU llama admission', () => {
-    expect(Object.keys(VECTOR_BINDINGS).sort()).toEqual([...EXECUTION_BINDINGS].sort());
+  test('incumbent metadata stays fixed; new producers resolve pairs, unsupported precision remains refused', () => {
+    // CP-121's Linux producing label joins the same 8B space (admitted with its G1 evidence); CP-122 resolves Vulkan outside the incumbent table.
+    expect(Object.keys(VECTOR_BINDINGS).sort()).toEqual(['cpu/q8', 'webgpu/fp16', 'llamacpp-cuda/q8_0', 'llamacpp-cuda-linux/q8_0'].sort());
+    const vocabulary: readonly string[] = EXECUTION_BINDINGS;
+    expect([...vocabulary].sort()).toEqual([...Object.keys(VECTOR_BINDINGS), 'llamacpp-vulkan/q8_0'].sort());
+    expect(bindingDescription('llamacpp-cuda-linux/q8_0')).toMatchObject({ engine: 'llama.cpp', modelId: 'Qwen/Qwen3-Embedding-8B-GGUF',
+      mode: 'gpu', dimensions: 1024, textPreparation: 'tq1' });
+    expect(labelFor('llamacpp-cuda-linux/q8_0')).toBe(labelFor('llamacpp-cuda/q8_0'));
     expect(admittedBindings('cpu_only')).toEqual(['cpu/q8']);
-    expect(admittedBindings('gpu')).toEqual(['webgpu/fp16', 'llamacpp-cuda/q8_0']);
+    expect(admittedBindings('gpu')).toEqual(['webgpu/fp16', 'llamacpp-cuda/q8_0', 'llamacpp-cuda-linux/q8_0', 'llamacpp-vulkan/q8_0']);
     expect(bindingDescription('llamacpp-cuda/q8_0')).toMatchObject({ engine: 'llama.cpp', modelId: 'Qwen/Qwen3-Embedding-8B-GGUF',
+      mode: 'gpu', dimensions: 1024, textPreparation: 'tq1' });
+    expect(bindingDescription('llamacpp-vulkan/q8_0')).toMatchObject({ engine: 'llama.cpp', modelId: 'Qwen/Qwen3-Embedding-8B-GGUF',
       mode: 'gpu', dimensions: 1024, textPreparation: 'tq1' });
     expect(bindingDescription('llamacpp-cuda/q5_k_m')).toBeNull();
     expect(QWEN3_8B_SPACE.label).toBe('Qwen3-Embedding-8B/q8_0/tq1');

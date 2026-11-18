@@ -72,6 +72,8 @@
  */
 
 import type { AvailabilityReason, AvailabilitySeam } from './availability.js';
+import { brokerJoinOnly } from './runtime-root.js';
+import { bindingCostKey } from '../binding-cost.js';
 import {
   BACKGROUND_CLIENT_WAIT_MS,
   HANDSHAKE_DEADLINE_MS,
@@ -378,6 +380,8 @@ type ElectionOutcomeLike =
  * command line an elector renders.
  */
 type SupervisorSpawnConfigLike = {
+  readonly gpuTimingRoot?: string;
+  readonly llamaSelection?: import('./llama-selection.js').LlamaLaunchSelection;
   readonly supervisorEntry: string;
   readonly workerEntry: string;
   readonly cacheRoot: string;
@@ -407,6 +411,8 @@ function supervisorSpawnConfig(config: AutoStartConfig, proof: import('./launch.
     interpreterPath: proof.path,
     interpreterProof: proof,
     ...(config.llamaUnitItems === undefined ? {} : { llamaUnitItems: config.llamaUnitItems }),
+    ...(config.llamaSelection === undefined ? {} : { llamaSelection: config.llamaSelection }),
+    ...(config.gpuTimingRoot === undefined ? {} : { gpuTimingRoot: config.gpuTimingRoot }),
     ...(config.artifactReceiptPath === undefined ? {} : { artifactReceiptPath: config.artifactReceiptPath }),
   };
 }
@@ -435,6 +441,8 @@ export function mapElectionOutcome(outcome: ElectionOutcomeLike): AutoStartOutco
  * (`monitor.ts`'s repair path elects under its own lock, and must not race this one).
  */
 export interface AutoStartConfig {
+  readonly gpuTimingRoot?: string;
+  readonly llamaSelection?: import('./llama-selection.js').LlamaLaunchSelection;
   /** CP108 engine shape and explicit receipt seam; absent on the unchanged ONNX launch. */
   readonly llamaUnitItems?: 1 | 2 | 4 | 8;
   readonly artifactReceiptPath?: string;
@@ -1063,7 +1071,8 @@ export class BrokerClient {
     // 300 — an 8× error in the direction that expires live work), and the vector contract
     // would validate against a profile that did not produce the vectors.
     const served = connection.servedProfile;
-    const servedBinding = formatProfileBinding(served);
+    const servedBinding = served.executionProvider === 'llamacpp-cuda' && (served.os as string) === 'linux'
+      ? 'llamacpp-cuda-linux/q8_0' : formatProfileBinding(served);
 
     // §4.5: truncate to 2,048 UTF-16 code units with the incumbent's `substring` rule, THEN
     // sanitize to code-point boundaries. The order matters: truncating can split a surrogate
@@ -1077,7 +1086,7 @@ export class BrokerClient {
     if (requestId === null) { this.emitOnce(call, 'invalid_request'); return allNull(); }
 
     const { wireBudgetMs, localWaitMs } = this.timeoutFor(
-      request.kind, texts.length, request.serviceClass, servedBinding,
+      request.kind, texts.length, request.serviceClass, bindingCostKey(servedBinding, served.modelArtifactManifest),
     );
 
     let json: string;
@@ -1402,7 +1411,8 @@ export class BrokerClient {
             // A fresh borrower may only wait for an already-starting peer; it
             // still needs the failure-time read, not full channel construction.
             const linux = require('./adapter-linux.js') as typeof import('./adapter-linux.js');
-            const custody = new linux.LinuxCustody(this.config.runtimeDirectory);
+            const custody = new linux.LinuxCustody(this.config.runtimeDirectory,
+              this.config.expectedProfile.executionProvider === 'llamacpp-cuda' ? 'llama' : 'cpu');
             this.startupObserver = () => custody.readStartupDetail();
           }
           this.startupDetail = this.startupObserver() ?? null;
@@ -1411,9 +1421,14 @@ export class BrokerClient {
       return { status: 'refused', reason: attempt.reason ?? fallback };
     };
 
+    const joinOnly = brokerJoinOnly();
+    if (joinOnly === 'invalid') return { status: 'refused', reason: 'broker_join_only_invalid' };
     if (this.deps.beforeEstablish && !await this.deps.beforeEstablish()) return refused('unavailable');
 
     let result = await this.discoverOnce(attempt);
+    // One gate before BOTH election and repair, including test seams and every space.
+    // A later recovery call discovers afresh; absence is not a permanent composition refusal.
+    if (joinOnly && result.status !== 'connected') return { status: 'refused', reason: attempt.reason ?? 'broker_absent_join_only' };
 
     // §4.3's auto-start, composition element (e). ONE election per establishment.
     //
@@ -1510,7 +1525,7 @@ export class BrokerClient {
     // maps all nine onto one realm condition, so a tenth would cost a compile error at that
     // exhaustive switch and buy a distinction no consumer can act on.
     const proven = result.status === 'not_ready' || result.status === 'endpoint_busy'
-      || result.status === 'proven_peer_closed';
+      || result.status === 'proven_peer_closed' || result.status === 'protocol_incompatible';
     return refused(proven ? 'unavailable' : 'unreachable');
   }
 
@@ -1640,7 +1655,8 @@ export class BrokerClient {
     try { linux = await import('./adapter-linux.js'); }
     catch (error) { this.startupDetail = linuxStartupDetail('linux_kernel_capability_unavailable', true); throw error; }
     try {
-      const custody = new linux.LinuxCustody(this.config.runtimeDirectory);
+      const custody = new linux.LinuxCustody(this.config.runtimeDirectory,
+        this.config.expectedProfile.executionProvider === 'llamacpp-cuda' ? 'llama' : 'cpu');
       const channel = new linux.LinuxChannel(custody);
       this.startupObserver = () => custody.readStartupDetail();
       return { platform: 'linux', custody, channel };
@@ -1780,7 +1796,7 @@ export class BrokerClient {
   /** A status that proves a peer was alive, independently of whether it was ready. */
   private provesLivePeer(result: DiscoveryResult): boolean {
     return result.status === 'endpoint_busy' || result.status === 'not_ready'
-      || result.status === 'proven_peer_closed';
+      || result.status === 'proven_peer_closed' || result.status === 'protocol_incompatible';
   }
 
   private stillStarting(result: DiscoveryResult, observedLivePeer: boolean): boolean {
@@ -2383,19 +2399,19 @@ export class BrokerClient {
    */
   private onHealth(connection: LiveConnection, json: string): void {
     const parsed = parseHealthObject(json);
-    if (!parsed.ok) { this.failHandshake(connection, 'proof_failed', 'malformed health'); return; }
+    if (!parsed.ok) {
+      if ('incompatibleProtocol' in parsed) {
+        this.settle(connection, { status: 'protocol_incompatible', detail: 'protocolVersion mismatch' });
+        recordReason(connection.attempt, 'refused_profile');
+        this.drop(connection, 'lost');
+      } else this.failHandshake(connection, 'proof_failed', 'malformed health');
+      return;
+    }
     const health = parsed.value;
 
     this.observedBuildIdentity = health.buildIdentity;
     connection.health = health;
     connection.pendingToken = null;
-
-    if (health.protocolVersion !== PROTOCOL_VERSION) {
-      this.settle(connection, { status: 'proof_failed', detail: 'protocolVersion mismatch' });
-      recordReason(connection.attempt, 'refused_profile');
-      this.drop(connection, 'lost');
-      return;
-    }
 
     if (health.state !== 'ready' || health.executionProfile === null) {
       // Proven and reachable but not serving. §4.11.4: a mutually proven responsive endpoint
@@ -2507,15 +2523,25 @@ export class BrokerClient {
     // continuation. Do not install a new waiter on an already-dropped channel.
     if (connection.phase === 'closed') return { kind: connection.closedArrival };
     const arrival = new Promise<ResponseArrival>((resolve) => {
-      const timer = setTimeout(() => {
-        connection.waiters.delete(requestId);
-        // §4.7: on expiry the client returns null and emits its typed event. **It does not
-        // cancel** — a native ONNX dispatch is not cancellable and a timer claiming to
-        // cancel one is the fiction DD-20 rejects.
-        resolve({ kind: 'error', reason: 'timeout' });
+      const waiter: Waiter = { resolve, timer: null };
+      waiter.timer = setTimeout(() => {
+        waiter.timer = null;
+        // CP-stm-108 (ISC 16072): an overdue timer can run before the read of a reply that arrived while this
+        // process's event loop was held by other work. Re-arm for the next turn's timers, which run after the I/O
+        // poll reads a reply already in the pipe (Bun runs setImmediate before that read: measured, insufficient).
+        // The expiry stands only if this exact waiter is still outstanding.
+        const recheck = setTimeout(() => {
+          if (connection.waiters.get(requestId) !== waiter) return;
+          connection.waiters.delete(requestId);
+          // §4.7: on expiry the client returns null and emits its typed event. **It does not
+          // cancel** — a native ONNX dispatch is not cancellable and a timer claiming to
+          // cancel one is the fiction DD-20 rejects.
+          resolve({ kind: 'error', reason: 'timeout' });
+        }, 0);
+        (recheck as unknown as { unref?: () => void }).unref?.();
       }, localWaitMs);
-      (timer as unknown as { unref?: () => void }).unref?.();
-      connection.waiters.set(requestId, { resolve, timer });
+      (waiter.timer as unknown as { unref?: () => void }).unref?.();
+      connection.waiters.set(requestId, waiter);
     });
 
     try {
@@ -2605,7 +2631,7 @@ export class BrokerClient {
     kind: RequestKind,
     itemCount: number,
     serviceClass: ServiceClass,
-    binding: BindingId,
+    binding: string,
   ): { readonly wireBudgetMs: number; readonly localWaitMs: number } {
     if (serviceClass === 'foreground') {
       // One number for both jobs: the caller's wait and the supervisor's `expiresAt` must

@@ -386,20 +386,22 @@ export function changeNoticeKey(epochId: string, notice: ChangeNotice): string {
  * `activation` row per semantic candidate, in a single transaction. Revisions are those computed
  * when the list was formed. `noticeKey` null means a request-only notice under `"allow"`.
  * Notice rows change no retrieval or storage strength.
+ * `savedToHistory=false` records keyed pending revisions only; ordinary history reconciliation establishes delivery.
  */
 export function acknowledgeChanges(
   db: Database,
   sessionId: string,
   notice: ChangeNotice,
   noticeKey: string | null,
+  savedToHistory = true,
 ): void {
-  const saved = noticeKey === null ? null : 1;
+  const saved = noticeKey === null ? null : Number(savedToHistory);
   const insert = db.prepare(`
     INSERT INTO injection_log (
       session_id, state_entry_id, content_hash, injection_type, still_in_context,
       notice_key, observed_revision, carrier_saved
     )
-    SELECT ?, se.id, ?, ?, 1, ?, ?, ?
+    SELECT ?, se.id, ?, ?, ?, ?, ?, ?
     FROM state_entries se
     WHERE se.id = ? AND se.type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})
   `);
@@ -408,7 +410,7 @@ export function acknowledgeChanges(
   const write = (entry: EntrySnapshot, type: string): void => {
     if (written.has(entry.stateEntryId)) return;
     written.add(entry.stateEntryId);
-    insert.run(sessionId, entry.contentHash, type, noticeKey, entry.revision, saved, entry.stateEntryId);
+    insert.run(sessionId, entry.contentHash, type, Number(savedToHistory), noticeKey, entry.revision, saved, entry.stateEntryId);
   };
   db.transaction(() => {
     for (const line of notice.included) write(line.entry, line.ackType);

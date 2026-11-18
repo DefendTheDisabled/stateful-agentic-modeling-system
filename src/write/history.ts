@@ -27,6 +27,8 @@ export const JOURNALED_STATE_FIELDS = [
   'subject_type', 'subject_id', 'epistemic_status', 'foundational', 'confidence', 'confidence_source',
   'merge_generation', 'injection_priority', 'supersedes_id', 'supersession_reason', 'preserve_until',
   'tags', 'triggers', 'metadata', 'actor_type', 'actor_id', 'executor_session_id', 'director_session_id',
+  // CP-stm-128 C4: what the entry relies on and what conflicts with it; added by migration 23.
+  'links',
 ] as const;
 
 export type JournaledField = (typeof JOURNALED_STATE_FIELDS)[number];
@@ -63,13 +65,33 @@ export type StateEntryRef = number | bigint;
 
 const SQLITE_INT64_MAX = 9223372036854775807n;
 
-const IMAGE_SQL = `SELECT ${JOURNALED_STATE_FIELDS.map(field => INTEGER_JOURNALED_FIELDS.has(field)
+const imageSql = (fields: readonly string[]) => `SELECT ${fields.map(field => INTEGER_JOURNALED_FIELDS.has(field)
   ? `CASE WHEN "${field}" IS NULL THEN NULL ELSE CAST("${field}" AS TEXT) END AS "${field}"`
   : `"${field}"`).join(', ')} FROM state_entries WHERE id = ?`;
+const IMAGE_SQL = imageSql(JOURNALED_STATE_FIELDS);
+/**
+ * CP-stm-128 C4: the image of a database whose state_entries predates migration 23 (a test fixture built from older
+ * DDL; this build's openers migrate first). It reads every other journaled field, so a write there journals as before
+ * and records no `links` row; IMAGE_SQL would fail on the missing column and take every write with it.
+ */
+const IMAGE_SQL_WITHOUT_LINKS = imageSql(JOURNALED_STATE_FIELDS.filter(field => field !== 'links'));
 
-/** Read one entry's journaled fields; null when the row does not exist. */
+/** Per connection, as historyHasWriteId: whether state_entries has the `links` column. */
+const linksColumn = new WeakMap<Database, boolean>();
+export function journalHasLinks(db: Database): boolean {
+  let known = linksColumn.get(db);
+  if (known === undefined) {
+    known = db.query<{ name: string }, []>("SELECT name FROM pragma_table_xinfo('state_entries')").all().some(c => c.name === 'links');
+    linksColumn.set(db, known);
+  }
+  return known;
+}
+/** Forget a database's cached image form (after migration 23 adds the column to an open connection). */
+export function forgetJournalImageForm(db: Database): void { linksColumn.delete(db); }
+
+/** Read one entry's journaled fields; null when the row does not exist. Without the `links` column the key is absent. */
 export function readJournalImage(db: Database, stateEntryId: StateEntryRef): JournalImage | null {
-  return db.query<JournalImage, [StateEntryRef]>(IMAGE_SQL).get(stateEntryId) ?? null;
+  return db.query<JournalImage, [StateEntryRef]>(journalHasLinks(db) ? IMAGE_SQL : IMAGE_SQL_WITHOUT_LINKS).get(stateEntryId) ?? null;
 }
 
 /**

@@ -283,29 +283,36 @@ describe('CP085 B1/B2/B3/B9/B11 — model order, complete limits and raw held bo
 
 describe('CP085 B5/B6/B7/B10/B14/B15 — proportions, events, charges and presence', () => {
   test('known membership selects newest profiles plus all also IDs and hides unconfigured profiles everywhere', async () => {
-    seed(1, { type: 'agent_state', section: 'Performance Patterns', subject: 'a', priority: 'ALWAYS_LOADED', created: '2026-10-01 00:00:00' });
-    seed(2, { type: 'agent_state', section: 'Performance Patterns', subject: 'a', created: '2026-10-02 00:00:00' });
-    const hidden = seed(3, { type: 'agent_state', section: 'Performance Patterns', subject: 'disabled', priority: 'ALWAYS_LOADED', foundational: 1 });
+    // CP-stm-126: profiles are per agent:model pair (subject `<agent>:<provider>/<model>`); each roster agent heads its block.
+    seed(1, { type: 'agent_state', section: 'Performance Patterns', subject: 'a:x/y', priority: 'ALWAYS_LOADED', created: '2026-10-01 00:00:00' });
+    seed(2, { type: 'agent_state', section: 'Performance Patterns', subject: 'a:x/y', created: '2026-10-02 00:00:00' });
+    const hidden = seed(3, { type: 'agent_state', section: 'Performance Patterns', subject: 'disabled:x/y', priority: 'ALWAYS_LOADED', foundational: 1 });
     seed(4, { type: 'agent_state', section: 'Session Performance / Session X', priority: 'ARCHIVE' });
-    const roster: ConfiguredRoster = { status: 'known', agents: [{ name: 'a', models: ['one: x/y', 'two: z/w'] },
-      { name: 'no-profile', models: ["inherits the session's model"] }] };
+    const roster: ConfiguredRoster = { status: 'known', agents: [{ name: 'a', models: ['one: x/y', 'two: z/w'],
+      keys: [{ model: 'x/y', alias: 'one' }, { model: 'z/w', alias: 'two' }] },
+      { name: 'no-profile', models: ["inherits the session's model"], keys: [] }] };
     const state = await select({ roster });
     expect(state.snapshot!.profiles[0].representation).toEqual({ kind: 'full', entry_id: 'p:2' });
     expect(state.snapshot!.profiles[0].also.map(entry => entry.entry_id)).toEqual(['p:1']);
-    expect(state.snapshot!.without_profiles.map(agent => agent.name)).toEqual(['no-profile']);
+    expect(state.snapshot!.without_profiles).toEqual([]);
+    expect(formatStateBlock(state)).toContain("**no-profile**\n- inherits the session's model");
     expect(state.snapshot!.session_performance_count).toBe(1);
     expect(formatStateBlock(state)).not.toContain('p:3');
     expect(db.query('SELECT foundational,injection_priority FROM state_entries WHERE id=?').get(hidden))
       .toEqual({ foundational: 1, injection_priority: 'ALWAYS_LOADED' });
   });
 
-  test('unknown membership keeps all profiles; with no room every representative is a summary line', async () => {
-    seed(1, { type: 'agent_state', section: 'Performance Patterns', subject: 'a', content: 'a'.repeat(1000) });
-    seed(2, { type: 'agent_state', section: 'Performance Patterns', subject: 'b', content: 'b'.repeat(1000) });
+  test('unknown membership lists each role\'s per-model profiles by ID in one compact line, never bodies (CP-stm-126 7.5)', async () => {
+    seed(1, { type: 'agent_state', section: 'Performance Patterns', subject: 'associate:x/y', content: 'a'.repeat(1000) });
+    seed(2, { type: 'agent_state', section: 'Performance Patterns', subject: 'partner:x/y', content: 'b'.repeat(1000) });
     const state = await select({ roster: { status: 'unknown' }, budget: 1 });
-    expect(state.snapshot!.profiles.map(profile => profile.representation.kind)).toEqual(['summary', 'summary']);
+    expect(state.snapshot!.profiles).toEqual([]);
     expect(state.tier_1_content).toEqual([]);
-    expect(formatStateBlock(state)).toContain('Configured agent membership is unknown; all current collaborator profiles are shown.');
+    const block = formatStateBlock(state);
+    expect(block).toContain("Configured agent membership is unknown; each role's assessed models are listed");
+    expect(block).toContain('- associate: no rated attributed assessments · per-model profiles p:1 (y)');
+    expect(block).toContain('- partner: no rated attributed assessments · per-model profiles p:2 (y)');
+    expect(block).not.toContain('a'.repeat(1000));
     expect(hasInjectionSections(state)).toBe(true); expect(state.metadata.cold_start).toBe(false);
   });
 

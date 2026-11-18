@@ -18,6 +18,8 @@ export const SAMS_WRITE_TOOLS = [
   'sams_finding',
   // CP-stm-109 C2: the read-only citer lookup, state-manager's alone like sams_finding (cascade review is its duty).
   'sams_citers',
+  // CP-stm-126 C3: assessment rows (session_agents), with the served model; ordinary sams_sql writes no longer reach the table.
+  'sams_assessment',
 ] as const;
 
 /** Permission key for the sams_sql maintenance sub-mode (§5.1, CP-052 redesign, DD-2b; CP-stm-098).
@@ -357,6 +359,9 @@ export const RELEVANCE_GATEKEEPER_THRESHOLD = 0.57;
 export type SearchRankingFamily = 'b2c' | 'l1' | 'r0f';
 export const SEARCH_RANKING_FAMILY: SearchRankingFamily = 'b2c';
 
+/** package.json's version mirrored for copy-only delivery; packet-delivery.test.ts enforces parity. */
+export const SAMS_PACKAGE_VERSION = '0.1.0';
+
 /** CP-stm-087 B2c weights (frozen; not tuning). */
 export const B2C_ALPHA = 0.5;
 
@@ -390,6 +395,11 @@ export const SEARCH_PASSAGES_PER_ROW = 3;
 export const SEARCH_PASSAGE_ROW_BYTES = 2000;
 /** CP-stm-099: most UTF-8 bytes of a partial row's `opening` (shown when it has no summary). */
 export const SEARCH_EXCERPT_BYTES = 300;
+/**
+ * CP-stm-120 M1: most UTF-8 bytes of an OWL lane row's `passage` when the page makes room for lane rows (an excerpt from
+ * the span's start, its closing ellipsis included). The row keeps the whole span's coordinates and marks the passage partial.
+ */
+export const SEARCH_LANE_EXCERPT_BYTES = 600;
 /** CP-stm-099 Part D: most UTF-8 bytes of a session-search excerpt's span (W). */
 export const SESSION_EXCERPT_WINDOW_BYTES = 300;
 /** CP-stm-099 Part D: most UTF-8 bytes of a session-search excerpt's section label (H). */
@@ -397,6 +407,13 @@ export const SESSION_EXCERPT_LABEL_BYTES = 60;
 
 /** Token budget for available-state index (§5.5) */
 export const INDEX_TOKEN_BUDGET = 8000;
+
+/**
+ * CP-stm-126 §6: a role:model pair has enough evidence when its rated, attributed rows here come from at least this many
+ * distinct occasions (one director session's assessments on one UTC recording day). Below it a card ends `(<8)` and a
+ * declared, disabled predecessor's card shows. An engineering default, adjustable from field evidence (SPEC Appendix B).
+ */
+export const PROFILE_SUFFICIENT_OCCASIONS = 8;
 
 /**
  * CP-stm-090 B-S (U2-C): compiled rating-carry switch; rollback without checkout. When true, session start reads each

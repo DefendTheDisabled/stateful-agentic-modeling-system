@@ -24,7 +24,7 @@ import { FileScope, type FileScopeConfig } from './scope.js';
 import { fileRow, fileRows, fileRun, fileWrite } from './db.js';
 import { isSqliteBusy } from '../core/short-busy.js';
 import { FILE_INDEX_LAYOUT_VERSION } from '../constants.js';
-import { attachFileProducer, assertFileProducer, FileSourceStateError, markFileVectorCleanup, failFileSourceRun, fileSourceState, type FileProducerToken } from './source-state.js';
+import { attachFileProducer, assertFileProducer, FileSourceStateError, markFileVectorCleanup, failFileSourceRun, fileSourceState, type FileProducerToken, type FileRemovalCounts } from './source-state.js';
 import { FILE_VALID_SPAN_SQL } from '../core/file-layout-schema.js';
 import { embedDrainBatch, markUnembeddable } from '../embedding/drain-batch.js';
 import { canStoreInto, storeVector } from '../embedding/vector-space.js';
@@ -87,26 +87,28 @@ const result = (outcome: ProcessFileOutcome, inserted = 0, reused = 0, deleted =
 function tableExists(db: Database, name: string): boolean {
   return fileRow(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", name) !== null;
 }
-const legacyFileFamilies: FileSourceFamilyOps = {
-  remove(db, ids) {
-    let removed = 0, pending = false;
-    const physical = tableExists(db, 'vec_project_files');
-    for (const id of ids) {
-      if (physical) {
-        try { removed += fileRun(db, 'DELETE FROM vec_project_files WHERE rowid=?', id).changes; }
-        catch (error) { if (!/no such module|no such table|vtable constructor/i.test(String(error))) throw error; pending = true; }
-      }
-      for (const table of ['vector_provenance', 'vector_attribution']) if (tableExists(db, table)) {
-        fileRun(db, `DELETE FROM ${table} WHERE vec_table='vec_project_files' AND vec_rowid=?`, id);
-      }
+function removeLegacyFileVectors(db: Database, ids: readonly (number | bigint)[]): FileFamilyCleanup {
+  let removed = 0, pending = false;
+  const physical = tableExists(db, 'vec_project_files');
+  for (const id of ids) {
+    if (physical) {
+      try { removed += fileRun(db, 'DELETE FROM vec_project_files WHERE rowid=?', id).changes; }
+      catch (error) { if (!/no such module|no such table|vtable constructor/i.test(String(error))) throw error; pending = true; }
     }
-    return { removed, pending };
-  },
+    for (const table of ['vector_provenance', 'vector_attribution']) if (tableExists(db, table)) {
+      fileRun(db, `DELETE FROM ${table} WHERE vec_table='vec_project_files' AND vec_rowid=?`, id);
+    }
+  }
+  return { removed, pending };
+}
+const legacyFileFamilies: FileSourceFamilyOps = {
+  remove: removeLegacyFileVectors,
   cleanup(db) {
     if (!tableExists(db, 'vec_project_files')) return { removed: 0, pending: false };
     try {
-      const ids = fileRows<{ id: number }>(db, 'SELECT rowid AS id FROM vec_project_files WHERE rowid NOT IN (SELECT id FROM project_files)').map(row => row.id);
-      return this.remove(db, ids);
+      const ids = fileRows<{ id: string }>(db, 'SELECT CAST(rowid AS TEXT) AS id FROM vec_project_files WHERE rowid NOT IN (SELECT id+0 FROM project_files)')
+        .map(row => { const id = BigInt(row.id); return id <= BigInt(Number.MAX_SAFE_INTEGER) && id >= BigInt(Number.MIN_SAFE_INTEGER) ? Number(id) : id; });
+      return removeLegacyFileVectors(db, ids);
     } catch (error) {
       if (/no such module|no such table|vtable constructor/i.test(String(error))) return { removed: 0, pending: true };
       throw error;
@@ -128,7 +130,7 @@ const registeredFileFamilies: FileSourceFamilyOps = {
     const legacy = legacyFileFamilies.cleanup(db);
     let removed = legacy.removed, pending = legacy.pending;
     try {
-      for (const ids of spaceFamilyOrphans(db, 'files', 'SELECT id FROM project_files').values()) {
+      for (const ids of spaceFamilyOrphans(db, 'files', 'SELECT id+0 FROM project_files').values()) {
         const swept = removeSpaceFamilyVectors(db, 'files', ids); removed += swept.removed; pending ||= swept.pending;
       }
     } catch (error) {
@@ -153,15 +155,22 @@ function sameSnapshot(a: FileManifestSnapshot | null, b: FileManifestSnapshot | 
 /** Deletion is scoped and atomic, including the registered file families; source files are never removed. */
 export function removeIndexedFile(db: Database, path: string, token?: FileProducerToken, ops: FileSourceFamilyOps = registeredFileFamilies,
   expected?: FileManifestSnapshot | null): number {
+  return removeIndexedFileWithCounts(db, path, token, ops, expected).chunks;
+}
+
+/** Reconciliation needs to distinguish a removed blank file from a fenced/no-op removal (both have zero chunks). */
+export function removeIndexedFileWithCounts(db: Database, path: string, token?: FileProducerToken,
+  ops: FileSourceFamilyOps = registeredFileFamilies, expected?: FileManifestSnapshot | null): FileRemovalCounts {
   return fileWrite(db, () => {
     if (token) assertFileProducer(db, token);
-    if (expected !== undefined && !sameSnapshot(expected, snapshot(db, path))) return 0;
+    if (expected !== undefined && !sameSnapshot(expected, snapshot(db, path))) return { manifests: 0, chunks: 0 };
     const old = fileRow<{ id: number }>(db, 'SELECT id FROM project_file_manifest WHERE file_path=?', path);
-    if (!old) return 0;
+    if (!old) return { manifests: 0, chunks: 0 };
     const ids = fileRows<{ id: number }>(db, 'SELECT id FROM project_files WHERE file_id=?', old.id).map(row => row.id);
     const clean = ops.remove(db, ids); if (clean.pending) markFileVectorCleanup(db, true);
-    fileRun(db, 'DELETE FROM project_file_manifest WHERE id=?', old.id);
-    return ids.length;
+    // RETURNING counts the manifest itself, not Bun's changes total including cascades/FTS triggers.
+    const deleted = fileRow<{ id: number }>(db, 'DELETE FROM project_file_manifest WHERE id=? RETURNING id', old.id);
+    return { manifests: deleted ? 1 : 0, chunks: ids.length };
   });
 }
 
@@ -348,7 +357,7 @@ export async function backfillFileEmbeddings(
   db: Database,
   embeddingProvider: EmbeddingProvider,
   maxBatch: number = EMBEDDING_BATCH_SIZE,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; claim?: import('../host/v2/settlement.js').ClaimTracker } = {},
 ): Promise<number> {
   if (options.signal?.aborted) return 0;
   const source = fileSourceState(db, { verifySpans: false });
@@ -375,6 +384,8 @@ export async function backfillFileEmbeddings(
   `).all(source.scope_generation, batchSize) as Array<{ id: number; chunk_content: string }>;
 
   if (claimed.length === 0) return 0;
+  const releaseClaim = options.claim?.(db.filename, 'project_files', claimed.map(row => row.id));
+  try {
 
   samsDebug.info('files', 'Embedding backfill batch starting', { claimedCount: claimed.length });
 
@@ -386,22 +397,36 @@ export async function backfillFileEmbeddings(
   const { vectors: embeddings, attributions, refused, serviceFailure } =
     await embedDrainBatch(embeddingProvider, texts, { signal: options.signal });
   // Disposal owns the connection now. Intentionally defer claims to the next startup reset.
-  if (options.signal?.aborted) return 0;
+  if (options.signal?.aborted) {
+    // Only a host-owned claim guarantees the handle survives until this settlement edge.
+    // v1 retains Build N's no-late-access path after its synchronous shutdown.
+    if (options.claim) for (const row of claimed) db.prepare(
+      "UPDATE project_files SET embedding_status = 'pending' WHERE id = ? AND embedding_status = 'in_progress' AND chunk_content = ?"
+    ).run(row.id, row.chunk_content);
+    return 0;
+  }
 
   // A service failure after item-by-item vectors or refusals writes those below; the rest return to pending.
   if (serviceFailure && !refused.some(Boolean) && embeddings.every(vector => vector === null)) {
     // Service condition (timeout, unavailable, circuit breaker): CP-106 recovery —
     // reset to 'pending' so next cycle auto-retries.
-    db.transaction(() => {
-      for (const row of claimed) {
-        db.prepare(
-          "UPDATE project_files SET embedding_status = 'pending' WHERE id = ? AND embedding_status = 'in_progress' AND chunk_content = ?"
-        ).run(row.id, row.chunk_content);
-      }
-    })();
-    samsDebug.warn('files', 'Batch embedding failed — rows reset to pending for retry', {
-      count: claimed.length,
-    });
+    try {
+      db.transaction(() => {
+        for (const row of claimed) {
+          db.prepare(
+            "UPDATE project_files SET embedding_status = 'pending' WHERE id = ? AND embedding_status = 'in_progress' AND chunk_content = ?"
+          ).run(row.id, row.chunk_content);
+        }
+      })();
+      samsDebug.warn('files', 'Batch embedding failed — rows reset to pending for retry', {
+        count: claimed.length,
+      });
+    } catch (resetErr) {
+      // The transaction rolled back. Startup's existing in_progress reset recovers these claims.
+      samsDebug.warn('files', 'Batch embedding claim reset failed — deferred to next startup', {
+        error: resetErr instanceof Error ? resetErr.message : String(resetErr),
+      });
+    }
     return 0;
   }
 
@@ -459,6 +484,7 @@ export async function backfillFileEmbeddings(
 
   samsDebug.info('files', 'Embedding backfill batch complete', { embedded, total: claimed.length });
   return embedded;
+  } finally { releaseClaim?.(); }
 }
 
 /**

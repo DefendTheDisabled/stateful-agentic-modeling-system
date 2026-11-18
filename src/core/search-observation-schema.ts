@@ -26,8 +26,32 @@ import type { Database } from 'bun:sqlite';
  * and exposes its `rank` as the main-list position) cannot attribute a lane row to a main-list rank. Fetch events are
  * unchanged by version 3. A reader treats version >= 2 as the CP-stm-099 shape and reads the version-3 keys when present;
  * every version-2 key keeps its meaning.
+ * 4 (CP-stm-120, JSON payload only; no DDL; additive): search events add `timing` { query_vector_ms, rank_ms, present_ms },
+ * `presentation.displaced_for_lane` (OWL regimes: ranked rows stepped down to make room for lane rows) and the same marker
+ * (`displaced_for_lane: true`) on each such `page` row, `form` ('span' | 'excerpt') on delivered `owl.lane.rows`, and
+ * `owl_corpus` { state ('cold' | 'rebuilt' | 'trusted' | 'revalidated'), new_handle, rows_built, est_mib, evicted } on a
+ * target whose ranking pass used OWL's retained corpus ({ state: 'uncached' } when retention is off). `timing` is null
+ * when ranking threw and absent when the caller did not measure. Every version-3 key keeps its meaning; a version-3 reader reads version 4.
+ * From version 4 an OWL page may show a lane row's span as an excerpt and step down its lowest ranked rows for it.
+ * 5 (CP-stm-125, JSON payload only; no DDL; additive): on a cross-project OWL call each target that ran OWL's phase 1 adds
+ * `owl_corpus_phase1`, phase 1's corpus use in `owl_corpus`'s five-key form ({ state: 'uncached' } when phase 1 built its
+ * row models without the corpus). Phase 1 runs first: a cold, rebuilt or revalidated corpus shows there, and the ranking
+ * pass's `owl_corpus` then usually reads 'trusted'. `owl_corpus` keeps its meaning (the ranking pass). In version 4 the
+ * phase-1 key is never written, so its absence there says nothing; from version 5 absence means phase 1 built no row
+ * models for the target (a local call, a pass without a query vector, or a failed pass). Every version-4 key keeps its
+ * meaning; a reader of version-4 keys reads version 5 unless it requires the version to be exactly 4.
+ * 6 (CP-stm-132 minimum Part A, JSON payload only; no DDL; additive): a ranked call whose two or more homes did not share one
+ * qualified OWL space (some home's space metadata could not be read, or some readable home was active in a qualified space
+ * another was not) carries `regime_reason` { reason: 'scope_space_mixed' } and `scope_space` { space, set_by, off_space,
+ * unreadable }: `space` the qualified space the most readable homes were active in (null when none was; a tie goes to the
+ * lower space ID), `set_by` the project IDs active in it, `off_space` [{ project_id, space }] the readable homes active
+ * elsewhere (space: their active space ID, null when none is recorded), `unreadable` [{ project_id, reason }] the homes
+ * whose space metadata could not be read (the reason codes of `space_metadata_unavailable`). The regime is unchanged:
+ * such a call takes 'b2c-nomic' or 'b2c-words' as before, and each target keeps its own `regime_reason` (a nomic query miss
+ * included), so on these calls the call-level reason no longer repeats a target's. A scope of homes that were all readable
+ * with none in a qualified space (pre-model nomic) is not mixed and carries neither key. Every version-5 key keeps its meaning.
  */
-export const SEARCH_OBSERVATION_PAYLOAD_VERSION = 3;
+export const SEARCH_OBSERVATION_PAYLOAD_VERSION = 6;
 export const SEARCH_OBSERVATION_SIZE_ESTIMATE = 'design §3: 4–8 KiB/search at N≈8, excluding fetch, SQLite page/index overhead and backup copies';
 
 const DDL = [

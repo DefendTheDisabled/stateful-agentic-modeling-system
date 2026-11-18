@@ -50,6 +50,7 @@ import { embeddingRecoveryClass } from '../../src/types.js';
 import {
   AvailabilitySeam,
   BrokerRealmMirror,
+  brokerRealmReason,
   type AvailabilityReason,
 } from '../../src/embedding/broker/availability.js';
 
@@ -89,6 +90,10 @@ beforeEach(() => {
 
 afterEach(() => {
   __setEmbeddingOplogSeamsForTests(null);
+  // The condition is process-wide: a test that ends terminal (the last one here does) would
+  // otherwise leave terminal_device_loss for whichever file runs next. Linux's readdir order runs
+  // tests/session/cp099-session-tools straight after this file, and its notes then changed.
+  resetEmbeddingHealthForTests();
 });
 
 // ─── §6.12 transition table ─────────────────────────────────────────────────
@@ -536,7 +541,7 @@ describe('CP-062 §7.4 — operational log mapping, multiplicity and retention (
     expect(records[0]!.event).toBe('embedding_unavailable_cleared');
   });
 
-  test('all nine broker-private reasons survive the real mirror as broker_reason', () => {
+  test('all eleven broker-private reasons survive the real mirror as broker_reason', () => {
     const reasons = [
       'unavailable',
       'profile_mismatch',
@@ -547,10 +552,13 @@ describe('CP-062 §7.4 — operational log mapping, multiplicity and retention (
       'model_unavailable',
       'unreachable',
       'refused_profile',
+      'broker_absent_join_only',
+      'broker_join_only_invalid',
     ] as const satisfies readonly AvailabilityReason[];
-    expect(reasons).toHaveLength(9);
+    expect(reasons).toHaveLength(11);
 
     for (const reason of reasons) {
+      expect(brokerRealmReason(reason)).toBe('broker_unavailable');
       resetEmbeddingHealthForTests();
       clearLog();
       const seam = new AvailabilitySeam();

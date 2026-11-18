@@ -395,15 +395,14 @@ describe('sams_sql default target', () => {
     }, mockSessionContext, federationDb)).toThrow(/DELETE is not allowed/);
   });
 
-  test('project target DELETE succeeds on session_agents (CP-037)', () => {
-    // session_agents allows INSERT, UPDATE, DELETE per CP-037
-    const result = executeSamsSQL(db, readonlyDb, {
+  test('project target ordinary write on session_agents is refused with the sams_assessment pointer (CP-stm-126)', () => {
+    // CP-stm-126 C3 replaces CP-037's ordinary session_agents writes with sams_assessment.
+    expect(() => executeSamsSQL(db, readonlyDb, {
       query: "DELETE FROM session_agents WHERE id = -1",
       target: 'project',
       mode: 'write',
       write_tables: ['session_agents'],
-      reason: 'CP-037 governance test',
-    }, mockSessionContext, federationDb);
-    expect(result.row_count).toBe(0);
+      reason: 'CP-stm-126 refusal',
+    }, mockSessionContext, federationDb)).toThrow(/Assessments are recorded, corrected and deleted with sams_assessment\./);
   });
 });

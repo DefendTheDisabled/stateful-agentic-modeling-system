@@ -79,6 +79,10 @@ export const TEMPLATE_MANIFEST: TemplateMapping[] = [
     target: 'skills/sams-state-update/references/working-model-curation.md',
   },
   {
+    source: 'skills/sams-state-update/references/maintenance.md',
+    target: 'skills/sams-state-update/references/maintenance.md',
+  },
+  {
     source: 'plugin/acf-compaction.ts',
     target: 'plugin/acf-compaction.ts',
   },

@@ -22,12 +22,12 @@ import { FILE_INDEX_LAYOUT_VERSION } from '../constants.js';
 import { FILE_SOURCE_STATE_KEY, FILE_VALID_SPAN_SQL } from '../core/file-layout-schema.js';
 import { LEGACY_CONSUMER_TABLES, VECTOR_CONSUMERS, type VectorConsumer } from '../core/vector-switch-schema.js';
 import { clearVectorFamilyProvenance, registerVectorFamily, vectorFamily, type VectorFamily } from './vector-family.js';
-import { labelFor, QWEN3_8B_SPACE, registerVectorSpace, tableActiveSpace, VECTOR_BINDINGS, type VectorSpace } from './vector-space.js';
+import { labelFor, LLAMA_SPACES, LLAMA_PRODUCING_BINDINGS, registerVectorSpace, tableActiveSpace, VECTOR_BINDINGS, type VectorSpace } from './vector-space.js';
 
 export { LEGACY_CONSUMER_TABLES, VECTOR_CONSUMERS, type VectorConsumer };
 
 /** Non-nomic spaces this build can hold families for. Nomic keeps its legacy tables. */
-export const SPACE_FAMILY_SPACES: readonly VectorSpace[] = Object.freeze([QWEN3_8B_SPACE]);
+export const SPACE_FAMILY_SPACES = LLAMA_SPACES;
 /** Chunker version of the stored piece sets (CP-101 balanced spans, text-spans.ts). */
 export const PIECES_CHUNKER_VERSION = 2;
 /** A piece set exists only for content longer than this many UTF-16 units (contract v1.1 §2.2). */
@@ -135,7 +135,8 @@ function familyFor(set: SpaceFamilySet, invalidation: VectorFamily['invalidation
     WHERE p.vec_table='${lead}' AND p.vec_rowid=c.rowid) THEN 'complete' ELSE 'pending' END AS status FROM (${current}) c`;
   return {
     id: lead,
-    allowedBindings: Object.keys(VECTOR_BINDINGS).filter(binding => labelFor(binding) === space.label),
+    allowedBindings: [...new Set([...Object.keys(VECTOR_BINDINGS), ...Object.keys(LLAMA_PRODUCING_BINDINGS)])]
+      .filter(binding => labelFor(binding, space.modelManifest) === space.label),
     storage: { table: lead, rowid: 'rowid', vector: vectorColumn },
     // The physical table is listed so that an absent (unswitched or purged) family is not present: no triggers,
     // audits or stores for it.
@@ -215,7 +216,7 @@ const VEC_MODULE_MISSING = /no such module|no such table|vtable constructor/i;
  * this, or it stays as an orphan that is never eligible but costs disk and scans. Returns the vectors removed and
  * whether a physical deletion had to wait for a connection with sqlite-vec.
  */
-export function removeSpaceFamilyVectors(db: Database, consumer: VectorConsumer, ids: readonly number[]): { removed: number; pending: boolean } {
+export function removeSpaceFamilyVectors(db: Database, consumer: VectorConsumer, ids: readonly (number | bigint)[]): { removed: number; pending: boolean } {
   let removed = 0, pending = false;
   if (!ids.length) return { removed, pending };
   for (const lead of presentSpaceFamilyLeads(db, consumer)) {
@@ -229,10 +230,15 @@ export function removeSpaceFamilyVectors(db: Database, consumer: VectorConsumer,
   return { removed, pending };
 }
 /** Physical vectors in the consumer's per-space families whose source row no longer exists (CP-111's file cleanup). */
-export function spaceFamilyOrphans(db: Database, consumer: VectorConsumer, sourceIds: string): Map<string, number[]> {
-  const out = new Map<string, number[]>();
+export function spaceFamilyOrphans(db: Database, consumer: VectorConsumer, sourceIds: string): Map<string, Array<number | bigint>> {
+  const out = new Map<string, Array<number | bigint>>();
   for (const lead of presentSpaceFamilyLeads(db, consumer)) {
-    out.set(lead, db.query<{ id: number }, []>(`SELECT rowid AS id FROM ${lead} WHERE rowid NOT IN (${sourceIds})`).all().map(row => row.id));
+    // Keep deletion keys exact beyond Number's safe range. Ordinary ids retain their number
+    // representation; otherwise rounding here could delete a neighbouring retained vector.
+    const statement = db.query<{ id: bigint }, []>(`SELECT rowid AS id FROM ${lead} WHERE rowid NOT IN (${sourceIds})`);
+    const rows = (statement as typeof statement & { safeIntegers(enabled: boolean): typeof statement }).safeIntegers(true).all();
+    out.set(lead, rows.map(row => row.id <= BigInt(Number.MAX_SAFE_INTEGER) && row.id >= BigInt(Number.MIN_SAFE_INTEGER)
+      ? Number(row.id) : row.id));
   }
   return out;
 }

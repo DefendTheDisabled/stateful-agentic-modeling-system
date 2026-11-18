@@ -1,10 +1,10 @@
 ---
 name: sams-state-update
-description: "Recognize and synthesize state-worthy understanding for persistence. Load before tasking state-manager, or when state-manager gathers session data for entry."
+description: "Recognize and synthesize state-worthy understanding for persistence. Load before tasking state-manager. State-manager loads it only where its instructions name it: extracting from session history, upkeep items, derivations, working_model or guide writes."
 ---
 
 # SAMS State Update — Cognitive Protocol
-Edited by: Partner-Opus 2026-10-28T21:00-05:00 — CP-stm-115: state-manager mechanics leave the directors' skill; registry routing follows the deployment; earlier history is in Git.
+Edited by: Partner-Opus 2026-11-14T19:18-06:00 — CP-stm-129/130/131 first landing (session 5 overlay); earlier history is in Git.
 
 ## Purpose
 
@@ -70,7 +70,7 @@ Choose the right SAMS operation based on how new understanding relates to existi
 
 **Type or section changes**: give a reason for a type change. If the entry should keep or get a particular tier when its type or section changes, say so in your request.
 
-**Cascade review**: State-Manager reviews the entries that cite an entry it changes, completes supported corrections within the state-management mandate and reports what changed and what needs the director's judgment. Include known affected entries, especially ones that may not cite it, relevant evidence and any limits on the work when requesting foundational supersession (`foundational: true` or `constraint` type) or correction of a claim known to guide other entries. A change to a much-cited entry brings a longer review; to keep a request short, say so, and State-Manager reports the revisions it did not make. When State-Manager reports stale citers it left open, either direct those revisions in a follow-up request or accept the report. To have pinned entries checked against current state, with corrections not yet carried into the entries they correct, ask for a pinned-state audit — after a front closes, or when a pinned entry proves stale — and bound it (for example "the backbone only" or "report without edits").
+**Cascade review**: State-Manager reviews the entries that cite an entry it changes, completes supported corrections within the state-management mandate and reports what changed and what needs the director's judgment. Include known affected entries, especially ones that may not cite it, relevant evidence and any limits on the work when requesting foundational supersession (`foundational: true` or `constraint` type) or correction of a claim known to guide other entries. A change to a much-cited entry brings a longer review; to keep a request short, say "no other writes", and State-Manager reports the revisions it found instead of making them. When State-Manager reports stale citers it left open, or a working model that a new decision or limit overtakes, direct the revision in a follow-up request, pass it to the lead of the front the report names, or accept the report; where the decision or limit itself says what the model should now say, State-Manager will already have revised the model, its thesis included, unless your request was narrowed or urgent or upkeep is on hold. To have pinned entries checked against current state, with corrections not yet carried into the entries they correct, ask for a pinned-state audit — after a front closes, or when a pinned entry proves stale — and bound it (for example "the backbone only" or "report without edits").
 
 ### Corrections
 
@@ -89,7 +89,7 @@ Before writing, check existing state on the same subject — proportional to sta
 
 Each entry type demands a specific reasoning discipline. For high-stakes types (`working_model`, `decision`, `constraint`), apply the full profile. For routine types, the table row suffices.
 
-Across types, retain the grounds, conditions and scope needed to understand and revise the claim. Make clear whether it records an obligation, a recommendation or a finding, and whose authority or evidence supports it. Where a material condition is uncertain, preserve that uncertainty and how it could be resolved. Cite entries as `<project>:<n>` and code as repository path and line, so the citation is found when the cited entry changes. State an item's current lifecycle state — designed, approved, in field, merged — only in the entry that records it and cite that entry elsewhere, or date the statement.
+Across types, retain the grounds, conditions and scope needed to understand and revise the claim. Make clear whether it records an obligation, a recommendation or a finding, and whose authority or evidence supports it. Where a material condition is uncertain, preserve that uncertainty and how it could be resolved. Cite entries as `<project>:<n>` and code as repository path and line, so the citation is found when the cited entry changes. When a statement you are asking to have recorded rests on a particular passage, give the source with it: the file or entry, where in it, and the words you relied on. A report that cites the passage carries where it came from; only what you supply with the statement is recorded as what the entry relies on. State an item's current lifecycle state — designed, approved, in field, merged — only in the entry that records it and cite that entry elsewhere, or date the statement.
 
 When you write out an entry's full text, State-Manager starts from it and keeps its claims, but curates it as it would any entry: it may correct an error, fit the text to existing state and its own rules, or improve it. It reports each claim it added, altered or left out, with reasons. Read that report, and tell it what to restore or reverse if a change was wrong.
 
@@ -108,9 +108,9 @@ Metadata vocabulary: `epistemic_status` — `asserted` (default), `hypothesis`, 
 
 ### Session-start Model and Project Status
 
-The session-start snapshot activates purpose/fronts/limits/backbone/collaborators and a ranked index. Include affected grounds/IDs in the ordinary request; State-Manager's **Session-start model curation** defines upkeep, included unless narrowed. Each limit is a separate pinned constraint with a subject naming what it limits, never one shared subject. A limit can come from the user's own decision, the user's approval of an agent's proposal, or agents' derivation from work the user directed where the user's intent is clear: bring an agent-derived limit with its grounds and origin rather than leaving it out for want of a direct statement from the user. A one-time pass that brings a project's existing limits into this convention is separately scoped; `/state-migration` holds its method.
+The session-start snapshot activates purpose/fronts/limits/backbone/collaborators and a ranked index. Include affected grounds/IDs in the ordinary request; State-Manager's **Session-start model curation** defines upkeep, included unless narrowed. Each limit is a separate pinned constraint with a subject naming what it limits, never one shared subject. A limit can come from the user's own decision, the user's approval of an agent's proposal, or agents' derivation from work the user directed where the user's intent is clear: bring an agent-derived limit with its grounds and origin rather than leaving it out for want of a direct statement from the user. A one-time pass that splits a project's existing standing decisions into one entry per limit is separately scoped; `/state-migration` holds its method. Tagging, retitling or tidying limits that already have their own entries is an ordinary request.
 
-The status is a directory shown whole in every session start: each open front's position and next step in a sentence or two, citing the entry that holds its detail — why it matters, what controls its next step, dependencies, what is settled or open, and each claim's grounds (verified, inferred or reported, as of when, with material limits) — then the decisions waiting on the user, each with its entry. Send a front's detail for its entry rather than its status line; executor chronology belongs in the supersession reason.
+The status is a directory shown whole in every session start: each open front's position and next step in a sentence or two, citing the entry that holds its detail — why it matters, what controls its next step, dependencies, what is settled or open, and each claim's grounds (verified, inferred or reported, as of when, with material limits) — then the decisions waiting on the user, each with its entry. Send a front's detail for its entry rather than its status line; executor chronology belongs in the supersession reason. That entry holds where the front stands, not its history: when a phase closes, send its outcome, the conditions that survive it and where its detail lives, and say that it has closed. State-manager leaves a closed phase in that form and may cut an earlier one back the same way, reporting it; if you want the account of a closed phase kept in the entry, say so.
 
 **Status metadata**: state-manager applies the status entry's metadata. Use `verified` only for claims checked against authoritative sources; otherwise retain the supported status and qualifications.
 
@@ -121,6 +121,10 @@ Include index feedback in the ordinary request: lines that informed work, needed
 **Ratings follow the subject.** Ratings carry at their original times while the successor continues the question and work the old entry informed. Describe any intended change of subject in your request; state-manager applies its subject-continuity test when it writes.
 
 **Start fit.** When state-manager's report proposes a different session-start allowance for a project, bring the proposal and its evidence to the user: the allowance is the user's decision. When the report says a Start fit notice went unassessed because the request was narrowed, read-only or urgent, deciding whether to ask for the assessment is yours.
+
+### Maintenance upkeep
+
+State-manager manages state between requests: after your request it may also close finished to-dos, note waiting ones, tag limits or tidy other entries it noticed. Its report names each change to what an entry claims in one line and counts the routine ones. Read those lines — they are how you catch its mistakes — and ask it to reverse any change you judge wrong. When you need more, ask it, read its session, or check the entry's history in SAMS. Answer the questions it raises; it asks only where it lacks facts, direction or authority. If you are a subagent, pass them to your caller. Its report may also name a derivation: something several entries establish together, which it wrote and marked as its own, a working model's thesis included where the records settle what it should say; an open question, one the records did not settle and it wrote as a hypothesis, or an earlier one your request bears on; or the wording it would give a model's thesis where they do not, which it asks you about. You may confirm, correct or reverse any of these in a request, and pass on to another lead what you judge its work needs now. An open question is the project's to settle: where your work answers it, say what settled it in a request, and that closes it; if it is not worth pursuing on your front, say so, and it is not put to you again. A question it only asks you in the report is not kept in state. At a change of phase you can ask it what the next phase needs drawn together that no entry states. Say when a request is urgent or should do only its own work. A dedicated session or whole-project pass it proposes needs your commission. If you will not commission it now, say so — declined, or deferred until what — and it keeps your answer as one line on the entry instead of proposing the work again; pass a proposal about another director's entry to that director. If you find an upkeep change lost something it did not report, have it add a hold line to project status ("Maintenance upkeep on hold: …") and post it on ISC; upkeep stops in that project, and state-manager reports the revisions its reviews find instead of making them, until the director who had it added removes it.
 
 ### High-Stakes Profiles
 
@@ -163,7 +167,7 @@ Guard against atomization. When fragments accumulate on a subject (>5 entries av
 
 ### State-Manager Extended Protocol
 
-State-manager MUST load `references/working-model-curation.md` when tasked. State-manager's sole focus is state management — the working-model structural protocol (subject assignment, tier split, content evolution) applies to all working_model operations, not just explicit maintenance tasks. The reference contains the decomposition workflow, anti-pattern detection, and quality gate procedures.
+State-manager loads `references/working-model-curation.md` when its request creates or restructures a `working_model` or `guide` entry, supersedes one beyond a small edit that keeps its thesis, or triages an oversized or accumulating entry. The working-model structural protocol (subject assignment, tier split, content evolution) applies to all such operations, not just explicit maintenance tasks. The reference contains the decomposition workflow, anti-pattern detection, and quality gate procedures.
 
 ---
 
@@ -205,7 +209,7 @@ Use when Principal has comprehensive session context and can establish a baselin
    - Methodology observations specific to the orchestration approach used
    - Retrieval utility ratings for SAMS entries consumed during the session
    - Insights that emerged from the process but weren't in the A2A return
-4. **State-manager → maintenance pass**: Review all entries for consistency, supersession, metadata quality.
+4. **Upkeep**: state-manager handles maintenance upkeep itself after its requests (Maintenance upkeep, above). Answer what it raises; a review of every entry is not an end-of-session step.
 
 **Why Principal-first**: Subagents evaluate their contributions against what Principal already captured. This prevents duplication at source (~60% of proposed subagent entries are deduplicated by this ordering). Subagents produce fewer, higher-quality entries because they target gaps rather than covering ground Principal already holds.
 
@@ -279,13 +283,13 @@ Per rating: `entry_id`, `useful_score` (0.0–1.0), `retrieval_mode` (one of: `c
 
 For an entry found on a `sams_search` page, add to the `reason` that page's `search_ref` and who used the entry — you, or the subagent whose use you relay (its session ID and agent) — so the rating can be traced to the search that supplied it. Leave them out when you do not have them; the rating stands either way.
 
-**SAMS check lines.** Forward `stale` and `unfindable` lines — your own and those your subagents returned, tagged as your SAMS check instructions say — verbatim under `SAMS check reports:`. Send a `misled` line as a rating request, not as a report line: below 0.1, the line from `misled:` on as its `reason`, the agent that wrote it as who used it, and `retrieval_mode` from its `via` (start → `context`, notice → `activation`, search → `search`, fetch → `direct_get`). When state-manager reports an item as routed, act on it if it is your front, pass it to the front's owner, or leave it on the console's routed list.
+**SAMS check lines.** Forward `stale` and `unfindable` lines — your own and those your subagents returned, tagged as your SAMS check instructions say — verbatim under `SAMS check reports:`. Send a `misled` line as a rating request, not as a report line: below 0.1, the line from `misled:` on as its `reason`, the agent that wrote it as who used it, and `retrieval_mode` from its `via` (start → `context`, notice → `activation`, search → `search`, fetch → `direct_get`). When state-manager reports an item as routed, act on it if it is your front, pass it to the lead of that front, or leave it on the console's routed list.
 
 ---
 
 ## Agent Performance: Dual Output
 
-When preparing Session Performance entries (`type: 'agent_state'`, `section: 'Session Performance'`), ALSO include `session_agents` assessment data in the same state-manager task. This is Agent Performance Dual Output: one narrative `agent_state` entry and structured `session_agents` rows derived from the same assessment. It feeds two SAMS representations and is not backend dual-write.
+When preparing Session Performance entries (`type: 'agent_state'`, `section: 'Session Performance'`), ALSO include `session_agents` assessment data in the same state-manager task. This is Agent Performance Dual Output: one narrative `agent_state` entry and structured `session_agents` rows derived from the same assessment. It feeds two SAMS representations and is not backend dual-write. Leave state-manager out of performance assessments, and record your own work only as a labelled self-report in the narrative, not as a rated row: Principals and state-manager have no Collaborators cards, and a self-rating is not independent evidence. Where state-manager's handling shows something its instructions should change, say so in your next request or ask it to record an observation about its instructions.
 
 For each agent assessed in the session, include:
 
@@ -297,16 +301,19 @@ For each agent assessed in the session, include:
       task_type: "<free-text classification, e.g., 'technical_audit', 'structure_review'>"
       task_description: "<brief description of the task assigned>"
       quality_rating: "<ordinal: exceptional|excellent|high|good-high|good|medium-high|medium|low — or omit if not assessed>"
+      assessed_session: "<the session ID of the assessed agent's work (its Task ID), when you have it>"
       notes: "<qualitative observations>"
 ```
 
+**Assessed session**: Name it whenever you can. It records which session's work the rating covers, from which SAMS reads which model did that work.
+
 **Mapping from narrative to structured**: The same quality assessment in the Session Performance entry content maps directly to `session_agents` columns. Derive both outputs from the same assessment — don't duplicate effort.
 
-**Multiple tasks per agent**: If an agent performed distinctly different task types in the same session (e.g., both 'technical_audit' and 'implementation'), include one assessment per task type.
+**Multiple tasks per agent**: If an agent performed distinctly different task types in the same session (e.g., both 'technical_audit' and 'implementation'), include one assessment per task type. Include one assessment per assessed session too: two reviewers of the same role, or one agent's work split across sessions, each get their own.
 
 **When to include**: Only for **new** Session Performance entries (`sams_write`). Do NOT re-insert when updating an existing entry (`sams_update`/`sams_supersede`).
 
-**Identity**: `agent_id` is the agent's designation as your framework names it — the identifier you used to task it. Describe the assignment itself in `task_type` and `task_description`.
+**Identity**: `agent_id` is the agent's designation as your framework names it — the identifier you used to task it, which the assessed session records; not a display name or an `agent:model` label. Describe the assignment itself in `task_type` and `task_description`.
 
 **Mixed requests**: If a single state-manager task mixes new Session Performance entries (`sams_write`) with updates to existing ones (`sams_update`/`sams_supersede`), only include `agent_assessments` for the newly written agents. If this is difficult to separate, split into two state-manager tasks — one for new writes (with `agent_assessments`) and one for updates (without).
 
@@ -360,6 +367,7 @@ Task state-manager with:
       task_type: "technical_audit"
       task_description: "Audit deposition transcript for timeline contradictions"
       quality_rating: "high"
+      assessed_session: "ses_def456"
       notes: "Thorough, caught edge cases in date sequencing"
   reason: "End-of-phase synthesis — deposition review revealed primary impeachment path."
 ```

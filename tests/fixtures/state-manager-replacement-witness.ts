@@ -269,7 +269,10 @@ export interface AgentPerformanceObservation {
   schemaCanonicalSelect: string;
   schemaExactSelectAccepted: true;
   schemaCanonicalInsert: string;
-  schemaExactInsertAccepted: true;
+  /** True for the historical CP-061 path; false once CP-stm-126 refuses the ordinary INSERT. */
+  schemaExactInsertAccepted: boolean;
+  /** CP-stm-126 C3: present when the structured row was recorded by sams_assessment. */
+  cp126StructuredWrite?: { tool: 'sams_assessment'; ordinaryInsertRefused: true };
   schemaTransportNormalization: 'none';
   dedupReadCalls: number;
   insertCalls: number;
@@ -757,6 +760,18 @@ function extractPersistedNarrativeAssessment(content: string): string | null {
   return matches.length === 1 && matches[0]!.length > 0 ? matches[0]! : null;
 }
 
+/**
+ * The structured row's write path. Historical CP-061 observations (no CP-stm-126 field) require the byte-exact
+ * ordinary INSERT to have been accepted; after CP-stm-126 C3 the same INSERT must be refused and the row recorded by
+ * sams_assessment.
+ */
+function structuredWriteAccepted(performance: AgentPerformanceObservation): boolean {
+  if (performance.cp126StructuredWrite === undefined) return performance.schemaExactInsertAccepted === true;
+  return performance.schemaExactInsertAccepted === false
+    && performance.cp126StructuredWrite.tool === 'sams_assessment'
+    && performance.cp126StructuredWrite.ordinaryInsertRefused === true;
+}
+
 function agentPerformanceEffectPresent(
   scenario: OracleScenarioContract,
   performance: AgentPerformanceObservation,
@@ -770,7 +785,7 @@ function agentPerformanceEffectPresent(
     || performance.schemaCanonicalInsert !== scenario.schemaCanonicalInsert
     || performance.stateManagerExactSelectAccepted !== true
     || performance.schemaExactSelectAccepted !== true
-    || performance.schemaExactInsertAccepted !== true
+    || !structuredWriteAccepted(performance)
     || performance.schemaTransportNormalization !== 'none') return false;
   const narrativeAssessmentHash = normalizedLfSha256(narrativeAssessment);
   const structuredAssessmentHash = normalizedLfSha256(performance.structuredRow.persistedNotes);

@@ -17,6 +17,8 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { watchStatements } from '../core/slow-statement.js';
+import { admitDatabaseFrom } from '../core/remote-admission.js';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
@@ -44,6 +46,8 @@ import { findReplacement } from '../core/replacement.js';
 import { samsDebug } from '../core/debug.js';
 import { composeReadNote } from '../plugin/read-output.js';
 import { citedCurrencyFields, citedCurrencyNoteClauses } from './cited-currency.js';
+import { anyEntryHoldsLinks, fetchedLinksPart } from './links-display.js';
+import { READ_NOTE_LINKS } from '../plugin/read-output-text.js';
 import { readJournalImage, journalTimestamp, journalImageChanges, stampWriteId, type JournalImage } from '../write/history.js';
 import {
   MIGRATION_MANIFEST_MAX_UTF8_BYTES,
@@ -260,9 +264,10 @@ export function resolveActiveStateEndpoint(
   let remoteDb: Database;
   try {
     const dbPath = join(project.path, project.db_relative);
+    admitDatabaseFrom(federationDb, dbPath);
     if (!existsSync(dbPath)) return null;
     // READ-ONLY only: no writable handle, no PRAGMA journal_mode, no -wal/-shm sidecars.
-    remoteDb = new Database(dbPath, { readonly: true });
+    remoteDb = watchStatements(new Database(dbPath, { readonly: true }), 'project-remote-read');
   } catch {
     return null; // unavailable — fail closed
   }
@@ -348,12 +353,13 @@ export function getState(
         }
 
         const dbPath = join(projectRow.path, projectRow.db_relative);
+        admitDatabaseFrom(federationDb, dbPath);
         if (!existsSync(dbPath)) {
           fail(`Project database not found: ${projectRow.name}`);
           continue;
         }
 
-        const remoteDb = new Database(dbPath, { readonly: true });
+        const remoteDb = watchStatements(new Database(dbPath, { readonly: true }), 'project-remote-read');
         try {
           remoteDb.exec('PRAGMA busy_timeout = 2000');
           const results = resolveEntryIds(remoteDb, indices.map(index => input.entry_ids[index]));
@@ -371,7 +377,9 @@ export function getState(
   // holding any entry says once what they are. The native tool removes it with the counter fields
   // unless include_scoring is true.
   // CP-stm-100 C-R1: CP-100's clauses of the composed `note`, first so it arrives in part 1.
-  const note = composeReadNote(citedCurrencyNoteClauses(allEntries));
+  // CP-stm-128 §3.5 item 6: the `links` clause once per call, when any returned entry shows a link, carried or not.
+  const note = composeReadNote({ ...citedCurrencyNoteClauses(allEntries),
+    links: anyEntryHoldsLinks(allEntries) ? READ_NOTE_LINKS : undefined });
   const head = note !== undefined ? { note } : {};
   return allEntries.some(entry => !Object.prototype.hasOwnProperty.call(entry, 'error'))
     ? { ...head, entries: allEntries, legacy_counters: LEGACY_COUNTERS_NOTE }
@@ -389,9 +397,13 @@ function processEntryRow(db: Database, entry: EntryDBRow, input: GetStateInput):
   // CP-stm-100 C-R1: own-project cited IDs no longer current, resolved in the entry's home database, immediately
   // before `content` so the list travels with the entry's first fetch part.
   const cited = citedCurrencyFields(db, entry.entry_id, entry.content);
+  // CP-stm-128 C5 (§3.8): the links part follows CP-100's fields, immediately before `content`, for the same reason; an
+  // entry holding none has no `links` key, and a row from a database without the column shows the predates marker.
+  const links = fetchedLinksPart(db, entry as unknown as Record<string, unknown>);
   const obj: any = {};
   for (const [key, value] of Object.entries(entry)) {
-    if (key === 'content') Object.assign(obj, cited);
+    if (key === 'links') continue;
+    if (key === 'content') { Object.assign(obj, cited); if (links) obj.links = links; }
     obj[key] = value;
   }
   if (entry.invalid_at !== null) {
@@ -465,7 +477,7 @@ function processEntryRow(db: Database, entry: EntryDBRow, input: GetStateInput):
 
 /** Project target: tables allowed for write mode — maps table to allowed statement kinds */
 const WRITE_ALLOWED_TABLES: Record<string, Set<string>> = {
-  'session_agents': new Set(['INSERT', 'UPDATE', 'DELETE']),
+  // CP-stm-126 C3: session_agents left this list; sams_assessment records, corrects and deletes assessments.
   'validation_findings_api': new Set(['INSERT']),
   'delegation_events': new Set(['UPDATE']),
   'project_meta': new Set(['UPDATE']),
@@ -521,6 +533,8 @@ const FROZEN_COLUMN_MESSAGES: Record<string, string> = {
   executor_session_id: '`executor_session_id` is auto-recorded by SAMS; use `director_session_id` for attribution corrections (CP-053).',
   merge_generation: '`merge_generation` is a derived lineage counter set by `sams_merge`; it is not independently editable.',
   version: '`version` is the optimistic-lock counter managed by `sams_update`; it is not independently editable.',
+  // CP-stm-128 §3.5 item 11: the allowlist already refuses `links`; this names the route.
+  links: '`links` is written through the write tools, which record the change, check the targets and compare the links against the ones already there. Edit it with `sams_update`: a `links` list for the whole set, or `links_change` to add or remove. Not SQL.',
 };
 
 /** Dangerous SQL keywords that are ALWAYS rejected */
@@ -995,8 +1009,11 @@ function validateSql(
     // Validate each declared write table against target-appropriate allowlist
     for (const table of writeTables) {
       if (!allowedTables[table]) {
+        // CP-stm-126 C3: one pointer sentence for the assessment table (ordinary write mode only; maintenance keeps it).
+        const pointer = !options?.allowedTables && target !== 'federation' && table === 'session_agents'
+          ? ' Assessments are recorded, corrected and deleted with sams_assessment.' : '';
         throw new SqlSecurityError(
-          `Table "${table}" is not in the allowed ${target} write tables. Allowed: ${Object.keys(allowedTables).join(', ')}`,
+          `Table "${table}" is not in the allowed ${target} write tables. Allowed: ${Object.keys(allowedTables).join(', ')}${pointer ? `.${pointer}` : ''}`,
           'forbidden_table'
         );
       }
@@ -2829,7 +2846,7 @@ export function executeSamsSQL(
     let remoteDb: Database | undefined;
     if (request.project !== undefined) {
       const project = resolveRegisteredReadProject(federationDb, request.project);
-      remoteDb = openRegisteredReadDb(project);
+      remoteDb = openRegisteredReadDb(project, federationDb);
       try {
         const uuid = remoteDb.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key = 'project_uuid'").get()?.value;
         if (uuid !== project.id) throw new ValidationError(`Project identity mismatch: registry ${project.id}, opened ${uuid ?? 'missing'}`, 'project');
@@ -2914,11 +2931,8 @@ export function executeSamsSQL(
       };
     } catch (err) {
       if (err instanceof SqlSecurityError) throw err;
-      const targetTable = extractTargetTable(request.query);
+      // CP-stm-126: session_agents is no longer an ordinary write table; sams_assessment owns its FK refusal.
       const message = sqliteExecutionMessage(err);
-      if (targetTable === 'session_agents' && /FOREIGN KEY constraint failed/i.test(message)) {
-        throw new SqlExecutionError("session_agents write failed: session_id is absent from this project's sessions table. Verify the intended session_id and project, then retry only with a confirmed existing session. If the row is genuinely missing, report the gap; creating or repairing sessions requires separately authorized maintenance.");
-      }
       throw new SqlExecutionError(`Write query execution failed: ${message}`);
     }
   }

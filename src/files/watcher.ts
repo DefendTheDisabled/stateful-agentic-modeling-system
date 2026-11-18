@@ -29,10 +29,17 @@ import {
   FILE_WATCHER_EMBED_DRAIN_MAX_BATCHES,
   FILE_WATCHER_EMBED_DRAIN_MAX_FAILURES,
 } from '../constants.js';
+import type { OwnedRun } from '../host/v2/activation.js';
 import { listDirectoryCandidates } from './manifest.js';
 import { processFile, backfillFileEmbeddings, removeIndexedFile, type FileSourceFamilyOps, type FileManifestSnapshot } from './indexer.js';
 import { FileScope } from './scope.js';
 import { readFileSourceReceipt, attachFileProducer } from './source-state.js';
+
+/** Optional host watcher; the default remains the standalone/v1 recursive fs.watch. */
+export type FileWatchFactory = (projectPath: string, scope: FileScope, events: {
+  changed(filename: string, eventType?: string): void;
+  removedDirectory(prefix: string): void;
+}) => FSWatcher;
 
 /** Per-tick time budget for starting directory reconciles (CP-stm-092 P3); a started directory completes. */
 export const RENAME_RECONCILE_BUDGET_MS = 25;
@@ -47,6 +54,7 @@ export interface ReconcileTickStats {
 
 export class FileWatcher {
   private watcher: FSWatcher | null = null;
+  private readonly removedDirectories = new Map<string, number>();
   private dirtyFiles: Map<string, DirtyFileEntry> = new Map();
   /** CP-stm-092 P3: project-relative directories marked by a 'rename' event, with its time. */
   private dirtyDirs: Map<string, number> = new Map();
@@ -69,6 +77,9 @@ export class FileWatcher {
   private readonly categorySuffixes: Record<string, string>;
   private readonly authorityPatterns: Record<string, string[]>;
   private readonly vecAvailable: boolean;   // CP-049 C-05 — gate the embed drain (vec0 availability)
+  private readonly runOwned?: OwnedRun;
+  private readonly watchFiles?: FileWatchFactory;
+  private readonly embeddingLifetime?: import('../host/v2/settlement.js').EmbeddingLifetime;
   private readonly scope: FileScope;
   private readonly familyOps?: FileSourceFamilyOps;
   private readonly onSourceSettled?: () => void;
@@ -86,6 +97,9 @@ export class FileWatcher {
     categorySuffixes: Record<string, string>;
     authorityPatterns: Record<string, string[]>;
     vecAvailable?: boolean;   // CP-049 C-05 — trailing optional (default false); shared createWatcher() helper needs no change
+    runOwned?: OwnedRun;
+    watchFiles?: FileWatchFactory;
+    embeddingLifetime?: import('../host/v2/settlement.js').EmbeddingLifetime;
     /** CP-stm-092 P3: reconcile the parent directory of 'rename' events. Default: every platform but Windows. */
     renameReconcile?: boolean;
     /** Plugin disposal stops both watcher ticks and any in-flight embedding result sink. */
@@ -104,6 +118,9 @@ export class FileWatcher {
     this.categorySuffixes = opts.categorySuffixes;
     this.authorityPatterns = opts.authorityPatterns;
     this.vecAvailable = opts.vecAvailable ?? false;
+    this.runOwned = opts.runOwned;
+    this.watchFiles = opts.watchFiles;
+    this.embeddingLifetime = opts.embeddingLifetime;
     this.scope = opts.scope ?? new FileScope({ file_include_patterns: opts.includePatterns, file_exclude_patterns: opts.excludePatterns,
       file_index_code_extensions: opts.codeExtensions, file_category_suffixes: opts.categorySuffixes, file_authority_patterns: opts.authorityPatterns });
     this.familyOps = opts.familyOps;
@@ -121,7 +138,10 @@ export class FileWatcher {
   start(): void {
     if (this.stopped) return;
     try {
-      this.watcher = watch(this.projectPath, { recursive: true },
+      this.watcher = this.watchFiles ? this.watchFiles(this.projectPath, this.scope, {
+        changed: (filename, eventType) => this.handleEvent(filename, eventType),
+        removedDirectory: prefix => this.removedDirectories.set(prefix, Date.now()),
+      }) : watch(this.projectPath, { recursive: true },
         (eventType, filename) => {
           if (!filename) return;
           this.handleEvent(filename, eventType);
@@ -157,6 +177,7 @@ export class FileWatcher {
     }
     this.dirtyFiles.clear();
     this.dirtyDirs.clear();
+    this.removedDirectories.clear();
   }
 
   /** Handle a filesystem event — mark file dirty, reset timer */
@@ -188,6 +209,21 @@ export class FileWatcher {
   processQuietFiles(): void {
     if (this.stopped || this.stalePolicy) return;
     if (this.policyMismatch) { this.stalePolicy = true; return; }
+    // Native directory handles can close before the removed subtree emits its leaf events.
+    // Expand only those event-named prefixes, never a periodic filesystem scan.
+    for (const [prefix, changedAt] of this.removedDirectories) {
+      try {
+        const statement = this.db.prepare('SELECT file_path FROM project_file_manifest WHERE file_path >= ? AND file_path < ?');
+        try {
+          for (const { file_path: path } of statement.all(prefix + '/', prefix + '0') as Array<{ file_path: string }>) {
+            if (!this.dirtyFiles.has(path)) this.dirtyFiles.set(path, { filePath: path, lastChangeAt: changedAt, timerHandle: null });
+          }
+        } finally { statement.finalize(); }
+        this.removedDirectories.delete(prefix);
+      } catch (error) {
+        samsDebug.warn('watcher', 'Removed directory reconciliation deferred', { code: isSqliteBusy(error) ? 'SQLITE_BUSY' : 'source_reconcile_error' });
+      }
+    }
     const now = Date.now();
     const toProcess: string[] = [];
 
@@ -216,7 +252,8 @@ export class FileWatcher {
       // backfill's give-up-and-recover-later breaker; the 5s tick cadence is its cooldown).
       if (this.drainFailureStreak < FILE_WATCHER_EMBED_DRAIN_MAX_FAILURES
           && (processed > 0 || this.pendingFileEmbeddings() > 0)) {
-        void this.drainPendingEmbeddings(); // fire-and-forget; re-entrancy guarded
+        if (this.runOwned) void this.runOwned('file-watch-drain', () => this.drainPendingEmbeddings()).catch(() => {});
+        else void this.drainPendingEmbeddings(); // fire-and-forget; re-entrancy guarded
       }
     }
   }
@@ -337,7 +374,9 @@ export class FileWatcher {
       let progressed = false;
       for (let i = 0; i < MAX_DRAIN_BATCHES; i++) {
         if (this.stopped) break;
-        const embedded = await backfillFileEmbeddings(this.db, provider, undefined, { signal: this.abort.signal });
+        const embedded = await backfillFileEmbeddings(this.db, provider, undefined, {
+          signal: this.abort.signal, ...(this.embeddingLifetime?.claim ? { claim: this.embeddingLifetime.claim } : {}),
+        });
         if (this.stopped) break;
         total += embedded;
         if (embedded > 0) {

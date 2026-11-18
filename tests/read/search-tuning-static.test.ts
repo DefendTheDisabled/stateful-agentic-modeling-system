@@ -60,8 +60,12 @@ test('CP-stm-083 static: full native/bridge state/file descriptions and input su
       // (Appendix A text, pinned verbatim in tests/static/cp087-family-seam.test.ts); file_search and SearchInput unchanged.
       // CP-stm-114 F4/N1: HEAD241 blocks plus only the reviewed request-wide ranking sentence reproduce these hashes;
       // descriptor args/schemas, SearchInput/file_search and every other preservation pin are unchanged.
-      '0c9a052bad919990409976a6cee89a8f3c3575899e11040a3dfcd70ff0a001ae',
-      '5deab0a0f35653571e01c81d3b8165d921b40efa07c8e13b3301dbe882ea395b',
+      // CP-stm-128 C9 re-pin (stage 5): session 3's clause (SEARCH_LINKS_CLAUSE, ISC 18323) inserted after the ID-lookup
+      // sentence of the native description; line diff against c5cb9206 shows that one insertion and nothing else.
+      // Previous pin 0c9a052b.. The bridge pin below moves with the scaffold's one CP-128 change, by the same insertion
+      // and nothing else (line diff against c5cb9206). Previous pin 5deab0a0..
+      'cd5286b74e191fd7b0d00cd738278b8fdc805629255f609cf5d88d5c0e5613fb',
+      '82b5852a24b9c607868bf0c0b0fb70bcd49269290b56e1ca4ea086a6c2cbf4fd',
       // CP-stm-111 8.1 re-pin (branch Full, 2026-10-28): both file_search descriptors now take FILE_SEARCH_DESCRIPTION and
       // the path/heading descriptions from read-output-text.ts (text pinned verbatim in tests/plugin/cp111-adapters.test.ts),
       // and the bridge enum comes from FILE_CATEGORIES. Previous pins 096052cf.., 5377f42a..
@@ -72,7 +76,12 @@ test('CP-stm-083 static: full native/bridge state/file descriptions and input su
   // CP-stm-100 C-R4 re-pin: READ_NOTE_CITED_CURRENCY and READ_NOTE_UNVERIFIED_CURRENCY (CP Appendix A.3) added.
   // CP-stm-111 8.1 re-pin (branch Full, 2026-10-28): the file_search description, path/heading argument descriptions
   // and exact-offset cue move here (verbatim in tests/plugin/cp111-adapters.test.ts). Previous pin 40e71bcf..
-  expect(hash(text('plugin/read-output-text.ts'))).toBe('e2a4d7bda3254e6406e870ae6b757e7440ffee2450b69672b94e4a20f09d9353');
+  // CP-stm-128 stage 3 re-pin: READ_NOTE_LINKS (proposal §3.5 item 6) added; nothing else in the file changed. Previous pin e2a4d7bd..
+  // CP-stm-128 stage 4 re-pin: LINKED_FROM_SCOPE (§3.5 item 14's scope sentence) and LINK_DATES_NOTE (§3.2/§3.6) added
+  // after it; nothing else changed. Previous pin 8604a8e3..
+  // CP-stm-128 b2 re-pin (audit of 4db8dc80, ruling of 17:32 and 18:34): LINKS_PART_HEADER, sams_links' part-header
+  // words, added before READ_HOW_MESSAGES; nothing else changed. Previous pin 874435f6..
+  expect(hash(text('plugin/read-output-text.ts'))).toBe('d7436203c11b816e73164c6500053f58efac0578d9a3e807ab0e0588c41adb67');
   for (const setting of ['idLookup', 'kFts', 'kVector', 'kImportance', 'importanceCredit', 'candidateSource', 'typeBoost', 'minListDepth', 'asOf', 'expectedEntryIds', 'SearchTuning', 'forceCoverageUncached', 'family:']) {
     for (const surface of [input, native, bridge, nativeFile, bridgeFile, text('plugin/config.ts')]) expect(surface.includes(setting)).toBe(false);
   }

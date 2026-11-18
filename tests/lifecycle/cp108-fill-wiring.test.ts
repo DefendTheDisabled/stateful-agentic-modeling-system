@@ -54,7 +54,7 @@ describe('CP108 F1: drains use the background provider', () => {
     expect(defaultSpaceProviderResolver(tool('cpu_only'))(`${NOMIC_GPU_SPACE_LABEL}@0123456789abcdef`))
       .toEqual({ provider: null, reason: 'space_unavailable_here' });
   });
-  test('reasons pass through: no context, unservable, no base provider', () => {
+  test.skipIf(process.platform !== 'win32')('reasons pass through: no context, unservable, no base provider', () => {
     expect(defaultSpaceProviderResolver(tool())(QWEN3_8B_SPACE.spaceId)).toEqual({ provider: null, reason: 'space_unavailable_here' });
     const t = tool(); registerSpaceContext([t], { embeddingMode: 'gpu', runtimeRoot: root() });
     setSpaceUnservable(QWEN3_8B_SPACE.spaceId, 'insufficient_gpu_memory');

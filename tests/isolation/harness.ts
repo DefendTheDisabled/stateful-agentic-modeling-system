@@ -19,6 +19,9 @@ export const PROTECTED_ENV_KEYS = [
   'OPENCODE_CONFIG_DIR',
   'SAMS_WORKSPACE_ROOT',
   'SAMS_DTD_ROOT',
+  'SAMS_BROKER_RUNTIME_DIR',
+  'SAMS_MODELS_ROOT',
+  'SAMS_BROKER_JOIN_ONLY',
   'SAMS_TEST_ISOLATION_ROOT',
   'SAMS_TEST_SYSTEM_TEMP_ROOT',
   SUPERVISOR_DESCRIPTOR_ENV,
@@ -48,6 +51,8 @@ const SAFE_INHERITED_ENV_KEYS = [
   // ancestor/HOME/XDG discovery; never point this at an ordinary user's cache.
   'SAMS_TEST_PUBLIC_MODELS_ROOT',
   'SAMS_TEST_COMPILED_OPENCODE',
+  // CP121: owning Linux runner's public CPU-only bundle, never a GPU or user cache.
+  'SAMS_TEST_LLAMA_LINUX_CPU_BUNDLE',
   // CP-063 Stage B. The opt-in marker for the VRAM-gated real-chain GPU arm
   // (`embedding-broker-end-to-end`). It must be INHERITED rather than set per run: the child
   // that evaluates `test.skipIf` is the isolated test process, and a marker that stops at the

@@ -4,6 +4,7 @@
  */
 
 import { ValidationError } from './errors.js';
+import type { LinksResult } from './core/entry-links.js';
 
 // ─── Entry Types ───────────────────────────────────────────────
 
@@ -355,6 +356,9 @@ export interface QueryCallOptions {
 export interface EmbeddingProvider {
   readonly embeddingMode?: EmbeddingMode;
   readonly embeddingModeSource?: string;
+  readonly embeddingDefaultSelection?: import('./embedding/default-selection.js').DefaultSelectionSnapshot;
+  /** Local platform fact, not a failed service or a global outage. */
+  readonly platformUnavailable?: 'nomic has no GPU build on this platform';
   readonly embeddingModeAnomaly?: string;
   readonly embeddingModeConflict?: boolean;
   /** Metadata of a real successful result, or unknown; a read never starts work. */
@@ -365,6 +369,8 @@ export interface EmbeddingProvider {
   /** Provider-local composition unavailability; no realm mirror or health ownership. */
   readonly localUnavailable?:
     | { readonly reason: 'broker_composition_refused'; readonly detail: 'realm_composition_conflict' }
+    | { readonly reason: 'broker_composition_refused'; readonly detail: 'model_artifacts_missing';
+        readonly explanation: string; readonly missing_artifacts: readonly string[] }
     | { readonly reason: 'broker_unavailable' };
   /**
    * CP-stm-092 P7: this provider's broker could not be built in this process, for a cause that
@@ -420,21 +426,18 @@ export interface EmbeddingProvider {
 /**
  * The (execution provider, dtype) binding a durable vector was produced under.
  *
- * **Deliberately the TABLED subset**, not the four-way `${ExecutionProvider}/${Dtype}` product
- * that `embedding/broker/execution-profile.ts` can express. `PROFILE_BINDINGS` enumerates the
- * two bindings SAMS accepts and characterizes; a value outside it is a binding whose corpus
- * semantics were never measured, so recording it would assert provenance the project cannot
- * support. `tests/contracts/schema.test.ts` pins this union, `PROFILE_BINDINGS`, and the
- * `vector_attribution` CHECK to one another, so a third binding cannot be tabled in code
- * without failing the build.
+ * Closed producing vocabulary, not the provider/dtype Cartesian product. A known label records
+ * provenance; numerical admission remains separate. CP-121's Linux label gained its VECTOR_BINDINGS
+ * and BINDING_ADMISSIONS rows together, with G1 evidence. Historical vector_attribution CHECKs stay ONNX-only;
+ * current vectors use vector_provenance, with no database binding CHECK to migrate.
  *
  * This module is host-pure by contract (`tests/static/embedding-host-purity.test.ts`), which
  * is why the vocabulary is repeated here rather than imported from the broker package.
  */
-export type ExecutionBinding = 'cpu/q8' | 'webgpu/fp16' | 'llamacpp-cuda/q8_0';
+export type ExecutionBinding = 'cpu/q8' | 'webgpu/fp16' | 'llamacpp-cuda/q8_0' | 'llamacpp-cuda-linux/q8_0' | 'llamacpp-vulkan/q8_0';
 
 /** Runtime form of {@link ExecutionBinding}, for validation and for the schema pin. */
-export const EXECUTION_BINDINGS: readonly ExecutionBinding[] = Object.freeze(['cpu/q8', 'webgpu/fp16', 'llamacpp-cuda/q8_0']);
+export const EXECUTION_BINDINGS: readonly ExecutionBinding[] = Object.freeze(['cpu/q8', 'webgpu/fp16', 'llamacpp-cuda/q8_0', 'llamacpp-cuda-linux/q8_0', 'llamacpp-vulkan/q8_0']);
 
 /**
  * Which inference path produced a durable vector.
@@ -705,8 +708,20 @@ export type ListedInjectionEntry = Pick<InjectionEntry,
 
 /** Host acquisition is outside core selection; unknown is not an empty configured list. */
 export type ConfiguredRoster =
-  | { status: 'known'; agents: Array<{ name: string; models: string[] }> }
+  | { status: 'known'; agents: Array<ConfiguredAgent> }
   | { status: 'unknown'; reason?: string };
+
+/** CP-stm-126 C4: one declared model of a roster agent, as a structured key beside its display string. */
+export interface RosterModelKey { model: string; alias?: string; variant?: string }
+
+export interface ConfiguredAgent {
+  name: string; models: string[];
+  /**
+   * CP-stm-126 C4: the agent's declared models (profiles in order, else its scalar model) as `provider/modelID` keys.
+   * Absent when the host supplied none (older test builders); empty when the agent inherits the session's model.
+   */
+  keys?: RosterModelKey[];
+}
 
 export interface StartCompositionContext { roster: ConfiguredRoster }
 
@@ -715,10 +730,27 @@ export type SnapshotRepresentation =
   | { kind: 'summary'; entry: ListedInjectionEntry };
 
 export interface SnapshotProfile {
+  /** Before CP-stm-126: the agent name. With the collaborators plan: the pair key `role:provider/model`. */
   name: string;
   models: string[];
   representation: SnapshotRepresentation;
   also: ListedInjectionEntry[];
+}
+
+/**
+ * CP-stm-126 §7: one line of an agent heading's Collaborators block. Cards, predecessor lines and not-yet-assessed lines
+ * are fixed text (session 4's 1(a)); a `profile` line renders its pair's written profile (a shortenable unit in
+ * `profiles`, matched by `pair`) with `agent_line` as its Agent: line; a predecessor's `summary` is a held summary unit.
+ */
+export type CollaboratorLine =
+  | { kind: 'text'; text: string }
+  | { kind: 'profile'; pair: string; agent_line: string }
+  | { kind: 'predecessor'; text: string; summary?: ListedInjectionEntry };
+
+export interface SnapshotCollaborators {
+  headings: Array<{ agent: string; lines: CollaboratorLine[] }>;
+  /** Unknown roster (§7.5): one compact line per mapped role; no bodies, no predecessor cards. */
+  unknown_roster?: string[];
 }
 
 export type RecordedEventKind = 'created' | 'revised' | 'status changed' | 'superseded' | 'merged' | 'invalidated';
@@ -822,6 +854,8 @@ export interface SessionStartSnapshot {
   roster_status: ConfiguredRoster['status'];
   profiles: SnapshotProfile[];
   without_profiles: Array<{ name: string; models: string[] }>;
+  /** CP-stm-126: present on compositions that group by agent and model; absent on plans built before it. */
+  collaborators?: SnapshotCollaborators;
   session_performance_count: number;
   pins: SnapshotRepresentation[];
   recent: SnapshotEvent[];
@@ -1101,7 +1135,9 @@ export type EmbeddingBrokerReason =
   | 'worker_failed'
   | 'model_unavailable'
   | 'unreachable'
-  | 'refused_profile';
+  | 'refused_profile'
+  | 'broker_absent_join_only'
+  | 'broker_join_only_invalid';
 
 /**
  * Closed unavailability reason set (§6.12). There is no
@@ -1153,6 +1189,9 @@ export type EmbeddingUnavailableReason =
  * `types.ts` keeps its no-`embedding/` dependency direction; the broker's
  * `BrokerCompositionRefusal` (`embedding/broker/production.ts`) is an alias of it.
  *
+ * - `embedding_root_invalid`: a supplied runtime/model root is not a valid absolute address.
+ * - `in_process_embedding_unsupported`: the shared v2 host requires the separate broker.
+ * - `broker_join_only_invalid`: the join-only setting is neither absent, empty nor `1`.
  * - `unsupported_platform`: no broker for this platform in this SAMS release.
  * - `unsupported_architecture`: `process.arch` is neither `x64` nor `arm64`.
  * - `untabled_provider`: `embedding_broker_execution_provider` has no unique tabled binding.
@@ -1161,6 +1200,9 @@ export type EmbeddingUnavailableReason =
  * - `dependency_manifest_unreadable`: the installed model packages' manifests were unreadable.
  */
 export type EmbeddingStartRefusalCause =
+  | 'embedding_root_invalid'
+  | 'in_process_embedding_unsupported'
+  | 'broker_join_only_invalid'
   | 'gpu_unsupported_platform'
   | 'unsupported_platform'
   | 'unsupported_architecture'
@@ -1395,6 +1437,31 @@ export interface WriteInput {
    * entry IDs. Intra-project only.
    */
   source_entry_id?: string;
+  /** CP-stm-128: the entry's links, its whole set (§3.1). Validated in core, whatever a host's schema says. */
+  links?: LinkInputItem[];
+}
+
+/** CP-stm-128: one link as a caller gives it; core validates every field and names any it does not define. */
+export interface LinkInputItem {
+  rel?: string; entry?: string; file?: string; citation?: string;
+  at?: string; quote?: string; checked?: string; note?: string;
+  [field: string]: unknown;
+}
+/** CP-stm-128: a `links_change.remove` item: one target, optionally narrowed by `rel`, `at` or `quote`. */
+export interface LinkRemoveItem {
+  entry?: string; file?: string; citation?: string; rel?: string; at?: string; quote?: string;
+  [field: string]: unknown;
+}
+/** CP-stm-128: links to add and remove, saying nothing about the others. */
+export interface LinksChange {
+  add?: LinkInputItem[];
+  remove?: LinkRemoveItem[];
+  [field: string]: unknown;
+}
+/** CP-stm-128: the two link arguments of the revision tools; never both. */
+export interface LinkArguments {
+  links?: LinkInputItem[];
+  links_change?: LinksChange;
 }
 
 /** CP-stm-106: only a saved entry without a stored vector carries this note. */
@@ -1431,6 +1498,8 @@ export interface WriteOutput extends WriteEmbeddingNotes {
   compact_summary_status?: CompactSummaryStatus;
   warnings?: string[];
   similar_entries?: SimilarEntrySuggestion[];
+  /** CP-stm-128: present only when there is something to report about links (§3.3). */
+  links?: LinksResult;
 }
 
 export type CompactSummaryStatus = 'content_passthrough' | 'agent_generated' | 'pending';
@@ -1457,7 +1526,7 @@ export interface ContentEdit { op: ContentEditOp; old_text?: string; new_text?: 
 export interface ContentEditReceipt { applied: number; chars_before: number; chars_after: number; line_endings_normalized?: true }
 
 /** sams_update input (§4.1) */
-export interface UpdateInput {
+export interface UpdateInput extends LinkArguments {
   entry_id: string;
   version: number;
   valid_at?: string;
@@ -1494,12 +1563,14 @@ export interface UpdateOutput extends Pick<WriteEmbeddingNotes, 'embedding'> {
   fields_changed: string[];
   history_id: number;
   warnings?: string[];
+  /** CP-stm-128: present only when there is something to report about links (§3.3). */
+  links?: LinksResult;
   /** CP-stm-096 P9: present only when content_edits changed the stored body. */
   content_edits?: ContentEditReceipt;
 }
 
 /** sams_supersede input (§4.1) */
-export interface SupersedeInput {
+export interface SupersedeInput extends LinkArguments {
   entry_id: string;
   /** Exactly one of new_content and content_edits is given (CP-stm-096 P3). */
   new_content?: string;
@@ -1558,6 +1629,8 @@ export interface SupersedeOutput extends Pick<WriteEmbeddingNotes, 'embedding'> 
   /** CP-stm-090 B-D: present only when different_subject was supplied; false when it was true, so the old entry's ratings do not count for the successor. */
   subject_continues?: boolean;
   warnings?: string[];
+  /** CP-stm-128: present only when there is something to report about links (§3.3). */
+  links?: LinksResult;
   /** CP-stm-096 P9: present whenever content_edits built the successor. */
   content_edits?: ContentEditReceipt;
 }
@@ -1568,7 +1641,7 @@ export interface SuccessorField<T> {
 }
 
 /** sams_merge input (§4.1) */
-export interface MergeInput {
+export interface MergeInput extends LinkArguments {
   content: string;
   source_entry_ids: string[];
   compact_summary?: string;
@@ -1600,6 +1673,8 @@ export interface MergeOutput extends Pick<WriteEmbeddingNotes, 'embedding'> {
   /** CP-stm-090 B-D: present only when different_subject was supplied; false when it was true, so the sources' ratings do not count for the merged entry. */
   subject_continues?: boolean;
   warnings?: string[];
+  /** CP-stm-128: present only when there is something to report about links (§3.3). */
+  links?: LinksResult;
 }
 
 /** sams_get_state input (§5.1) */
@@ -1708,6 +1783,15 @@ export interface StateReplacementInfo {
   superseded_via: 'supersede' | 'merge' | null;
   current_successor: string | null;
 }
+/** Optional host projection; omitted by v1. No legacy liveness fields are implied. */
+export interface StatusHostView {
+  sessionPipeline: { host: 'v2'; indexing: 'inactive' | 'active'; observation: string };
+  sessionIndexing: { active: boolean; existing_indexes: 'read-only' | 'writable'; observation: string };
+  sessionReconciliation?: (db: import('bun:sqlite').Database) => unknown;
+  configuration: { mode: 'read-only'; observation: string;
+    sources: Array<{ layer: string; path: string; state: string; missing_keys?: string[] }>;
+    ignored_keys?: string[]; ignored?: string };
+}
 export interface StatusInput {
   projects?: string[];
   /** CP-stm-104: with a value (1-42), sams_status returns the Search Console for that many days instead. */
@@ -1745,6 +1829,7 @@ export interface ProjectStatusReport {
     session_numbers_ahead: number | 'unknown'; session_numbers_error?: string };
   maintenance: Record<string, unknown> | 'no record';
   session_index: {
+    indexing?: StatusHostView['sessionIndexing'];
     session_embedding_cursor: string | null; by_embedding_status: Record<string, number>;
     /** Recorded health of the last run of any kind, not a claim about a run currently in progress. */
     last_run: SessionIndexRunHealth;
@@ -1774,6 +1859,7 @@ export interface ProjectStatusReport {
    */
   embedding_service?: 'unknown' | {
     available: boolean; reason?: string; since?: string;
+    explanation?: string; model_id?: string; dimensions?: number; missing_artifacts?: readonly string[];
     source?: 'this_provider' | 'realm'; detail?: string; detail_unknown?: string;
     startup_detail?: EmbeddingStartupDetail; setup_action?: string;
     /** CP-stm-106: computer policy and observed service are different facts. */
@@ -1781,9 +1867,12 @@ export interface ProjectStatusReport {
     gpu?: Record<string, unknown>;
     /** CP-stm-108 C17: one line per embedding model in play, once a second model is (2.14). */
     models?: string[];
+    /** CP-stm-121: immutable running default, latest check and next-start qualification (Linux only). */
+    default_selection?: string;
   };
   /** CP-stm-106: project data, compared with this process's actually observed space, if any. */
   vector_provenance?: Record<string, unknown>;
+  configuration?: StatusHostView['configuration'];
   session_pipeline?: unknown;
   /**
    * CP-stm-094 A (local project only): the selected federation (`selected`, `disabled`,
@@ -1817,7 +1906,17 @@ export interface CurationReport {
   long_limits: CandidateClassReport<CurationEntry>;
   untagged_limits: number | { error: string };
   scoped_without_triggers: number | { error: string };
+  /** CP-stm-119 C3: the items the state-manager Maintenance notice lists, and its switch. */
+  maintenance: MaintenanceCurationReport;
 }
+
+/** CP-stm-119 C3: one notice kind — every eligible item counted, the first ten IDs in stable order (display form). */
+export type MaintenanceKindReport = { count: number; ids: string[] } | { error: string };
+/**
+ * CP-stm-119 C3: open to-dos unchanged for 30 days or more; standing limits without a reach tag or scoped without
+ * triggers; `notice` is the resolved `maintenance_notice` switch for the own project, 'unknown' for a foreign one.
+ */
+export interface MaintenanceCurationReport { todos: MaintenanceKindReport; limits: MaintenanceKindReport; notice: boolean | 'unknown' }
 
 /**
  * CP-stm-088 r3 D1: a project's sampled session-start fit and the assessments of it. Sizes are rendered tokens.

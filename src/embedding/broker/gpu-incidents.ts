@@ -13,12 +13,12 @@ export const GPU_INCIDENT_CAUSES = ['gpu_out_of_memory', 'device_removed', 'devi
   'driver_timeout', 'adapter_unavailable', 'other_gpu_runtime', 'none', 'port_unavailable'] as const;
 export type GpuIncidentCause = typeof GPU_INCIDENT_CAUSES[number];
 /** CP-stm-108 C19: incidents are binding-typed; the engine binding joins CP-106's. */
-export const GPU_INCIDENT_BINDINGS = ['webgpu/fp16', 'llamacpp-cuda/q8_0'] as const;
+export const GPU_INCIDENT_BINDINGS = ['webgpu/fp16', 'llamacpp-cuda/q8_0', 'llamacpp-cuda-linux/q8_0', 'llamacpp-vulkan/q8_0'] as const;
 export type GpuIncidentBinding = typeof GPU_INCIDENT_BINDINGS[number];
 /** CP-stm-108 2.2.5: the engine worker's closed failure line, `worker: llama_failure=<kind> cause=<cause>`. */
 export const LLAMA_FAILURE_KINDS = ['model_setup_refused', 'insufficient_gpu_memory', 'gpu_incident', 'port_unavailable'] as const;
 export type LlamaFailureKind = typeof LLAMA_FAILURE_KINDS[number];
-export const LLAMA_SETUP_CAUSES = ['platform', 'artifact', 'missing_flag', 'device', 'settings', 'offload', 'sentinel', 'tokenizer'] as const;
+export const LLAMA_SETUP_CAUSES = ['platform', 'artifact', 'missing_flag', 'device', 'settings', 'offload', 'sentinel', 'tokenizer', 'system_config', 'runtime_library', 'binding_not_admitted'] as const;
 export type LlamaSetupCause = typeof LLAMA_SETUP_CAUSES[number];
 export interface LlamaFailureFact {
   readonly kind: LlamaFailureKind;
@@ -80,9 +80,14 @@ const PATTERNS: readonly [GpuIncidentCause, RegExp][] = [
   ['adapter_unavailable', /(?:no|unable to (?:find|create)|failed to (?:find|create)) .*adapter|adapter.*unavailable|requestadapter.*(?:fail|null)/i],
   ['other_gpu_runtime', /webgpu|dxgi|dxil|d3d12|gpu(?:device|validation|error)|cuda|cudnn/i],
 ];
+const VULKAN_PATTERNS: readonly [GpuIncidentCause, RegExp][] = PATTERNS.map(([cause, pattern]) => [cause,
+  cause === 'gpu_out_of_memory' ? new RegExp(`${pattern.source}|VK_ERROR_OUT_OF_(?:DEVICE|HOST)_MEMORY|ErrorOutOfDeviceMemory`, 'i')
+    : cause === 'device_removed' ? new RegExp(`${pattern.source}|VK_ERROR_DEVICE_LOST|ErrorDeviceLost`, 'i')
+      : cause === 'other_gpu_runtime' ? new RegExp(`${pattern.source}|vulkan|vk_error_`, 'i') : pattern]);
 
 /** Fixed-size work windows even for a no-newline burst; only 256 bytes survive a feed. */
 export class GpuStderrClassifier {
+  constructor(private readonly provider?: 'llamacpp-vulkan') {}
   private carry = new Uint8Array(0);
   private classified: GpuIncidentCause = 'none';
   private fatal: FatalClass = 'unknown';
@@ -95,7 +100,7 @@ export class GpuStderrClassifier {
       window.set(this.carry); window.set(part, this.carry.length);
       // ASCII patterns need no persistent decoder or Unicode payload.
       const text = Buffer.from(window).toString('latin1');
-      for (const [cause, pattern] of PATTERNS) {
+      for (const [cause, pattern] of this.provider === 'llamacpp-vulkan' ? VULKAN_PATTERNS : PATTERNS) {
         if (pattern.test(text) && (this.classified === 'none' || this.classified === 'other_gpu_runtime')) {
           this.classified = cause;
           break;

@@ -79,8 +79,8 @@ test('U1 ca56 real open/runner/B1 reads genuine 17 and migrated 18 without reset
     db.query('INSERT INTO vec_state_entries(rowid,content_embedding) VALUES(1,?)').run(vector);
     db.close(); db = oldDatabase.openDatabase(path);
     expect(oldMigrations.initializeProjectDatabase(db).migrationResult).toMatchObject({ success: true, applied: [], current_version: 17 });
-    // CP111's 19, CP113's additive observation 20 and CP108's schema-only 21 follow 18 on the same open.
-    expect(initializeProjectDatabase(db).migrationResult).toMatchObject({ success: true, applied: [18, 19, 20, 21], current_version: 21 });
+    // CP111's 19, CP113's additive observation 20, CP108's schema-only 21, CP-stm-126's 22 and CP-stm-128's 23 follow 18 on the same open.
+    expect(initializeProjectDatabase(db).migrationResult).toMatchObject({ success: true, applied: [18, 19, 20, 21, 22, 23], current_version: 23 });
     expect(loadExtensions(db).vecLoaded).toBe(true); applyVecSchema(db);
     const attribution = { binding: 'webgpu/fp16', modelArtifactManifest: 'u1-model', tokenizerArtifactManifest: 'u1-tokenizer' };
     expect(storeVector(db, { table: 'vec_state_entries', rowid: 1, sourceText: 'rollback input', vector, attribution, path: 'scalar', replace: true }).stored).toBe(true);
@@ -90,8 +90,8 @@ test('U1 ca56 real open/runner/B1 reads genuine 17 and migrated 18 without reset
     db.close(); db = oldDatabase.openDatabase(path); expect(oldDatabase.loadExtensions(db).vecLoaded).toBe(true);
     // Match ca56 plugin/index.ts:353-374: B1 precedes the migration runner.
     expect(oldSchema.ensureIndexTables(db, { vecLoaded: true }).outcome).toBe('present');
-    // The database now stands at 21; the rollback runner reads it as current and applies nothing.
-    expect(oldMigrations.initializeProjectDatabase(db).migrationResult).toMatchObject({ success: true, applied: [], current_version: 21 });
+    // The database now stands at 23 (CP-stm-128); the rollback runner reads it as current and applies nothing.
+    expect(oldMigrations.initializeProjectDatabase(db).migrationResult).toMatchObject({ success: true, applied: [], current_version: 23 });
     expect(snapshot()).toBe(before);
     expect(new Float32Array(db.query<any, []>('SELECT content_embedding FROM vec_state_entries WHERE rowid=1').get().content_embedding.buffer)[0]).toBe(1);
     expect(getEligibleVector(db, 'vec_state_entries', 1, spaceFromAttribution(attribution))).toEqual(vector);

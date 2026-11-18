@@ -22,7 +22,7 @@ import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 const root = createIsolatedTestDir('cp108-setup-refusal');
 let ordinal = 0;
-const directory = (name: string) => { const d = join(root, `${++ordinal}-${name}`); mkdirSync(d, { recursive: true }); return d; };
+const directory = (name: string) => { const d = join(root, `${++ordinal}-${name}`); mkdirSync(d, { recursive: true, mode: 0o700 }); return d; };
 const sleep = (ms = 5) => new Promise<void>(resolve => setTimeout(resolve, ms));
 afterEach(() => { resetSpaceHealthForTests(); __resetEmbeddingBrokerSlotForTests(); });
 
@@ -154,7 +154,7 @@ describe('CP108 2.2.5: the refusal record and its retry rule', () => {
     const tool = () => ({ embeddingMode: 'gpu', modelId: 'n', dimensions: 768 } as unknown as EmbeddingProvider);
     const r = join(directory('realm'), 'R'), t = tool();
     registerSpaceContext([t], { embeddingMode: 'gpu', runtimeRoot: r, realmShared: true });
-    const dir = spaceRuntimeDirectory(r, QWEN3_8B_SPACE); mkdirSync(dir, { recursive: true });
+    const dir = spaceRuntimeDirectory(r, QWEN3_8B_SPACE); mkdirSync(dir, { recursive: true, mode: 0o700 });
     spaceAvailabilityHooks(QWEN3_8B_SPACE.spaceId).enterUnavailable('broker_unavailable', 1, 1);
     // Control first: no record, no CP-106 schedule -> due -> the call is admitted as the attempt.
     const due = providerForSpace(t, QWEN3_8B_SPACE.spaceId);
@@ -176,7 +176,7 @@ async function watchedRoot(name: string) {
   await sleep();
   const t = tool(), options = { embeddingMode: 'gpu' as const, runtimeRoot, modelsRoot, realmShared: true };
   registerSpaceContext([t], options);
-  const dir = spaceRuntimeDirectory(runtimeRoot, QWEN3_8B_SPACE); mkdirSync(dir, { recursive: true });
+  const dir = spaceRuntimeDirectory(runtimeRoot, QWEN3_8B_SPACE); mkdirSync(dir, { recursive: true, mode: 0o700 });
   /** Re-copy a file keeping its old modified time, as Explorer or robocopy /COPY:DAT does. */
   const recopy = (file: string) => { rmSync(file); writeFileSync(file, 'synthetic'); utimesSync(file, old, old); };
   return { t, options, dir, files, recopy };
@@ -236,14 +236,17 @@ describe('CP108 S1-01: a latched setup refusal is retried after a watched file c
 describe('CP108 S1-02: a port exhaustion stays on CP-106\'s counted path and names itself in the incident', () => {
   test('host facts carry port_unavailable into the incident log; setup refusal is not taken; OOM control keeps its cause', () => {
     const dir = directory('port-incident'), at = Date.now();
-    const facts = (failure: LlamaFailure) => {
+    const facts = (failure: LlamaFailure, platform: 'win32' | 'linux' = 'win32') => {
       const classifier = new GpuStderrClassifier(); classifier.feed(Buffer.from(failure.stderrLine()));
-      const receiver = { effectiveProvider: 'llamacpp-cuda', lastIncident: { workerGeneration: 'c'.repeat(32), retiring: false,
+      const receiver = { effectiveProvider: 'llamacpp-cuda', deps: { custody: { platform } }, lastIncident: { workerGeneration: 'c'.repeat(32), retiring: false,
         readyAtMs: null, requestsServed: 0, inFlight: null, exitCode: 73, stderr: { classifier } } };
       return { facts: BrokerWorkerHost.prototype.gpuFailureFacts.call(receiver as never)!,
         refusal: BrokerWorkerHost.prototype.setupRefusal.call(receiver as never) };
     };
     const port = facts(new LlamaFailure('port_unavailable')), oom = facts(new LlamaFailure('gpu_incident', 'gpu_out_of_memory'));
+    expect(port.facts.binding).toBe('llamacpp-cuda/q8_0'); // Windows label preserved
+    const linux = facts(new LlamaFailure('port_unavailable'), 'linux');
+    expect(linux.facts.binding).toBe('llamacpp-cuda-linux/q8_0'); expect(linux.facts.cause).toBe('port_unavailable'); expect(linux.refusal).toBeNull();
     expect(port.refusal).toBeNull(); expect(port.facts.cause).toBe('port_unavailable');
     expect(oom.refusal).toBeNull(); expect(oom.facts.cause).toBe('gpu_out_of_memory');
     for (const f of [port.facts, oom.facts]) {

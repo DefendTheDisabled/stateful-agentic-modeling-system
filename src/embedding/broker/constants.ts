@@ -38,6 +38,7 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { BINDING_COSTS, bindingCostFor } from '../binding-cost.js';
+import { embeddingRootOverride } from './runtime-root.js';
 
 import {
   EMBEDDING_QUERY_TIMEOUT_MS,
@@ -85,6 +86,8 @@ import type { RequestKind, ServiceClass } from './protocol.js';
  * predicate in this codebase skips explicitly.
  */
 export function resolveModelsRoot(): string {
+  const supplied = embeddingRootOverride('SAMS_MODELS_ROOT');
+  if (supplied) return supplied;
   const cacheBase = process.env.XDG_CACHE_HOME
     || (process.platform === 'win32'
       ? (process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'))
@@ -320,6 +323,8 @@ export interface ProfileBatchCost {
   readonly perItemMs: number;
   /** The run that produced it. A constant without this is indistinguishable from a guess. */
   readonly provenance: string;
+  /** CP-stm-108: {@link BindingCost.queryWaitFloorMs}; absent = the formula alone. */
+  readonly queryWaitFloorMs?: number;
 }
 
 /**
@@ -331,7 +336,8 @@ export interface ProfileBatchCost {
  * agreement is asserted by an arm instead.
  */
 export const PROFILE_BATCH_COST: ReadonlyMap<string, ProfileBatchCost> = new Map(
-  BINDING_COSTS.map(cost => [cost.binding, { perItemMs: cost.perItemMs, provenance: cost.provenance }]));
+  BINDING_COSTS.map(cost => [cost.binding, { perItemMs: cost.perItemMs, provenance: cost.provenance,
+    ...(cost.queryWaitFloorMs !== undefined ? { queryWaitFloorMs: cost.queryWaitFloorMs } : {}) }]));
 
 /** The fixed part: dispatch, framing and queueing, plus the incumbent's scalar floor. The
  *  measurement puts per-request overhead near 18 ms (N=1 at 64 chars costs 24.7 ms against a
@@ -540,10 +546,11 @@ export function foregroundBudgetMs(
   itemCount: number,
   binding: string,
 ): number {
-  return Math.min(
-    baseBudgetMs(kind, itemCount, binding) + chunkWorstMs(binding),
-    REMAINING_BUDGET_MAX_MS,
-  );
+  const formula = baseBudgetMs(kind, itemCount, binding) + chunkWorstMs(binding);
+  // CP-stm-108 (ISC 16072): a binding may raise, never lower, its query wait; both the client's wait and the
+  // supervisor's `expiresAt` derive from this number, so stale work is still dropped at the raised bound.
+  const floor = kind === 'query' ? PROFILE_BATCH_COST.get(binding)?.queryWaitFloorMs : undefined;
+  return Math.min(floor === undefined ? formula : Math.max(formula, floor), REMAINING_BUDGET_MAX_MS);
 }
 
 /**

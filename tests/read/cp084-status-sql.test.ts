@@ -619,8 +619,13 @@ test('[CHANGE T-D2] SQL execution and confusable policy refusals have different 
   const registered=tools(db);
   expect(JSON.parse(await registered.sams_sql.execute({query:'SELECT nonexistent FROM state_entries'},ctx)).code).toBe('SQL_ERROR');
   const refused=JSON.parse(await registered.sams_sql.execute({query:'DELETE FROM state_entries'},ctx));expect(refused.code).toBe('SQL_REFUSED');expect(refused.violation).toBeDefined();
-  const fk=JSON.parse(await registered.sams_sql.execute({query:"INSERT INTO session_agents(session_id,agent_id) VALUES ('absent','agent')",mode:'write',write_tables:['session_agents']},ctx));
-  expect(fk.code).toBe('SQL_ERROR');expect(fk.error).toContain("session_id is absent from this project's sessions table");expect(fk.error).toContain('separately authorized maintenance');
+  // CP-stm-126: session_agents left ordinary write mode, and with it this table's foreign-key diagnostic. A write-mode
+  // execution failure (a CHECK on an allowed enrichment column) stays SQL_ERROR; the confusable session_agents write is a refusal.
+  db.exec("INSERT INTO delegation_events (delegation_id, session_id, caller_agent_id, outcome_status) VALUES ('cp126-check', 's', 'principal', 'completed')");
+  const check=JSON.parse(await registered.sams_sql.execute({query:'UPDATE delegation_events SET quality_score = 2 WHERE delegation_id = ?',params:['cp126-check'],mode:'write',write_tables:['delegation_events']},ctx));
+  expect(check.code).toBe('SQL_ERROR');expect(check.error).toContain('CHECK');
+  const assessment=JSON.parse(await registered.sams_sql.execute({query:"INSERT INTO session_agents(session_id,agent_id) VALUES ('absent','agent')",mode:'write',write_tables:['session_agents']},ctx));
+  expect(assessment.code).toBe('SQL_REFUSED');expect(assessment.error).toContain('sams_assessment');
 });
 for(const rollback of [false,true]) test(`[CHANGE T-D3] maintenance ${rollback?'row-cap rollback':'commit'} retains director beside gate/status/before-image and executing attribution`, async () => {
   seed(db,1);seed(db,2);const registered=tools(db);
@@ -648,7 +653,10 @@ for (const site of ['maintenance','manifest','project-meta','validation-finding'
       if(site==='federation-read') input={target:'federation',query:'SELECT missing_column FROM projects'};
       if(site==='federation-write') input={target:'federation',mode:'write',query:"INSERT INTO project_groups(name) VALUES (NULL)",write_tables:['project_groups']};
       if(site==='project-read') input={query:'SELECT missing_column FROM state_entries'};
-      if(site==='ordinary-write') input={mode:'write',query:'INSERT INTO session_agents(session_id,agent_id) VALUES (?,NULL)',params:[ctx.sessionID],write_tables:['session_agents']};
+      if(site==='ordinary-write') { // CP-stm-126: session_agents is no longer an ordinary write table; a CHECK on an allowed enrichment column fails instead
+        db.exec("INSERT INTO delegation_events (delegation_id, session_id, caller_agent_id, outcome_status) VALUES ('cp126-check', 's', 'principal', 'completed')");
+        input={mode:'write',query:'UPDATE delegation_events SET quality_score = 2 WHERE delegation_id = ?',params:['cp126-check'],write_tables:['delegation_events']};
+      }
       if(['maintenance','manifest','project-meta','validation-finding'].includes(site)) db.exec("CREATE TRIGGER cp084_abort_audit BEFORE INSERT ON tool_write_log BEGIN SELECT RAISE(ABORT,'fixture audit fault'); END");
       const before=snapshot(db);
       const fixedSessionManager={getOrCreateSession(){return {context:{session_id:ctx.sessionID,agent_name:ctx.agent,session_index:25}};}};

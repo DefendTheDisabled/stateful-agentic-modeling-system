@@ -152,19 +152,24 @@ describe('CP-stm-088 C2/C3/C6/C7 - legend, opening, footer and wrapper', () => {
 });
 
 describe('CP-stm-088 C4 - each collaborator once, with its configured name and models', () => {
-  test('full and summary profiles carry an Agent line under their own heading; agents without a profile are one list', async () => {
-    seed(1, { type: 'agent_state', section: 'Performance Patterns', subject: 'associate-x', title: 'Associate-X' });
-    seed(2, { type: 'agent_state', section: 'Performance Patterns', subject: 'associate-x', title: 'Older X', created: '2026-09-01 00:00:00' });
-    const roster: ConfiguredRoster = { status: 'known', agents: [{ name: 'associate-x', models: ['a: p/m (max)', 'b: p/n'] },
-      { name: 'no-profile', models: ["inherits the session's model"] }, { name: 'also-none', models: ['p/q'] }] };
+  // CP-stm-126 replaces C4's per-agent form: profiles are per agent:model pair, each roster agent heads its own block (no
+  // separate list of agents without a profile), and the Agent line carries the pair's model and evidence card.
+  test('full and summary profiles carry an Agent line under their own heading; each roster agent heads its own block', async () => {
+    seed(1, { type: 'agent_state', section: 'Performance Patterns', subject: 'associate:p/m', title: 'Associate-X' });
+    seed(2, { type: 'agent_state', section: 'Performance Patterns', subject: 'associate:p/m', title: 'Older X', created: '2026-09-01 00:00:00' });
+    const roster: ConfiguredRoster = { status: 'known', agents: [{ name: 'associate', models: ['a: p/m (variant max)', 'b: p/n'],
+      keys: [{ model: 'p/m', alias: 'a', variant: 'max' }, { model: 'p/n', alias: 'b' }] },
+      { name: 'no-profile', models: ["inherits the session's model"], keys: [] }, { name: 'also-none', models: ['p/q'], keys: [{ model: 'p/q' }] }] };
     const full = formatStateBlock(await select({ roster }));
-    expect(full).toContain('### p:1 · Associate-X · agent_state · 13d ago\nAgent: associate-x — a: p/m (max), b: p/n\n<entry id="p:1">');
+    expect(full).toContain('**associate**\n### p:1 · Associate-X · agent_state · 13d ago\nAgent: associate · a = m (p, variant max) · not yet assessed here\n<entry id="p:1">');
     expect(full).toContain('</entry>\nalso: p:2 Older X');
-    expect(full).not.toContain('- associate-x —');
-    expect(full).toContain("Configured agents without a profile:\n- no-profile — inherits the session's model\n- also-none — p/q\n\nSession Performance records (assessments of single sessions): 0;");
+    expect(full).toContain('- not yet assessed here: b = n (p)');
+    expect(full).toContain("**no-profile**\n- inherits the session's model\n**also-none**\n- not yet assessed here: q (p)\n\nSession Performance records (assessments of single sessions): 0;");
+    expect(full).not.toContain('Configured agents without a profile');
     const summary = formatStateBlock(await select({ roster, budget: 1 }));
-    expect(summary).toContain('- p:1 · Associate-X · agent_state · 13d ago — Summary 1\nAgent: associate-x — a: p/m (max), b: p/n\nalso: p:2 Older X');
+    expect(summary).toContain('- p:1 · Associate-X · agent_state · 13d ago — Summary 1\nAgent: associate · a = m (p, variant max) · not yet assessed here\nalso: p:2 Older X');
     const unknown = formatStateBlock(await select({ roster: { status: 'unknown' } }));
-    expect(unknown).toContain('Agent: associate-x — model configuration unknown\n<entry id="p:1">');
+    expect(unknown).toContain('- associate: no rated attributed assessments · per-model profiles p:1 (m)');
+    expect(unknown).not.toContain('<entry id="p:1">');
   });
 });

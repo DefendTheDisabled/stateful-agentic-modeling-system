@@ -31,7 +31,8 @@ const text = (path: string): string => readFileSync(path, 'utf8').replace(/\r\n/
 /** Approved current descriptions (CP-stm-075 C07.1–C07.5 and C08), as decoded values. */
 const SKILL_DESCRIPTIONS = {
   'sams-state-update':
-    'Recognize and synthesize state-worthy understanding for persistence. Load before tasking state-manager, or when state-manager gathers session data for entry.',
+    // CP-stm-131 via session 5's overlay (K05) adds "derivations"; the v2 line's source description.
+    'Recognize and synthesize state-worthy understanding for persistence. Load before tasking state-manager. State-manager loads it only where its instructions name it: extracting from session history, upkeep items, derivations, working_model or guide writes.',
   'sams-schema':
     'SAMS DDL and SQL patterns. State-manager: load for `sams_sql` investigation, analysis, audit, or registry management.',
   'state-migration':
@@ -360,6 +361,15 @@ describe('CP-stm-085 Stage 2: one session-start model curation method, called by
       [
         join(SAMS_ROOT, 'src', 'templates', 'skills', 'sams-state-update', 'references', 'working-model-curation.md'),
         join(STAGING_ROOT, 'skills', 'sams-state-update', 'references', 'working-model-curation.md'),
+      ],
+      // CP-stm-119: the directors' skill (T3) and the new maintenance reference (T2) are mirrored byte for byte.
+      [
+        join(SAMS_ROOT, 'src', 'templates', 'skills', 'sams-state-update', 'SKILL.md'),
+        join(STAGING_ROOT, 'skills', 'sams-state-update', 'SKILL.md'),
+      ],
+      [
+        join(SAMS_ROOT, 'src', 'templates', 'skills', 'sams-state-update', 'references', 'maintenance.md'),
+        join(STAGING_ROOT, 'skills', 'sams-state-update', 'references', 'maintenance.md'),
       ],
     ] as const;
     for (const [source, staging] of pairs) {

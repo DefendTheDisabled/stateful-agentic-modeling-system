@@ -1,6 +1,6 @@
 /** CP-stm-084: on-demand integrity/curation observations, with no repair or consumption. */
-import type { Database } from 'bun:sqlite';
-import type { EmbeddingProvider, StatusInput, ProjectStatusReport, SessionIndexRunHealth, SessionScopeStatus } from '../types.js';
+import { Database as SqliteDatabase, type Database } from 'bun:sqlite';
+import type { EmbeddingProvider, StatusInput, ProjectStatusReport, StatusHostView, SessionIndexRunHealth, SessionScopeStatus } from '../types.js';
 import { catalogShape, getOnce } from '../session/session-directory.js';
 import { countUnclassifiedSessions, readScopeProgress } from '../session/session-classification.js';
 import { ENTRY_TYPES } from '../types.js';
@@ -20,17 +20,26 @@ import {
   SEARCH_COVERAGE_FORMAT, SEARCH_COVERAGE_TOKENIZER, SEARCH_COVERAGE_TABLES, SEARCH_COVERAGE_TRIGGERS,
 } from '../core/search-coverage-schema.js';
 import { searchObservationProcessCounters } from '../plugin/search-observations.js';
+import { owlCorpusStatus } from './search-owl-corpus.js';
 import { fileSearchObservationProcessCounters } from '../plugin/search-observations.js';
 import { fileSearchObservationAge, fileSearchRetentionLimits } from '../plugin/file-search-retention.js';
 import { FILE_SEARCH_OBSERVATION_REVIEW_BYTES } from '../constants.js';
 import type { SamsConfig } from '../plugin/config.js';
 import { projectConsole, fitBody, clip, CONSOLE_MAX_DAYS, CONSOLE_FULL_PROJECTS, CONSOLE_PROJECT_MAX_BYTES } from '../console/console.js';
-import { gpuStatus, gpuStatusSetupAction, legacyFamilyRole, spaceModelLines, vectorStatus, type SpaceStatusContext } from './embedding-status.js';
+import { engineServiceAvailability, gpuStatus, gpuStatusSetupAction, legacyFamilyRole, spaceModelLines, vectorStatus, type SpaceStatusContext } from './embedding-status.js';
+import { defaultSelectionStatusText, modelName } from '../embedding/visibility.js';
+import { readDefaultSelectionFacts } from '../embedding/default-selection.js';
+import { dirname } from 'node:path';
 import { fileIndexStatus } from './file-index-status.js';
 import { unembeddableCounts } from '../embedding/unembeddable.js';
+import { readVectorConsumer } from '../embedding/space-families.js';
+import { llamaRequestSpace } from '../embedding/space-readers.js';
+import { owlParamsForSpace } from './search-owl-production.js';
+import { majorityQualifiedSpace } from '../core/scope-space.js';
 import type { FileScopeConfig } from '../files/scope.js';
 
 export interface StatusDeps {
+  statusHostView?: StatusHostView;
   readDb: Database;
   federationDb: Database | null;
   federationReadDb?: Database | null;
@@ -41,11 +50,14 @@ export interface StatusDeps {
   sessionPipeline?: SessionPipelineState;
   /** CP-stm-104: the host's stored sessions, read by the console's SAMS check funnel; absent → funnel unknown. */
   sessionDb?: Database | null;
-  /** CP-stm-104: the console honours the resolved read-output budget and reports the repair_offers switch. */
-  resolvedConfig?: { read_output_max_bytes?: number; repair_offers?: boolean } & Partial<FileScopeConfig>
+  /** Native host-store reads for the console only; never used by v1 session consumers. */
+  funnelHost?: import('../console/funnel.js').FunnelInput['funnelHost'];
+  /** CP-stm-104: the console honours the resolved read-output budget and reports the repair_offers switch; CP-stm-119
+   *  curation reports the maintenance_notice switch. */
+  resolvedConfig?: { read_output_max_bytes?: number; repair_offers?: boolean; maintenance_notice?: boolean } & Partial<FileScopeConfig>
     & Partial<Pick<SamsConfig, 'file_search_observation_active_days' | 'file_search_observation_min_rows'>>
     // CP-stm-108 C17: this computer's space selection and mode, and this window's transport.
-    & Partial<Pick<SamsConfig, 'embedding_gpu_space' | 'embedding_retired_spaces' | 'embedding_mode' | 'embedding_broker_enabled'>>;
+    & Partial<Pick<SamsConfig, 'embedding_gpu_space' | 'embedding_retired_spaces' | 'embedding_mode' | 'embedding_mode_key' | 'embedding_broker_enabled' | 'embedding_gpu_space_explicit'>>;
 }
 
 /** CP-stm-108: what the per-consumer report needs from the resolved configuration; service facts for the local project only. */
@@ -189,6 +201,8 @@ function searchStatus(db: Database, local: boolean, anomalies: string[]): Record
     word_match_index: index,
     observations,
     ...(local ? { this_process: { ...searchObservationProcessCounters,
+      // CP-stm-120 M2: OWL's retained corpora in this process (resident estimates, not measured memory).
+      owl_corpus: owlCorpusStatus(db),
       observation: 'Known to this process since it started; other windows are not counted.' } } : {}),
   };
 }
@@ -210,6 +224,63 @@ function fileObservationStatus(db: Database, local: boolean, deps: StatusDeps): 
   } finally { stmt.finalize(); }
   return { retained, ...(local ? { limits: fileSearchRetentionLimits(deps.resolvedConfig), this_process: { ...fileSearchObservationProcessCounters } } : {}),
     observation: 'Logical payload bytes only. Active days are UTC dates with a SAMS session; rows/day spans the oldest retained row through now. Process counts cover only this process. Raising a retention limit does not restore deleted rows.' };
+}
+
+/** CP-stm-132: the busy wait for one federation project's metadata read in the space inventory (ms). */
+export const SPACE_INVENTORY_BUSY_MS = 100;
+/** Registry admission and existence (resolveRegisteredReadProject), then a plain read-only open: the inventory reads one
+ * ordinary table, so no extension is loaded. Throws when the project cannot be opened. */
+function openInventoryMember(fed: Database, id: string): Database {
+  const project = resolveRegisteredReadProject(fed, id);
+  const member = new SqliteDatabase(project.dbPath, { readonly: true });
+  try { member.exec('PRAGMA query_only = ON'); member.exec(`PRAGMA busy_timeout = ${SPACE_INVENTORY_BUSY_MS}`); return member; }
+  catch (error) { member.close(); throw error; }
+}
+type InventoryMember = { id: string; name: string; state: string | null; files: string | null } | { id: string; name: string; unreadable: string };
+/**
+ * CP-stm-132 minimum Part A: per searched consumer (entries, files), the qualified space most active federation projects
+ * are active in and the projects that are not; and the projects whose space metadata could not be read. Report-only: a
+ * snapshot at this status call from each project's vector_consumers row; a project that cannot be read is listed and never
+ * fails the report. Sessions are not compared: no multi-project session search reads another project's vectors.
+ */
+export function federationSearchSpaces(fed: Database, own: { uuid: string | null; db: Database }, anomalies: string[],
+  open: (fed: Database, id: string) => Database = openInventoryMember): Record<string, unknown> | 'unknown' {
+  let projects: Array<{ id: string; name: string }>;
+  try { projects = fed.query<{ id: string; name: string }, []>('SELECT id, name FROM projects WHERE active = 1 ORDER BY name, id').all(); }
+  catch { return 'unknown'; }
+  const members: InventoryMember[] = projects.map(project => {
+    let remote: Database | undefined;
+    try {
+      const db = project.id === own.uuid ? own.db : (remote = open(fed, project.id));
+      return { ...project, state: readVectorConsumer(db, 'state')?.active_space ?? null, files: readVectorConsumer(db, 'files')?.active_space ?? null };
+    } catch (error) { return { ...project, unreadable: message(error).replace(/^Validation error on field '[^']*': /, '') }; }
+    finally { remote?.close(); }
+  });
+  const readable = members.filter((member): member is Extract<InventoryMember, { state: string | null }> => !('unreadable' in member));
+  const unreadable = members.filter((member): member is Extract<InventoryMember, { unreadable: string }> => 'unreadable' in member);
+  const consumer = (key: 'state' | 'files', qualified: (id: string) => boolean) => {
+    const counted = (member: (typeof readable)[number]) => member[key] !== null && qualified(member[key]!);
+    const space = majorityQualifiedSpace(readable.map(member => ({ projectId: member.id, active: member[key], qualified: counted(member) })));
+    const off = space === null ? [] : readable.filter(member => !(counted(member) && member[key] === space));
+    return { space, on_space: space === null ? 0 : readable.length - off.length,
+      off_space: off.map(member => ({ project: member.name, project_id: member.id, active_space: member[key] })) };
+  };
+  const entries = consumer('state', id => owlParamsForSpace(id) !== null), files = consumer('files', llamaRequestSpace);
+  // Entries: every home in a sams_search's scope sets its space. Files: only homes whose files match the call's filters do
+  // (files/search.ts), so the files sentence names that condition (audit S3).
+  for (const [noun, call, part] of [['Entries', 'sams_search that includes any of them', entries],
+    ['Files', 'file_search in which any of them has files matching its filters', files]] as const) {
+    if (!part.off_space.length || part.space === null) continue;
+    const model = modelName(part.space);
+    anomalies.push(`${noun} of ${part.off_space.length} federation project${part.off_space.length === 1 ? ' are' : 's are'} not on ${model}, `
+      + `which ${part.on_space} of ${readable.length} readable projects use: `
+      + `${part.off_space.map(member => `${member.project} (${modelName(member.active_space)})`).join(', ')}. A multi-project ${call} `
+      + `uses no ${model} meaning for any project it searches: nomic meaning where available, otherwise words only.`);
+  }
+  if (unreadable.length) anomalies.push(`Space metadata of ${unreadable.length} federation project${unreadable.length === 1 ? '' : 's'} `
+    + `could not be read for this status: ${unreadable.map(member => `${member.name} (${member.unreadable})`).join('; ')}.`
+    + (entries.space !== null ? ` A multi-project sams_search that cannot open one of them uses no ${modelName(entries.space)} meaning for any project.` : ''));
+  return { entries, files, unreadable: unreadable.map(member => ({ project: member.name, project_id: member.id, reason: member.unreadable })) };
 }
 
 /** coverageStoreCondition's checks through prepared/finalized statements (see searchStatus). */
@@ -257,7 +328,7 @@ export async function getStatus(deps: StatusDeps, input: StatusInput): Promise<{
         try { registration = resolveRegisteredReadProject(deps.federationDb, selector); }
         catch (error) { registryError = message(error); }
       } else registration = resolveRegisteredReadProject(deps.federationDb, selector);
-      const home = local ? deps.readDb : (remote = openRegisteredReadDb(registration!));
+      const home = local ? deps.readDb : (remote = openRegisteredReadDb(registration!, deps.federationDb));
       projects.push(await reportProject(home, deps, local, registration, registryError));
     } catch (error) { projects.push({ project: selector, error: message(error) }); }
     finally { remote?.close(); }
@@ -291,7 +362,8 @@ export async function getConsole(deps: StatusDeps, input: StatusInput): Promise<
     try {
       const local = names.includes(selector) || (selector === 'local' && !names.length);
       const home = local ? deps.readDb : (remote = openRegisteredReadDb(resolveRegisteredReadProject(deps.federationDb, selector)));
-      const body = projectConsole(home, { sessionDb: deps.sessionDb ?? null, repairOffers: local ? deps.resolvedConfig?.repair_offers ?? 'unknown' : 'unknown' }, days);
+      const body = projectConsole(home, { sessionDb: deps.sessionDb ?? null, funnelHost: deps.funnelHost,
+        repairOffers: local ? deps.resolvedConfig?.repair_offers ?? 'unknown' : 'unknown' }, days);
       projects.push(index < CONSOLE_FULL_PROJECTS ? fitBody(body, share)
         : { project: clip(String(body.project), 200), headline: (body.headline as string[]).map(line => clip(line, 300)) });
     } catch (error) { projects.push({ project: clip(selector, 200), error: clip(message(error), 300) }); }
@@ -370,6 +442,7 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
   const name = value('project_name') ?? value('project_id') ?? registry?.name ?? 'local';
   const path = local ? deps.projectPath : registry!.path;
   const anomalies: string[] = [];
+  const native = local ? deps.statusHostView : undefined;
   if (registryError) anomalies.push(`Project registry observation unavailable: ${registryError}`);
   if (registry && registry.id !== uuid) anomalies.push(`Project identity mismatch: registry ${registry.id}, opened ${uuid ?? 'missing'}`);
   function counts(table: string, where = ''): Record<string, number> {
@@ -436,14 +509,17 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       const skipMarkers = [
         ...(Array.isArray(result.tasks_run) ? result.tasks_run : []),
         ...(Array.isArray(result.tasks_skipped) ? result.tasks_skipped : []),
-      ].filter(task => sessionBackfillSkipMarkers.has(task));
+      ].filter(task => sessionBackfillSkipMarkers.has(task)
+        && !(native && task === 'session_indexing_backfill:skipped_no_session_db'));
       if (skipMarkers.length) anomalies.push(`Last maintenance run skipped or deferred session_indexing_backfill: ${[...new Set(skipMarkers)].join(', ')}`);
       if (result.budget_exceeded) anomalies.push('Last maintenance run exceeded its budget');
     } catch (error) { maintenance = { error: message(error) }; }
   }
   // Reuse the metadata snapshot already loaded above: no extra statement or query-cache slot.
   const lastRunRaw = value('session_index_last_run'), lastRun = sessionIndexLastRun(lastRunRaw);
-  if (lastRun === 'unknown') anomalies.push(`Session-index last run unknown: ${lastRunRaw === null ? 'no record' : 'unreadable record'}`);
+  if (lastRun === 'unknown') {
+    if (!native || lastRunRaw !== null) anomalies.push(`Session-index last run unknown: ${lastRunRaw === null ? 'no record' : 'unreadable record'}`);
+  }
   else runHealthAnomalies(lastRun, 'Last session-index run', anomalies);
   // CP-stm-086 B3: the last FULL run, which only full runs write. A full run writes both keys in one
   // statement, so equal records are the same run (reported once, above). A different record is
@@ -487,9 +563,13 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       session_numbers_ahead: sessionNumbersAhead, ...(sessionNumbersError ? { session_numbers_error: sessionNumbersError } : {}) },
     maintenance, session_index: { session_embedding_cursor: value('session_embedding_cursor'),
       by_embedding_status: sessionCounts, last_run: lastRun,
-      last_full_run: lastFullRun, scope: sessionScopeStatus(db, anomalies) },
+      last_full_run: lastFullRun, scope: sessionScopeStatus(db, anomalies),
+      ...(native ? { indexing: native.sessionIndexing } : {}),
+      ...(deps.statusHostView?.sessionReconciliation ? { v2_reconciliation: deps.statusHostView.sessionReconciliation(db) } : {}) },
     index_tables_recreated: recreated,
-    notifications, curation: await getMaintenanceCandidates(db), anomalies,
+    // CP-stm-119 C3: the notice switch is this process's resolved config, known for the own project only.
+    notifications, curation: await getMaintenanceCandidates(db, {
+      maintenanceNotice: local ? deps.resolvedConfig?.maintenance_notice ?? 'unknown' : 'unknown' }), anomalies,
     search: searchStatus(db, local, anomalies),
   };
   Object.assign(report, { file_index: fileIndexStatus(db, local ? deps.resolvedConfig : undefined) });
@@ -510,7 +590,11 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       const refusal = deps.embeddingProvider.startRefusal;
       const startup = deps.embeddingProvider.startup_detail;
       const localUnavailable = deps.embeddingProvider.localUnavailable;
-      report.embedding_service = refusal
+      const configured = localUnavailable?.reason === 'broker_composition_refused' && localUnavailable.detail === 'model_artifacts_missing'
+        ? localUnavailable : null;
+      report.embedding_service = health.available && configured
+        ? { available: false, ...configured, model_id: deps.embeddingProvider.modelId, dimensions: deps.embeddingProvider.dimensions }
+        : deps.embeddingProvider.platformUnavailable ? engineServiceAvailability(spaces) : refusal
         ? { available: false, reason: refusal.reason, detail: refusal.cause, source: 'this_provider' }
         : !health.available
           ? {
@@ -529,6 +613,14 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       if (models) report.embedding_service.models = models;
       report.embedding_service.mode = deps.embeddingProvider.embeddingMode ?? 'gpu';
       report.embedding_service.mode_source = deps.embeddingProvider.embeddingModeSource ?? 'default';
+      const selected = deps.embeddingProvider.embeddingDefaultSelection;
+      if (selected) {
+        const current = readDefaultSelectionFacts(selected.facts.platform ?? process.platform, { runtimeRoot: dirname(selected.facts.recordPath) });
+        report.embedding_service.default_selection = defaultSelectionStatusText(selected, current, {
+          mode: deps.embeddingProvider.embeddingMode, modeSource: deps.embeddingProvider.embeddingModeSource,
+          modeKey: deps.resolvedConfig?.embedding_mode_key, gpuSpace: spaces.selection?.gpuSpace,
+          gpuSpaceExplicit: deps.resolvedConfig?.embedding_gpu_space_explicit === true });
+      }
       report.embedding_service.gpu = gpu;
       if (deps.embeddingProvider.embeddingModeAnomaly) {
         report.embedding_service.mode_anomaly = deps.embeddingProvider.embeddingModeAnomaly;
@@ -547,11 +639,12 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
           ? 'Replace the affected OpenCode process; this in-process fault does not recover automatically.'
           : gpuStatusSetupAction(gpu, models ? { model: 'nomic', other: 'Qwen3-8B' } : {});
       }
-      if (!report.embedding_service.available) anomalies.push(`Local embedding service unavailable: ${report.embedding_service.reason}`);
+      if (!report.embedding_service.available && !(health.available && configured)) anomalies.push(`Local embedding service unavailable: ${report.embedding_service.reason}`);
     }
-    report.session_pipeline = deps.sessionPipeline ? {
+    if (native) report.configuration = native.configuration;
+    report.session_pipeline = native?.sessionPipeline ?? (deps.sessionPipeline ? {
       ...deps.sessionPipeline, observation: 'Recorded process-local liveness latch, not current indexing health',
-    } : 'unknown';
+    } : 'unknown');
     // CP-stm-094 A: the selected federation and this project's registration, with a live binding
     // recheck first so a recovered or newly lost binding is reported as it is now.
     if (deps.federation) {
@@ -568,6 +661,9 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
         let ledger: ReturnType<typeof federationLedgerSummary> | 'unknown' = 'unknown';
         try { if (ledgerDb) ledger = federationLedgerSummary(ledgerDb); } catch { ledger = 'unknown'; }
         (report.federation as Record<string, unknown>).ledger = ledger;
+        // CP-stm-132 minimum Part A: report-only inventory of the federation's search spaces.
+        (report.federation as Record<string, unknown>).search_spaces = ledgerDb
+          ? federationSearchSpaces(ledgerDb, { uuid, db }, anomalies) : 'unknown';
       }
     } else report.federation = 'unknown';
   }

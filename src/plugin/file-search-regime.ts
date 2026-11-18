@@ -1,7 +1,6 @@
 /** CP-stm-113: readonly, after-output regime metadata. It is not a new search trace or an eligibility decision. */
 import type { Database } from 'bun:sqlite';
-import { version } from '../../package.json';
-import { SEARCH_RANKING_FAMILY } from '../constants.js';
+import { SAMS_PACKAGE_VERSION, SEARCH_RANKING_FAMILY } from '../constants.js';
 import { openRegisteredReadDb, resolveRegisteredReadProject } from '../core/federation.js';
 import { readFileSourceReceipt } from '../files/source-state.js';
 import type { FileRequestSpace } from '../files/search.js';
@@ -27,10 +26,15 @@ function readFamily(db: Database, request: FileRequestSpace | undefined): Record
   } catch (error) { return { read: { unknown: observationErrorCode(error) } }; }
 }
 
+/** CP-stm-125 F (payload version 2): `vec_project_files_space_records` is the table vec_project_files' CP-106 space
+ * records (declaration, provisional labels, legacy verdicts); in a home whose files consumer is active in the 8B, the
+ * retained nomic family. It records nothing about what the call searched: `request.space` is the request's selected query
+ * space and, per home, `read` maps it to the family the home retains when sampled here, after output; whether a meaning
+ * arm ran is told by `request.fallback` and the row's loss and source fields. Version 1 called the same object `embedding`. */
 function projectRegime(db: Database, request?: FileRequestSpace): Record<string, unknown> {
-  let embedding: Record<string, unknown>;
+  let records: Record<string, unknown>;
   try {
-    embedding = {
+    records = {
       declaration: rows(db, `SELECT t.space_id,t.legacy_label,s.kind,s.model_id,s.weights_file,s.model_manifest,
         s.tokenizer_manifest,s.dimensions,s.text_preparation FROM vector_table_spaces t
         LEFT JOIN vector_spaces s ON s.space_id=t.space_id WHERE t.vec_table='vec_project_files'`)[0] ?? null,
@@ -39,14 +43,14 @@ function projectRegime(db: Database, request?: FileRequestSpace): Record<string,
       verdicts: rows(db, `SELECT legacy_space_id,space_id,verdict FROM vector_legacy_verdicts
         WHERE vec_table='vec_project_files' ORDER BY legacy_space_id,space_id`),
     };
-  } catch (error) { embedding = { unknown: observationErrorCode(error) }; }
+  } catch (error) { records = { unknown: observationErrorCode(error) }; }
   let layout: Record<string, unknown> | null;
   try {
     const receipt = readFileSourceReceipt(db);
     layout = receipt ? { layout_version: receipt.layout_version, layout_generation: receipt.layout_generation,
       scope_generation: receipt.scope_generation, policy_fingerprint: receipt.policy_fingerprint } : null;
   } catch (error) { layout = { unknown: observationErrorCode(error) }; }
-  return { embedding, layout, ...readFamily(db, request) };
+  return { vec_project_files_space_records: records, layout, ...readFamily(db, request) };
 }
 
 export function fileSearchRegime(db: Database, federationDb: Database | null | undefined,
@@ -64,7 +68,8 @@ export function fileSearchRegime(db: Database, federationDb: Database | null | u
     finally { remote?.close(); }
   });
   // CP-stm-108: the call's query space and any 8B fallback, recorded when some searched home is switched to the 8B.
-  const switched = request && projects.some(project => 'read' in project);
-  return { plugin_version: version, ranking_family: SEARCH_RANKING_FAMILY, sampled: 'after_output',
+  // CP-stm-132 (payload 3): also when the request carries `off_space`, so a mixed scope is recorded whichever model set it.
+  const switched = request && (projects.some(project => 'read' in project) || !!request.off_space?.length);
+  return { plugin_version: SAMS_PACKAGE_VERSION, ranking_family: SEARCH_RANKING_FAMILY, sampled: 'after_output',
     ...(switched ? { request } : {}), projects };
 }

@@ -14,13 +14,14 @@
 import { describe, expect, test } from 'bun:test';
 import { join, resolve } from 'node:path';
 import { shutdownPlugin, type SAMSPluginState } from '../../src/plugin/index.js';
+import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const CHILD = join(ROOT, 'tests', 'fixtures', 'signal-child.ts');
 const posix = process.platform !== 'win32';
 
 function runChild(args: string[]): { exitCode: number | null; signalCode: string | null; lines: string[]; stderr: string } {
-  const r = Bun.spawnSync([process.execPath, CHILD, ...args], { env: process.env, stdout: 'pipe', stderr: 'pipe' });
+  const r = Bun.spawnSync([process.execPath, CHILD, ...args], { env: buildCurrentIsolatedChildEnvironment(), stdout: 'pipe', stderr: 'pipe' });
   return {
     exitCode: r.exitCode,
     signalCode: (r as unknown as { signalCode?: string | null }).signalCode ?? null,

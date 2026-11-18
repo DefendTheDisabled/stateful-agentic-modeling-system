@@ -48,6 +48,9 @@ const P = FFIType.u64;
 
 const kernel32 = dlopen('kernel32.dll', {
   CreateProcessW: { args: [P, P, P, P, FFIType.i32, FFIType.u32, P, P, P, P], returns: FFIType.i32 },
+  InitializeProcThreadAttributeList: { args: [P, FFIType.u32, FFIType.u32, P], returns: FFIType.i32 },
+  UpdateProcThreadAttribute: { args: [P, FFIType.u32, P, P, P, P, P], returns: FFIType.i32 },
+  DeleteProcThreadAttributeList: { args: [P], returns: FFIType.void },
   ResumeThread: { args: [P], returns: FFIType.u32 },
   CreateJobObjectW: { args: [P, P], returns: P },
   OpenJobObjectW: { args: [FFIType.u32, FFIType.i32, P], returns: P },
@@ -70,6 +73,7 @@ const kernel32 = dlopen('kernel32.dll', {
   GetLastError: { args: [], returns: FFIType.u32 },
   CreateFileW: { args: [P, FFIType.u32, FFIType.u32, P, FFIType.u32, FFIType.u32, P], returns: P },
   LocalFree: { args: [P], returns: P },
+  K32EmptyWorkingSet: { args: [P], returns: FFIType.i32 },
 });
 
 /**
@@ -131,6 +135,8 @@ function wstr(s: string): Buffer {
 const CREATE_SUSPENDED = 0x00000004 >>> 0;
 const CREATE_NO_WINDOW = 0x08000000 >>> 0;
 const CREATE_UNICODE_ENVIRONMENT = 0x00000400 >>> 0;
+const EXTENDED_STARTUPINFO_PRESENT = 0x00080000 >>> 0;
+const PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x0002000dn;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000 >>> 0;
 const JobObjectExtendedLimitInformation = 9;
 const JOB_OBJECT_ALL_ACCESS = 0x1f001f >>> 0;
@@ -178,6 +184,11 @@ export const KILL_ON_JOB_CLOSE_FLAG = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 export function supportsNestedJobs(): boolean {
   const [major = 0, minor = 0] = release().split('.').map((n) => Number.parseInt(n, 10) || 0);
   return major > 6 || (major === 6 && minor >= 2);
+}
+
+/** Atomic JOB_LIST assignment requires Windows 10 / Server 2016 or later. */
+export function supportsJobList(): boolean {
+  return Number.parseInt(release(), 10) >= 10;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -289,17 +300,42 @@ export interface SpawnedProcess {
  *
  * `commandLine` must be a fully-formed Win32 command line — `launch.ts` owns building it.
  */
-export function spawnSuspended(commandLine: string, environmentBlock: Buffer | null, workingDirectory: string | null): { ok: boolean; error: number; spawned?: SpawnedProcess } {
-  const si = Buffer.alloc(STARTUPINFOW_SIZE);
-  si.writeUInt32LE(STARTUPINFOW_SIZE, 0);
+export function spawnSuspended(commandLine: string, environmentBlock: Buffer | null, workingDirectory: string | null, job?: Win32Handle): { ok: boolean; error: number; spawned?: SpawnedProcess } {
+  // x64 STARTUPINFOEXW: STARTUPINFOW (104 bytes), then lpAttributeList.
+  const si = Buffer.alloc(STARTUPINFOW_SIZE + (job === undefined ? 0 : 8));
+  si.writeUInt32LE(si.length, 0);
   const pi = Buffer.alloc(PROCESS_INFORMATION_SIZE);
   const cl = wstr(commandLine);
   let flags = (CREATE_SUSPENDED | CREATE_NO_WINDOW) >>> 0;
+  let attributes: Buffer | undefined;
+  const jobs = Buffer.alloc(8);
+  if (job !== undefined) {
+    const size = Buffer.alloc(8);
+    S.InitializeProcThreadAttributeList(NULL_HANDLE, 1, 0, bufPtr(size));
+    const bytes = Number(size.readBigUInt64LE(0));
+    if (bytes === 0) return { ok: false, error: lastError() };
+    attributes = Buffer.alloc(bytes);
+    if (S.InitializeProcThreadAttributeList(bufPtr(attributes), 1, 0, bufPtr(size)) === 0) {
+      return { ok: false, error: lastError() };
+    }
+    jobs.writeBigUInt64LE(job);
+    if (S.UpdateProcThreadAttribute(bufPtr(attributes), 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, bufPtr(jobs), 8n, NULL_HANDLE, NULL_HANDLE) === 0) {
+      const error = lastError();
+      S.DeleteProcThreadAttributeList(bufPtr(attributes));
+      return { ok: false, error };
+    }
+    si.writeBigUInt64LE(bufPtr(attributes), STARTUPINFOW_SIZE);
+    flags = (flags | EXTENDED_STARTUPINFO_PRESENT) >>> 0;
+  }
   if (environmentBlock) flags = (flags | CREATE_UNICODE_ENVIRONMENT) >>> 0;
   const env = environmentBlock ? bufPtr(environmentBlock) : NULL_HANDLE;
   const cwd = workingDirectory ? bufPtr(wstr(workingDirectory)) : NULL_HANDLE;
   const ok = S.CreateProcessW(NULL_HANDLE, bufPtr(cl), NULL_HANDLE, NULL_HANDLE, 0, flags, env, cwd, bufPtr(si), bufPtr(pi)) !== 0;
-  if (!ok) return { ok: false, error: lastError() };
+  const error = ok ? 0 : lastError();
+  if (attributes) S.DeleteProcThreadAttributeList(bufPtr(attributes));
+  // Keep lpValue alive through CreateProcessW and DeleteProcThreadAttributeList.
+  jobs.fill(0);
+  if (!ok) return { ok: false, error };
   return {
     ok: true,
     error: 0,
@@ -380,6 +416,25 @@ export function openProcessForJobAssignment(pid: number): { handle: Win32Handle;
   ) >>> 0;
   const h = S.OpenProcess(access, 0, pid >>> 0) as bigint;
   return { handle: h, error: h === NULL_HANDLE ? lastError() : 0 };
+}
+
+/**
+ * Trim one owned process's working set (CP-stm-108 follow-up). Clean mapped pages move to the standby list, where they count
+ * as available memory; private pages stay committed and fault back on use. Commit is unchanged. Needs only
+ * PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION; the handle is closed before return.
+ */
+export function emptyProcessWorkingSet(pid: number, job?: Win32Handle): { ok: boolean; error: number } {
+  const h = S.OpenProcess((PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION) >>> 0, 0, pid >>> 0) as bigint;
+  if (h === NULL_HANDLE) return { ok: false, error: lastError() };
+  try {
+    // A pid read from the job's list could be reused before it is opened: trim only if THIS handle is in the job.
+    if (job !== undefined) {
+      const member = isProcessInJob(h, job);
+      if (!member.ok || member.inJob !== true) return { ok: false, error: member.ok ? 0 : member.error };
+    }
+    const ok = S.K32EmptyWorkingSet(h) !== 0;
+    return { ok, error: ok ? 0 : lastError() };
+  } finally { S.CloseHandle(h); }
 }
 
 export function terminateProcess(process_: Win32Handle, exitCode: number): boolean {

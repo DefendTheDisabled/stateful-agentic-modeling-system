@@ -371,6 +371,9 @@ export function createElectionLiveness(deps: {
       if (outcome.status === 'proven_peer_closed') {
         return { liveness: 'alive', detail: 'peer closed after server proof' };
       }
+      if (outcome.status === 'protocol_incompatible') {
+        return { liveness: 'alive', detail: 'authenticated peer uses another protocol' };
+      }
       return fromTree(runtimeDirectory, `probe ${outcome.status}: ${outcome.detail}`);
     },
   };
@@ -492,6 +495,8 @@ export type SpawnSupervisorFn = (params: {
  * configuration it has no opinion about.
  */
 export interface SupervisorSpawnConfig {
+  readonly gpuTimingRoot?: string;
+  readonly llamaSelection?: import('./llama-selection.js').LlamaLaunchSelection;
   readonly llamaUnitItems?: 1 | 2 | 4 | 8;
   readonly artifactReceiptPath?: string;
   /** Absolute path of `supervisor-main.ts`, the process entry (§7.2a composition (a)). */
@@ -537,8 +542,8 @@ export interface SupervisorSpawnConfig {
  * Rev 37's gated start replaced suspension for the **worker** only, because `worker.ts`
  * speaks its protocol over inherited stdio and the custody spawn provides none (§21.2). The
  * supervisor has no such constraint: it talks over a named pipe it binds itself, so
- * `spawnCustodiedSupervisor`'s proven `CREATE_SUSPENDED` → assign → transfer → resume
- * transaction applies here untouched. Using `Bun.spawn` here instead would discard a landed,
+ * `spawnCustodiedSupervisor`'s create-in-job suspended → readback → resume → transfer
+ * transaction applies here (CP-107 M2). Using `Bun.spawn` here instead would discard a landed,
  * tested custody path to solve a problem this process does not have.
  *
  * ## Why it THROWS rather than returning a result
@@ -556,7 +561,8 @@ export function createSupervisorSpawn(
   if (!interpreterProofMatches(config.interpreterProof, config.interpreterPath ?? process.execPath,
     undefined, config.buildIdentity)) throw new Error('supervisor interpreter proof required before election');
   return async ({ endpoint, runtimeDirectory, executionProvider, supervisorGeneration }): Promise<void> => {
-    if (custody.platform === 'linux' && executionProvider !== 'cpu') throw new Error('linux_provider_unqualified');
+    if (custody.platform === 'linux' && (process.arch !== 'x64'
+      || executionProvider !== (custody.kind === 'llama' ? 'llamacpp-cuda' : 'cpu'))) throw new Error('linux_provider_unqualified');
     // §4.8 step 4's fixed safe working directory. Created here rather than assumed: the
     // election lock holder is the last actor before a process exists, and nothing earlier in
     // the chain owns `R/run` (see `ensureSafeWorkingDirectory`).
@@ -576,6 +582,8 @@ export function createSupervisorSpawn(
         executionProvider,
         idleShutdownMs: config.idleShutdownMs,
         ...(config.llamaUnitItems === undefined ? {} : { llamaUnitItems: config.llamaUnitItems }),
+        ...(config.llamaSelection === undefined ? {} : { llamaSelection: config.llamaSelection }),
+        ...(config.gpuTimingRoot === undefined ? {} : { gpuTimingRoot: config.gpuTimingRoot }),
         ...(config.artifactReceiptPath === undefined ? {} : { artifactReceiptPath: config.artifactReceiptPath }),
       }),
       workingDirectory: workingDirectory.path,

@@ -71,7 +71,7 @@ describe('CP113 wrappers', () => {
         const on = await call();
         expect(events(db)).toHaveLength(1);
         const row = events(db)[0], p = payload(db);
-        expect(row).toMatchObject({ owner_project_uuid: UUID, executor_session_id: 'child', root_session_id: 'root', payload_version: 1 });
+        expect(row).toMatchObject({ owner_project_uuid: UUID, executor_session_id: 'child', root_session_id: 'root', payload_version: 3 }); // CP-stm-125 F; CP-stm-132 v3 adds request.off_space
         expect(JSON.parse(row.root_evidence_json)).toMatchObject({ status: 'root', chain: ['child', 'root'] });
         expect(row.executor_message_id).toBe(surface === 'native' ? 'message' : null);
         expect(row.observed_agent_id).toBe(surface === 'native' ? 'partner-gpt' : null);
@@ -168,8 +168,11 @@ describe('CP113 regime and calibration', () => {
     const raw = output(); raw.sources = { mode: 'all', searched: [{ project: 'remote', project_id: REMOTE, search: 'keyword' }] };
     const regime = fileSearchRegime(db, fed, UUID, raw) as any;
     expect(regime.plugin_version).toBe('0.1.0'); expect(regime.sampled).toBe('after_output');
-    expect(regime.projects[0]).toMatchObject({ project_id: REMOTE, embedding: { declaration: { space_id: null, legacy_label: 'legacy-file-space' } },
+    // CP-stm-125 F (payload 2): the table's space records carry the table's name, not `embedding`.
+    expect(regime.projects[0]).toMatchObject({ project_id: REMOTE,
+      vec_project_files_space_records: { declaration: { space_id: null, legacy_label: 'legacy-file-space' } },
       layout: { layout_version: 2, layout_generation: 0 } });
+    expect('embedding' in regime.projects[0]).toBe(false);
     raw.sources.searched.push({ project: 'gone', project_id: 'gone', search: 'keyword' });
     expect((fileSearchRegime(db, fed, UUID, raw) as any).projects.some((p: any) => p.project_id === 'gone' && p.unknown)).toBe(true);
   });

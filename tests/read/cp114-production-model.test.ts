@@ -3,6 +3,7 @@ import { compactOwlModel, OwlTermPool } from '../../src/read/search-owl-model.js
 import { owlEntryModel, owlIdf, owlOccurrence, owlQueryTerms, owlScoreCall, type OwlEntryText } from '../../src/read/search-owl.js';
 import { classifyStateSearch, OWL_PRODUCTION_8B, owlUnitQuery, type StateSearchHomeStatus } from '../../src/read/search-owl-production.js';
 import type { StateSpaceStatus } from '../../src/embedding/state-vectors.js';
+import { QWEN3_8B_SPACE } from '../../src/embedding/vector-space.js';
 import { evidenceTie } from '../../src/read/search-experiment.js';
 import { splitBalancedSpans } from '../../src/embedding/text-spans.js';
 import { splitBalancedSpans as frozenSpans } from '../../src/read/search-owl-spans.js';
@@ -139,7 +140,9 @@ describe('CP114 production compact models', () => {
 });
 
 describe('CP114 request regime: metadata and availability are independent', () => {
-  const eight: StateSpaceStatus = { spaceId: 'eight@qualified', label: 'Qwen3-Embedding-8B/q8_0/tq1', dims: 1024,
+  // CP-stm-122 selects OWL constants by the exact space ID (owlParamsForSpace), not the label: the fixture uses the real 8B space
+  // (N+2 composer repin of the earlier placeholder 'eight@qualified').
+  const eight: StateSpaceStatus = { spaceId: QWEN3_8B_SPACE.spaceId, label: 'Qwen3-Embedding-8B/q8_0/tq1', dims: 1024,
     role: 'active', qualified: true, hasPieces: true, leadPending: 0, longWithoutPieces: 0 };
   const nomic: StateSpaceStatus = { spaceId: 'nomic@retained', label: 'nomic-embed-text-v1.5/fp16/tp1', dims: 768,
     role: 'retained', qualified: true, hasPieces: false, leadPending: 0, longWithoutPieces: 0 };
@@ -165,7 +168,10 @@ describe('CP114 request regime: metadata and availability are independent', () =
   test('branch 4: mixed, unqualified or retained-8B homes use production nomic', () => {
     for (const spaces of [[{ ...nomic, role: 'active' as const }], [{ ...eight, qualified: false }, nomic],
       [{ ...eight, role: 'retained' as const }, nomic], [{ ...eight, spaceId: 'different@qualified' }, nomic]]) {
-      expect(classifyStateSearch([home(), home('two', spaces)], { owl: true, nomic: true })).toEqual({ regime: 'b2c-nomic' });
+      // CP-stm-132: the decision also reports the mixed scope beside the unchanged regime; 'two' is the off-space home.
+      const { scopeSpace, ...decision } = classifyStateSearch([home(), home('two', spaces)], { owl: true, nomic: true });
+      expect(decision).toEqual({ regime: 'b2c-nomic' });
+      expect(scopeSpace?.off_space.map(h => h.project_id)).toEqual(['two']); expect(scopeSpace?.unreadable).toEqual([]);
     }
   });
   test('branch 5: non-8B scope without nomic query uses production words-only', () => {
@@ -174,7 +180,11 @@ describe('CP114 request regime: metadata and availability are independent', () =
   test('unreadable role metadata is non-8B and its reason survives both production branches', () => {
     const unreadable: StateSearchHomeStatus = { projectId: 'broken', metadata: { ok: false, reason: 'not_migrated' },
       availability: { available: true } };
-    for (const available of [false, true]) expect(classifyStateSearch([home(), unreadable], { owl: true, nomic: available }))
-      .toEqual({ regime: available ? 'b2c-nomic' : 'b2c-words', metadataUnavailable: [{ project_id: 'broken', reason: 'not_migrated' }] });
+    for (const available of [false, true]) {
+      // CP-stm-132: the unreadable home is also listed in the scope record, beside the unchanged decision.
+      const { scopeSpace, ...decision } = classifyStateSearch([home(), unreadable], { owl: true, nomic: available });
+      expect(decision).toEqual({ regime: available ? 'b2c-nomic' : 'b2c-words', metadataUnavailable: [{ project_id: 'broken', reason: 'not_migrated' }] });
+      expect(scopeSpace?.unreadable).toEqual([{ project_id: 'broken', reason: 'not_migrated' }]);
+    }
   });
 });

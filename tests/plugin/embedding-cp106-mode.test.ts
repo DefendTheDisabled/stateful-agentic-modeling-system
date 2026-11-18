@@ -23,7 +23,7 @@ test('CP106: Windows absence is GPU, Linux absence is CPU-only; project settings
   for (const platform of ['linux', 'win32'] as const) {
     const config = resolveConfig(r.project, r.env, platform);
     expect(config.embedding_mode).toBe(expected[platform][0]); expect(config.embedding_broker_execution_provider).toBe(expected[platform][1]);
-    expect(config.embedding_mode_source).toBe('default'); expect(config.embedding_mode_anomaly).toContain('computer setting');
+    expect(config.embedding_mode_source).toBe(platform === 'linux' ? 'detected' : 'default'); expect(config.embedding_mode_anomaly).toContain('computer setting');
   }
   r.projectConfig({ embedding_broker_execution_provider: 'webgpu' });
   expect(resolveConfig(r.project, r.env, 'linux').embedding_mode).toBe('cpu_only');

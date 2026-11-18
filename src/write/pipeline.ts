@@ -33,6 +33,9 @@ import { samsDebug } from '../core/debug.js';
 import { readSessionCounter } from '../core/session-clock.js';
 import { maintainWrittenCoverage } from './search-coverage-maintenance.js';
 import { readJournalImage, journalTimestamp, journalImageChanges, stampWriteId } from './history.js';
+import { contentMarker, linkClock, noLinksPlan, notStoredResult, parseLinkRequest, placeLinksKey, planLinks, refuseLinkToNewNumber,
+  requireLinksColumn, resolveLinkRequest, finishLinks } from '../core/entry-links.js';
+import { ownProjectForms } from '../core/citations.js';
 
 interface WritePipelineOptions {
   /** System-generated only after writeEntry has resolved a genuine target route. */
@@ -49,6 +52,8 @@ interface WritePipelineOptions {
   actorType?: 'system';
   /** CP-stm-108: test seam for the inline route's space provider (production: providerForSpace). */
   spaceResolver?: Parameters<typeof inlineRoute>[3];
+  /** CP-stm-128: the registry of projects, for link addresses naming another project (none: those are refused). */
+  federationDb?: Database | null;
 }
 
 /**
@@ -176,6 +181,14 @@ export async function processWritePipeline(
     sourceId = sourceRow.id;
   }
 
+  // CP-stm-128: a new entry holds no links, so every link refusal is made here, before any read or write; only a link
+  // to the number this entry takes waits for that number, inside the transaction.
+  const linkRequest = parseLinkRequest(input, { db, federationDb: options?.federationDb ?? null, allowChange: false });
+  requireLinksColumn(db, linkRequest);
+  // A write with no link argument does no link work at all: no project lookup here, no plan or hash below.
+  const ownProject = linkRequest.mode === 'none' ? '' : ownProjectForms(db).canonical;
+  const links = resolveLinkRequest(linkRequest, { held: [], ownProject, selfNumbers: [], replacedNumbers: [] });
+
   // ─── Step 2: Assign defaults (§4.4) ──────────────────────────
   const section = input.section ?? deriveSection(input.type);
   const title = input.title ?? deriveTitle(input.content);
@@ -234,9 +247,13 @@ export async function processWritePipeline(
     assertActiveEntryType(hashMatch.type);
     // REINFORCE existing entry without computing embedding (HM-02-002)
     samsDebug.info('write', 'Write pipeline result', { action: 'REINFORCE', entryId: hashMatch.entry_id, type: input.type, title: (title ?? '').substring(0, 60) });
-    return reinforceEntry(db, hashMatch.id, hashMatch.entry_id, hashMatch.title,
+    const reinforced = reinforceEntry(db, hashMatch.id, hashMatch.entry_id, hashMatch.title,
       hashMatch.version, 1.0, 'Exact content hash match (SHA-256)',
       actorType, actorId, directorSessionId, sessionContext);
+    // CP-stm-128: nothing is stored; the result names the submitted links the stored entry lacks, holds with other
+    // `checked`/`note`, or holds only as carried (a normalized-hash duplicate: ruling 6 of 2026-11-16; the stored text can
+    // differ from the submitted text, so the marker is computed from the stored row's content).
+    return placeLinksKey(reinforced, notStoredResult(db, links, hashMatch, 'the text matched this stored entry', contentHash));
   }
 
   // ─── Step 9: Generate embedding (BEFORE transaction!) ─────────
@@ -280,10 +297,15 @@ export async function processWritePipeline(
   // ─── Step 11: Handle AUDN decision ───────────────────────────
   if (audnDecision.action === 'REINFORCE') {
     samsDebug.info('write', 'Write pipeline result', { action: 'REINFORCE', entryId: audnDecision.matchedEntryEntryId, type: input.type, title: (title ?? '').substring(0, 60) });
-    return { ...reinforceEntry(db, audnDecision.matchedEntryId!, audnDecision.matchedEntryEntryId!,
+    const reinforced = reinforceEntry(db, audnDecision.matchedEntryId!, audnDecision.matchedEntryEntryId!,
       audnDecision.matchedEntryTitle, audnDecision.matchedEntryVersion!,
       audnDecision.similarity ?? 1.0, audnDecision.reason,
-      actorType, actorId, directorSessionId, sessionContext), ...duplicateNotes };
+      actorType, actorId, directorSessionId, sessionContext);
+    // A hash match found here (a duplicate stored during the embedding wait) is a hash duplicate too; the stored row's
+    // content_hash, not this decision's reason text, tells the two kinds of REINFORCE apart.
+    const notStored = notStoredResult(db, links, { id: audnDecision.matchedEntryId!, entry_id: audnDecision.matchedEntryEntryId! },
+      'the text matched this stored entry', contentHash);
+    return { ...placeLinksKey(reinforced, notStored), ...duplicateNotes };
   }
 
   if (audnDecision.action === 'MERGE_SUGGESTED') {
@@ -294,7 +316,7 @@ export async function processWritePipeline(
       audnDecision.similarity, audnDecision.reason,
       actorType, actorId, directorSessionId);
 
-    return {
+    const suggested: WriteOutput = {
       entry_id: '', // No entry created
       action: 'MERGE_SUGGESTED',
       ...duplicateNotes,
@@ -306,6 +328,10 @@ export async function processWritePipeline(
         version: audnDecision.matchedEntryVersion!,
       },
     };
+    // CP-stm-128: nothing is stored; the result names the submitted links the suggested entry lacks or holds with other
+    // `checked`/`note`. A link it holds only as carried counts as held here: the texts differ (ruling 6 is for hash duplicates).
+    return placeLinksKey(suggested, notStoredResult(db, links,
+      { id: audnDecision.matchedEntryId!, entry_id: audnDecision.matchedEntryEntryId! }, 'a merge with this entry was suggested'));
   }
 
   // ─── Step 12-14: CREATE new entry in transaction ──────────────
@@ -360,6 +386,13 @@ export async function processWritePipeline(
       ?? db.query<{ value: string }, []>(`SELECT value FROM project_meta WHERE key = 'project_id'`).get()?.value
       ?? 'unknown';
     const entryId = `${projectIdentity}:${newSeq}`;
+    // CP-stm-128: the links this entry is created with, given for its text.
+    let linkPlan = noLinksPlan();
+    if (links.mode !== 'none') {
+      refuseLinkToNewNumber(links, ownProject, newSeq);
+      linkPlan = planLinks({ request: links, base: [], dropped: [], marker: contentMarker(input.content), now: linkClock(), reportCarried: false });
+    }
+    const linkColumn = linkPlan.value !== null ? ', links' : '';
 
     // Foreign writes observe the target clock inside this transaction. Local and
     // self-targeted writes retain the caller's number, including resumed sessions.
@@ -381,7 +414,7 @@ export async function processWritePipeline(
         times_derived, storage_strength, retrieval_strength,
         access_count, access_utility_sum, negative_feedback_count,
         created_session_index,
-        preserve_until, tags, triggers, content_hash, embedding_status, metadata
+        preserve_until, tags, triggers, content_hash, embedding_status, metadata${linkColumn}
       ) VALUES (
         $entry_id, $type, $section, $title, $content, $compact_summary, $estimated_tokens,
         $valid_at, NULL, NULL,
@@ -394,10 +427,11 @@ export async function processWritePipeline(
         1, 0.5, 1.0,
         0, 0.0, 0,
         $created_session_index,
-        $preserve_until, $tags, $triggers, $content_hash, $embedding_status, $metadata
+        $preserve_until, $tags, $triggers, $content_hash, $embedding_status, $metadata${linkColumn ? ', $links' : ''}
       )`
     );
-    insertStmt.run({
+    // Finalized at once: an unfinalized statement keeps a closed connection's file open until garbage collection.
+    try { insertStmt.run({
       $entry_id: entryId,
       $type: input.type,
       $section: section,
@@ -424,7 +458,8 @@ export async function processWritePipeline(
       $content_hash: contentHash,
       $embedding_status: embeddingStatus,
       $metadata: JSON.stringify(metadata),
-    });
+      ...(linkPlan.value !== null ? { $links: linkPlan.value } : {}),
+    }); } finally { insertStmt.finalize(); }
 
     const idRow = db.query<{ id: number }, []>('SELECT last_insert_rowid() as id').get();
     if (!idRow) {
@@ -474,7 +509,7 @@ export async function processWritePipeline(
 
     samsDebug.info('write', 'Write pipeline result', { action: 'CREATE', entryId, type: input.type, title: (title ?? '').substring(0, 60) });
 
-    return {
+    return placeLinksKey<WriteOutput>({
       entry_id: entryId,
       action: 'CREATE',
       similar_entry: null,
@@ -482,7 +517,7 @@ export async function processWritePipeline(
       warnings: summary.warnings,
       ...(embeddingNote ? { embedding: embeddingNote } : {}),
       ...duplicateNotes,
-    };
+    }, finishLinks(linkPlan, undefined, { entry_id: entryId, version: 1 })); // a create lists no linking entries (§3.3)
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;

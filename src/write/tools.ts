@@ -45,8 +45,25 @@ import { normalizeForHashing } from '../injection/anti-feedback.js';
 import { processWritePipeline, computeSHA256, deriveInjectionPriority, validateCompactSummary, compactSummaryRejectionReason, rederiveTier, pendingEmbeddingNote, chooseCompactSummary, generateCompactSummary } from './pipeline.js';
 import { parseMigrationSource } from './migration-source.js';
 import {
-  resolveTargetProject, openTargetDb, createCrossProjectNotification, ownFederationBinding, type OwnBindingFact,
+  resolveTargetProject, acquireTargetDb, createCrossProjectNotification, ownFederationBinding, type OwnBindingFact,
+  type TargetDbLease,
 } from '../core/federation.js';
+
+/** The cross-project target connections one write call holds. Each write function declares one with `using` as its first
+ * statement, so the call's leases are released when its body exits (after its last await, on return or throw) and the
+ * last holder closes the target's file (acquireTargetDb). Every use of a target connection, post-commit reads included,
+ * is inside that body. */
+class TargetHold implements Disposable {
+  readonly #leases: TargetDbLease[] = [];
+  open(dbPath: string, source?: Database | null): Database {
+    const lease = acquireTargetDb(dbPath, source);
+    this.#leases.push(lease);
+    return lease.db;
+  }
+  [Symbol.dispose](): void {
+    for (const lease of this.#leases.splice(0)) lease.release();
+  }
+}
 
 /** CP-stm-094 A6: a refused optional cross-project notification, reported beside the committed write. */
 function notificationRefusedWarning(fact: OwnBindingFact): string {
@@ -60,6 +77,10 @@ import { requireEntryId } from '../read/tools.js';
 import { findReplacement } from '../core/replacement.js';
 import { readSessionCounter } from '../core/session-clock.js';
 import { readJournalImage, journalTimestamp, journalImageChanges, stampWriteId, RETIREMENT_FIELD_ORDER, type JournalImage } from './history.js';
+import { contentMarker, entryNumber, finishLinks, linkClock, linkedFrom, mergeUnion, noLinksPlan, parseLinkRequest, parseStoredLinks,
+  placeLinksKey, planLinks, readStoredLinks, requireLinksColumn, resolveLinkRequest, type LinkPlan, type RemovedWhy,
+  type StoredLink } from '../core/entry-links.js';
+import { ownProjectForms } from '../core/citations.js';
 
 
 // ─── Row types ────────────────────────────────────────────────
@@ -120,6 +141,7 @@ export async function writeEntry(
   federationDb?: Database | null,
   currentProjectId?: string,
 ): Promise<WriteOutput> {
+  using hold = new TargetHold();
   const migrationSource = parseMigrationSource(input.migration_source);
 
   // A legacy private carrier is not part of WriteInput and is never trusted.
@@ -152,7 +174,7 @@ export async function writeEntry(
       throw new SAMSError('TARGET_NOT_FOUND', `Target project not found: ${input.target_project}`);
     }
     targetProjectId = target.projectId;
-    targetDb = openTargetDb(target.dbPath);
+    targetDb = hold.open(target.dbPath, federationDb);
 
     // Build system-owned routing data only after genuine target resolution.
     // It travels outside WriteInput so caller fields can never impersonate it.
@@ -169,7 +191,8 @@ export async function writeEntry(
     input,
     embeddingProvider,
     sessionContext,
-    crossProjectRouting ? { crossProjectRouting } : undefined,
+    // CP-stm-128: the registry resolves link addresses that name another project.
+    { ...(crossProjectRouting ? { crossProjectRouting } : {}), federationDb: federationDb ?? null },
   );
   samsDebug.info('write', 'sams_write executed', { entryId: result.entry_id, type: input.type, action: result.action });
 
@@ -220,6 +243,7 @@ export async function updateEntry(
   sessionContext?: SessionContext,
   federationDb?: Database | null,
 ): Promise<UpdateOutput> {
+  using hold = new TargetHold();
   // Cross-project resolution (§8.5, CP-017)
   const sourceDb = db; // Preserve source project DB for notifications (CP-028.11)
   let targetDb = db;
@@ -233,7 +257,7 @@ export async function updateEntry(
       throw new SAMSError('TARGET_NOT_FOUND', `Target project not found: ${input.target_project}`);
     }
     targetProjectId = target.projectId;
-    targetDb = openTargetDb(target.dbPath);
+    targetDb = hold.open(target.dbPath, federationDb);
     db = targetDb;
   }
   // Validate required fields
@@ -249,6 +273,9 @@ export async function updateEntry(
   }
 
   input = { ...input, entry_id: requireEntryId(db, input.entry_id, 'entry_id', input.target_project) };
+  // CP-stm-128: format rules and the registry lookup now; resolution against the links held waits for the transaction.
+  const linkRequest = parseLinkRequest(input, { db, federationDb, allowChange: true });
+  requireLinksColumn(db, linkRequest);
   // Look up entry
   const entry = db.query<EntryRow, [string]>(
     `SELECT id, entry_id, type, section, title, content, version, invalid_at,
@@ -357,7 +384,8 @@ export async function updateEntry(
     trackChange('foundational', tier.foundational, entry.foundational);
   }
 
-  if (fieldsChanged.length === 0 && input.compact_summary === undefined) {
+  // CP-stm-128: a links argument is decided inside the transaction, so it passes both no-change guards.
+  if (fieldsChanged.length === 0 && input.compact_summary === undefined && linkRequest.mode === 'none') {
     // Nothing to change — return current state
     // Note: compact_summary-only updates (CP-026 Phase 2) bypass this guard
     // CP-stm-096: only edits can have pushed a warning by now, so calls without edits keep CP-060's pinned key set.
@@ -450,7 +478,7 @@ export async function updateEntry(
 
   // Second no-op guard: if compact_summary was provided but invalid (and no other changes), return early
   // This prevents version bumps on invalid compact_summary-only updates (CP-026 edge case)
-  if (fieldsChanged.length === 0) {
+  if (fieldsChanged.length === 0 && linkRequest.mode === 'none') {
     return {
       entry_id: input.entry_id,
       version: entry.version,
@@ -484,9 +512,45 @@ export async function updateEntry(
     // made before the embedding wait (a REINFORCE can change confidence without bumping version).
     const before = readJournalImage(db, entry.id)!;
 
+    // CP-stm-128 (ruling A): the links held are read here, inside the transaction, and the new set is computed from
+    // them; the `links` clause joins the UPDATE only when the stored set changes.
+    let linkPlan: LinkPlan | undefined;
+    const held = linkRequest.mode !== 'none' || contentChanged ? parseStoredLinks(before.links ?? null, input.entry_id) : [];
+    // An entry holding no links, given no link argument, has nothing to plan (no project lookup, no hash).
+    if (linkRequest.mode !== 'none' || held.length > 0) {
+      const resolved = resolveLinkRequest(linkRequest, { held, ownProject: ownProjectForms(db).canonical,
+        selfNumbers: [entryNumber(entry.entry_id)], replacedNumbers: [] });
+      linkPlan = planLinks({ request: resolved, base: held, dropped: [],
+        marker: contentMarker(contentChanged ? input.content! : String(before.content)), now: linkClock(), reportCarried: contentChanged });
+      if (linkRequest.mode !== 'none' && linkPlan.value !== (before.links ?? null)) {
+        fieldsChanged.push('links');
+        setClauses.push('links = ?');
+        params.push(linkPlan.value);
+      }
+    }
+    if (fieldsChanged.length === 0) {
+      // Only a links argument that changes nothing stored (each link given again as it is): no write, version unchanged.
+      const current = db.query<{ version: number; invalid_at: string | null }, [number]>(
+        'SELECT version, invalid_at FROM state_entries WHERE id = ?').get(entry.id);
+      if (!current || current.invalid_at !== null) {
+        const replacement = findReplacement(db, entry.id).immediate;
+        throw new EntrySupersededError(entry.entry_id, replacement?.entry_id ?? null, replacement?.via ?? null);
+      }
+      if (current.version !== input.version) throw new VersionConflictError(input.entry_id, input.version, current.version);
+      db.exec('ROLLBACK');
+      return placeLinksKey<UpdateOutput>({ entry_id: input.entry_id, version: entry.version, fields_changed: [], history_id: 0,
+        ...(warnings.length ? { warnings } : {}) }, finishLinks(linkPlan, undefined, { entry_id: input.entry_id, version: entry.version }));
+    }
+
+    // CP-stm-128 (audit S1): true when the update's change list is exactly ['links']; an update that also supplies a
+    // summary takes the ordinary path, even when the summary is unchanged. Then no column the full-text index reads is
+    // set, its column-scoped update trigger (base DDL; migration 9) does not fire, and the index is left alone: no
+    // trigger drop, no manual sync, no recreate. Every other update keeps the path below unchanged.
+    const linksOnly = fieldsChanged.length === 1 && fieldsChanged[0] === 'links';
+
     // Temporarily disable FTS5 update trigger to avoid SQLITE_CORRUPT_VTAB
     // (bun:sqlite has known issues with FTS5 content-sync triggers on UPDATE)
-    db.exec('DROP TRIGGER IF EXISTS state_entries_fts_update');
+    if (!linksOnly) db.exec('DROP TRIGGER IF EXISTS state_entries_fts_update');
 
     // UPDATE state_entries
     // CP-stm-089 G3: the version and currency are checked again inside the transaction. A row changed or retired
@@ -506,23 +570,23 @@ export async function updateEntry(
       throw new VersionConflictError(input.entry_id, input.version, current.version);
     }
 
-    // Manually sync FTS5: delete old, insert new
-    db.run(
+    // Manually sync FTS5: delete old, insert new (a links-only update set none of these columns: ftsNew is ftsOld)
+    if (!linksOnly) db.run(
       `INSERT INTO state_entries_fts(state_entries_fts, rowid, title, content, section, tags, triggers)
        VALUES ('delete', ?, ?, ?, ?, ?, ?)`,
       [ftsOld.id, ftsOld.title, ftsOld.content, ftsOld.section, ftsOld.tags, ftsOld.triggers]
     );
-    const ftsNew = db.query<{ title: string | null; content: string; section: string | null; tags: string | null; triggers: string | null }, [number]>(
+    const ftsNew = linksOnly ? ftsOld : db.query<{ title: string | null; content: string; section: string | null; tags: string | null; triggers: string | null }, [number]>(
       `SELECT title, content, section, tags, triggers FROM state_entries WHERE id = ?`
     ).get(entry.id)!;
-    db.run(
+    if (!linksOnly) db.run(
       `INSERT INTO state_entries_fts(rowid, title, content, section, tags, triggers)
        VALUES (?, ?, ?, ?, ?, ?)`,
       [entry.id, ftsNew.title, ftsNew.content, ftsNew.section, ftsNew.tags, ftsNew.triggers]
     );
 
-    // Recreate the trigger for future operations
-    db.exec(`
+    // Recreate the trigger for future operations (its text, stored in sqlite_master, is unchanged)
+    if (!linksOnly) db.exec(`
       CREATE TRIGGER IF NOT EXISTS state_entries_fts_update
       AFTER UPDATE OF title, content, section, tags, triggers ON state_entries BEGIN
         INSERT INTO state_entries_fts(state_entries_fts, rowid, title, content, section, tags, triggers)
@@ -584,6 +648,13 @@ export async function updateEntry(
 
     db.exec('COMMIT');
 
+    // CP-stm-128 §3.3: the linking entries, first after COMMIT, when the text changed, the status became disputed or
+    // eliminated, or a links argument added or removed an identity. linkedFrom never throws (a failure is a fault word).
+    const statusFlagged = reportedFields.includes('epistemic_status')
+      && (input.epistemic_status === 'disputed' || input.epistemic_status === 'eliminated');
+    const linked = contentChanged || statusFlagged || (linkRequest.mode !== 'none' && !!linkPlan?.identitiesChanged)
+      ? linkedFrom(db, [{ entry_id: input.entry_id }]) : undefined;
+
     samsDebug.info('write', 'sams_update executed', { entryId: input.entry_id, version: newVersion, fieldsChanged: reportedFields });
 
     // Cross-project notification parity (CP-028.11)
@@ -622,7 +693,7 @@ export async function updateEntry(
       }
     }
 
-    return {
+    return placeLinksKey<UpdateOutput>({
       entry_id: input.entry_id,
       version: newVersion,
       fields_changed: reportedFields,
@@ -633,7 +704,7 @@ export async function updateEntry(
       ...(embeddingNote ? { embedding: embeddingNote } : {}),
       // CP-stm-096 P9: the receipt only when edits changed the stored body.
       ...(editReceipt && contentChanged ? { content_edits: editReceipt } : {}),
-    };
+    }, finishLinks(linkPlan, linked, { entry_id: input.entry_id, version: newVersion }));
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
@@ -676,6 +747,7 @@ export async function supersedeEntry(
   federationDb?: Database | null,
   currentProjectId?: string,
 ): Promise<SupersedeOutput> {
+  using hold = new TargetHold();
   requireSubjectFlag((input as { different_subject?: unknown }).different_subject);
   let targetProjectId: string | undefined;
   // Cross-project resolution (§8.5, CP-017)
@@ -688,7 +760,7 @@ export async function supersedeEntry(
       throw new SAMSError('TARGET_NOT_FOUND', `Target project not found: ${input.target_project}`);
     }
     targetProjectId = target.projectId;
-    db = openTargetDb(target.dbPath);
+    db = hold.open(target.dbPath, federationDb);
   }
   const isForeignProject = targetProjectId !== undefined && targetProjectId !== currentProjectId;
   // Validate required fields
@@ -708,6 +780,9 @@ export async function supersedeEntry(
   if (!input.reason) throw new ValidationError('reason is required', 'reason');
 
   input = { ...input, entry_id: requireEntryId(db, input.entry_id, 'entry_id', input.target_project) };
+  // CP-stm-128: format rules and the registry lookup now; resolution against the predecessor's links waits for the transaction.
+  const linkRequest = parseLinkRequest(input, { db, federationDb, allowChange: true });
+  requireLinksColumn(db, linkRequest);
   // Look up old entry
   const oldEntry = db.query<EntryRow, [string]>(
     `SELECT id, entry_id, type, section, title, content, version, invalid_at,
@@ -802,11 +877,14 @@ export async function supersedeEntry(
 
   let newEntryId: string;
   let embeddingNote: WriteEmbeddingNote | undefined;
+  let linkPlan: LinkPlan;
   db.exec('BEGIN IMMEDIATE');
   try {
     const sessionIndex = isForeignProject ? readSessionCounter(db) : sourceSessionIndex;
     // CP-stm-091 C3: the retired entry's journaled fields, read inside the transaction before and after its retirement.
     const oldBefore = readJournalImage(db, oldEntry.id);
+    // CP-stm-128 (ruling A): the predecessor's links, read inside the transaction; they are what carries.
+    const held = parseStoredLinks(oldBefore?.links ?? null, input.entry_id);
     // (1) Update old entry: invalidate, archive, supersede, halve confidence
     // CP-stm-089 G1: only while it is still current. A concurrent call that retired it first is refused here, before
     // the successor insert, so the rollback leaves no successor, counter, history, audit, lineage or coverage change.
@@ -855,6 +933,20 @@ export async function supersedeEntry(
       ?? 'unknown';
     newEntryId = `${projectIdentity}:${newSeq}`;
 
+    // CP-stm-128 §3.3: the successor's links. Without a links argument the predecessor's carry, with their dates and
+    // markers (carried where the text differs); a different subject carries none, and each is named as removed.
+    // A predecessor holding no links, superseded with no link argument, has nothing to plan (no lookup, no hash).
+    if (linkRequest.mode === 'none' && held.length === 0) linkPlan = noLinksPlan();
+    else {
+      const resolvedLinks = resolveLinkRequest(linkRequest, { held, ownProject: ownProjectForms(db).canonical,
+        selfNumbers: [newSeq], replacedNumbers: [entryNumber(oldEntry.entry_id)] });
+      const differentSubject = input.different_subject === true;
+      linkPlan = planLinks({ request: resolvedLinks, base: differentSubject ? [] : held,
+        dropped: differentSubject ? held.map(link => ({ link, why: 'different subject' as const })) : [],
+        marker: contentMarker(newContent), now: linkClock(), reportCarried: true });
+    }
+    const linkColumn = linkPlan.value !== null ? ', links' : '';
+
     // Build metadata
     const metadata: Record<string, any> = {
       compact_summary_source: summarySource,
@@ -885,7 +977,7 @@ export async function supersedeEntry(
         times_derived, storage_strength, retrieval_strength,
         access_count, access_utility_sum, negative_feedback_count,
         created_session_index, preserve_until, tags, triggers,
-        content_hash, embedding_status, metadata
+        content_hash, embedding_status, metadata${linkColumn}
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?,
@@ -896,7 +988,7 @@ export async function supersedeEntry(
         1, 0.5, 1.0,
         0, 0.0, 0,
         ?, ?, ?, ?,
-        ?, ?, ?
+        ?, ?, ?${linkColumn ? ', ?' : ''}
       ) RETURNING id`
     ).get(
       newEntryId, newType, section, title, newContent, compactSummary, estimatedTokens,
@@ -907,6 +999,7 @@ export async function supersedeEntry(
       oldEntry.id, input.reason,
       sessionIndex, preserveUntil, tags, triggers,
       contentHash, newEmbeddingStatus, JSON.stringify(metadata),
+      ...(linkPlan.value !== null ? [linkPlan.value] : []),
     );
     if (!insertResult) throw new Error('INSERT new entry failed');
     const newId = insertResult.id;
@@ -967,6 +1060,8 @@ export async function supersedeEntry(
   }
 
   // A post-commit fault must not attempt to roll back a durable replacement or mask its own error.
+  // CP-stm-128 §3.3: every supersede lists the entries whose links name the old entry, first after COMMIT.
+  const linked = linkedFrom(db, [{ entry_id: oldEntry.entry_id }]);
   samsDebug.info('write', 'sams_supersede executed', { oldEntryId: input.entry_id, newEntryId, reason: input.reason?.substring(0, 80) });
 
   // Cross-project notification parity (CP-028.11)
@@ -1002,7 +1097,7 @@ export async function supersedeEntry(
     `SELECT invalid_at FROM state_entries WHERE id = ?`
   ).get(oldEntry.id);
 
-  return {
+  return placeLinksKey<SupersedeOutput>({
     new_entry_id: newEntryId,
     old_entry_id: input.entry_id,
     old_entry_invalidated_at: invalidatedRow?.invalid_at ?? now,
@@ -1033,7 +1128,7 @@ export async function supersedeEntry(
     // CP-stm-106 G2 (Principal's ruling): the pending-embedding note precedes CP-096's receipt, which stays last.
     ...(embeddingNote ? { embedding: embeddingNote } : {}),
     ...(editReceipt ? { content_edits: editReceipt } : {}),
-  };
+  }, finishLinks(linkPlan, linked, { entry_id: newEntryId, version: 1 }));
 }
 
 // ─── sams_merge ─────────────────────────────────────────────
@@ -1054,6 +1149,8 @@ export async function mergeEntries(
   input: MergeInput,
   embeddingProvider: EmbeddingProvider | null,
   sessionContext?: SessionContext,
+  /** CP-stm-128: the registry of projects, for link addresses naming another project (none: those are refused). */
+  federationDb?: Database | null,
 ): Promise<MergeOutput> {
   requireSubjectFlag((input as { different_subject?: unknown }).different_subject);
   // Validate required fields
@@ -1086,6 +1183,9 @@ export async function mergeEntries(
     }
     sourceEntries.push(entry);
   }
+  // CP-stm-128: format rules and the registry lookup now; resolution against the sources' links waits for the transaction.
+  const linkRequest = parseLinkRequest(input, { db, federationDb, allowChange: true });
+  requireLinksColumn(db, linkRequest);
 
   // ─── Protection checks ────────────────────────────────────────
   const now = new Date();
@@ -1257,6 +1357,28 @@ export async function mergeEntries(
       ?? 'unknown';
     const newEntryId = `${projectIdentity}:${newSeq}`;
 
+    // CP-stm-128 §3.3 (ruling A, ruling G): each source's links, read inside the transaction before the merged INSERT.
+    // Without a links argument their union carries, less links to a merged source; every carried link is carried.
+    const sourceLinks = sourceEntries.map(source => readStoredLinks(db, source.id, source.entry_id));
+    // Sources holding no links, merged with no link argument: nothing to plan (no lookup, no hash).
+    let linkPlan: LinkPlan;
+    if (linkRequest.mode === 'none' && sourceLinks.every(links => links.length === 0)) linkPlan = noLinksPlan();
+    else {
+      const ownProject = ownProjectForms(db).canonical;
+      const sourceNumbers = sourceEntries.map(source => entryNumber(source.entry_id));
+      const { union, toSources } = mergeUnion(sourceLinks, ownProject, sourceNumbers);
+      const resolvedLinks = resolveLinkRequest(linkRequest, { held: sourceLinks.flat(), ownProject,
+        selfNumbers: [newSeq], replacedNumbers: sourceNumbers });
+      const differentSubject = input.different_subject === true;
+      const dropped: Array<{ link: StoredLink; why: RemovedWhy }> = [
+        ...(differentSubject ? union.map(link => ({ link, why: 'different subject' as const })) : []),
+        ...toSources.map(link => ({ link, why: 'points at a merged source' as const })),
+      ];
+      linkPlan = planLinks({ request: resolvedLinks, base: differentSubject ? [] : union, dropped,
+        marker: contentMarker(input.content), now: linkClock(), reportCarried: true });
+    }
+    const linkColumn = linkPlan.value !== null ? ', links' : '';
+
     // Foundational: OR of source foundational flags
     const foundational = sourceEntries.some(e => e.foundational) ? 1 : 0;
 
@@ -1276,7 +1398,7 @@ export async function mergeEntries(
         times_derived, storage_strength, retrieval_strength,
         access_count, access_utility_sum, negative_feedback_count,
         created_session_index, tags, triggers,
-        content_hash, embedding_status, metadata
+        content_hash, embedding_status, metadata${linkColumn}
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?,
         NULL, ?, ?,
@@ -1286,7 +1408,7 @@ export async function mergeEntries(
         1, 0.5, 1.0,
         0, 0.0, 0,
         ?, ?, ?,
-        ?, ?, ?
+        ?, ?, ?${linkColumn ? ', ?' : ''}
       ) RETURNING id`
     ).get(
       newEntryId, resolvedType, section, title, input.content, compactSummary, estimatedTokens,
@@ -1298,6 +1420,7 @@ export async function mergeEntries(
       JSON.stringify(input.tags ?? unionSourceArrays(sourceEntries.map(entry => entry.tags))),
       JSON.stringify(input.triggers ?? unionSourceArrays(sourceEntries.map(entry => entry.triggers))),
       contentHash, mergedEmbeddingStatus, JSON.stringify(metadata),
+      ...(linkPlan.value !== null ? [linkPlan.value] : []),
     );
     if (!insertResult) throw new Error('INSERT merged entry failed');
     const newId = insertResult.id;
@@ -1382,9 +1505,13 @@ export async function mergeEntries(
 
     db.exec('COMMIT');
 
+    // CP-stm-128 §3.3: every merge lists the entries whose links name a source, first after COMMIT (never throws).
+    const linked = linkedFrom(db, sourceEntries.map(source => ({ entry_id: source.entry_id })));
+
     samsDebug.info('write', 'sams_merge executed', { newEntryId, sourceCount: input.source_entry_ids.length, mergeGeneration });
 
-    const result: MergeOutput = {
+    // CP-stm-128: links before embedding; the merge warning, set below, follows them.
+    const result: MergeOutput = placeLinksKey<MergeOutput>({
       new_entry_id: newEntryId,
       source_entries_invalidated: invalidatedEntries,
       merge_generation: mergeGeneration,
@@ -1393,7 +1520,7 @@ export async function mergeEntries(
       ...(input.different_subject === undefined ? {} : { subject_continues: input.different_subject !== true }),
       warnings: summary.warnings,
       ...(embeddingNote ? { embedding: embeddingNote } : {}),
-    };
+    }, finishLinks(linkPlan, linked, { entry_id: newEntryId, version: 1 }));
 
     // Attach warning if applicable
     if (warning) {

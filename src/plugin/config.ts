@@ -17,7 +17,7 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { samsDebug } from '../core/debug.js';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { Database } from 'bun:sqlite';
 import type { ActivationMode, EmbeddingDevice } from '../types.js';
@@ -57,8 +57,9 @@ import {
 // a pure function over two string literals — `execution-profile.ts` imports only node
 // builtins, so config resolution acquires no model code, no FFI and no broker runtime.
 import { parseExecutionProvider, type ExecutionProvider } from '../embedding/broker/execution-profile.js';
-import { resolveEmbeddingMode, platformDefaultEmbeddingMode, type EmbeddingModeResolution } from '../embedding/mode.js';
-import { resolveEmbeddingSpaceSelection, DEFAULT_EMBEDDING_GPU_SPACE } from '../embedding/space-selection.js';
+import { resolveEmbeddingMode, platformDefaultEmbeddingMode, shouldReadGpuFacts, type EmbeddingModeResolution } from '../embedding/mode.js';
+import { resolveEmbeddingSpaceSelectionDetail, DEFAULT_EMBEDDING_GPU_SPACE } from '../embedding/space-selection.js';
+import { defaultEmbeddingSelection, readDefaultSelectionFacts, type DefaultSelectionSnapshot } from '../embedding/default-selection.js';
 
 // ─── SamsConfig Interface ────────────────────────────────────
 
@@ -67,7 +68,11 @@ export interface SamsConfig {
   /** Runtime-only, resolved once from computer layers; not user config keys. */
   readonly embedding_mode?: EmbeddingModeResolution['mode'];
   readonly embedding_mode_source?: EmbeddingModeResolution['source'];
+  /** A valid computer embedding_gpu_space set the space (global or custom layer), so detection cannot move it. */
+  readonly embedding_gpu_space_explicit?: boolean;
   readonly embedding_mode_anomaly?: string;
+  /** Running default, not a configurable key. Never adopted in place after a later measurement. */
+  readonly embedding_default_selection?: DefaultSelectionSnapshot;
   /** CP-stm-106 G1 M3: the computer key that controls the mode here, named by the CPU-only setup action. */
   readonly embedding_mode_key?: EmbeddingModeResolution['key'];
   /** CP-stm-106 G1 M3-L: the computer configuration file whose layer set the mode (custom when it won, else global). */
@@ -122,6 +127,12 @@ export interface SamsConfig {
   file_index_code_extensions: string[];
   /** Agents excluded from all SAMS functionality (default: []) */
   sams_excluded_agents: string[];
+  /**
+   * CP-stm-126 C7: declared model replacements, `{ role: { "provider/successor": "provider/predecessor" } }` (default {}).
+   * Merged per role and successor across layers; a malformed pair is ignored with a diagnostic, the rest apply.
+   * Written by whoever changes a role's model, in the same change set; nothing is parsed from model names.
+   */
+  model_predecessors: ModelPredecessors;
   /** Agents with state-update write privilege (default: ['state-manager']) */
   state_update_agents: string[];
   /** Max results for sams_search (default: 10) */
@@ -138,6 +149,8 @@ export interface SamsConfig {
   read_full_text_max_bytes: number;
   /** CP-stm-104: offer state-manager one "Item to check" after its request (default true). An emergency off for the one CP-104 part that writes what no caller asked for; false removes only the notice. */
   repair_offers: boolean;
+  /** CP-stm-119: add the Maintenance notice to state-manager's instructions at session start (default true). Controls the notice only; it does not stop upkeep, which a hold line in project status stops. */
+  maintenance_notice: boolean;
   /** Max results for session_search (default: 20) */
   session_search_max_results: number;
   /** In-process device preference; CPU-only requires an explicit computer-layer CPU key. */
@@ -229,6 +242,7 @@ const CONFIG_DEFAULTS: SamsConfig = {
   file_authority_patterns: { ...DEFAULT_FILE_AUTHORITY_PATTERNS },
   file_index_code_extensions: [...DEFAULT_FILE_INDEX_CODE_EXTENSIONS],
   sams_excluded_agents: [],
+  model_predecessors: {},
   state_update_agents: ['state-manager'],
   sams_search_max_results: 10,
   file_search_max_results: 8,
@@ -237,6 +251,7 @@ const CONFIG_DEFAULTS: SamsConfig = {
   read_output_max_bytes: READ_OUTPUT_MAX_BYTES_DEFAULT,
   read_full_text_max_bytes: READ_FULL_TEXT_MAX_BYTES_DEFAULT,
   repair_offers: true,
+  maintenance_notice: true,
   session_search_max_results: SESSION_SEARCH_MAX_RESULTS,
   embedding_device: DEFAULT_EMBEDDING_DEVICE,
   embedding_gpu_space: DEFAULT_EMBEDDING_GPU_SPACE,
@@ -455,6 +470,33 @@ function mergeAgentList(base: string[], override: unknown): string[] {
   return mergeStringArray(base, override);
 }
 
+/** CP-stm-126 C7: `{ role: { "provider/successor": "provider/predecessor" } }`. */
+export type ModelPredecessors = Readonly<Record<string, Readonly<Record<string, string>>>>;
+
+const MODEL_REF_PATTERN = /^[^/\s]+\/\S+$/;
+
+/**
+ * Merge one layer's `model_predecessors` onto the earlier layers', per role and successor: a later layer's pair replaces
+ * the same role and successor, other pairs stay. A malformed role block or pair is ignored with the config diagnostic;
+ * the rest still apply. A successor equal to its predecessor is malformed (a model cannot replace itself).
+ */
+export function mergeModelPredecessors(base: ModelPredecessors, override: unknown): ModelPredecessors {
+  if (override === undefined) return base;
+  const warn = (detail: Record<string, unknown>) => samsDebug.warn('config', 'model_predecessors: malformed entry ignored', detail);
+  if (!override || typeof override !== 'object' || Array.isArray(override)) { warn({ value: typeof override }); return base; }
+  const result: Record<string, Record<string, string>> = Object.fromEntries(
+    Object.entries(base).map(([role, pairs]) => [role, { ...pairs }]));
+  for (const [role, pairs] of Object.entries(override as Record<string, unknown>)) {
+    if (!role.trim() || !pairs || typeof pairs !== 'object' || Array.isArray(pairs)) { warn({ role }); continue; }
+    for (const [successor, predecessor] of Object.entries(pairs as Record<string, unknown>)) {
+      if (!MODEL_REF_PATTERN.test(successor) || typeof predecessor !== 'string' || !MODEL_REF_PATTERN.test(predecessor)
+        || predecessor === successor) { warn({ role, successor }); continue; }
+      (result[role] ??= {})[successor] = predecessor;
+    }
+  }
+  return result;
+}
+
 function mergeStringRecord(base: Record<string, string>, override: unknown): Record<string, string> {
   if (override && typeof override === 'object' && !Array.isArray(override)) {
     const result: Record<string, string> = {};
@@ -591,6 +633,7 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     file_authority_patterns: mergeStringArrayRecord(config.file_authority_patterns, overrides.file_authority_patterns),
     file_index_code_extensions: mergeStringArray(config.file_index_code_extensions, overrides.file_index_code_extensions),
     sams_excluded_agents: mergeStringArray(config.sams_excluded_agents, overrides.sams_excluded_agents),
+    model_predecessors: mergeModelPredecessors(config.model_predecessors, overrides.model_predecessors),
     state_update_agents: mergeAgentList(config.state_update_agents, overrides.state_update_agents),
     sams_search_max_results: mergeNumber(config.sams_search_max_results, overrides.sams_search_max_results, 1, 100),
     file_search_max_results: mergeNumber(config.file_search_max_results, overrides.file_search_max_results, 1, 100),
@@ -601,6 +644,7 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     read_output_max_bytes: Math.floor(mergeNumber(config.read_output_max_bytes, overrides.read_output_max_bytes, 8192, 1048576)),
     read_full_text_max_bytes: Math.floor(mergeNumber(config.read_full_text_max_bytes, overrides.read_full_text_max_bytes, 0, 1048576)),
     repair_offers: mergeBoolean(config.repair_offers, overrides.repair_offers),
+    maintenance_notice: mergeBoolean(config.maintenance_notice, overrides.maintenance_notice),
     session_search_max_results: mergeNumber(config.session_search_max_results, overrides.session_search_max_results, 1, 100),
     embedding_device: mergeEmbeddingDevice(config.embedding_device, overrides.embedding_device),
     // Computer-only values are resolved from their original layers below, never merged from a project.
@@ -654,12 +698,27 @@ export function hostXdgDir(
  * @param projectPath - The project root directory
  * @returns Fully resolved SamsConfig with all fields populated
  */
+export interface ConfigSource {
+  layer: 'global' | 'custom' | 'project'; path: string;
+  state: 'absent' | 'unreadable' | 'read'; missing_keys?: string[];
+}
+
+/** Retained contained-home keys. New file_scope_* globs only select within the admitted physical project; they keep ordinary layer precedence. */
+export const HOME_PATH_CONFIG_KEYS = ['federation_root', 'backup_path', 'file_include_patterns',
+  'file_exclude_patterns', 'file_authority_patterns'] as const satisfies readonly (keyof SamsConfig)[];
+
+export interface ConfigResolveOptions {
+  persist?: boolean; sources?: ConfigSource[]; homeOnlyPaths?: boolean; ignoredKeys?: string[];
+}
+
 export function resolveConfig(
   projectPath: string,
   environment: NodeJS.ProcessEnv = process.env,
-  platform: string = process.platform,
+  platformOrOptions: string | ConfigResolveOptions = process.platform,
 ): SamsConfig {
-  return resolveConfigDetailed(projectPath, environment, platform).config;
+  return typeof platformOrOptions === 'string'
+    ? resolveConfigDetailed(projectPath, environment, platformOrOptions).config
+    : resolveConfigDetailed(projectPath, environment, process.platform, platformOrOptions).config;
 }
 
 /** CP-stm-094 A: the config layer whose accepted `federation_root` value won the merge. */
@@ -677,6 +736,7 @@ export function resolveConfigDetailed(
   projectPath: string,
   environment: NodeJS.ProcessEnv = process.env,
   platform: string = process.platform,
+  options: ConfigResolveOptions = {},
 ): { config: SamsConfig; federationRootSource: FederationRootProvenance | null } {
   let federationRootSource: FederationRootProvenance | null = null;
   // Mirrors mergeFederationRoot: only null/false or a nonempty string replaces the base value.
@@ -690,6 +750,7 @@ export function resolveConfigDetailed(
     embedding_broker_execution_provider: defaultEmbeddingBrokerExecutionProvider(platform) };
   let customLayer: Record<string, unknown> | null = null;
   let customPath: string | null = null;
+  let projectOverrides: Record<string, unknown> | null = null;
 
   // 1. Global config: {XDG_CONFIG_HOME || <home>/.config}/opencode/sams.json, as the host resolves it
   const xdgConfigHome = hostXdgDir('config', environment);
@@ -701,6 +762,37 @@ export function resolveConfigDetailed(
   const opencodeConfigDir = environment.OPENCODE_CONFIG_DIR;
   const autoCreateDir = opencodeConfigDir ?? globalConfigDir;
   const autoCreatePath = join(autoCreateDir, 'sams.json');
+
+  // Native hosts keep reviewed config read-only. Virtual create/backfill matches v1
+  // when its best-effort writes succeed; malformed files and project overrides stay raw.
+  if (options.persist === false) {
+    const layer = (name: ConfigSource['layer'], path: string, create: boolean, fill: boolean) => {
+      const raw = readJsonFile(path), present = existsSync(path);
+      options.sources?.push({ layer: name, path, state: raw ? 'read' : present ? 'unreadable' : 'absent',
+        ...(raw ? { missing_keys: Object.keys(CONFIG_DEFAULTS).filter(key => !(key in raw)) } : {}) });
+      const overrides = raw ? (fill ? { ...DEFAULT_SAMS_JSON, ...raw } : raw)
+        : !present && create ? DEFAULT_SAMS_JSON : null;
+      if (overrides) {
+        const effective = { ...overrides };
+        if (options.homeOnlyPaths && name !== 'global') for (const key of HOME_PATH_CONFIG_KEYS) {
+          const homePath = (file: string) => process.platform === 'win32' ? resolve(file).toLowerCase() : resolve(file);
+          if (raw && homePath(path) !== homePath(globalPath) && Object.hasOwn(raw, key)
+            && !options.ignoredKeys?.includes(key)) options.ignoredKeys?.push(key);
+          delete (effective as Record<string, unknown>)[key];
+        }
+         config = applyOverrides(config, effective);
+         noteFederationRoot(effective, name === 'global' ? 'installation' : name, path);
+         return effective;
+       }
+       return null;
+     };
+    globalOverrides = layer('global', globalPath, !opencodeConfigDir, true);
+    if (opencodeConfigDir) {
+      customPath = autoCreatePath;
+      customLayer = layer('custom', autoCreatePath, true, true);
+    }
+    projectOverrides = layer('project', join(projectPath, 'sams.json'), false, false);
+  } else {
 
   if (!globalOverrides && !opencodeConfigDir) {
     // No global config and no custom dir — auto-create at XDG location (CP-022.01)
@@ -743,19 +835,27 @@ export function resolveConfigDetailed(
 
   // 3. Project config: {projectPath}/sams.json (highest priority)
   const projectJsonPath = join(projectPath, 'sams.json');
-  const projectOverrides = readJsonFile(projectJsonPath);
+  projectOverrides = readJsonFile(projectJsonPath);
   if (projectOverrides) {
     config = applyOverrides(config, projectOverrides);
     noteFederationRoot(projectOverrides, 'project', projectJsonPath);
   }
+  }
 
-  const mode = resolveEmbeddingMode({ global: globalOverrides, custom: customLayer,
-    project: projectOverrides, brokerEnabled: config.embedding_broker_enabled, platform });
-  const spaces = resolveEmbeddingSpaceSelection({ global: globalOverrides, custom: customLayer });
+  const modeLayers = { global: globalOverrides, custom: customLayer,
+    project: projectOverrides, brokerEnabled: config.embedding_broker_enabled, platform };
+  const initialMode = resolveEmbeddingMode(modeLayers);
+  const facts = shouldReadGpuFacts(platform, initialMode)
+    ? readDefaultSelectionFacts(platform, { environment }) : undefined;
+  const defaults = defaultEmbeddingSelection(platform, facts);
+  const mode = resolveEmbeddingMode({ ...modeLayers, defaultSelection: defaults });
+  const { selection: spaces, gpuSpaceExplicit } = resolveEmbeddingSpaceSelectionDetail({ global: globalOverrides, custom: customLayer }, platform, defaults);
   // The merged project's CPU key must not leak back into provider selection.
   config = { ...config, embedding_gpu_space: spaces.gpuSpace, embedding_retired_spaces: spaces.retiredSpaces,
+    embedding_gpu_space_explicit: gpuSpaceExplicit,
     embedding_mode: mode.mode, embedding_mode_source: mode.source,
     embedding_mode_anomaly: mode.anomaly, embedding_mode_key: mode.key,
+    ...(facts ? { embedding_default_selection: Object.freeze({ selection: defaults, facts }) } : {}),
     embedding_mode_config_file: mode.source === 'custom' && customPath ? customPath : globalPath,
     embedding_broker_execution_provider: config.embedding_broker_enabled
       ? mode.mode === 'cpu_only' ? 'cpu' : 'webgpu' : config.embedding_broker_execution_provider,

@@ -147,6 +147,8 @@ export async function getContext(
     modelBudget: maxTokens, indexBudget: config?.index_token_budget ?? INDEX_TOKEN_BUDGET,
     notifications, roster: composition?.roster ?? { status: 'unknown' },
     prompt: params.user_prompt, provider: embeddingProvider,
+    // CP-stm-126 C5: the already-resolved setting, threaded as index_token_budget is; no second config read.
+    modelPredecessors: config?.model_predecessors ?? {},
   });
   // B11: only finally-full raw bodies, once each. Navigation creates no delivery row.
   // CP-stm-088 r3 A1: a plugin session start (it passes a roster) also samples the project's start fit, after the
@@ -200,9 +202,11 @@ export function resolveSessionBoundary(db: Database, sessionId: string): string 
 
   if (prevClosed?.ended_at) return prevClosed.ended_at;
 
-  // Step 2: Most recent activity from any previous session
+  // Step 2: Most recent activity from any previous session. datetime() normalizes the stored
+  // ISO 'T' and space forms (state-model:1968): a raw MAX ranks a same-date 'T' value above a
+  // later space-form one, and the boundary is compared with space-form modified_at.
   const prevActivity = db.query<{ max_activity: string | null }, [string]>(`
-    SELECT MAX(last_activity_at) as max_activity FROM sessions
+    SELECT MAX(datetime(last_activity_at)) as max_activity FROM sessions
     WHERE id != ?
   `).get(sessionId);
 

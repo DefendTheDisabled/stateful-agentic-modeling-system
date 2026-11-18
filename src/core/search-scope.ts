@@ -1,8 +1,9 @@
 /** CP-stm-083: one scope contract for state and file search; no writable target opener. */
-import { Database, type Statement } from 'bun:sqlite';
+import { Database } from 'bun:sqlite';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { loadExtensions } from './database.js';
+import { FinalizingDatabase, loadExtensions } from './database.js';
+import { admitDatabaseFrom } from './remote-admission.js';
 import type { SearchSources, SearchNotSearched, SearchIgnored, MeaningSkipped } from '../types.js';
 import { meaningUsable, type VectorSpace, type VectorTable } from '../embedding/vector-space.js';
 import { consumerOfTable } from '../embedding/space-families.js';
@@ -142,33 +143,30 @@ export function searchSources<K extends string, L extends string>(scope: SearchS
   };
 }
 
-/** A lease's connection: close() finalizes every statement prepared on it, directly or through `query`, before closing.
- * Bun's own close() finalizes only the first 20 distinct `query` texts it caches; any other statement is finalized by
- * garbage collection alone, and until then the closed connection keeps the other project's file open (on Windows,
- * renaming, moving or restoring it fails EBUSY). How many distinct statements a search prepares varies with its route
- * (filters, word coverage, presentation, the meaning arm), so the lease owns their lifetime rather than each caller.
- * A lease lives for one call, so keeping its statements until close costs little. */
-export class SearchLeaseDatabase extends Database {
-  readonly #statements: Statement[] = [];
-  // Bun's query() prepares through this method (with an extra flags argument), so its statements are recorded too.
-  override prepare(...args: unknown[]): any {
-    const statement = (super.prepare as (...a: unknown[]) => Statement).apply(this, args);
-    this.#statements.push(statement);
-    return statement;
-  }
-  override close(throwOnError?: boolean): void {
-    for (const statement of this.#statements.splice(0)) if (!(statement as { isFinalized?: boolean }).isFinalized) statement.finalize();
-    super.close(throwOnError);
-  }
-}
+/** A lease's connection: close() finalizes every statement prepared on it, directly or through `query`, before closing
+ * (FinalizingDatabase, core/database.ts), so a closed lease never keeps the other project's file open. How many distinct
+ * statements a search prepares varies with its route (filters, word coverage, presentation, the meaning arm), so the
+ * lease owns their lifetime rather than each caller. A lease lives for one call, so keeping its statements until close
+ * costs little. */
+export class SearchLeaseDatabase extends FinalizingDatabase {}
+
+/** CP-stm-125 A: a lease's page cache, in KiB (SQLite's default is 2,000). A vec0 table keeps each chunk's vectors in
+ * one BLOB (1,024 vectors × 4 KiB at 1,024 dimensions = 4 MiB, a chain of ~1,000 overflow pages), and a full read of a
+ * lead table (the accessor cache's first load, state-vectors.ts) re-walks that chain from its start for every vector. While
+ * the chain fits in the cache the walk stays in memory; with the default cache it does not, and each vector costs a pass
+ * over the file (state-model's ~2,100 lead vectors: 1.7-1.9 s at the default, 35-46 ms with 8 MiB or more). The cache
+ * fills only with pages a call reads and is freed when the lease closes at the call's end. */
+export const SEARCH_LEASE_CACHE_KIB = 16_000;
 
 /** Per-call read-only lease. Does not create, migrate, cache, or use openTargetDb. */
-export function openSearchProject(project: SearchProject): { db: Database; vecLoaded: boolean } | null {
+export function openSearchProject(project: SearchProject, source?: Database): { db: Database; vecLoaded: boolean } | null {
   const path = join(project.path!, project.db_relative!);
+  admitDatabaseFrom(source, path);
   if (!existsSync(path)) return null;
   const db = new SearchLeaseDatabase(path, { readonly: true });
   try {
     db.exec('PRAGMA busy_timeout = 2000');
+    db.exec(`PRAGMA cache_size = -${SEARCH_LEASE_CACHE_KIB}`);
     return { db, vecLoaded: loadExtensions(db).vecLoaded };
   } catch (error) {
     db.close();

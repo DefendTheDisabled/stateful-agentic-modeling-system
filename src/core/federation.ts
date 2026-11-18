@@ -10,10 +10,12 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { watchStatements } from './slow-statement.js';
 import { existsSync, mkdirSync, opendirSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { applyFederationPragmas, applyConnectionPragmas, loadExtensions } from './database.js';
+import { applyFederationPragmas, applyConnectionPragmas, loadExtensions, FinalizingDatabase } from './database.js';
 import { runMigrations } from './migrations.js';
+import { admitDatabaseFrom, admitRemoteDatabase } from './remote-admission.js';
 import { referenceTableDefinition, storedTableDefinition } from './table-definition.js';
 import {
   FEDERATION_REGISTRATION_REQUIRED, FederationIdentityError, FederationRootError, SAMSError, ValidationError,
@@ -59,7 +61,7 @@ const PROJECTS_ACTIVE_INDEX_SQL = 'CREATE INDEX IF NOT EXISTS idx_projects_activ
 const PROJECTS_ACTIVE_PATH_INDEX_SQL = 'CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_active_path ON projects(path) WHERE active = 1';
 
 /** Federation DDL — Based on Appendix A (CP-028) */
-const FEDERATION_DDL = `
+export const FEDERATION_DDL = `
 ${projectsTableSql('projects', true)}
 
 CREATE TABLE IF NOT EXISTS project_groups (
@@ -210,7 +212,7 @@ export function openFederation(
   }
 
   const dbPath = join(samsDir, 'federation.db');
-  const db = new Database(dbPath, { create: true });
+  const db = watchStatements(new Database(dbPath, { create: true }), 'federation-write');
   try {
     applyFederationPragmas(db);
     db.exec(FEDERATION_DDL);
@@ -556,7 +558,7 @@ export function readProjectIdentity(dbPath: string): FederationIdentityEvidence 
   const fingerprint = observation.fingerprint;
   let db: Database | null = null;
   try {
-    db = new Database(dbPath, { readonly: true });
+    db = watchStatements(new Database(dbPath, { readonly: true }), 'federation-identity');
     db.exec('PRAGMA query_only = ON');
     db.exec('PRAGMA busy_timeout = 250');
     const rows = db.query<{ key: string; value: string }, []>(
@@ -584,7 +586,7 @@ export function openFederationReadonly(workspaceRoot: string): Database {
 }
 
 function openPlainReadonly(path: string): Database {
-  const db = new Database(path, { readonly: true });
+  const db = watchStatements(new Database(path, { readonly: true }), 'federation-read');
   try {
     db.exec('PRAGMA query_only = ON');
     db.exec('PRAGMA busy_timeout = 2000');
@@ -608,12 +610,14 @@ export function resolveRegisteredReadProject(fed: Database | null | undefined, s
   const row = matches[0];
   if (!row.active) throw new ValidationError(`Registered project is inactive: ${selector}`, 'project');
   const dbPath = join(row.path, row.db_relative);
+  admitDatabaseFrom(fed, dbPath);
   if (!existsSync(dbPath)) throw new ValidationError(`Project database not found: ${row.name}`, 'project');
   return { id: row.id, name: row.name, path: row.path, dbPath };
 }
 
 /** No schema, migration, journal-mode change or target-db cache on this path. */
-export function openRegisteredReadDb(project: RegisteredReadProject): Database {
+export function openRegisteredReadDb(project: RegisteredReadProject, source?: Database | null): Database {
+  admitDatabaseFrom(source, project.dbPath);
   const db = openPlainReadonly(project.dbPath);
   try { loadExtensions(db); return db; }
   catch (error) { db.close(); throw error; }
@@ -1076,10 +1080,12 @@ export interface ResolvedTargetProject {
   dbPath: string;
   projectName: string;
   projectId: string;
+  /** CP-stm-128 §3.2: the project's registered folder, where a write's file links to it are checked. */
+  path: string;
 }
 
-/** Module-level cache for target project DB connections */
-const targetDbCache = new Map<string, Database>();
+/** Open cross-project write target connections, one per target file, each shared by the calls holding it (acquireTargetDb). */
+const targetDbCache = new Map<string, { db: Database; holders: number }>();
 
 /**
  * Resolve a target project by UUID OR project name from federation.db (§8.5, CP-017, CP-028.07).
@@ -1098,12 +1104,14 @@ export function resolveTargetProject(
   if (!row) return null;
 
   const dbPath = join(row.path, row.db_relative);
+  admitDatabaseFrom(fed, dbPath);
   if (!existsSync(dbPath)) return null;
 
   return {
     dbPath,
     projectName: row.name,
     projectId: row.id,
+    path: row.path,
   };
 }
 
@@ -1337,48 +1345,96 @@ export function federationLedgerSummary(fed: Database): {
 // ─── targetDbCache Shutdown Cleanup (CP-028.10) ─────────────
 
 /**
- * Close all cached target project DB connections.
- * Called during plugin shutdown to ensure WAL checkpoint and clean close.
+ * Close every open target project connection, held or not (plugin shutdown, v2 instance disposal).
+ * A call still holding one finds it closed, as before; its later release closes nothing again.
  */
 export function closeCachedTargetDbs(): void {
-  for (const [, db] of targetDbCache) {
-    try { db.close(); } catch { /* ignore */ }
+  for (const [, entry] of targetDbCache) {
+    try { entry.db.close(); } catch { /* ignore */ }
   }
   targetDbCache.clear();
 }
 
-/**
- * Open or get cached target project DB for cross-project writes (§8.5, CP-017).
- * Lazily cached — connections remain open for repeated cross-project writes.
- */
-export function openTargetDb(dbPath: string): Database {
-  const cached = targetDbCache.get(dbPath);
-  if (cached) return cached;
+/** One call's hold on a cross-project write target's connection; release() once the call no longer uses it. */
+export interface TargetDbLease {
+  readonly db: Database;
+  release(): void;
+}
 
+/**
+ * The connection for a cross-project write's target (§8.5, CP-017), held for one call. Calls that hold the same target at
+ * the same time share one connection, as they always have; the last holder's release closes it. A closed target
+ * connection keeps nothing of the file open (FinalizingDatabase), so a project another window has written to can be
+ * restored, moved or renamed once that window's writes to it have returned, not only when the window exits.
+ * Opening and closing per call costs a cross-project write about 25-30 ms more event-loop time than a cached connection
+ * (open, pragmas, sqlite-vec and migration check; a cold page cache; close), measured on copies of the large homes
+ * (evidence/s5-write-path); cross-project writes are a few a day, and concurrent ones share one open.
+ */
+export function acquireTargetDb(dbPath: string, source?: Database | null): TargetDbLease {
+  let entry = targetDbCache.get(dbPath);
+  if (!entry) {
+    entry = { db: openTargetDb(dbPath, source), holders: 0 };
+    targetDbCache.set(dbPath, entry);
+  } else {
+    // A held connection is not authority for another Location's call.
+    admitDatabaseFrom(source, dbPath);
+    admitRemoteDatabase(dbPath);
+  }
+  entry.holders++;
+  const held = entry;
+  let released = false;
+  return {
+    db: held.db,
+    release() {
+      if (released) return;
+      released = true;
+      held.holders--;
+      // closeCachedTargetDbs may have closed and dropped this connection already; never close one opened after it.
+      if (held.holders > 0 || targetDbCache.get(dbPath) !== held) return;
+      targetDbCache.delete(dbPath);
+      try { held.db.close(); } catch { /* ignore */ }
+    },
+  };
+}
+
+/**
+ * Open a target project's database for cross-project writes (§8.5, CP-017): the project connection pragmas, sqlite-vec,
+ * and the target brought to this build's schema. Not cached: the caller owns the connection. Writes reach it through
+ * acquireTargetDb.
+ */
+export function openTargetDb(dbPath: string, source?: Database | null): Database {
+  admitDatabaseFrom(source, dbPath);
+  admitRemoteDatabase(dbPath);
   // bun:sqlite requires { create: true } to open existing files without error
   // File existence is already verified by resolveTargetProject()
-  const db = new Database(dbPath);
-  // Apply full project DB pragmas (trusted_schema, recursive_triggers, etc.)
-  applyConnectionPragmas(db);
-  // CP-stm-080 Part C (audit S-2): sqlite-vec is per-connection, and every target_project write —
-  // including one naming the writer's own project — writes vectors through THIS connection.
-  // Without vec0 each vector write failed (the false-'complete' population). Loaded before the
-  // migrations, as the plugin's own connections are. loadExtensions never throws: on failure
-  // the target stays usable and a vector write ends 'pending' for the target's backfill.
-  loadExtensions(db);
-  // CP-053 C-07: bring the target DB to the current schema BEFORE any cross-project
-  // write, so a migrated local project can never write against a not-yet-migrated
-  // remote schema (closes the staged-rollout window). Migrations are idempotent/guarded.
-  const migrationResult = runMigrations(db);
-  if (!migrationResult.success) {
-    try { db.close(); } catch { /* ignore close failure during abort */ }
-    throw new SAMSError(
-      'TARGET_MIGRATION_FAILED',
-      `Target project database migration failed for ${dbPath}: ${migrationResult.error}`,
-    );
+  const db = new FinalizingDatabase(dbPath);
+  // Any failure after the open closes the connection before it propagates: no caller holds it yet, so nothing else
+  // would, and an unclosed connection keeps the target's file open (a file that is not a database fails at the first
+  // pragma, not at the open).
+  try {
+    // Apply full project DB pragmas (trusted_schema, recursive_triggers, etc.)
+    applyConnectionPragmas(db);
+    // CP-stm-080 Part C (audit S-2): sqlite-vec is per-connection, and every target_project write —
+    // including one naming the writer's own project — writes vectors through THIS connection.
+    // Without vec0 each vector write failed (the false-'complete' population). Loaded before the
+    // migrations, as the plugin's own connections are. loadExtensions never throws: on failure
+    // the target stays usable and a vector write ends 'pending' for the target's backfill.
+    loadExtensions(db);
+    // CP-053 C-07: bring the target DB to the current schema BEFORE any cross-project
+    // write, so a migrated local project can never write against a not-yet-migrated
+    // remote schema (closes the staged-rollout window). Migrations are idempotent/guarded.
+    const migrationResult = runMigrations(db);
+    if (!migrationResult.success) {
+      throw new SAMSError(
+        'TARGET_MIGRATION_FAILED',
+        `Target project database migration failed for ${dbPath}: ${migrationResult.error}`,
+      );
+    }
+    return db;
+  } catch (error) {
+    try { db.close(); } catch { /* keep the original error */ }
+    throw error;
   }
-  targetDbCache.set(dbPath, db);
-  return db;
 }
 
 /**
@@ -1396,16 +1452,23 @@ export function createCrossProjectNotification(
   actorId: string,
   sourceEntryId?: string,
 ): void {
-  fed.prepare(`
+  // Finalized here: federation.db's connection lives for the process, and an unfinalized statement keeps the file
+  // open after its close until garbage collection.
+  const insert = fed.prepare(`
     INSERT INTO cross_project_notifications
     (from_project_id, to_project_id, source_entry_id, notification_type, content, created_at)
     VALUES (?, ?, ?, 'info', ?, datetime('now'))
-  `).run(
-    sourceProjectId,
-    targetProjectId,
-    sourceEntryId ?? entryId,
-    `New cross-project entry: ${entryTitle} (${entryId}) from ${actorId}`,
-  );
+  `);
+  try {
+    insert.run(
+      sourceProjectId,
+      targetProjectId,
+      sourceEntryId ?? entryId,
+      `New cross-project entry: ${entryTitle} (${entryId}) from ${actorId}`,
+    );
+  } finally {
+    insert.finalize();
+  }
 
   // CP-027 audit F1: Increment federation backup change counter
   try {

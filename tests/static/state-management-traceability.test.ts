@@ -5,6 +5,7 @@ import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { installTemplates } from '../../src/plugin/installer.js';
 import { STATE_MANAGER_DELIVERY_FAILURE } from '../../src/plugin/config-hook.js';
 import { describe, expect, test } from 'bun:test';
+import matter from 'gray-matter';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const PARENT_ROOT = resolve(ROOT, '..');
@@ -2406,6 +2407,10 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
 });
 
 describe('CP-061 canonical-to-staging synchronization contract', () => {
+  const profiles = [
+    { alias: 'gpt-6.1-sol', model: 'openai/gpt-6.1-sol', variant: 'xhigh' },
+    { alias: 'opus-5-5', model: 'anthropic/opus-5-5', variant: 'high' },
+  ];
   test('four system layers and all fixture-declared managed assets are byte-identical in staging', () => {
     for (const layer of ['base', 'state-update', 'setup', 'onboarding']) {
       const canonical = resolve(ROOT, 'src', 'prompts', 'system-instructions', `${layer}.md`);
@@ -2430,9 +2435,7 @@ describe('CP-061 canonical-to-staging synchronization contract', () => {
     const manager = fixture.managedAssetThreeLocationMap.find(asset => asset.id === 'state-manager');
     expect(manager).toBeDefined();
     for (const ref of [manager!.canonical, manager!.staging]) {
-      expect(read(localQualifiedPath(ref)).split('\n').filter(line => line.startsWith('model:'))).toEqual([
-        'model: openai/gpt-6.1-sol',
-      ]);
+      expect(matter(read(localQualifiedPath(ref))).data.model_profiles).toEqual(profiles);
     }
 
     const localIdentitySkillRefs = fixture.identitySkillAbsence.filter(
@@ -2447,8 +2450,9 @@ describe('CP-061 canonical-to-staging synchronization contract', () => {
     const corrected = correctedIds.map(id => fixture.managedAssetThreeLocationMap.find(asset => asset.id === id));
     expect(corrected.every(Boolean)).toBe(true);
     const withoutModel = (content: string): string => content
+      .replace(/^model_profiles:\r?\n(?:[ \t]+[^\n]*\n)*/mu, '')
       .split('\n')
-      .filter(line => !line.startsWith('model:'))
+      .filter(line => !/^(model|variant):/u.test(line))
       .join('\n');
 
     for (const asset of corrected) {
@@ -2462,14 +2466,14 @@ describe('CP-061 canonical-to-staging synchronization contract', () => {
         // CP-stm-112: a deployed manager may differ from the bundle only by the user controls and
         // undeclared fields the shared resolver preserves. An owned installer fixture checks that;
         // an ambient deployed copy cannot. These lines record the shipped recommended default.
-        expect(canonical.split('\n').filter(line => line.startsWith('model:'))).toEqual(['model: openai/gpt-6.1-sol']);
-        expect(staging.split('\n').filter(line => line.startsWith('model:'))).toEqual(['model: openai/gpt-6.1-sol']);
+        expect(matter(canonical).data.model_profiles).toEqual(profiles);
+        expect(matter(staging).data.model_profiles).toEqual(profiles);
         const owned = mkdtempSync(resolve(tmpdir(), 'cp112-traceability-'));
         try {
           mkdirSync(resolve(owned, 'agent'), { recursive: true });
           const prior = readFileSync(canonicalPath, 'utf8')
             .replace('You are state-manager', 'You were state-manager')
-            .replace(/^model: .*$/mu, 'model: test/custom')
+            .replace(/^model_profiles:\r?\n(?:[ \t]+[^\n]*\n)*/mu, 'model: test/custom\r\n')
             .replace(/^(mode: subagent\r?\n)/mu, '$1disable: true\ntop_p: 0.5\ntemperature: 0.3\n');
           writeFileSync(resolve(owned, 'agent/state-manager.md'), prior);
           installTemplates(owned, resolve(ROOT, 'src/templates'));
@@ -2556,7 +2560,7 @@ describe('CP-061 canonical-to-staging synchronization contract', () => {
 
     expect(installation).toMatch(/four dynamically delivered system layers/iu);
     for (const layer of ['Base', 'State-update', 'Setup', 'Onboarding']) expect(installation).toContain(layer);
-    expect(installation).toContain('nine managed installer assets');
+    expect(installation).toContain('ten managed installer assets');
     expect(installation).toContain('skills/sams-backup-restore/SKILL.md');
     expect(installation).toContain('skills/sams-state-update/references/working-model-curation.md');
     expect(installation).toContain('CP-039 write-tool restrictions apply whether `hook_enabled` is `true` or `false`');

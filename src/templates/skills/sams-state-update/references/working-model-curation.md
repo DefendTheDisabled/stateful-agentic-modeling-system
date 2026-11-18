@@ -1,5 +1,5 @@
 # Working-Model Curation — State-Manager Extended Protocol
-Edited by: Assistant-Sonnet 2026-10-14T18:57-05:00 — CP-stm-085 Stage 2: quality-gate pin check calls Session-start model curation (P18).
+Edited by: Partner-Opus 2026-11-14T19:18-06:00 — CP-stm-129/130/131 first landing (session 5 overlay); earlier history is in Git.
 
 ## Purpose
 
@@ -125,7 +125,7 @@ During routine maintenance or when processing state-update requests, watch for t
 ### Accumulator Entries
 **Signal**: Entry content grows by serial appending — "Also:", "Update:", "Additionally:", growing bullet lists, decision logs within a single entry.
 
-**Action**: Decompose using the 6-step protocol above. Each distinct unit of understanding becomes its own entry.
+**Action**: Where the entry holds where a piece of work stands (a front's entry) and has grown by closed phases, cut those back first (state-manager's Session-start model curation, item 2); a new entry is for a part that answers a different question. Otherwise decompose using the 6-step protocol above. Each distinct unit of understanding becomes its own entry.
 
 ### Shared-Subject Sprawl
 **Signal**: Many entries (>10) sharing the same `subject_id` where the entries cover different aspects of the topic.

@@ -7,6 +7,7 @@ import { createWriteToolConfigHook, STATE_MANAGER_DELIVERY_FAILURE } from '../..
 import { SAMS_WRITE_TOOLS } from '../../src/constants.js';
 import { installTemplates, syncFile } from '../../src/plugin/installer.js';
 import { resolveConfig } from '../../src/plugin/config.js';
+import matter from 'gray-matter';
 
 const bundle = '---\ndescription: New manager\nmode: subagent\nmodel: test/default\nvariant: high\ntemperature: 0.3\noptions:\n  source: bundle\npermission:\n  bash: allow\n---\n\nNEW-MARKER\n';
 const old = (fields = '') => `---\ndescription: Older manager\nmode: subagent\n${fields}---\n\nOLD-MARKER\n`;
@@ -100,13 +101,49 @@ describe('CP-stm-112 pure definition resolution', () => {
   test('the shipped bundle: a pre-CP-109 deployed file loses temperature and keeps its selection', () => {
     const shipped = readFileSync(join(import.meta.dir, '../../src/templates/agent/state-manager.md'), 'utf8');
     expect(shipped).not.toMatch(/^temperature:/m);
-    const prior = shipped.replace(/^(variant: .*\r?\n)/m, '$1temperature: 0.3\n').replace(/^model: .*$/m, 'model: test/custom');
+    const prior = shipped.replace(/^model_profiles:\r?\n(?:[ \t]+[^\n]*\n)*/m,
+      'model: test/custom\r\nvariant: xhigh\r\ntemperature: 0.3\r\n');
     expect(prior).toMatch(/^temperature: 0\.3\r?$/m);
     const r = resolve(shipped, prior, { temperature: 0.3, model: 'test/custom', variant: 'xhigh' });
     expect(r.agent.temperature).toBeUndefined();
     expect(r.agent.model).toBe('test/custom');
+    expect(r.agent.model_profiles).toBeUndefined();
     expect(r.markdown).not.toMatch(/^temperature:/m);
     expect(r.markdown).toMatch(/^model: test\/custom\r?$/m);
+  });
+  test('the shipped profiled bundle preserves CRLF bytes against the same deployed profiles', () => {
+    const shipped = readFileSync(join(import.meta.dir, '../../src/templates/agent/state-manager.md'), 'utf8');
+    // The bundle's frontmatter is CRLF; its unchanged body has historical mixed newlines.
+    expect(shipped.slice(0, shipped.indexOf('\r\n---', 3)).replace(/\r\n/g, '')).not.toContain('\n');
+    const expected = [
+      { alias: 'gpt-6.1-sol', model: 'openai/gpt-6.1-sol', variant: 'xhigh' },
+      { alias: 'opus-5-5', model: 'anthropic/opus-5-5', variant: 'high' },
+    ];
+    const r = resolve(shipped, shipped, { model_profiles: expected });
+    expect(r.markdown).toBe(shipped);
+    expect(r.agent.model_profiles).toEqual(expected);
+    expect(r.agent.model).toBeUndefined(); expect(r.agent.variant).toBeUndefined();
+    const w = world(), path = join(w.config, 'agent/state-manager.md');
+    writeFileSync(path, shipped);
+    expect(syncFile(shipped, path, true)).toBe('skipped');
+    expect(readFileSync(path, 'utf8')).toBe(shipped);
+  });
+  test('the shipped profiled bundle yields to old deployed scalars, with byte-stable repeat resolution and installer', () => {
+    const shipped = readFileSync(join(import.meta.dir, '../../src/templates/agent/state-manager.md'), 'utf8');
+    const prior = shipped.replace(/^model_profiles:\r?\n(?:[ \t]+[^\n]*\n)*/m,
+      'model: openai/gpt-6.1-sol\r\nvariant: xhigh\r\n');
+    const r = resolve(shipped, prior, { model: 'openai/gpt-6.1-sol', variant: 'xhigh' });
+    expect(r.agent.model).toBe('openai/gpt-6.1-sol'); expect(r.agent.variant).toBe('xhigh');
+    expect(r.agent.model_profiles).toBeUndefined();
+    expect(matter(r.markdown).data.model_profiles).toBeUndefined();
+    expect(matter(r.markdown).content).toBe(matter(shipped).content);
+    expect(r.markdown.slice(0, r.markdown.indexOf('\r\n---', 3)).replace(/\r\n/g, '')).not.toContain('\n');
+    expect(resolve(shipped, r.markdown).markdown).toBe(r.markdown);
+    const w = world(), path = join(w.config, 'agent/state-manager.md');
+    writeFileSync(path, prior);
+    syncFile(shipped, path, true);
+    expect(readFileSync(path, 'utf8')).toBe(r.markdown);
+    expect(syncFile(shipped, path, true)).toBe('skipped');
   });
   test('UTF-8 BOM is not missing frontmatter, and a BOM bundle retains its bytes', () => {
     const r = resolve('\uFEFF' + bundle, '\uFEFF' + old('model: test/custom\nvariant: low\ndisable: true\n'));

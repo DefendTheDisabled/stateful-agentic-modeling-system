@@ -250,11 +250,13 @@ describe('CP-099 audit finding 4: titles and headings are clipped by one bounded
 
 describe('CP-099 X3 - composeReadNote: one line-1 note from clauses in a fixed order', () => {
   test('present clauses join in READ_NOTE_CLAUSE_ORDER with one space; empty or absent clauses are skipped; none gives undefined', () => {
-    expect(READ_NOTE_CLAUSE_ORDER).toEqual(['partial_rows', 'cited_currency', 'unverified_currency', 'meaning_cue']);
+    // CP-stm-128 §3.5 item 6: the `links` clause follows CP-100's clauses (their text and order unchanged).
+    expect(READ_NOTE_CLAUSE_ORDER).toEqual(['partial_rows', 'cited_currency', 'unverified_currency', 'links', 'meaning_cue']);
     expect(composeReadNote({})).toBeUndefined();
     expect(composeReadNote({ partial_rows: undefined, cited_currency: '' })).toBeUndefined();
     expect(composeReadNote({ partial_rows: READ_NOTE_SEARCH })).toBe(READ_NOTE_SEARCH);
     expect(composeReadNote({ meaning_cue: 'M.', cited_currency: 'C.', partial_rows: 'P.', unverified_currency: 'U.' })).toBe('P. C. U. M.');
     expect(composeReadNote({ meaning_cue: 'M.', cited_currency: 'C.' })).toBe('C. M.');
+    expect(composeReadNote({ meaning_cue: 'M.', links: 'L.', unverified_currency: 'U.' })).toBe('U. L. M.');
   });
 });

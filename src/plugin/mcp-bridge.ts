@@ -36,7 +36,7 @@ import { presentSessionSearch } from './session-search-page.js';
 import { SEARCH_RANKING_FAMILY, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
 import {
   recordSearchObservation, recordFetchObservation, recordFileSearchObservation, fileSearchObservationProcessCounters,
-  readObservationWatermark, observationErrorCode, observeNonfatally, owlDeliveryOf, type ObservationSite,
+  readObservationWatermark, observationErrorCode, observeNonfatally, owlDeliveryOf, searchTiming, type ObservationSite,
 } from './search-observations.js';
 import { fileSearchRegime } from './file-search-regime.js';
 import { FILE_SEARCH_MAX_RESULTS } from '../constants.js';
@@ -52,7 +52,10 @@ import { logMode3Retrievals, CREATION_SUMMARY_DESCRIPTION, UPDATE_SUMMARY_DESCRI
   CONTENT_DESCRIPTION, NEW_CONTENT_DESCRIPTION, UPDATE_CONTENT_EDITS_DESCRIPTION, SUPERSEDE_CONTENT_EDITS_DESCRIPTION,
   SUPERSEDE_VERSION_DESCRIPTION, EDIT_OP_DESCRIPTION, EDIT_OLD_TEXT_DESCRIPTION, EDIT_NEW_TEXT_DESCRIPTION,
   EDIT_ANCHOR_DESCRIPTION, EDIT_TEXT_DESCRIPTION, SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION,
-  MERGE_DIFFERENT_SUBJECT_DESCRIPTION, RATE_DESCRIPTION } from './tools.js';
+  MERGE_DIFFERENT_SUBJECT_DESCRIPTION, RATE_DESCRIPTION,
+  WRITE_LINKS_DESCRIPTION, UPDATE_LINKS_DESCRIPTION, SUPERSEDE_LINKS_DESCRIPTION, SUPERSEDE_LINKS_CHANGE_DESCRIPTION,
+  AS_ON_SUPERSEDE_DESCRIPTION, LINKS_DESCRIPTION, LINKS_ARGS, SEARCH_LINKS_CLAUSE } from './tools.js';
+import { followLinks, type LinksQuery } from '../read/navigation.js';
 import { getContext } from '../injection/pipeline.js';
 import { executeFileSearchAsync, type FileRequestSpace } from '../files/search.js';
 import {
@@ -135,6 +138,20 @@ const CONTENT_EDIT_ITEM_SCHEMA = { type: 'object', required: ['op'], properties:
   anchor: { type: 'string', description: EDIT_ANCHOR_DESCRIPTION }, text: { type: 'string', description: EDIT_TEXT_DESCRIPTION } } };
 
 /**
+ * CP-stm-128 C3/C9: the link item schemas, equal in meaning to the native LINK_ITEM, LINK_REMOVE_ITEM and LINKS_CHANGE.
+ * No additionalProperties keyword, as above: extra keys reach core, which names them.
+ */
+const LINK_RELATION_SCHEMA = { type: 'string', enum: ['relies_on', 'conflicts_with'] };
+const LINK_ITEM_SCHEMA = { type: 'object', required: ['rel'], properties: {
+  rel: LINK_RELATION_SCHEMA, entry: { type: 'string' }, file: { type: 'string' }, citation: { type: 'string' },
+  at: { type: 'string' }, quote: { type: 'string' }, checked: { type: 'string' }, note: { type: 'string' } } };
+const LINK_REMOVE_ITEM_SCHEMA = { type: 'object', properties: {
+  entry: { type: 'string' }, file: { type: 'string' }, citation: { type: 'string' },
+  rel: LINK_RELATION_SCHEMA, at: { type: 'string' }, quote: { type: 'string' } } };
+const LINKS_CHANGE_SCHEMA = { type: 'object', properties: {
+  add: { type: 'array', items: LINK_ITEM_SCHEMA }, remove: { type: 'array', items: LINK_REMOVE_ITEM_SCHEMA } } };
+
+/**
  * Create the transport-neutral SAMS tool-definition set.
  * Published JSON Schemas describe inputs; they do not validate direct handler calls.
  * The four state-write handlers validate explicit type values before casting, and
@@ -172,6 +189,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           section: { type: 'string', description: 'Section path.' },
           tags: { type: 'array', items: { type: 'string' }, description: 'Tags array.' },
           triggers: { type: 'array', items: { type: 'string' }, description: 'Trigger phrases.' },
+          links: { type: 'array', items: LINK_ITEM_SCHEMA, description: WRITE_LINKS_DESCRIPTION },
           confidence: { type: 'number', description: 'Confidence (0-1).' },
           confidence_source: { type: 'string', enum: ['explicit', 'inferred', 'derived', 'bayesian'], description: 'Confidence source.' },
           injection_priority: { type: 'string', enum: ['ALWAYS_LOADED', 'SEARCH_AVAILABLE', 'ARCHIVE'], description: 'Injection priority tier.' },
@@ -217,6 +235,8 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           section: { type: 'string', description: 'New section.' },
           tags: { type: 'array', items: { type: 'string' }, description: 'New tags.' },
           triggers: { type: 'array', items: { type: 'string' }, description: 'New triggers.' },
+          links: { type: 'array', items: LINK_ITEM_SCHEMA, description: UPDATE_LINKS_DESCRIPTION },
+          links_change: { ...LINKS_CHANGE_SCHEMA, description: AS_ON_SUPERSEDE_DESCRIPTION },
           subject_type: { type: 'string', enum: ['agent', 'tool', 'subsystem', 'concept', 'external_system'], description: 'Subject type.' },
           subject_id: { type: 'string', description: 'Subject ID.' },
           epistemic_status: { type: 'string', enum: ['asserted', 'hypothesis', 'verified', 'disputed', 'eliminated', 'superseded'], description: 'Epistemic status.' },
@@ -254,6 +274,8 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           compact_summary: { type: 'string', description: CREATION_SUMMARY_DESCRIPTION },
           tags: { type: 'array', items: { type: 'string' }, description: "Successor tags; replaces the inherited set. Omit to keep the old entry's tags." },
           triggers: { type: 'array', items: { type: 'string' }, description: "Successor trigger phrases (words that bring the entry up in activation); replaces the inherited set. Omit to keep the old entry's." },
+          links: { type: 'array', items: LINK_ITEM_SCHEMA, description: SUPERSEDE_LINKS_DESCRIPTION },
+          links_change: { ...LINKS_CHANGE_SCHEMA, description: SUPERSEDE_LINKS_CHANGE_DESCRIPTION },
           valid_at: { type: 'string', description: SUCCESSOR_VALID_AT_DESCRIPTION },
           foundational: { type: 'boolean', description: 'Successor foundational flag; overrides re-derivation.' },
           reason: { type: 'string', description: 'Supersession reason.' },
@@ -292,6 +314,8 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
           compact_summary: { type: 'string', description: CREATION_SUMMARY_DESCRIPTION },
           tags: { type: 'array', items: { type: 'string' }, description: "Merged entry tags; replaces the default union of the sources' tags." },
           triggers: { type: 'array', items: { type: 'string' }, description: "Merged entry trigger phrases; replaces the default union of the sources' triggers." },
+          links: { type: 'array', items: LINK_ITEM_SCHEMA, description: AS_ON_SUPERSEDE_DESCRIPTION },
+          links_change: { ...LINKS_CHANGE_SCHEMA, description: AS_ON_SUPERSEDE_DESCRIPTION },
           source_entry_ids: { type: 'array', items: { type: 'string' }, minItems: 2, description: "IDs of this project's entries to merge (project-name:number or project-uuid:number)." },
           different_subject: { type: 'boolean', description: MERGE_DIFFERENT_SUBJECT_DESCRIPTION },
           title: { type: 'string', description: 'Merged entry title.' },
@@ -310,12 +334,12 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         // CP-070 B-02: validate an EXPLICIT merged-output type when present; core independently
         // validates every existing source and the resolved output.
         if (params.type !== undefined) assertActiveEntryType(params.type, 'type');
-        return await mergeEntries(db, params as unknown as MergeInput, embeddingProvider, sessionContext);
+        return await mergeEntries(db, params as unknown as MergeInput, embeddingProvider, sessionContext, federationDb);
       },
     },
     {
       name: 'sams_search',
-      description: 'Search and filter state entries. When query is provided: ' + SEARCH_RANKING_DESCRIPTION + ' A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\'s UUID). A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete. project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Query ranking is selected for the whole request, and results are merged by score; an entry-ID query for this project still returns that entry. Searches that ask for other projects return sources: each project searched and how, and any that could not be searched or were searched only in part; a successful entry-ID lookup returns without sources. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant entries beyond the top results. When query is omitted: structured metadata filter returning entries by modified_at DESC. Supports all metadata filters in both modes. Each result carries epistemic_status; an invalidated result also carries invalid_at and, when its current replacement can be determined, superseded_by: the ID of that replacement (absent means none was determined).' + SEARCH_LABEL_DESCRIPTION,
+      description: 'Search and filter state entries. When query is provided: ' + SEARCH_RANKING_DESCRIPTION + ' A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone, including an invalidated entry without include_archived, when the ID resolves unambiguously in this project or in a project the cross-project parameters select and the entry matches the metadata filters; otherwise it is an ordinary search, so confirm the result is the entry you named (its entry_id may use the project\'s UUID). A successful ID lookup returns no entries that cite the ID; to search for them, query the ID with subject or claim terms from the named entry, but those ranked results may be incomplete. ' + SEARCH_LINKS_CLAUSE + ' project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Query ranking is selected for the whole request, and results are merged by score; an entry-ID query for this project still returns that entry. Searches that ask for other projects return sources: each project searched and how, and any that could not be searched or were searched only in part; a successful entry-ID lookup returns without sources. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant entries beyond the top results. When query is omitted: structured metadata filter returning entries by modified_at DESC. Supports all metadata filters in both modes. Each result carries epistemic_status; an invalidated result also carries invalid_at and, when its current replacement can be determined, superseded_by: the ID of that replacement (absent means none was determined).' + SEARCH_LABEL_DESCRIPTION,
       inputSchema: {
         type: 'object',
         properties: {
@@ -368,14 +392,19 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
         // CP-stm-114: the same delivery container the native tool supplies, so both surfaces present and record one page.
         const stateSearchPage: StateSearchPage = {};
         let owlSink: OwlSinkOut | undefined;
+        // CP-stm-120 M2: the search's and the page's own time (performance clock); null until measured.
+        let searchMs: number | null = null, presentMs: number | null = null;
         try {
           const facts = new Map<string, EntryPresentationFacts>();
+          const searchStarted = performance.now();
           result = await hybridSearch(db, params as unknown as SearchInput, embeddingProvider, searchContext, vecAvailable, federationDb,
             resolvedConfig, undefined, undefined, observation, facts, stateSearchPage);
+          searchMs = performance.now() - searchStarted;
           owlSink = stateSearchPage.owl;
           // CP-stm-099 §4.4: presentation is inside the search-error path; the same threshold as native calls.
           // OWL captures the selected 8B provider's call loss; the base provider describes nomic.
           const annotated = stateSearchPage.regime?.startsWith('owl') ? result : withSemanticUnavailable(result, embeddingProvider);
+          const presentStarted = performance.now();
           page = presentSearchPage(annotated as typeof result & Record<string, unknown>, {
             query: typeof params.query === 'string' ? params.query : '', route: observation.route,
             offset: searchOffset(params as unknown as SearchInput), facts,
@@ -384,6 +413,8 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
             noteClauses: rows => ({ ...citedCurrencyNoteClauses(rows), meaning_cue: meaningCue(annotated) }),
             owl: owlRenderingOf(owlSink, stateSearchPage.laneParents),
           });
+          // The bridge returns the page object (the host serializes it); its layout time is the presenter's.
+          presentMs = performance.now() - presentStarted;
         } catch (error) {
           recordBridgeSearch(error);
           throw error;
@@ -406,11 +437,35 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
             presentation: error === null ? page?.facts ?? null : null, observationId,
             regime: observation.regime ?? null,
             regimeReason: observation.regime_reason,
+            scopeSpace: observation.scope_space,
             spaceMetadataUnavailable: result?.space_metadata_unavailable,
             owl: error === null && page ? owlDeliveryOf(owlSink, Array.isArray(page.value.results) ? page.value.results : []) : null,
+            timing: searchMs === null ? null : searchTiming(searchMs, observation.query_vector_ms, error === null ? presentMs : null),
           }));
         }
       },
+    },
+    {
+      // CP-stm-128 C9: the native sams_links' texts and core. The scaffold returns the whole result; it has no paging.
+      name: 'sams_links',
+      description: LINKS_DESCRIPTION,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          entry_id: { type: 'string', description: LINKS_ARGS.entry_id },
+          target: { type: 'string', description: LINKS_ARGS.target },
+          quote: { type: 'string', description: LINKS_ARGS.quote },
+          gaps: { type: 'object', properties: { type: { type: 'string' }, section: { type: 'string' },
+            tags: { type: 'array', items: { type: 'string' } }, problems: { type: 'boolean' } }, description: LINKS_ARGS.gaps },
+          depth: { type: 'integer', minimum: 1, maximum: 8, description: LINKS_ARGS.depth },
+          check_files: { type: 'boolean', description: LINKS_ARGS.check_files },
+          project_ids: { type: 'array', items: { type: 'string' }, description: LINKS_ARGS.project_ids },
+          project_group: { type: 'string', description: LINKS_ARGS.project_group },
+          cross_project: { type: 'boolean', description: LINKS_ARGS.cross_project },
+        },
+        required: [],
+      },
+      handler: async (params) => (await followLinks({ db, projectPath, federationDb }, params as unknown as LinksQuery)).result,
     },
     {
       name: 'sams_get_state',
@@ -641,7 +696,7 @@ export function createMCPTools(deps: MCPBridgeDeps): MCPToolDefinition[] {
     },
     {
       name: 'session_search',
-      description: 'Search for content within OpenCode session messages (hybrid FTS5 + semantic). Times are UTC.',
+      description: "Search for content within OpenCode session messages: by words and, when available, meaning in this project's sessions; by words only in other projects' sessions. Times are UTC.",
       inputSchema: {
         type: 'object',
         properties: {

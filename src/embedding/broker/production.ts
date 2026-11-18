@@ -34,8 +34,8 @@
  * ## The refusal that is NOT an error, and is the one that will fire most
  *
  * `model_artifacts_absent`. §3.5.1's compared core carries `modelArtifactManifest` — a digest
- * over the model closure — and {@link closureDigest} computes it with `readFileSync`. So a
- * current client derives its expected profile from actual files on disk. A cold cache therefore
+ * over the model closure — and {@link closureDigest} reads it synchronously with bounded memory.
+ * Shared composers can reuse prior hashes on unchanged metadata. A cold cache therefore
  * refuses before election; this Part-A-only build has no automatic model supplier.
  *
  * The composition therefore refuses on a cold machine. **It does NOT fall back to the
@@ -74,10 +74,12 @@
  * already echoes on every response header.
  */
 
+// Edited by: Partner-GPT 2026-11-10T18:13-06:00 — fingerprint failure is a cache miss, not artifact refusal; remove redundant metadata work and state reuse precisely.
 import { connect as netConnect, Socket } from 'node:net';
+import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { QUERY_PREFIX, DOCUMENT_PREFIX } from '../text-preparation.js';
-import { buildHasGpuEmbedding } from '../mode.js';
+import { buildHasNomicGpu } from '../mode.js';
 
 import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID } from '../../constants.js';
 import { samsDebug } from '../../core/debug.js';
@@ -100,6 +102,7 @@ import {
   resolveModelsRoot,
 } from './constants.js';
 import { resolveRuntimeDirectoryWithBranch } from './discovery.js';
+import { brokerJoinOnly, EmbeddingRootInvalidError, type ResolvedRuntimeDirectory } from './runtime-root.js';
 import {
   RUNTIME_DEFAULT_SESSION_OPTIONS,
   archNameFor,
@@ -118,7 +121,7 @@ import {
 import { createBrokerProviders, type BrokerProviderPair } from './provider.js';
 import { linuxStartupDetail, type BrokerStartupDetail } from './custody-backend.js';
 import { PROTOCOL_VERSION } from './protocol.js';
-import { installEmbeddingBrokerSlot, lookupEmbeddingBrokerSlot } from './realm-slot.js';
+import { installEmbeddingBrokerSlot, lookupEmbeddingBrokerSlot, readEmbeddingClosureMemo } from './realm-slot.js';
 
 /* ------------------------------------------------------------------------- */
 /* The worker's profile facts, restated                                       */
@@ -142,6 +145,14 @@ import { installEmbeddingBrokerSlot, lookupEmbeddingBrokerSlot } from './realm-s
  * {@link modelClosureFor} rather than each holding a copy that would need to change together.
  */
 const TOKENIZER_CLOSURE = ['tokenizer.json', 'tokenizer_config.json'];
+
+/** Fresh closure view for a host's stat-only provisioning check; no model bytes are read. */
+export function expectedModelArtifacts(provider: ExecutionProvider): { base: string; files: string[] } | null {
+  if (process.platform !== 'win32') return null;
+  const binding = bindingForProvider(provider);
+  return binding ? { base: join(resolveModelsRoot(), ...EMBEDDING_MODEL_ID.split('/')),
+    files: [...modelClosureFor(binding), ...TOKENIZER_CLOSURE] } : null;
+}
 const POOLING = 'mean';
 const NORMALIZE = true;
 
@@ -249,12 +260,13 @@ export interface ProductionBrokerOptions {
  * than about a session — and if they ever stop agreeing, §4.4 refuses the peer, which is the
  * designed outcome for exactly this class of divergence.
  *
- * Returns a refusal instead of throwing for every reachable failure. `closureDigest`'s
- * `readFileSync` is the one that fires on a fresh machine.
+ * Returns a refusal instead of throwing for every reachable failure. A fresh machine's
+ * missing canonical files fail in `closureDigest`'s bounded synchronous reads.
  */
 function reconstructExpectedProfile(
   binding: ProfileBinding,
   modelsRoot: string,
+  memo?: () => { modelArtifactManifest: string; tokenizerArtifactManifest: string } | undefined,
 ): { readonly ok: true; readonly profile: ComparedCore } | { readonly ok: false; readonly reason: BrokerCompositionRefusal } {
   const os = osNameFor();
   if (os === null) return { ok: false, reason: 'unsupported_platform' };
@@ -275,16 +287,15 @@ function reconstructExpectedProfile(
   // present as §4.4 refusing every peer, with no wrong vector and no obvious cause.
   const artifactBase = join(modelsRoot, ...EMBEDDING_MODEL_ID.split('/'));
 
-  // The digests are the only step that touches model bytes, and the only one that throws on a
-  // machine where the closure has not been downloaded. Caught rather than guarded with
-  // `existsSync`, deliberately: an `existsSync` pre-check would be a second, weaker statement
-  // of the same condition that could pass while `readFileSync` still failed (a partially
-  // downloaded closure, a permissions fault, a file replaced between the two calls).
+  // On a miss, bounded synchronous hashing determines artifact refusal. A matching metadata
+  // fingerprint reuses prior hashes without checking current byte readability; the worker's
+  // own fresh digest at handshake remains authoritative. Fingerprint failure is only a miss.
   let modelArtifactManifest: string;
   let tokenizerArtifactManifest: string;
   try {
-    modelArtifactManifest = closureDigest(artifactBase, modelClosureFor(binding));
-    tokenizerArtifactManifest = closureDigest(artifactBase, TOKENIZER_CLOSURE);
+    const cached = memo?.();
+    modelArtifactManifest = cached?.modelArtifactManifest ?? closureDigest(artifactBase, modelClosureFor(binding));
+    tokenizerArtifactManifest = cached?.tokenizerArtifactManifest ?? closureDigest(artifactBase, TOKENIZER_CLOSURE);
   } catch {
     return { ok: false, reason: 'model_artifacts_absent' };
   }
@@ -418,6 +429,7 @@ function onDiagnostic(diagnostic: ClientDiagnostic): void {
  * the caller wiring §7.2b deferred to Phase D.
  */
 export function composeProductionBroker(options: ProductionBrokerOptions): BrokerCompositionResult {
+  if (brokerJoinOnly() === 'invalid') return { ok: false, reason: 'broker_join_only_invalid' };
   const mode = options.embeddingMode ?? 'gpu';
   // Refuse unsupported hosts without touching the filesystem; the caller degrades to
   // keyword-only (DD-09) and reports `broker_cannot_start`. The in-process path is reached only
@@ -430,7 +442,7 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
   if ((options.executionProvider === 'cpu') !== (mode === 'cpu_only')) return { ok: false, reason: 'untabled_provider' };
   // An explicit computer-level GPU request on a platform where this build has no GPU binding (the single
   // capability table in embedding/mode.ts; Linux until CP-093 C1). The default there is CPU-only (G1 option 3).
-  if (mode === 'gpu' && !buildHasGpuEmbedding(process.platform)) return { ok: false, reason: 'gpu_unsupported_platform' };
+  if (mode === 'gpu' && !buildHasNomicGpu(process.platform)) return { ok: false, reason: 'gpu_unsupported_platform' };
   if (process.platform === 'linux') {
     // Before ANY slot lookup: a historical generated WebGPU pin is not GPU
     // qualification and must neither borrow nor poison a healthy CPU realm.
@@ -441,12 +453,28 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
   // could not disagree today, but the digest base and the child's `cacheRoot` are required to
   // be the same directory (§3.5.1), and one derivation is what makes that true by
   // construction rather than by two call sites happening to match.
-  const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
+  let modelsRoot: string, runtime: ResolvedRuntimeDirectory;
+  try { runtime = resolveRuntimeDirectoryWithBranch(); modelsRoot = options.modelsRoot ?? resolveModelsRoot(); }
+  catch (error) {
+    if (error instanceof EmbeddingRootInvalidError) return { ok: false, reason: 'embedding_root_invalid' };
+    throw error;
+  }
 
-  const built = reconstructExpectedProfile(binding, modelsRoot);
+  let closureKey: string | undefined;
+  const built = reconstructExpectedProfile(binding, modelsRoot, !options.realmShared ? undefined : () => {
+    try {
+      const base = join(modelsRoot, ...EMBEDDING_MODEL_ID.split('/'));
+      closureKey = JSON.stringify([...modelClosureFor(binding), ...TOKENIZER_CLOSURE].map(relative => {
+        const stat = statSync(join(base, relative), { bigint: true });
+        // dev+ino identify a file across volumes; nanosecond time subsumes mtimeMs, without realpath I/O.
+        return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(value => value.toString());
+      }));
+      return readEmbeddingClosureMemo(closureKey);
+    } catch { return undefined; } // An unavailable fingerprint must not overrule readable model bytes.
+  });
   if (!built.ok) return { ok: false, reason: built.reason };
 
-  return composeRuntimeBroker(options, binding, modelsRoot, built.profile);
+  return composeRuntimeBroker(options, binding, modelsRoot, built.profile, runtime, closureKey);
 }
 
 /** Structural checks above are not repeated/lifetime-reclassified by this retry
@@ -454,13 +482,13 @@ export function composeProductionBroker(options: ProductionBrokerOptions): Broke
  * so concurrent project/module-copy calls borrow one existing same-version client.
  */
 function composeRuntimeBroker(options: ProductionBrokerOptions, binding: ProfileBinding, modelsRoot: string,
-  profile: ComparedCore): BrokerCompositionResult {
+  profile: ComparedCore, resolvedRuntime: ResolvedRuntimeDirectory, closureKey?: string): BrokerCompositionResult {
   const built = { profile };
 
   // The broker owns this derivation (§4.3). Two instances deriving different values fork the
   // singleton with every mechanism reporting correctly, so the branch is recorded: it converts
   // "two models are resident and I cannot tell why" into a fact an operator can read.
-  const runtime = { ...resolveRuntimeDirectoryWithBranch() };
+  const runtime = { ...resolvedRuntime };
   if (process.platform === 'linux') {
     let qualification: typeof import('./linux-ownership.js') | undefined;
     try {
@@ -471,11 +499,11 @@ function composeRuntimeBroker(options: ProductionBrokerOptions, binding: Profile
     } catch (error) {
       return { ok: false, startupDetail: linuxStartupDetail('linux_runtime_directory_unavailable',
           qualification?.linuxRuntimeQualificationRetryable(error) ?? true),
-        retry: () => composeRuntimeBroker(options, binding, modelsRoot, profile) };
+        retry: () => composeRuntimeBroker(options, binding, modelsRoot, profile, resolvedRuntime, closureKey) };
     }
   }
 
-  // All semantic facts are reconstructed BEFORE the sharing gate, exactly as before.
+  // All other semantic facts precede the sharing gate; unchanged closure metadata reuses prior hashes.
   // Do not follow across bindings here: reusing a client's semantics requires full equality.
   if (options.realmShared) {
     const slot = lookupEmbeddingBrokerSlot(PROTOCOL_VERSION, runtime.path, built.profile);
@@ -483,6 +511,8 @@ function composeRuntimeBroker(options: ProductionBrokerOptions, binding: Profile
       return { ok: false, conflict: 'realm_composition_conflict', diagnostic: slot.diagnostic };
     }
     if (slot.kind === 'compatible') {
+      try { if (closureKey !== undefined) Object.defineProperty(slot.slot, 'closureKey', { value: closureKey, writable: true, configurable: true }); }
+      catch { /* A frozen older slot remains correct, without memo refresh. */ }
       if (slot.slot.options.idleShutdownMs !== options.idleShutdownMs
         || slot.slot.options.userAuthorizedGpu !== options.userAuthorizedGpu) {
         samsDebug.info('embedding-broker', 'realm policy differs — first composer retained', {
@@ -560,6 +590,7 @@ function composeRuntimeBroker(options: ProductionBrokerOptions, binding: Profile
       expectedProfile: built.profile,
       options: { idleShutdownMs: options.idleShutdownMs, userAuthorizedGpu: options.userAuthorizedGpu },
       composition,
+      closureKey,
     });
   }
   return { ok: true, composition };

@@ -4,7 +4,7 @@ description: "SAMS DDL and SQL patterns. State-manager: load for `sams_sql` inve
 ---
 
 # SAMS Schema Reference
-Edited by: Associate-GPT 2026-11-01T00:22-05:00 — CP-stm-108 ISC 14406: distinguish nomic re-queues from 8B state/file invalidation.
+Edited by: Principal-Opus 2026-11-16T23:47:29-06:00 — merge of CP-stm-128's `links` row in the state_entries column table (session 5's wording, ISC 19511) with file-search observation payload version 3 (CP-stm-132): `request` is also recorded for a mixed-space scope, with `off_space` (session 5, bd282f7d). Earlier history is in Git.
 
 ## Purpose
 
@@ -51,6 +51,7 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | `created_session_index` | INTEGER | This project's session index at creation; a write from another project records this project's current count |
 | `last_useful_accessed_session_index` | INTEGER | Session index of last useful access |
 | `compact_summary` | TEXT | Stored representation for ranked-index/recent-change lines and yielded model entries; write it as State-Manager's Summaries guidance describes |
+| `links` | TEXT | JSON array of the links the entry records, or NULL when it records none, so `links IS NOT NULL` selects the entries that hold links. Each element has `rel`, `kind` (`entry`, `file`, `citation`) and its target: for an entry, `project` (that project's ID) and `n`, so `project || ':' || n` is the target's `entry_id`; for a file, `path`; for a citation, `text`; `written` keeps an entry or file target as it was given. Whether a link is carried, and what a check of its target finds, are not stored: `sams_links` and `sams_get_state` work them out. Written only through the write tools' `links` and `links_change` |
 
 ### `state_history` — Write Audit Trail
 
@@ -111,6 +112,12 @@ For full DDL: see SPEC Appendix A. For full parameter tables: see SPEC Appendix 
 | `task_description` | Brief description of the assigned task |
 | `quality_rating` | `exceptional`, `excellent`, `high`, `good-high`, `good`, `medium-high`, `medium`, `low` (nullable) |
 | `notes` | Qualitative observations |
+| `assessed_session_id` | The session where the assessed work was done (the Task's session); nullable |
+| `model` | `providerID/modelID` that served the assessed agent there; NULL when unknown, mixed or never derived. Set by SAMS |
+| `model_basis` | `named` (from `assessed_session_id`); `notes`, `tree`, `config` (the history port's inferences, strongest first); `mixed`; `unknown`; NULL when never derived. Set by SAMS |
+| `model_evidence` | JSON: the derivation's inputs (`agent_id`, `session_id`, `assessed_session_id`, `created_at`), scope, as-of time, per-model counts, variants, reason. Set by SAMS |
+
+Rows are written only by `sams_assessment` (and maintenance for recovery). A row counts as attributed to its model only while `model_evidence.inputs` still match its columns. v1 IDs count toward v2 roles: `principal-opus|gpt|fable` → `principal`; `partner-opus|gpt` → `partner`; `associate-opus|gpt|gemini|fable|kimi|glm|deep` → `associate`; `assistant-sonnet|flash` → `assistant`; other IDs stay themselves.
 
 ### `delegation_events` — Delegation Telemetry
 
@@ -267,7 +274,7 @@ CREATE TABLE IF NOT EXISTS file_search_observation_days (
 ) STRICT;
 ```
 
-The migration/fresh-schema installer inserts the meta singleton with zero counts and payload version 1. Each raw event's own `payload_version` is authoritative. Rollups count errors separately from successful empty pages; `location_pages` means at least one location-form row. `cross_project_calls` means a non-local scope mode (`named` or `all`), not proof that remote results appeared.
+The migration/fresh-schema installer inserts the meta singleton with zero counts and the payload version current when it is created. Each raw event's own `payload_version` is authoritative. In version 2 (CP-stm-125 F) each `regime.projects[]` member's `embedding` object is named `vec_project_files_space_records`: the legacy table's CP-106 space records, not a record of what the call searched. `regime.request.space` (present when a searched home's files consumer is 8B-active) is the request's selected query space, and per home `read` maps it to the family that home retained when sampled after output; neither shows that a meaning arm ran, so read them with `regime.request.fallback` and the row's `meaning_skipped`, `semantic_unavailable` and `sources`. Version 3 (CP-stm-132) also records `request` when the searched homes were not all active in one space: `regime.request.off_space` [{ project_id, space }] lists the readable homes outside the space most of them were in, even when no searched home is 8B-active, so `request`'s presence alone does not show an 8B-active home. Rollups count errors separately from successful empty pages; `location_pages` means at least one location-form row. `cross_project_calls` means a non-local scope mode (`named` or `all`), not proof that remote results appeared.
 
 ### FTS5 Virtual Tables
 
@@ -283,7 +290,7 @@ The migration/fresh-schema installer inserts the meta singleton with zero counts
 - `vec_session_messages` — 768d nomic embeddings for session messages
 - `vec_state_nodes` — 768d embeddings for graph nodes (Phase 2)
 
-Embedding spaces (CP-stm-108). Each consumer (`state`, `files`, `sessions`) has one row in `vector_consumers` naming the table it reads (`active_table`/`active_space`), a family being filled (`target_*`), the previous active family kept for rollback (`retained_*`), and any pin with its reason. NULL `active_space` means the legacy nomic table above. Another space's family is `<legacy table>__<first 8 hex of the space digest>`, with the same rowid and vector column as the legacy table: for Qwen3-Embedding-8B, 1024d `vec_state_entries__3fb765ed`, `vec_project_files__3fb765ed` and `vec_session_messages__3fb765ed`, plus `vec_state_pieces__3fb765ed` (one row per long entry; its columns include `entry_id`, `content_sha256`, `chunker_version`, `n` pieces, `spans`, `vectors` and `space_id`). Its state family also covers superseded and invalidated entries of active types. `embedding_status` describes only the nomic family; a per-space family's row is current while `vector_provenance` holds a row for it. Changed text removes that row. Setting `embedding_status='pending'` re-queues the row in nomic and, only for sessions, in the 8B family (session text lives in `session_content_fts`). To re-make an 8B state or file row, delete its `vector_provenance` row (`vec_table` = the family, `vec_rowid` = the source row id); for a long state entry also delete its `vec_state_pieces__<space8>` row (`entry_id` = that id). The family's drain refills the missing rows. This describes the repair route, not additional SQL write authority. `vector_family_work` holds their fill claims, attempts and `retry_after`; a row with `state='unembeddable'` exceeded the model's input limit.
+Embedding spaces (CP-stm-108, CP-stm-122). Each consumer (`state`, `files`, `sessions`) has one row in `vector_consumers` naming the table it reads (`active_table`/`active_space`), a family being filled (`target_*`), the previous active family kept for rollback (`retained_*`), and any pin with its reason. NULL `active_space` means the legacy nomic table above. Another space's family is `<legacy table>__<first 8 hex of the space digest>`, with the same rowid and vector column as the legacy table. Each Qwen3-Embedding space stores 1024d vectors under its own suffix: 8B `__3fb765ed`, 4B `__111f07ec`, 0.6B `__6aeb9eea`. For the 8B these are `vec_state_entries__3fb765ed`, `vec_project_files__3fb765ed` and `vec_session_messages__3fb765ed`, plus `vec_state_pieces__3fb765ed` (one row per long entry; its columns include `entry_id`, `content_sha256`, `chunker_version`, `n` pieces, `spans`, `vectors` and `space_id`). Each Qwen state family also covers superseded and invalidated entries of active types. `embedding_status` describes only the nomic family; a per-space family's row is current while `vector_provenance` holds a row for it. Changed text removes that row. Setting `embedding_status='pending'` re-queues the row in nomic and, only for sessions, in each Qwen family (session text lives in `session_content_fts`). To re-make a Qwen state or file row, delete its `vector_provenance` row (`vec_table` = the family, `vec_rowid` = the source row id); for a long state entry also delete its `vec_state_pieces__<space8>` row (`entry_id` = that id). The family's drain refills the missing rows. This describes the repair route, not additional SQL write authority. `vector_family_work` holds their fill claims, attempts and `retry_after`; a row with `state='unembeddable'` exceeded the model's input limit.
 
 ---
 
@@ -359,12 +366,11 @@ One row distinguishes 1 from 0; zero rows means the entry was not found by this 
 
 | Table | Allowed Operations |
 |-------|-------------------|
-| `session_agents` | INSERT, UPDATE, DELETE |
 | `delegation_events` | UPDATE on enrichment columns only: `quality_score`, `quality_label`, `context_package_type`, `output_mode` |
 | `validation_findings_api` | INSERT (view with INSTEAD OF trigger) |
 | `project_meta` | Closed single-key UPDATE of non-manifest `value`; plus the one exact insert-once `migration_manifest` statement below |
 
-**Denied**: `state_entries`, `state_history`, `write_audit_log`, `tool_write_log` — use dedicated tools.
+**Denied**: `state_entries`, `state_history`, `write_audit_log`, `tool_write_log`, `session_agents` — use dedicated tools (`sams_assessment` for assessments).
 
 #### Exact `migration_manifest` INSERT exception
 
@@ -533,6 +539,7 @@ SELECT * FROM agent_task_affinity
 WHERE task_type = ?1
 ORDER BY quality_ratio DESC
 ```
+The view groups by agent ID across every model it ran; read it as role history, not one model's record (pattern 10 gives one model's rows).
 
 ### 8. Temporal change triage (what changed since session X)
 
@@ -553,66 +560,38 @@ WHERE se.created_session_index >= ?1
 ORDER BY se.modified_at DESC
 ```
 
-### 9. Insert session_agents record (Dual Output Protocol)
+### 9. Record an assessment (Dual Output Protocol)
 
-**Invocation:** `target: 'project'`, `mode: 'write'`, `write_tables: ['session_agents']`
-```sql
-INSERT INTO session_agents (session_id, agent_id, agent_role, task_type, task_description, quality_rating, notes)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-```
+Accompanies Session Performance narrative entries per SPEC §9.4.6. Record with `sams_assessment` action `record`, one item per agent per task type per assessed session. **Filling the item.** Use the caller's `agent_assessments` data when provided. Where it is absent, source `agent_id` from the session and delegation record (`session_info`, `delegation_events.callee_agent_id`), set `agent_role` to a framework-established role when the vocabulary in the `session_agents` table above admits it and omit it otherwise, and synthesize the descriptive fields — `task_type`, `task_description`, `quality_rating`, `notes` — from the narrative content. Where an agent's identity cannot be established, write the narrative entry and the rows you can, and report the gap. Where a supplied identity plainly conflicts with delegation evidence already in front of you, surface the discrepancy for resolution and record that row once the identity is resolved. The tool skips a repeat of an existing row and says so.
 
-Accompanies Session Performance narrative entries per SPEC §9.4.6. One row per agent per task type per session. `quality_rating` uses the ordinal scale: `exceptional`, `excellent`, `high`, `good-high`, `good`, `medium-high`, `medium`, `low`, or NULL if not assessed.
-
-**Filling the row.** Use the caller's `agent_assessments` data when provided. Where it is absent, source `agent_id` from the session and delegation record (`session_info`, `delegation_events.callee_agent_id`), set `agent_role` to a framework-established role when the vocabulary in the `session_agents` table above admits it and NULL otherwise, and synthesize the descriptive fields — `task_type`, `task_description`, `quality_rating`, `notes` — from the narrative content. Where an agent's identity cannot be established, write the narrative entry and the rows you can, and report the gap. Where a supplied identity plainly conflicts with delegation evidence already in front of you, surface the discrepancy for resolution and insert that row once the identity is resolved. Run the dedup check below before each INSERT.
-
-**Dedup check** (separate `mode: 'read'` call — SELECT is NOT allowed in write mode):
+To find a row's `id`:
 **Invocation:** `target: 'project'`, `mode: 'read'`
 ```sql
-SELECT 1 FROM session_agents
-WHERE session_id = ?1 AND agent_id = ?2
-  AND (task_type = ?3 OR (task_type IS NULL AND ?3 IS NULL))
-```
-**Params:** `[session_id, agent_id, task_type]`
-Skip INSERT if row returned. Execute the INSERT via `mode: 'write'`, `write_tables: ['session_agents']`.
-
-### 10. Update session_agents assessment (CP-037)
-
-Fix `quality_rating` or `notes` for an existing row.
-**Invocation:** `target: 'project'`, `mode: 'write'`, `write_tables: ['session_agents']`
-```sql
-UPDATE session_agents
-SET quality_rating = ?1, notes = ?2
-WHERE id = ?3
-```
-
-### 11. Delete incorrect session_agents row (CP-037)
-
-Remove a duplicate or FK-broken row.
-**Invocation:** `target: 'project'`, `mode: 'write'`, `write_tables: ['session_agents']`
-```sql
-DELETE FROM session_agents WHERE id = ?1
-```
-
-**Recommended pattern** — find then modify:
-
-Find the row first.
-**Invocation:** `target: 'project'`, `mode: 'read'`
-```sql
-SELECT id, session_id, agent_id, task_type, quality_rating, notes
+SELECT id, session_id, agent_id, assessed_session_id, task_type, quality_rating, model, model_basis, created_at
 FROM session_agents WHERE session_id = ?1 AND agent_id = ?2
 ```
 
-Delete by id.
-**Invocation:** `target: 'project'`, `mode: 'write'`, `write_tables: ['session_agents']`
-```sql
-DELETE FROM session_agents WHERE id = ?1
-```
+### 10. One agent model's assessment rows
 
-Update by id.
-**Invocation:** `target: 'project'`, `mode: 'write'`, `write_tables: ['session_agents']`
+For writing or reviewing a per-model profile (state-manager item 5).
+**Invocation:** `target: 'project'`, `mode: 'read'`
 ```sql
-UPDATE session_agents SET quality_rating = ?1, notes = ?2 WHERE id = ?3
+SELECT id, session_id, agent_id, task_type, task_description, quality_rating, notes, model_basis, created_at
+FROM session_agents
+WHERE model = ?1 AND agent_id IN (SELECT value FROM json_each(?2))
+  AND model_basis IN ('named', 'notes', 'tree', 'config')
+  AND json_extract(model_evidence, '$.inputs.agent_id') = agent_id
+  AND json_extract(model_evidence, '$.inputs.session_id') = session_id
+  AND json_extract(model_evidence, '$.inputs.assessed_session_id') IS assessed_session_id
+  AND json_extract(model_evidence, '$.inputs.created_at') = created_at
+  AND (model_basis = 'named' OR json_extract(model_evidence, '$.inputs.notes') IS notes)
+ORDER BY created_at DESC
 ```
+**Params:** `['<providerID>/<modelID>', '["<role>", "<v1 IDs that map to it>"]']`, for example `['openai/gpt-6.1-sol', '["associate","associate-gpt","associate-opus","associate-gemini","associate-fable","associate-kimi","associate-glm","associate-deep"]']`. The `model_evidence` conditions drop rows changed after their model was derived, as session start does; ported rows also depend on their notes.
+
+### 11. Correct or delete an assessment
+
+Find the row with pattern 9, then call `sams_assessment` action `correct` (fields to change and a `reason`) or `delete` (`id` and `reason`). A row naming an assessed session whose model reads as unknown — after a host read failed, or after an edit outside the tool — is refreshed by `correct` with only its `id` and a `reason`. A correction that would duplicate another row's director session, agent, task type and assessed session is refused with that row's ID: resolve the two deliberately.
 
 ### 12. Recent produced file searches (CP-stm-113)
 
@@ -656,7 +635,7 @@ REINFORCE occurs only when content matches after the existing date/whitespace no
 | `AUDN_MERGE_THRESHOLD` | 0.75 | Minimum cosine similarity for MERGE_SUGGESTED in nomic's space |
 | `AUDN_FTS5_MERGE_THRESHOLD` | 0.60 | Minimum Jaccard overlap for MERGE_SUGGESTED when no embedding is available |
 
-Thresholds belong to the embedding space. A project whose state consumer is active in Qwen3-Embedding-8B compares the write's vector with that family at 0.591 instead of 0.75, and sams_merge's coherence warning fires below 0.552 instead of 0.70. If the 8B is unavailable at write time, the check uses words (0.60).
+Thresholds belong to the embedding space. A project whose state consumer is active in a Qwen3-Embedding space compares the write's vector with that family at the space's duplicate threshold instead of 0.75, and sams_merge's coherence warning fires below the space's merge threshold instead of 0.70: 8B 0.591 and 0.552, 4B 0.542 and 0.502, 0.6B 0.5 and 0.444. If that space's model is unavailable at write time, the check uses words (0.60).
 
 Entries of type agent_state in section Session Performance skip similarity checks, but not normalized-content matching.
 

@@ -2,12 +2,16 @@
  * CP-stm-108 C17/C18: per-consumer families and per-model services once a second space is in play; an unswitched
  * project on a computer selecting nomic reports exactly as before (G-REGRESS). */
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { EmbeddingProvider } from '../types.js';
 import { ENTRY_TYPES } from '../types.js';
+import { LLAMA_MODELS, llamaModelForSpace } from '../embedding/llama-models.js';
+import { LLAMA_SPACES } from '../embedding/vector-space.js';
+import { bindingCostKey } from '../embedding/binding-cost.js';
 import {
-  canStoreInto, familyIntegrityGate, familyRebuildPending, labelFor, meaningUsable, QWEN3_8B_ATTRIBUTION, QWEN3_8B_SPACE, VECTOR_REASON_PHRASES,
+  canStoreInto, familyIntegrityGate, familyRebuildPending, labelFor, meaningUsable, QWEN3_8B_SPACE, VECTOR_REASON_PHRASES,
   vectorProvenanceAvailable, vectorFamilyPopulation, vectorTableChecking, type MeaningSkipReason, type VectorSpace,
 } from '../embedding/vector-space.js';
 import { familiesInDatabase, vectorFamilies, vectorFamilySourcesPresent, vectorFamilyStatusCounts } from '../embedding/vector-family.js';
@@ -30,13 +34,16 @@ import {
   vectorConsumersAvailable, type VectorConsumer,
 } from '../embedding/space-families.js';
 import { spaceHealth } from '../embedding/space-health.js';
-import { spaceServableHere } from '../embedding/space-query.js';
+import { spaceServableHere, spaceProducingBinding } from '../embedding/space-query.js';
 import {
   CHECK_SAMPLE_COSINE, CHECK_UNEMBEDDABLE_MAX, CHECK_UNEMBEDDABLE_SHARE, familyCounted, familyUnembeddable, spaceSwitchStatus,
   type ConsumerSwitchStatus, type FamilyCounts, type FamilyStatusData,
 } from '../lifecycle/space-switch.js';
 import { fileSourceState } from '../files/source-state.js';
 import { REQUIRED_FILE_LAYOUT_VERSION } from '../core/file-layout-schema.js';
+import { buildHasEngineGpu, buildHasNomicGpu } from '../embedding/mode.js';
+import { llamaProducingBinding, spaceRuntimeDirectory } from '../embedding/broker/space-broker.js';
+import { resolveRuntimeDirectoryWithBranch } from '../embedding/broker/discovery.js';
 
 const activeTypes = ENTRY_TYPES.map(type => `'${type}'`).join(',');
 const names: Record<string, string> = { vec_state_entries: 'entries', vec_project_files: 'files', vec_session_messages: 'sessions' };
@@ -74,10 +81,10 @@ function count(db: Database, sql: string, ...params: SQLQueryBindings[]): number
 function quote(value: string): string {
   return process.platform === 'win32' ? `'${value.replaceAll("'", "''")}'` : `'${value.replaceAll("'", "'\\''")}'`;
 }
+const vectorAuditScript = fileURLToPath(new URL('../../scripts/vector-audit.ts', import.meta.url));
 /** Explicit check/repair commands; emitted only at the point a currency/backlog problem is reported. */
 export function vectorAuditCommands(databasePath: string): { check: string; repair: string; boundary: string } {
-  const script = fileURLToPath(new URL('../../scripts/vector-audit.ts', import.meta.url));
-  const prefix = `bun --no-env-file ${quote(script)} --db ${quote(databasePath)}`;
+  const prefix = `bun --no-env-file ${quote(vectorAuditScript)} --db ${quote(databasePath)}`;
   return { check: `${prefix} --check`, repair: `${prefix} --repair`,
     boundary: 'Check is read-only. Repair changes only derived vector provenance, vector rows and embedding status, and re-arms checkpointed legacy checks for the next normal job pass; it does not embed, edit entry bodies/history/FTS or restart the GPU. Obtain authorization before production execution. Pending work alone is not evidence of stale vectors.' };
 }
@@ -273,7 +280,8 @@ function vectorStatusSnapshot(db: Database, provider: EmbeddingProvider | null, 
       counts_space: observed ? 'observed_in_this_process' : meta.has(VECTOR_JOB_CHECK_SPACE) ? 'last_checked_job' : meta.has('vector_job_completed_space') ? 'last_completed_job' : 'not_yet_observed',
       ...(completed ? { completion: completed } : {}) }, ...(lastAudit ? { last_audit: lastAudit } : {}) };
   const legacyStateActive = roleOf('vec_state_entries') === 'active';
-  if (checking || checkpoints.length || pending > 0 || (legacyStateActive && currentLegacy > 0) || withoutProvenance > 0 || unresolvedAudit) {
+  if ((checking || checkpoints.length || pending > 0 || (legacyStateActive && currentLegacy > 0) || withoutProvenance > 0 || unresolvedAudit)
+    && existsSync(vectorAuditScript)) {
     result.audit = vectorAuditCommands(databasePath);
   }
   if (switched) {
@@ -337,8 +345,11 @@ export function gpuStatusSetupAction(gpu: Record<string, unknown>,
   models: { readonly model?: string; readonly other?: string; readonly othersNote?: string } = {}): string {
   const { model, other } = models;
   const start = `${gpu.since ?? 'see incident log'}`;
-  const find = 'find the cause read-only: compare the failure times listed here with the Windows System log, following '
-    + `${gpuIncidentDiagnosisPath()}, then tell the user the likely cause once`;
+  const guide = gpuIncidentDiagnosisPath();
+  const find = (process.platform === 'linux'
+    ? 'find the cause read-only: compare the failure times listed here with the kernel journal and NVIDIA driver events'
+    : 'find the cause read-only: compare the failure times listed here with the Windows System log')
+    + (existsSync(guide) ? `, following ${guide}` : '') + ', then tell the user the likely cause once';
   const lead = model === undefined
     ? `Lead agent: first search SAMS for an observation of this incident (start time ${start}); if one exists, it has been `
       + `reported, so add only a changed cause. Otherwise ${find} and have state-manager record the observation.`
@@ -436,14 +447,19 @@ type Service =
   | { readonly kind: 'unavailable_here'; readonly variant: UnavailableHere }
   | { readonly kind: 'other_mode' }
   | { readonly kind: 'unknown' };
-function eightRealmDirectory(provider: EmbeddingProvider | null | undefined): string | undefined {
-  return provider?.brokerRuntimeDirectory ? join(provider.brokerRuntimeDirectory, 'spaces', space8(QWEN3_8B_SPACE)) : undefined;
+function llamaRealmDirectory(provider: EmbeddingProvider | null | undefined, space: VectorSpace): string | undefined {
+  if (provider?.platformUnavailable) {
+    try { return spaceRuntimeDirectory(resolveRuntimeDirectoryWithBranch().path, space); }
+    catch { return undefined; } // unavailable private runtime is not a readable recovery snapshot
+  }
+  return provider?.brokerRuntimeDirectory ? join(provider.brokerRuntimeDirectory, 'spaces', space8(space)) : undefined;
 }
 function serviceFor(space: string | null, ctx: SpaceStatusContext, scratch: string[]): Service {
   const provider = ctx.provider;
   if (!ctx.local || !provider) return { kind: 'unknown' };
   const mode = modeOf(ctx);
   if (isNomic(space)) {
+    if (provider.platformUnavailable || mode === 'gpu' && !buildHasNomicGpu()) return { kind: 'unavailable_here', variant: 'platform' };
     const label = (space ?? '').split('@')[0];
     if (label && (label === NOMIC_LABELS[0]) !== (mode === 'gpu')) return label === NOMIC_LABELS[0]
       ? { kind: 'unavailable_here', variant: 'cpu_only' } : { kind: 'other_mode' };
@@ -454,14 +470,15 @@ function serviceFor(space: string | null, ctx: SpaceStatusContext, scratch: stri
     if (!getEmbeddingAvailability().available || provider.startRefusal || provider.localUnavailable) return { kind: 'refused', reason: 'nomic_unavailable' };
     return { kind: view.state === 'serving' ? 'serving' : 'not_started' };
   }
-  if (space !== QWEN3_8B_SPACE.spaceId) return { kind: 'unavailable_here', variant: 'platform' };
+  const llamaSpace = LLAMA_SPACES.find(item => item.spaceId === space);
+  if (!llamaSpace) return { kind: 'unavailable_here', variant: 'platform' };
   if (mode !== 'gpu') return { kind: 'unavailable_here', variant: 'cpu_only' };
-  if (process.platform !== 'win32' || process.arch !== 'x64') return { kind: 'unavailable_here', variant: 'platform' };
+  if (!buildHasEngineGpu() || process.arch !== 'x64') return { kind: 'unavailable_here', variant: 'platform' };
   if (ctx.brokerEnabled === false) return { kind: 'unavailable_here', variant: 'broker_disabled' };
   // Stream A's servability verdict (the facts providerForSpace uses; composes and starts nothing). During a declared
   // outage it reads the realm's refusal record, so a setup or capacity refusal shows here with its cause and figures.
-  const servable = spaceServableHere(provider, QWEN3_8B_SPACE.spaceId);
-  const health = spaceHealth(QWEN3_8B_SPACE.spaceId);
+  const servable = spaceServableHere(provider, llamaSpace.spaceId);
+  const health = spaceHealth(llamaSpace.spaceId);
   if (!servable.servable) {
     if (servable.reason === 'model_setup_refused' || servable.reason === 'insufficient_gpu_memory') {
       return { kind: 'refused', reason: servable.reason, ...(health.refusal ? { refusal: health.refusal } : {}) };
@@ -469,7 +486,7 @@ function serviceFor(space: string | null, ctx: SpaceStatusContext, scratch: stri
     // Mode and platform were ruled out above, so the remaining space_unavailable_here is this window's provider.
     return { kind: 'unavailable_here', variant: servable.reason === 'space_unavailable_here' ? 'window' : 'platform' };
   }
-  const dir = eightRealmDirectory(provider);
+  const dir = llamaRealmDirectory(provider, llamaSpace);
   let snapshot: RecoverySnapshot | null = null;
   try { snapshot = dir ? loadGpuRecoverySnapshot(dir) : null; } catch { snapshot = null; }
   const recorded = snapshot?.state === 'recovering' || snapshot?.state === 'needs_attention' ? snapshot.state : null;
@@ -483,6 +500,7 @@ function serviceFor(space: string | null, ctx: SpaceStatusContext, scratch: stri
 /** The nomic family this project keeps for `consumer` and that this computer can read: its searches use it whenever the
  * newer model cannot serve them (§12.7). */
 function nomicFallback(status: ConsumerSwitchStatus, ctx: SpaceStatusContext): boolean {
+  if (ctx.provider?.platformUnavailable || modeOf(ctx) === 'gpu' && !buildHasNomicGpu()) return false;
   const legacy = [status.active, status.retained].find(f => f?.legacy && f.present);
   if (!legacy) return false;
   const label = (legacy.spaceId ?? '').split('@')[0];
@@ -561,12 +579,14 @@ function remainingWork(family: FamilyStatusData, counts: FamilyCounts, ctx: Spac
   const time = hours < 0.1 ? 'under 6 minutes' : `about ${hours < 10 ? hours.toFixed(1) : Math.round(hours)} hours`;
   // The rate was measured on one computer (fillRate's provenance); the text says so rather than imply it is this one's.
   return `${textsLeft}: ${time}, counting only time a window on this project is open (at the ${model} model's fill rate measured `
-    + `on one computer, ${figure(rate.msPerText)} ms per text)`;
+    + `on one computer, ${figure(rate.msPerText)} ms per text)`
+    + (bindingCostFor(bindingOf(family, ctx))?.provisional ? '; provisional transfer from Windows, not a Linux measurement' : '');
 }
 /** The binding whose cost record times a family's texts: its space's label (nomic by this computer's mode when unrecorded). */
 function bindingOf(family: FamilyStatusData, ctx: SpaceStatusContext): string {
   const label = (family.spaceId ?? '').split('@')[0];
-  if (label === QWEN3_8B_SPACE.label) return QWEN3_8B_ATTRIBUTION.binding;
+  const model = llamaModelForSpace(family.spaceId ?? '');
+  if (model) return bindingCostKey(spaceProducingBinding(ctx.provider) ?? llamaProducingBinding(), model.artifact.sha256);
   if (label === NOMIC_LABELS[1] || (!label && modeOf(ctx) === 'cpu_only')) return 'cpu/q8';
   return 'webgpu/fp16';
 }
@@ -631,7 +651,7 @@ function renderConsumers(db: Database, ctx: SpaceStatusContext, statuses: readon
       const left = r.counts && r.counts.pending > 0 ? `; ${r.counts.pending} ${rowNoun(name, r.counts.pending)} still to make in it` : '';
       lines.push(retired
         ? `retained ${spaceText(r)}: the move off the ${model} model is finalised on this computer, so this copy is removed at this project's next open`
-        : `retained ${spaceText(r)} for rollback, kept current${left}; removed when the user finalises the move off the ${model} model on `
+        : `retained ${spaceText(r)} for rollback, ${r.legacy && (ctx.provider?.platformUnavailable || modeOf(ctx) === 'gpu' && !buildHasNomicGpu()) ? 'not filled here (nomic has no GPU build on this platform)' : 'kept current'}${left}; removed when the user finalises the move off the ${model} model on `
           + `this computer, otherwise at this project's first open on or after ${s.retainedUntil ? localOffsetTime(s.retainedUntil) : 'its 90-day backstop'}`
           + (r.legacy ? ' (later while another registered project still searches with nomic)' : ''));
     } else if (!active.legacy && !s.target) { // with a target, the return is already under way (its line above)
@@ -651,6 +671,15 @@ function renderConsumers(db: Database, ctx: SpaceStatusContext, statuses: readon
       const total = family.rowsWithThreeOrMoreAttempts || rowids.length;
       lines.push(retryingRowsText(name, model, total, [...new Set(rowids)].map(id => labels.get(id)!), family.role));
       anomalies.push(`${name}: ${total} ${rowNoun(name, total)} failed to embed in ${model} three or more times; see vector_provenance.consumers`);
+    }
+    // The first failure can strand a row too; this observation is independent of S2's three-attempt warning and of
+    // full source coverage counts. No extra line (or output field) when the family has no work rows.
+    for (const family of [s.active, s.target, s.retained]) {
+      const work = family?.retryWork;
+      if (!family || !work) continue;
+      lines.push(`retry work in ${family.spaceId ?? family.table} (${family.role}): ${work.waiting} waiting family-work rows; `
+        + `${work.overdue} overdue${work.oldestDueAt === null ? '' : `; oldest due ${localOffsetTime(work.oldestDueAt)}`}`
+        + '; deadlines only, not proof that source and service gates admit these rows');
     }
     // 7. Pin, or what this computer selects.
     lines.push(...selectionLines(s, ctx));
@@ -733,8 +762,8 @@ function selectionLines(s: ConsumerSwitchStatus, ctx: SpaceStatusContext): strin
       + '`space rollback`, a model decision, not an outage remedy');
   } else if (s.wantedRole === 'other') {
     // Why it has not started, when this window knows (stream A's verdict; the script's data-only report has no window).
-    const eight = !isNomic(selected) && selected.split('@')[0] === QWEN3_8B_SPACE.label;
-    const verdict = eight && ctx.local && ctx.provider ? spaceServableHere(ctx.provider, QWEN3_8B_SPACE.spaceId) : null;
+    const llama = llamaModelForSpace(selected);
+    const verdict = llama && ctx.local && ctx.provider ? spaceServableHere(ctx.provider, llama.spaceId) : null;
     const why = verdict && !verdict.servable ? `; it cannot run here (${verdict.reason}; see embedding_service.models)` : '';
     lines.push(`this computer selects the ${modelName(selected)} model; no move to it has started for these ${CONSUMER_NAMES[s.consumer]}${why}`);
   }
@@ -762,11 +791,12 @@ export function spaceModelLines(db: Database, ctx: SpaceStatusContext, anomalies
   if (![...uses.keys()].some(model => model !== 'nomic')) return null;
   const lines: string[] = [];
   for (const [model, roles] of uses) {
-    const space = model === 'nomic' ? null : model === 'Qwen3-8B' ? QWEN3_8B_SPACE.spaceId : model;
-    const other = [...uses.keys()].find(name => name !== model);
+    const space = model === 'nomic' ? null : Object.values(LLAMA_MODELS).find(item => item.friendlyName === model)?.spaceId ?? model;
+    const other = [...uses.keys()].find(name => name !== model && !(name === 'nomic' && (ctx.provider?.platformUnavailable || modeOf(ctx) === 'gpu' && !buildHasNomicGpu())));
     const service = serviceFor(space, ctx, []);
     const who = `${model} (${roles.join('; ')})`;
-    const othersNote = model === 'nomic' ? undefined
+    const othersNote = process.platform === 'linux' ? 'continue, and note words-only search while this model is unavailable; no nomic GPU fallback exists here'
+      : model === 'nomic' ? undefined
       : "continue: this project's searches use its nomic vectors meanwhile, or words only where it keeps none; say which in your reports";
     switch (service.kind) {
       case 'serving': lines.push(`${who}: serving`); break;
@@ -802,4 +832,12 @@ export function spaceModelLines(db: Database, ctx: SpaceStatusContext, anomalies
       + 'computer selects and can serve another model and nothing pins it; returning a project to it makes its vectors again');
   }
   return lines;
+}
+
+/** The placeholder is not a global outage; the actual engine service still supplies its own verdict. */
+export function engineServiceAvailability(ctx: SpaceStatusContext): { available: boolean; reason?: string } {
+  const service = serviceFor(llamaModelForSpace(ctx.selection?.gpuSpace ?? '')?.spaceId ?? QWEN3_8B_SPACE.spaceId, ctx, []);
+  return service.kind === 'serving' || service.kind === 'not_started' ? { available: true }
+    : { available: false, reason: service.kind === 'refused' ? service.reason
+      : service.kind === 'unavailable_here' ? 'space_unavailable_here' : 'broker_unavailable' };
 }

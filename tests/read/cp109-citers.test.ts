@@ -129,6 +129,23 @@ describe('CP-109 C2 findCiters', () => {
     expect(result.entries.map(e => e.entry_id)).toEqual([`${NAME}:4003`]);
   });
 
+  test('a target that cites another target in the same call is listed for that one only; its own words are not restatements', () => {
+    add(db, 6001, 'Successor. Opencode-pr:1241 owns the commission; see also opencode-pr:6001.', { summary: 'cache hold note' });
+    add(db, 6002, 'Unrelated target with cache hold wording.');
+    add(db, 6003, 'cites opencode-pr:6001');
+    const result = findCiters(db, { entry_ids: [`${NAME}:${TARGET}`, `${NAME}:6001`, `${NAME}:6002`], phrases: ['cache hold'] });
+    const ids = result.entries.map(e => e.entry_id);
+    // The old code dropped 6001 as a citer of 1241 because 6001 was itself a target (the field miss behind opencode-pr:2251).
+    expect(ids).toContain(`${NAME}:6001`);
+    const row = result.entries.find(e => e.entry_id === `${NAME}:6001`)!;
+    expect(row.refers).toBe('cites');
+    expect(row.matches.map(m => m.of ?? m.phrase)).toEqual([`${NAME}:1241`]);
+    // The first target cites itself ('It cites itself as opencode-pr:1241') and is still not listed; 6002 only holds the phrase.
+    expect(ids).not.toContain(`${NAME}:${TARGET}`);
+    expect(ids).not.toContain(`${NAME}:6002`);
+    expect(classOf(result, 6003)).toBe('cites');
+  });
+
   test('targets: other project, missing ID, replaced entry, the same entry named twice', () => {
     add(db, 5001, 'Old version.', { invalid: '2026-10-20 00:00:00' });
     add(db, 5002, 'cites opencode-pr:5001 and opencode-pr:1241');

@@ -22,6 +22,7 @@
  */
 
 import { describe, expect, test } from 'bun:test';
+import { BINDING_COSTS, NEW_LLAMA_PER_ITEM_MS } from '../../src/embedding/binding-cost.js';
 
 import {
   BrokerQueue,
@@ -165,7 +166,7 @@ describe('CP-063 §4.7 / §5.2 — the B5-measured batch timeout and the derived
     expect(() => batchTimeoutMs(128, 'webgpu/fp16')).not.toThrow();
   });
 
-  test('B5: every measured entry carries its provenance', () => {
+  test('B5: every budget entry carries its measured, transferred or explicit policy basis', () => {
     // A constant without provenance is indistinguishable from a guess, which is the exact
     // failure `PROFILE_BATCH_COST` exists to prevent from recurring.
     //
@@ -176,11 +177,27 @@ describe('CP-063 §4.7 / §5.2 — the B5-measured batch timeout and the derived
     expect(PROFILE_BATCH_COST.size).toBeGreaterThanOrEqual(2);
     for (const [binding, cost] of PROFILE_BATCH_COST) {
       expect(cost.perItemMs).toBeGreaterThan(0);
+      if (binding === 'llamacpp-cuda-linux/q8_0') {
+        // CP121 3.3.6: this is an explicitly transferred estimate, not a Linux
+        // measurement. G2 must replace the qualification and this assertion.
+        expect(cost.provenance).toContain('transferred provisionally');
+        expect(cost.provenance).toContain('G1/G2 still owed');
+        expect(cost.perItemMs).toBe(PROFILE_BATCH_COST.get('llamacpp-cuda/q8_0')!.perItemMs);
+        continue;
+      }
       if (binding === 'llamacpp-cuda/q8_0') {
         // CP-stm-108 G-F3B Arm C measured longest-input broker costs. The retained 325 ms deadline
         // basis is measured-sufficient (9a5e6460), not the earlier provisional native-HTTP estimate.
         expect(cost.provenance).toContain('perItemMs 325: measured-sufficient, kept as the deadline basis '
           + '(G-F3B Arm C, evidence/cp108/impl/g-f3b)');
+        continue;
+      }
+      const policy = BINDING_COSTS.find(row => row.binding === binding && row.provenance.startsWith('CP-stm-122 '));
+      if (policy) {
+        // These are approved conservative deadline/timing bars, NOT a fabricated B5 measurement.
+        expect(policy.provisional).toBe(true);
+        expect(cost.perItemMs).toBe(NEW_LLAMA_PER_ITEM_MS);
+        expect(cost.provenance).toContain('worst-input budget and timing bar, shared bounds preserved');
         continue;
       }
       // A stage label, a run identifier, and how the number was reduced from the samples.

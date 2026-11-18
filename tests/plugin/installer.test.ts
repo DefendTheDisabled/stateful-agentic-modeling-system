@@ -14,6 +14,7 @@ import {
 } from '../../src/plugin/installer.js';
 import { hostXdgDir } from '../../src/plugin/config.js';
 import { parseCp060SkillForOpenCodeDiscovery } from '../../src/migration/agent-identity.js';
+import matter from 'gray-matter';
 
 describe('SAMS template installer active migration-skill acceptance', () => {
   test('installer omits retired one-time skill, deploys calibrated skill, preserves model, and becomes idempotent', () => {
@@ -41,6 +42,7 @@ describe('SAMS template installer active migration-skill acceptance', () => {
         'skills/sams-calibrated-sqlite-migration/SKILL.md',
         'skills/sams-backup-restore/SKILL.md',
         'skills/sams-state-update/references/working-model-curation.md',
+        'skills/sams-state-update/references/maintenance.md', // CP-stm-119 C5
       ];
       expect(requiredMappings.every(source => TEMPLATE_MANIFEST.some(mapping => mapping.source === source && mapping.target === source))).toBe(true);
       expect(TEMPLATE_MANIFEST.some(mapping =>
@@ -71,15 +73,13 @@ describe('SAMS template installer active migration-skill acceptance', () => {
       const templatesDir = getTemplatesDir();
       const installedManager = readFileSync(managerPath, 'utf8');
       const canonicalManager = readFileSync(join(templatesDir, 'agent', 'state-manager.md'), 'utf8');
-      // CP-stm-092 P5: the fixture changed the model and has no variant line, so the template's
-      // variant (which belongs to the template's model) is dropped.
-      const expectedCustomManager = removeFrontmatterField(canonicalManager.replace(
-        /^model: .*$/mu,
-        'model: user/custom-state-manager',
-      ), 'variant');
-      expect(extractFrontmatterField(expectedCustomManager, 'variant')).toBeNull();
+      // CP-stm-112: old deployed scalars replace the new bundled profile tuple.
+      const canonical = matter(canonicalManager), installed = matter(installedManager);
+      const { model_profiles: _profiles, model: _model, variant: _variant, ...managed } = canonical.data;
+      expect(installed.data).toEqual({ ...managed, model: 'user/custom-state-manager' });
+      expect(installed.content).toBe(canonical.content);
+      expect(extractFrontmatterField(installedManager, 'variant')).toBeNull();
       expect(extractFrontmatterField(installedManager, 'model')).toBe('user/custom-state-manager');
-      expect(installedManager).toBe(expectedCustomManager);
       for (const asset of [
         'skills/fallback-state-update/SKILL.md',
         'skills/sams-schema/SKILL.md',
@@ -93,7 +93,7 @@ describe('SAMS template installer active migration-skill acceptance', () => {
       expect(second).toHaveLength(TEMPLATE_MANIFEST.length);
       expect(second.every(result => result.action === 'skipped')).toBe(true);
       expect(extractFrontmatterField(readFileSync(managerPath, 'utf8'), 'model')).toBe('user/custom-state-manager');
-      expect(readFileSync(managerPath, 'utf8')).toBe(expectedCustomManager);
+      expect(readFileSync(managerPath, 'utf8')).toBe(installedManager);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -101,7 +101,8 @@ describe('SAMS template installer active migration-skill acceptance', () => {
 });
 
 describe('CP-stm-092 P5: the installer keeps the user\'s model selection (model and variant)', () => {
-  const template = readFileSync(join(getTemplatesDir(), 'agent', 'state-manager.md'), 'utf8');
+  // These historical arms exercise scalar inheritance, not the shipped profile bundle (covered above).
+  const template = '---\ndescription: Scalar manager fixture\nmode: subagent\nmodel: test/default\nvariant: xhigh\npermission:\n  bash: allow\n---\n\nScalar body\n';
   const templateModel = extractFrontmatterField(template, 'model');
   const templateVariant = extractFrontmatterField(template, 'variant');
 
@@ -120,7 +121,7 @@ describe('CP-stm-092 P5: the installer keeps the user\'s model selection (model 
     ...(variant === null ? [] : [`variant: ${variant}`]), '---', '', '# Older body', '',
   ].join('\n');
 
-  test('the template carries both fields (premise of these arms)', () => {
+  test('the scalar fixture carries both fields (premise of these arms)', () => {
     expect(templateModel).not.toBeNull();
     expect(templateVariant).not.toBeNull();
   });

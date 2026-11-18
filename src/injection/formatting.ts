@@ -6,6 +6,7 @@ import type {
 } from '../types.js';
 import { isActiveEntryType } from '../types.js';
 import { ownCitationPattern } from '../core/citations.js';
+import { PROFILE_SUFFICIENT_OCCASIONS } from '../constants.js';
 
 // ─── CP-stm-100: model-visible start strings (CP Appendix A.1–A.2) ─────────────────────────────────────────────────
 
@@ -454,6 +455,20 @@ function formatRecentEvent(event: SnapshotEvent, project: string, shown: Set<str
   return `${head}${displayEntryId(event.entry_id, project)} ${oneLine(event.title ?? 'Untitled')}${suffix} (${event.type})${qualifiers(event)} — ${was}${summary}`;
 }
 
+/** CP-stm-126 §7.2: the Collaborators legend, defining the occasion once. */
+export const COLLABORATORS_LEGEND = 'Assessed occasions here, by agent and model. An occasion is one director session\'s '
+  + `rated assessments on one UTC day; (<${PROFILE_SUFFICIENT_OCCASIONS}) marks fewer than the ${PROFILE_SUFFICIENT_OCCASIONS} counted as enough. Counts are assessments, not measures of `
+  + 'ability. A replaced model shows only where its replacement is recorded. Principals and state-manager have no '
+  + 'cards; for a Principal, a partner card on the same model, where there is one, is evidence from related work.';
+/** CP-stm-126 §7.5: the unknown-roster form's opening line. */
+export const COLLABORATORS_UNKNOWN_ROSTER = 'Configured agent membership is unknown; each role\'s assessed models are '
+  + 'listed with their occasion counts here (an occasion is one director session\'s rated assessments on one UTC day), '
+  + 'without profile bodies or replaced models.';
+
+function indent(text: string, prefix: string): string {
+  return text.split('\n').map(line => `${prefix}${line}`).join('\n');
+}
+
 /** CP-stm-088 C4: the configured name and models, once per agent. */
 function agentDescriptor(name: string, models: string[]): string {
   return `${oneLine(name)} — ${models.map(oneLine).join(', ') || 'model configuration unknown'}`;
@@ -536,6 +551,35 @@ function snapshotSectionBuilders(state: InjectionState, stats?: CitationStats): 
   };
   const collaborators = (): string => {
     const parts: string[] = [];
+    if (plan.collaborators) {
+      // CP-stm-126 §7.2: legend, then each roster agent's cards; written pair profiles render with their card as the
+      // Agent: line; a predecessor's profile follows its line as a summary only (§7.4).
+      const grouped = plan.collaborators;
+      if (grouped.unknown_roster?.length) parts.push([COLLABORATORS_UNKNOWN_ROSTER, ...grouped.unknown_roster].join('\n'));
+      if (grouped.headings.length) {
+        const byPair = new Map(plan.profiles.map(profile => [profile.name, profile]));
+        const blocks: string[] = [COLLABORATORS_LEGEND];
+        for (const heading of grouped.headings) {
+          const lines: string[] = [`**${oneLine(heading.agent)}**`];
+          for (const line of heading.lines) {
+            if (line.kind === 'text') lines.push(line.text);
+            else if (line.kind === 'predecessor') {
+              lines.push(line.summary ? `${line.text}\n${indent(representation({ kind: 'summary', entry: line.summary }), '    ')}` : line.text);
+            } else {
+              const profile = byPair.get(line.pair)!;
+              const also = profile.also.map(entry => `also: ${displayEntryId(entry.entry_id, project)} ${oneLine(entry.title ?? 'Untitled')}${qualifiers(entry)}`);
+              lines.push([representation(profile.representation, [line.agent_line]), ...also].join('\n'));
+            }
+          }
+          blocks.push(lines.join('\n'));
+        }
+        parts.push(blocks.join('\n'));
+      }
+      if (plan.session_performance_count > 0 || parts.length) parts.push(
+        `Session Performance records (assessments of single sessions): ${plan.session_performance_count}; search with sams_search using type agent_state and section Session Performance.`,
+      );
+      return section('Collaborators', parts);
+    }
     if (plan.roster_status === 'unknown' && plan.profiles.length) {
       parts.push('Configured agent membership is unknown; all current collaborator profiles are shown.');
     }
@@ -557,7 +601,9 @@ function snapshotSectionBuilders(state: InjectionState, stats?: CitationStats): 
     // Entries the block shows above in full or with their summary (also lines show titles only).
     const shown = new Set<string>([...plan.project, ...plan.limits.map(limit => limit.entry_id),
       ...[...plan.backbone, ...plan.pins, ...plan.profiles.map(profile => profile.representation)]
-        .map(item => item.kind === 'full' ? item.entry_id : item.entry.entry_id)]);
+        .map(item => item.kind === 'full' ? item.entry_id : item.entry.entry_id),
+      ...(plan.collaborators?.headings ?? []).flatMap(heading => heading.lines.flatMap(line =>
+        line.kind === 'predecessor' && line.summary ? [line.summary.entry_id] : []))]);
     const lines = [
       ...(plan.recent.some(recentLineCounted) ? [RECENT_COUNT_LEGEND] : []),
       ...plan.recent.map(event => {
@@ -628,7 +674,7 @@ export function sortStalePointers(pairs: readonly StalePointerPair[]): StalePoin
 
 const SHORTENED_LABELS: Record<'backbone' | 'collaborators' | 'pins', [string, string]> = {
   backbone: ['how the project works', 'least cited first'],
-  collaborators: ['collaborator profiles', 'least recently active in this project first'],
+  collaborators: ['collaborator profiles', 'least recently assessed first'],
   pins: ['kept in view', 'least recently changed or rated useful first'],
 };
 

@@ -1,10 +1,12 @@
 /** CP-stm-106: one admission/store/read boundary for all produced vectors. No model imports. */
 import { createHash } from 'node:crypto';
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
-import { QWEN3_8B_GGUF } from '../core/model-artifacts.js';
+import { QWEN3_8B_GGUF } from '../core/model-artifact-data.js';
+import { LLAMA_MODELS, llamaModel, llamaModelEnabled, type LlamaModel } from './llama-models.js';
+import { bindingAdmitted } from './broker/binding-admissions.js';
 import { physicalVectorRowidsSql, sourcedVectorRowidsSql, vectorFamily, vectorFamilySourcesPresent, type VectorSourceRow } from './vector-family.js';
 import { prepareDocumentForSpace, TEXT_PREPARATION_ID } from './text-preparation.js';
-import { coverage, NO_ELIGIBLE_ROWIDS_SQL } from './vector-coverage.js';
+import { coverage, coverageListsIneligible, NO_ELIGIBLE_ROWIDS_SQL } from './vector-coverage.js';
 
 /** Family IDs are compiled registrations; a string alone grants no store/read permission. */
 export type VectorTable = string;
@@ -79,22 +81,54 @@ export const VECTOR_BINDINGS = Object.freeze({
     modelId: 'Qwen/Qwen3-Embedding-8B-GGUF', modelName: 'Qwen3-Embedding-8B',
     textPreparation: 'tq1', dimensions: 1024, engine: 'llama.cpp',
     modelManifest: QWEN3_8B_GGUF.sha256, tokenizerManifest: QWEN3_8B_GGUF.sha256 }),
+  // CP-stm-121: the Linux producing label of the same 8B space; admitted with BINDING_ADMISSIONS' row.
+  'llamacpp-cuda-linux/q8_0': Object.freeze({ mode: 'gpu', precision: 'q8_0', weights: 'Qwen3-Embedding-8B-Q8_0.gguf',
+    modelId: 'Qwen/Qwen3-Embedding-8B-GGUF', modelName: 'Qwen3-Embedding-8B',
+    textPreparation: 'tq1', dimensions: 1024, engine: 'llama.cpp',
+    modelManifest: QWEN3_8B_GGUF.sha256, tokenizerManifest: QWEN3_8B_GGUF.sha256 }),
 } as const);
 
-export function admittedBindings(mode: VectorMode): string[] {
-  return Object.entries(VECTOR_BINDINGS).filter(([, binding]) => binding.mode === mode).map(([id]) => id);
+export const LLAMA_PRODUCING_BINDINGS = Object.freeze({
+  'llamacpp-cuda/q8_0': Object.freeze({ backend: 'cuda', os: 'win32', precision: 'q8_0', engine: 'llama.cpp' }),
+  'llamacpp-cuda-linux/q8_0': Object.freeze({ backend: 'cuda', os: 'linux', precision: 'q8_0', engine: 'llama.cpp' }),
+  'llamacpp-vulkan/q8_0': Object.freeze({ backend: 'vulkan', os: 'win32', precision: 'q8_0', engine: 'llama.cpp' }),
+} as const);
+const bindingIds = () => [...new Set([...Object.keys(VECTOR_BINDINGS), ...Object.keys(LLAMA_PRODUCING_BINDINGS)])];
+export function admittedBindings(mode: VectorMode, manifest: string = QWEN3_8B_GGUF.sha256): string[] {
+  return bindingIds().filter(binding => {
+    const description = bindingDescription(binding, manifest);
+    return description?.mode === mode && (description.engine === 'onnx'
+      || (llamaModelEnabled(llamaModel(manifest)!) && bindingAdmitted(binding, labelFor(binding, manifest)!)));
+  });
 }
-export function admittedFamilyBindings(table: VectorTable, mode: VectorMode): string[] {
+export function admittedFamilyBindings(table: VectorTable, mode: VectorMode, manifest?: string): string[] {
   const family = vectorFamily(table);
-  return family ? admittedBindings(mode).filter(binding => !family.allowedBindings || family.allowedBindings.includes(binding)) : [];
+  return family ? admittedBindings(mode, manifest).filter(binding => !family.allowedBindings || family.allowedBindings.includes(binding)) : [];
 }
 
-export function bindingDescription(binding: string): (typeof VECTOR_BINDINGS)[keyof typeof VECTOR_BINDINGS] | null {
+export interface LlamaBindingDescription {
+  readonly mode: 'gpu'; readonly precision: 'q8_0'; readonly weights: string; readonly modelId: string;
+  readonly modelName: string; readonly textPreparation: 'tq1'; readonly dimensions: 1024; readonly engine: 'llama.cpp';
+  readonly modelManifest: string; readonly tokenizerManifest: string;
+}
+export function bindingDescription(binding: string, manifest: string = QWEN3_8B_GGUF.sha256):
+  (typeof VECTOR_BINDINGS)[keyof typeof VECTOR_BINDINGS] | LlamaBindingDescription | null {
+  if (Object.hasOwn(LLAMA_PRODUCING_BINDINGS, binding)) {
+    const model = llamaModel(manifest);
+    if (!model) return null;
+    // CP-121 owns the Linux release row; recognition does not pre-empt that pending commit.
+    if (binding === 'llamacpp-cuda-linux/q8_0' && !bindingAdmitted(binding, model.label)) return null;
+    return { mode: 'gpu', precision: 'q8_0', weights: model.weights, modelId: model.modelId, modelName: model.modelName,
+      textPreparation: 'tq1', dimensions: 1024, engine: 'llama.cpp', modelManifest: manifest, tokenizerManifest: manifest };
+  }
   return Object.hasOwn(VECTOR_BINDINGS, binding) ? VECTOR_BINDINGS[binding as keyof typeof VECTOR_BINDINGS] : null;
 }
 
 export function labelFor(binding: string, legacyModelId?: string): string | null {
-  const description = bindingDescription(binding);
+  const manifest = legacyModelId ? llamaModel(legacyModelId)?.artifact.sha256
+    ?? Object.values(LLAMA_MODELS).find(model => model.modelId === legacyModelId)?.artifact.sha256 : undefined;
+  if (legacyModelId && Object.hasOwn(LLAMA_PRODUCING_BINDINGS, binding) && !manifest) return null;
+  const description = bindingDescription(binding, manifest);
   if (!description) return null;
   // ONNX callers historically supplied either the full model ID or its short name.
   // Keep that naming contract; it is not an admission rule for the new engine.
@@ -104,10 +138,11 @@ export function labelFor(binding: string, legacyModelId?: string): string | null
 }
 
 /** A recorded binding is not numerical evidence: unknown/foreign bindings never match Q. */
-export function bindingMatchesSpace(binding: string, space: Pick<VectorSpace, 'label' | 'modelId'>): boolean {
-  const description = bindingDescription(binding);
+export function bindingMatchesSpace(binding: string, space: Pick<VectorSpace, 'label' | 'modelId'> & Partial<Pick<VectorSpace, 'modelManifest'>>): boolean {
+  const manifest = space.modelManifest ?? Object.values(LLAMA_MODELS).find(model => model.modelId === space.modelId)?.artifact.sha256;
+  const description = bindingDescription(binding, manifest);
   return !!description && (description.engine === 'onnx' || description.modelId === space.modelId)
-    && labelFor(binding, space.modelId) === space.label;
+    && labelFor(binding, description.engine === 'onnx' ? space.modelId : manifest) === space.label;
 }
 
 /** Attribution is per result, never a later observation of a mutable connection. */
@@ -119,8 +154,8 @@ export function spaceFromAttribution(
   if (!attribution || typeof attribution.binding !== 'string'
     || typeof attribution.modelArtifactManifest !== 'string' || !attribution.modelArtifactManifest
     || typeof attribution.tokenizerArtifactManifest !== 'string' || !attribution.tokenizerArtifactManifest) return null;
-  const description = bindingDescription(attribution.binding);
-  const label = labelFor(attribution.binding, modelId);
+  const description = bindingDescription(attribution.binding, attribution.modelArtifactManifest);
+  const label = labelFor(attribution.binding, description?.engine === 'onnx' ? modelId : attribution.modelArtifactManifest);
   if (!description || !label || (dimensions !== undefined && dimensions !== description.dimensions)
     || (description.engine !== 'onnx' && modelId !== undefined && modelId !== description.modelId)) return null;
   if ('modelManifest' in description && (attribution.modelArtifactManifest !== description.modelManifest
@@ -150,6 +185,11 @@ export function legacySpaceForBinding(binding: string): LegacyVectorSpace | null
 export const QWEN3_8B_ATTRIBUTION: VectorAttribution = Object.freeze({ binding: 'llamacpp-cuda/q8_0',
   modelArtifactManifest: QWEN3_8B_GGUF.sha256, tokenizerArtifactManifest: QWEN3_8B_GGUF.sha256 });
 export const QWEN3_8B_SPACE: VectorSpace = Object.freeze(spaceFromAttribution(QWEN3_8B_ATTRIBUTION)!);
+export function llamaSpace(model: LlamaModel): VectorSpace {
+  return Object.freeze(spaceFromAttribution({ binding: 'llamacpp-cuda/q8_0',
+    modelArtifactManifest: model.artifact.sha256, tokenizerArtifactManifest: model.artifact.sha256 })!);
+}
+export const LLAMA_SPACES: readonly VectorSpace[] = Object.freeze(Object.values(LLAMA_MODELS).map(llamaSpace));
 export const NOMIC_GPU_SPACE_LABEL = labelFor('webgpu/fp16')!;
 
 /** The identifier contains a shortened digest; existing metadata must still match in full. */
@@ -270,8 +310,6 @@ export function canStoreInto(db: Database, table: VectorTable, mode: VectorMode 
   // stops its drains. Before 21, or while named, unchanged.
   if (table in VECTOR_SOURCES_IDS && db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vector_consumers'").get()
     && !db.query('SELECT 1 FROM vector_consumers WHERE ? IN (active_table, target_table, retained_table)').get(table)) return { allowed: false, reason: 'not_migrated' };
-  const bindings = admittedFamilyBindings(table, mode);
-  if (!bindings.length) return { allowed: false, reason: 'binding_not_admitted' };
   const record = db.query<TableSpaceRow, [string]>(
     'SELECT space_id,legacy_label FROM vector_table_spaces WHERE vec_table=?',
   ).get(table);
@@ -279,7 +317,10 @@ export function canStoreInto(db: Database, table: VectorTable, mode: VectorMode 
     'SELECT * FROM vector_spaces WHERE space_id=?',
   ).get(record.space_id) : null;
   const label = active?.label ?? record?.legacy_label;
-  if (!label || bindings.some(binding => labelFor(binding) === label)) return { allowed: true };
+  const bindings = admittedFamilyBindings(table, mode, active?.model_manifest ?? undefined);
+  if (!bindings.length) return { allowed: false, reason: 'binding_not_admitted' };
+  if (!label || bindings.some(binding => labelFor(binding, binding.startsWith('llamacpp-')
+    ? active?.model_manifest ?? undefined : active?.model_id ?? undefined) === label)) return { allowed: true };
   return { allowed: false, reason: 'space_mismatch' };
 }
 
@@ -303,7 +344,7 @@ export function storeVector(db: Database, input: StoreVectorInput): StoreResult 
   const family = vectorFamily(table);
   if (!family) return { stored: false, reason: 'vector_write_failed' };
   if (!attribution || !attribution.binding) return { stored: false, reason: 'unknown_binding' };
-  if (!admittedFamilyBindings(table, input.mode ?? 'gpu').includes(attribution.binding)) return { stored: false, reason: 'binding_not_admitted' };
+  if (!admittedFamilyBindings(table, input.mode ?? 'gpu', attribution.modelArtifactManifest).includes(attribution.binding)) return { stored: false, reason: 'binding_not_admitted' };
   const space = spaceFromAttribution(attribution, input.dimensions, input.modelId);
   if (!space) return { stored: false, reason: 'unknown_binding' };
   if (!validNormalizedVector(vector, space.dimensions)) return { stored: false, reason: 'invalid_vector' };
@@ -365,11 +406,14 @@ export function eligibleSpaces(db: Database, table: VectorTable, querySpace?: Ve
   if (declaration?.space_id && declaration.space_id !== id) return [];
   if (!declaration?.space_id && declaration?.legacy_label && declaration.legacy_label !== label) return [];
   const family = vectorFamily(table)!;
-  if (family.allowedBindings && !family.allowedBindings.some(binding => labelFor(binding) === label)) return [];
+  const manifest = typeof querySpace === 'object' && querySpace ? querySpace.modelManifest
+    : db.query<{ model_manifest: string | null }, [string]>('SELECT model_manifest FROM vector_spaces WHERE space_id=?').get(id)?.model_manifest ?? undefined;
+  const labelMatches = (binding: string) => labelFor(binding, binding.startsWith('llamacpp-') ? manifest : undefined) === label;
+  if (family.allowedBindings && !family.allowedBindings.some(labelMatches)) return [];
   // Explicit query spaces have passed their provider's mode guard. Stored-to-stored readers
   // have no query, so they must supply CPU-only mode explicitly rather than inherit a q8 table.
   if ((querySpace == null || mode !== undefined)
-    && !admittedBindings(mode ?? 'gpu').some(binding => labelFor(binding) === label)) return [];
+    && !admittedBindings(mode ?? 'gpu', manifest).some(labelMatches)) return [];
   const admitted = db.query<{ legacy_space_id: string }, [string, string, string]>(`
     SELECT v.legacy_space_id FROM vector_legacy_verdicts v JOIN vector_spaces s ON s.space_id=v.legacy_space_id
     WHERE v.vec_table=? AND v.space_id=? AND v.verdict='admitted'
@@ -396,8 +440,10 @@ export function eligibleRowidsSql(
   const query = typeof querySpace === 'object' && querySpace ? querySpace : db.query<SpaceRow, [string]>(
     'SELECT * FROM vector_spaces WHERE space_id=?').get(id!);
   const modelId = query && 'modelId' in query ? query.modelId : query?.model_id;
+  const manifest = query && 'modelManifest' in query ? query.modelManifest : query?.model_manifest;
   const label = query?.label;
-  const bindings = Object.keys(VECTOR_BINDINGS).filter(binding => labelFor(binding, modelId ?? undefined) === label
+  const bindings = bindingIds().filter(binding => labelFor(binding, binding.startsWith('llamacpp-')
+    ? manifest ?? modelId ?? undefined : modelId ?? undefined) === label
     && (!family.allowedBindings || family.allowedBindings.includes(binding)));
   const storage = family.storage;
   const physical = storage.binding ? ` JOIN ${storage.table} v ON v.${storage.rowid}=p.vec_rowid` : '';
@@ -425,6 +471,9 @@ export function eligibleCutSql(db: Database, table: VectorTable, querySpace: Vec
   const joined = () => eligibleRowidsSql(db, table, querySpace, scopeSql, scopeParams);
   const family = vectorFamily(table);
   if (!db.inTransaction || !querySpace || !family || family.storage.kind === 'blob') return joined();
+  // CP-stm-125 S1: without a maintained memo coverage() answers with the two full reference counts and no list, which
+  // this cut cannot use (a CP-stm-108 space family: ~230 ms per session search on a 100,000-chunk index). Same cut.
+  if (!coverageListsIneligible(db, table)) return joined();
   const ids = eligibleRowidsSql(db, table, querySpace);
   if (ids.sql === NO_ELIGIBLE_ROWIDS_SQL) return joined();
   const { ineligible } = coverage(db, table, ids);

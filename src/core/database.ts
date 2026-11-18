@@ -12,8 +12,10 @@
  * Uses bun:sqlite, NOT better-sqlite3 (HM-01-001).
  */
 
-import { Database } from 'bun:sqlite';
+import { Database, type Statement } from 'bun:sqlite';
+import { basename, dirname } from 'node:path';
 import { samsDebug } from './debug.js';
+import { watchStatements } from './slow-statement.js';
 import {
   BUSY_TIMEOUT,
   CACHE_SIZE,
@@ -21,6 +23,35 @@ import {
   JOURNAL_SIZE_LIMIT,
   PAGE_SIZE,
 } from '../constants.js';
+
+// All projects call their store sams.db; the root basename distinguishes concurrent activations.
+const projectLabel = (kind: string, path: string) => `${kind}:${basename(dirname(path)) === '.state'
+  ? basename(dirname(dirname(path))) : basename(dirname(path))}`;
+
+/** A connection whose close() finalizes every statement prepared on it, directly or through `query`, before closing.
+ * On Bun 1.3.14, native close() finalizes only the first 20 cached `query` texts; other statements await garbage
+ * collection. Bun 1.4.2 owns all query() statements and finalizes them on close, but raw prepare() statements still need
+ * this tracking. Until finalized, a closed connection can keep its file open (Windows EBUSY). Use it for a connection
+ * to another project's database that closes while this process runs
+ * (search leases, cross-project write targets), so the connection owns its statements' lifetime rather than each caller.
+ * The statements are kept until close, so it suits connections that live for a call, not for the process. */
+export class FinalizingDatabase extends Database {
+  readonly #statements: Statement[] = [];
+  constructor(...args: ConstructorParameters<typeof Database>) {
+    super(...args);
+    watchStatements(this, projectLabel('project-target', this.filename));
+  }
+  // Bun 1.3.14 query() goes through prepare(); 1.4.2 bypasses it for native-owned query statements.
+  override prepare(...args: unknown[]): any {
+    const statement = (super.prepare as (...a: unknown[]) => Statement).apply(this, args);
+    this.#statements.push(statement);
+    return statement;
+  }
+  override close(throwOnError?: boolean): void {
+    for (const statement of this.#statements.splice(0)) if (!(statement as { isFinalized?: boolean }).isFinalized) statement.finalize();
+    super.close(throwOnError);
+  }
+}
 
 /**
  * Set PRAGMAs that apply to EVERY connection open (§3.1, Appendix A).
@@ -54,7 +85,7 @@ export function setPageSize(db: Database): void {
  * Layer 3 validation must be applied before executing agent-supplied SQL.
  */
 export function openDatabase(dbPath: string): Database {
-  const db = new Database(dbPath, { create: true });
+  const db = watchStatements(new Database(dbPath, { create: true }), projectLabel('project-write', dbPath));
   applyConnectionPragmas(db);
   return db;
 }
@@ -78,7 +109,7 @@ export function openDatabase(dbPath: string): Database {
  * SQLITE_MISUSE; `readwrite: true` must be given explicitly (verified empirically).
  */
 export function openExistingDatabase(dbPath: string): Database {
-  return new Database(dbPath, { create: false, readwrite: true });
+  return watchStatements(new Database(dbPath, { create: false, readwrite: true }), projectLabel('project-existing', dbPath));
 }
 
 /**
@@ -87,7 +118,7 @@ export function openExistingDatabase(dbPath: string): Database {
  * Also sets PRAGMA query_only = ON for defense-in-depth (Layer 2).
  */
 export function openReadonly(dbPath: string): Database {
-  const db = new Database(dbPath, { readonly: true });
+  const db = watchStatements(new Database(dbPath, { readonly: true }), projectLabel('project-read', dbPath));
   // Readonly connections cannot execute write PRAGMAs (journal_mode, optimize).
   // Apply only read-safe PRAGMAs.
   db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT}`);
@@ -106,7 +137,7 @@ export function openReadonly(dbPath: string): Database {
  * Native sqlite-vec loading also occurs on the governed write/read and routed target handles.
  */
 export function openInternal(dbPath: string): Database {
-  const db = new Database(dbPath, { create: true });
+  const db = watchStatements(new Database(dbPath, { create: true }), projectLabel('project-internal', dbPath));
   applyConnectionPragmas(db);
   return db;
 }

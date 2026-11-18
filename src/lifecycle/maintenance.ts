@@ -24,6 +24,7 @@ import { pruneInactiveProjects } from '../core/federation.js';
 import { readSnapshotData, readActiveDays, readCarriedRatings, readCarryUse, carriedRatingWithinLife, subsequentActiveDays, isCurrentStartRow, newestCreated,
   limitReach, limitReachTag, triggerPhrases, type SnapshotRow } from '../injection/snapshot-data.js';
 import { ratingCarryEnabled } from '../constants.js';
+import { maintenanceStatus } from './maintenance-notice.js';
 import {
   MAINTENANCE_INTERVAL,
   MAINTENANCE_BUDGET_MS,
@@ -39,6 +40,7 @@ import type { SessionPipelineStatus } from '../plugin/liveness.js';
 import { auditVectorCurrency } from './vector-currency.js';
 import { familiesInDatabase, vectorFamily, vectorFamilySourcesPresent } from '../embedding/vector-family.js';
 import { vectorProvenanceAvailable } from '../embedding/vector-space.js';
+import { presentSpaceFamilyLeads, spaceFamilyOrphans } from '../embedding/space-families.js';
 import { missingProvenanceTriggers, vectorProvenanceSlotConflict, VECTOR_PROVENANCE_MIGRATION_NAME,
   VECTOR_PROVENANCE_MIGRATION_VERSION } from '../core/schema.js';
 import { localOffsetTime } from '../embedding/visibility.js';
@@ -150,6 +152,7 @@ export function shouldRunMaintenance(sessionIndex: number): boolean {
  * 6a. Stale session closure (CP-044)
  * 6b. File embedding backfill
  * 6c. File embedding orphan cleanup
+ * 6d. Physical session-family orphan cleanup (CP-108 F3; not a session-index run scan)
  * 9. Federation project pruning — deactivate projects inactive >30 days (CP-028.06)
  * Tasks 7 (spacing recalculation) and 8 (passive TWU/TWEM decay) were removed by CP-stm-090 B-L1;
  * task 9 keeps its number so run records stay comparable.
@@ -412,6 +415,22 @@ export async function runProgrammaticMaintenance(
     tasksSkipped.push('file_embedding_orphan_cleanup');
   }
 
+  // ─── Task 6d: CP-108 F3 physical session-family orphans ───
+  // Source-less vectors (including deletes deferred without sqlite-vec) are not the session/store absence cleanup.
+  // Run only at ordinary maintenance, with vec0 and budget left; never on each CP-086 session-index run.
+  if (options?.vecAvailable && presentSpaceFamilyLeads(db, 'sessions').length) {
+    if (!checkBudget()) {
+      try {
+        const result = cleanupSessionFamilyOrphans(db);
+        tasksRun.push(`session_family_orphan_cleanup:${result.removed}:remaining=${result.remaining}`);
+      }
+      catch { tasksRun.push('session_family_orphan_cleanup:error'); }
+    } else {
+      budgetExceeded = true;
+      tasksSkipped.push('session_family_orphan_cleanup');
+    }
+  }
+
   // CP-stm-090 B-L1: former Task 7 (spacing recalculation, gated on a flag no code sets) and Task 8 (passive
   // TWU/TWEM decay) were removed; nothing that selects or orders what agents see reads those columns.
 
@@ -495,10 +514,38 @@ export async function runProgrammaticMaintenance(
   };
 }
 
+const SESSION_FAMILY_ORPHAN_DELETE_LIMIT = 32;
+/** Only vectors with no metadata source row: an existing but withheld/unadmitted source is not an orphan. Read and
+ * delete under one write lock, so another process cannot restore a source/vector between the census and its deletion.
+ * Keep the full census, but delete at most 32 across all families; later maintenance runs take the remainder.
+ * Physical vector, provenance and work deletion commit together. Caller requires sqlite-vec and maintenance budget. */
+export function cleanupSessionFamilyOrphans(db: Database): { removed: number; remaining: number } {
+  return db.transaction(() => {
+    const orphans = spaceFamilyOrphans(db, 'sessions', 'SELECT id+0 FROM session_message_embeddings');
+    let total = 0;
+    for (const ids of orphans.values()) total += ids.length;
+    let removed = 0;
+    for (const [lead, ids] of orphans) {
+      for (const id of ids) {
+        if (removed === SESSION_FAMILY_ORPHAN_DELETE_LIMIT) break;
+        db.query(`DELETE FROM ${lead} WHERE rowid=?`).run(id);
+        removed++; // one censused physical row; sqlite-vec's changes also includes its shadow-table work
+        db.query('DELETE FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').run(lead, id);
+        db.query('DELETE FROM vector_family_work WHERE vec_table=? AND vec_rowid=?').run(lead, id);
+      }
+      if (removed === SESSION_FAMILY_ORPHAN_DELETE_LIMIT) break;
+    }
+    return { removed, remaining: total - removed };
+  }).immediate();
+}
+
 // ─── getMaintenanceCandidates ───────────────────────────────
 
-/** Read-only structural candidates; counts are uncapped, items/member previews are bounded. */
-export async function getMaintenanceCandidates(db: Database): Promise<CurationReport> {
+/**
+ * Read-only structural candidates; counts are uncapped, items/member previews are bounded. CP-stm-119 C3: `maintenance`
+ * reports the Maintenance notice's items; pass the resolved `maintenance_notice` switch where it is known.
+ */
+export async function getMaintenanceCandidates(db: Database, options: { maintenanceNotice?: boolean | 'unknown' } = {}): Promise<CurationReport> {
   const current = `invalid_at IS NULL AND type IN (${ACTIVE_ENTRY_TYPE_SQL_LIST})`;
   function report<T>(query: string, order: string, params: any[] = [], shape?: (row: any) => T): CandidateClassReport<T> {
     try {
@@ -590,6 +637,7 @@ export async function getMaintenanceCandidates(db: Database): Promise<CurationRe
     long_limits: longLimits,
     untagged_limits: untaggedLimits,
     scoped_without_triggers: scopedWithoutTriggers,
+    maintenance: maintenanceStatus(db, options.maintenanceNotice ?? 'unknown'),
   };
 }
 

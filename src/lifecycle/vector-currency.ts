@@ -79,6 +79,11 @@ export async function auditVectorCurrency(db: Database, table: VectorTable,
   if (stopped() || !vectorProvenanceAvailable(db)) return result;
   const family = vectorFamily(table);
   if (!family || !vectorFamilySourcesPresent(db, family)) return result;
+  // CP-stm-108: a purged legacy family's physical table holds no vectors to audit. Its sources' status column is still
+  // nomic's, so "complete without provenance" would requeue rows, and the sessions pending trigger would then
+  // withdraw the active family's provenance. (BLOB families keep their storage table.)
+  const physical = () => !!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(family.storage.table);
+  if (!physical()) return result;
   const size = Math.max(1, Math.min(512, options.sliceSize ?? 128));
   const maximum = db.query<{ pid: number | null }, [string]>(
     "SELECT MAX(pid) AS pid FROM vector_provenance WHERE vec_table=? AND basis='produced'",
@@ -126,7 +131,10 @@ export async function auditVectorCurrency(db: Database, table: VectorTable,
       WHERE s.rowid>? AND s.rowid<=? AND s.status='complete' AND p.pid IS NULL ORDER BY s.rowid LIMIT ?`)
       .all(table, sourceCursor, sourceMaximum, size);
     if (!rows.length) break;
+    let purged = false;
     const inspect = () => {
+      // A purge can drop the table during a yield; recheck under the writer lock (review S1).
+      if (!physical()) { purged = true; return; }
       for (const { id } of rows) {
         sourceCursor = id;
         const current = vectorSourceRow(db, table, id);
@@ -139,6 +147,7 @@ export async function auditVectorCurrency(db: Database, table: VectorTable,
       }
     };
     if (options.repair === false) inspect(); else transaction(db, inspect);
+    if (purged) return result;
     await (options.yield ?? pause)();
     if (stopped()) return result;
   }
@@ -187,7 +196,8 @@ export function publishLegacyVerdict(db: Database, table: VectorTable, cohort: s
 
 /** Known binding/label information outranks any numeric sample, including on a sentinel row. */
 function incompatibleLegacyPid(db: Database, table: string, cohort: string, space: VectorSpace): number | null {
-  const compatible = admittedBindings('gpu').concat(admittedBindings('cpu_only')).filter(binding => bindingMatchesSpace(binding, space));
+  const compatible = admittedBindings('gpu', space.modelManifest).concat(admittedBindings('cpu_only', space.modelManifest))
+    .filter(binding => bindingMatchesSpace(binding, space));
   return db.query<{ pid: number }, [string, string, string, string]>(`SELECT p.pid FROM vector_provenance p
     JOIN vector_spaces s ON s.space_id=p.space_id WHERE p.vec_table=? AND p.space_id=? AND p.basis='legacy'
     AND ((s.kind='legacy-known' AND s.label IS NOT ?) OR
@@ -378,7 +388,7 @@ export async function runVectorCurrencyJob(db: Database, provider: EmbeddingProv
   let currentSpace: VectorSpace | null = null;
   let batches = 0;
   const allowed = (attribution: VectorAttribution | null): VectorSpace | null =>
-    attribution && admittedBindings(mode).includes(attribution.binding)
+    attribution && admittedBindings(mode, attribution.modelArtifactManifest).includes(attribution.binding)
       ? spaceFromAttribution(attribution, provider.dimensions, provider.modelId) : null;
   if (canStoreInto(db, 'vec_state_entries', mode).allowed) {
     while (!options.signal?.aborted && batches < (options.maxBatches ?? Infinity)) {

@@ -9,7 +9,10 @@
  */
 import { join } from 'node:path';
 import { samsDebug } from '../../core/debug.js';
-import { modelArtifactReceiptPath, verifyModelArtifacts } from '../../core/model-artifacts.js';
+import { modelArtifactReceiptPath, verifyModelArtifacts, QWEN3_8B_GGUF, llamaModelBundleArtifacts } from '../../core/model-artifacts.js';
+import { llamaModel, llamaModelForSpace, llamaModelEnabled } from '../llama-models.js';
+import { bindingAdmitted } from './binding-admissions.js';
+import { incumbentLlamaSelection, llamaBindingFor, isLlamaLaunchSelection, type LlamaLaunchSelection } from './llama-selection.js';
 import { bindingCostFor } from '../binding-cost.js';
 import { setSpaceUnservable, spaceAvailabilityHooks } from '../space-health.js';
 import type { VectorSpace } from '../vector-space.js';
@@ -20,6 +23,7 @@ import {
   HANDSHAKE_DEADLINE_MS, SUPERVISOR_TEARDOWN_LOCK_WAIT_MS, resolveModelsRoot,
 } from './constants.js';
 import { resolveRuntimeDirectoryWithBranch } from './discovery.js';
+import { brokerJoinOnly, EmbeddingRootInvalidError } from './runtime-root.js';
 import { buildLlamaComparedCore, isLlamaUnitItems, type LlamaUnitItems } from './llama-profile.js';
 import { productionConnect, type BrokerComposition } from './production.js';
 import { createBrokerProviders } from './provider.js';
@@ -28,6 +32,7 @@ import { installSpaceBrokerSlot, lookupSpaceBrokerSlot } from './realm-slot.js';
 import { readSpaceRefusal, refusalBinds, spaceModelFiles, watchedFilesFingerprint, type SpaceRefusalRecord } from './space-refusal.js';
 
 export const LLAMA_BINDING = 'llamacpp-cuda/q8_0' as const;
+export const llamaProducingBinding = llamaBindingFor;
 
 /**
  * How long an establishing client waits for this realm's supervisor while it answers health `starting`, i.e.
@@ -47,10 +52,18 @@ export function spaceRealmKey(space: Pick<VectorSpace, 'spaceId'>): string {
   return digest.slice(0, 8);
 }
 export function spaceRuntimeDirectory(root: string, space: Pick<VectorSpace, 'spaceId'>): string {
-  return join(root, 'spaces', spaceRealmKey(space));
+  const raw = join(root, 'spaces', spaceRealmKey(space));
+  // One directory authority for composition, refusal, recovery and status. As in
+  // nomic's production composition, qualification is Linux-only and model-free.
+  return process.platform === 'linux'
+    ? (require('./linux-ownership.js') as typeof import('./linux-ownership.js')).qualifyLinuxRuntime(raw).runtimeDirectory : raw;
 }
 
 export interface SpaceBrokerOptions {
+  /** Explicit computer record root. Worker environments intentionally do not inherit XDG_STATE_HOME. */
+  readonly gpuTimingRoot?: string;
+  /** One immutable device/backend snapshot. A pin changes only its model identity. */
+  readonly llamaSelection?: LlamaLaunchSelection;
   readonly embeddingMode?: 'gpu' | 'cpu_only';
   /** Share across projects in this JavaScript realm. Absent/false keeps standalone (test) compositions. */
   readonly realmShared?: boolean;
@@ -74,9 +87,10 @@ export interface SpaceBrokerOptions {
 }
 
 /** Compare with the refusal's captured metadata: up to 58 stats, no model reads or wall-clock comparison. */
-export function setupRefusalLifted(options: SpaceBrokerOptions, filesFingerprint: string): boolean {
+export function setupRefusalLifted(options: SpaceBrokerOptions, filesFingerprint: string,
+  manifest: string = QWEN3_8B_GGUF.sha256): boolean {
   const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
-  return watchedFilesFingerprint(spaceModelFiles(modelsRoot, options.artifactReceiptPath)) !== filesFingerprint;
+  return watchedFilesFingerprint(spaceModelFiles(modelsRoot, options.artifactReceiptPath, process.platform, manifest, options.llamaSelection?.provider)) !== filesFingerprint;
 }
 /**
  * The realm's setup or capacity refusal that binds this process (2.2.5), or null. Read-only; the
@@ -85,9 +99,12 @@ export function setupRefusalLifted(options: SpaceBrokerOptions, filesFingerprint
  */
 export function bindingSpaceRefusal(space: Pick<VectorSpace, 'spaceId'>, options: SpaceBrokerOptions): SpaceRefusalRecord | null {
   const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
-  const receiptPath = options.artifactReceiptPath ?? modelArtifactReceiptPath(modelsRoot);
-  const runtimeDirectory = spaceRuntimeDirectory(options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path, space);
-  return refusalBinds(readSpaceRefusal(runtimeDirectory), spaceModelFiles(modelsRoot, receiptPath));
+  const manifest = llamaModelForSpace(space.spaceId)?.artifact.sha256 ?? QWEN3_8B_GGUF.sha256;
+  const receiptPath = options.artifactReceiptPath ?? modelArtifactReceiptPath(modelsRoot, manifest, options.llamaSelection?.provider);
+  try {
+    const runtimeDirectory = spaceRuntimeDirectory(options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path, space);
+    return refusalBinds(readSpaceRefusal(runtimeDirectory), spaceModelFiles(modelsRoot, receiptPath, process.platform, manifest, options.llamaSelection?.provider));
+  } catch { return null; } // no qualified reading is not evidence of a setup refusal
 }
 /** Apply a binding refusal to the space's health cell. */
 export function markSpaceRefused(spaceId: string, refused: SpaceRefusalRecord): void {
@@ -98,30 +115,40 @@ export function markSpaceRefused(spaceId: string, refused: SpaceRefusalRecord): 
 
 export type SpaceBrokerResult =
   | { readonly ok: true; readonly composition: BrokerComposition; readonly unitItems: LlamaUnitItems }
-  | { readonly ok: false; readonly reason: 'space_unavailable_here' | 'binding_not_admitted' | 'realm_composition_conflict' };
+  | { readonly ok: false; readonly reason: 'space_unavailable_here' | 'binding_not_admitted' | 'realm_composition_conflict' | 'embedding_root_invalid' | 'broker_join_only_invalid' };
 
-/** Only the 8B space has an engine binding in this build. */
 /** The composition's static refusals, process-free (shared with spaceServableHere): binding, mode, platform, U. */
 export function spaceBrokerPrecondition(space: VectorSpace, options: SpaceBrokerOptions,
   platform: { readonly os: string; readonly arch: string } = { os: process.platform, arch: process.arch }):
   'binding_not_admitted' | 'space_unavailable_here' | null {
-  if (space.label !== 'Qwen3-Embedding-8B/q8_0/tq1') return 'binding_not_admitted';
+  const model = llamaModel(space.modelManifest);
+  if (!model || space.spaceId !== model.spaceId || space.label !== model.label || !llamaModelEnabled(model)) return 'binding_not_admitted';
   // No CPU path (2.2.5): CPU-only computers keep their own nomic space.
   if ((options.embeddingMode ?? 'gpu') !== 'gpu') return 'space_unavailable_here';
-  // The pinned engine build is Windows x64 CUDA only.
-  if (platform.os !== 'win32' || platform.arch !== 'x64') return 'space_unavailable_here';
-  if (!isLlamaUnitItems(options.unitItems ?? bindingCostFor(LLAMA_BINDING)!.unitItems)) return 'binding_not_admitted';
+  if (!['win32', 'linux'].includes(platform.os) || platform.arch !== 'x64') return 'space_unavailable_here';
+  if (options.llamaSelection && (!isLlamaLaunchSelection(options.llamaSelection)
+    || options.llamaSelection.provider === 'llamacpp-vulkan' && platform.os !== 'win32')) return 'space_unavailable_here';
+  const binding = llamaProducingBinding(platform.os, options.llamaSelection?.provider);
+  if (!bindingAdmitted(binding, model.label)) return 'binding_not_admitted';
+  const unit = options.unitItems ?? bindingCostFor(binding, space.modelManifest)?.unitItems;
+  if (!isLlamaUnitItems(unit) || model.addedMiB[unit] === undefined) return 'binding_not_admitted';
   return null;
 }
 
 export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptions): SpaceBrokerResult {
+  if (brokerJoinOnly() === 'invalid') return { ok: false, reason: 'broker_join_only_invalid' };
   const refused = spaceBrokerPrecondition(space, options);
   if (refused !== null) return { ok: false, reason: refused };
-  const cost = bindingCostFor(LLAMA_BINDING)!;
+  const producingBinding = llamaProducingBinding(process.platform, options.llamaSelection?.provider);
+  const cost = bindingCostFor(producingBinding, space.modelManifest)!;
   const unitItems = (options.unitItems ?? cost.unitItems) as LlamaUnitItems;
-  const profile = buildLlamaComparedCore(unitItems);
-  const modelsRoot = options.modelsRoot ?? resolveModelsRoot();
-  const runtimeDirectory = spaceRuntimeDirectory(options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path, space);
+  const selection = Object.freeze({ ...(options.llamaSelection ?? incumbentLlamaSelection()), modelManifest: space.modelManifest });
+  const profile = buildLlamaComparedCore(unitItems, process.platform, selection);
+  let runtimeDirectory: string, modelsRoot: string;
+  try {
+    modelsRoot = options.modelsRoot ?? resolveModelsRoot();
+    runtimeDirectory = spaceRuntimeDirectory(options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path, space);
+  } catch (error) { return { ok: false, reason: error instanceof EmbeddingRootInvalidError ? 'embedding_root_invalid' : 'space_unavailable_here' }; }
   const idleShutdownMs = options.idleShutdownMs ?? cost.idleRetirementMs;
 
   if (options.realmShared) {
@@ -130,18 +157,21 @@ export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptio
     if (slot.kind === 'compatible') return { ok: true, composition: slot.slot.composition, unitItems };
   }
 
-  const receiptPath = options.artifactReceiptPath ?? modelArtifactReceiptPath(modelsRoot);
-  const modelFiles = spaceModelFiles(modelsRoot, receiptPath);
+  const receiptPath = options.artifactReceiptPath ?? modelArtifactReceiptPath(modelsRoot, space.modelManifest, selection.provider);
+  const modelFiles = spaceModelFiles(modelsRoot, receiptPath, process.platform, space.modelManifest, selection.provider);
   const autoStart: AutoStartConfig = {
     supervisorEntry: options.supervisorEntry ?? join(import.meta.dir, 'supervisor-main.ts'),
     // Worker entry by binding (C7): the engine worker, not the ONNX worker.
     workerEntry: options.workerEntry ?? join(import.meta.dir, 'worker-llama.ts'),
     cacheRoot: modelsRoot,
     buildIdentity: `sams-${profile.model}-${profile.engineBuild}-root1`,
-    executionProvider: 'llamacpp-cuda',
+    executionProvider: selection.provider,
     idleShutdownMs,
     ...(options.userAuthorizedGpu === undefined ? {} : { userAuthorizedGpu: options.userAuthorizedGpu }),
     llamaUnitItems: unitItems,
+    // Preserve the old incumbent argv when no detection snapshot was supplied.
+    ...(options.llamaSelection || space.modelManifest !== QWEN3_8B_GGUF.sha256 ? { llamaSelection: selection } : {}),
+    ...(options.gpuTimingRoot === undefined ? {} : { gpuTimingRoot: options.gpuTimingRoot }),
     ...(options.artifactReceiptPath === undefined ? {} : { artifactReceiptPath: options.artifactReceiptPath }),
     lockWaitMs: SUPERVISOR_TEARDOWN_LOCK_WAIT_MS,
     startWaitMs: LLAMA_START_WAIT_MS,
@@ -166,7 +196,8 @@ export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptio
       // artifact check so a capacity refusal is not re-probed on every call.
       const refused = refusalBinds(readSpaceRefusal(runtimeDirectory), modelFiles);
       if (refused !== null) { markSpaceRefused(space.spaceId, refused); return false; }
-      const verified = await verifyModelArtifacts(modelsRoot, { receiptPath });
+      const verified = await verifyModelArtifacts(modelsRoot, { receiptPath,
+        artifacts: llamaModelBundleArtifacts(space.modelManifest, process.platform, selection.provider) });
       if (verified.ok) return true;
       samsDebug.info('embedding-broker', 'space artifacts refused', { space: space.label, reason: verified.reason });
       // Capture after verification, including any receipt it rewrote, so only a subsequent metadata change retries.
@@ -178,7 +209,7 @@ export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptio
   });
   const composition: BrokerComposition = {
     providers: createBrokerProviders(client, availability, spaceAvailabilityHooks(space.spaceId)),
-    client, runtimeDirectory, binding: LLAMA_BINDING,
+    client, runtimeDirectory, binding: producingBinding,
   };
   if (options.realmShared) {
     installSpaceBrokerSlot(space.spaceId, {

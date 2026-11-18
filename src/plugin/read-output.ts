@@ -7,8 +7,8 @@
  * lined result unchanged when it fits the one-call budget, and otherwise one part of it: a first line saying which
  * bytes it holds, which items overlap them and the exact arguments of the next call, then the bytes themselves.
  * Concatenating the parts' bodies reproduces the result byte for byte; a prefix check code makes a continuation
- * restart, visibly, when anything already delivered changed. Reference implementation and boundary probes:
- * `Artifacts_Agents/evidence/cp099/v02-replay/harness/fit099.ts`.
+ * restart, visibly, when anything already delivered changed. Original reference implementation and boundary probes:
+ * `Artifacts_Agents/evidence/cp099/v02-replay/harness/fit099.ts`; CP-stm-107 small1 adds the fallback search below.
  *
  * Its model-visible texts live in read-output-text.ts. `composeReadNote` assembles the one line-1 `note` of a read-tool
  * result from those texts, in a fixed clause order shared by CP-099, CP-100 and CP-101 (prompt-craft X3).
@@ -42,10 +42,10 @@ import { READ_REFUSAL_TEXT, READ_RESTART_NOTE_CHANGED, READ_RESTART_NOTE_CURSOR,
 
 /**
  * The clauses of a read-tool result's one line-1 `note`, in the order they are joined: CP-099's partial-row clause,
- * CP-100's cited-currency and unverified-currency clauses, CP-101's meaning-cue clause. Each CP adds its clause text
- * to read-output-text.ts and passes it under its key; nothing else writes a `note` member.
+ * CP-100's cited-currency and unverified-currency clauses, CP-128's links clause, CP-101's meaning-cue clause. Each CP
+ * adds its clause text to read-output-text.ts and passes it under its key; nothing else writes a `note` member.
  */
-export const READ_NOTE_CLAUSE_ORDER = ['partial_rows', 'cited_currency', 'unverified_currency', 'meaning_cue'] as const;
+export const READ_NOTE_CLAUSE_ORDER = ['partial_rows', 'cited_currency', 'unverified_currency', 'links', 'meaning_cue'] as const;
 export type ReadNoteClause = typeof READ_NOTE_CLAUSE_ORDER[number];
 export type ReadNoteClauses = Partial<Record<ReadNoteClause, string | undefined>>;
 
@@ -147,6 +147,39 @@ export function describeItems(ranges: ItemRange[], label: (i: number) => Record<
       else here.push({ ...label(i), here: r.start >= o && r.end <= e ? 'whole' : r.start >= o ? 'begins' : r.end <= e ? 'ends' : 'continues' });
     });
     return { [key]: here, ...(earlier ? { [`${key}_earlier`]: earlier } : {}), ...(later ? { [`${key}_later`]: later } : {}) };
+  };
+}
+
+/**
+ * A describe callback that names a part's items by range (CP-stm-128, `sams_links`): the first and the last item the
+ * part holds, each with its `here`, then how many items came before and how many remain, as `describeItems` counts
+ * them. Its size does not grow with the number of items in the part. `ranges` are in order and do not overlap.
+ */
+export function describeItemRange(
+  ranges: ItemRange[], label: (i: number) => Record<string, unknown>,
+  keys: { items: string; first: string; last: string; earlier: string; later: string },
+): PartDescribe {
+  /** The index of the first range for which `test` holds (ranges are ordered); ranges.length when none. */
+  const firstWhere = (test: (r: ItemRange) => boolean): number => {
+    let lo = 0;
+    let hi = ranges.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (test(ranges[mid])) hi = mid; else lo = mid + 1;
+    }
+    return lo;
+  };
+  return (o, e) => {
+    const first = firstWhere(r => r.end > o);
+    const after = firstWhere(r => r.start >= e);
+    const earlier = first;
+    const later = ranges.length - after;
+    const item = (i: number) => ({ ...label(i), here: overlapOf(ranges[i], o, e)! });
+    return {
+      ...(after > first ? { [keys.items]: { [keys.first]: item(first), [keys.last]: item(after - 1) } } : {}),
+      ...(earlier ? { [keys.earlier]: earlier } : {}),
+      ...(later ? { [keys.later]: later } : {}),
+    };
   };
 }
 
@@ -284,14 +317,32 @@ export function fitToolOutput(text: string, options: FitOptions): FitResult {
     if (utf8Length(h) + 1 + (e - o) <= budget) return deliver(e, h);
     return { refused: true, part: null, text: JSON.stringify({ output_part: { error: READ_REFUSAL_TEXT, bytes: partBytesText(o, o, T) } }) };
   };
+  // A whole-budget span can name so many small rows that its header alone exhausts the budget. Only on the old
+  // minimum-part fallback, search intermediate body sizes using their actual headers; keep ordinary part bytes exact.
+  // This finds the largest cut when total size grows with the cut (describeItems); other callbacks can be nonmonotone.
+  const fitFallbackPart = (): FitResult => {
+    let lo = minBody;
+    let hi = Math.min(T - o, budget);
+    let bestEnd = -1;
+    let bestHeader = '';
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const e = cutPoint(buf, o, mid, maxBodyNewlines);
+      const h = header(e);
+      if (utf8Length(h) + 1 + (e - o) <= budget) {
+        bestEnd = e; bestHeader = h; lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return bestEnd >= 0 ? deliver(bestEnd, bestHeader) : minimal();
+  };
   let bodyBudget = budget - (utf8Length(header(Math.min(T, o + budget))) + 1);
   for (let retry = 0; retry < MAX_FIT_RETRIES; retry++) {
-    if (bodyBudget < minBody) return minimal();
+    if (bodyBudget < minBody) return fitFallbackPart();
     const e = cutPoint(buf, o, bodyBudget, maxBodyNewlines);
     const h = header(e);
     const total = utf8Length(h) + 1 + (e - o);
     if (total <= budget) return deliver(e, h);
     bodyBudget -= Math.max(1, total - budget);
   }
-  return minimal();
+  return fitFallbackPart();
 }

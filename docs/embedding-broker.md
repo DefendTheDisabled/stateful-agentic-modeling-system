@@ -1,12 +1,42 @@
 # Embedding broker launch and recovery
 Author: Partner-GPT 2026-10-20T19:42-05:00
-Edited by: Partner-GPT 2026-10-21T17:35-05:00 — audit follow-up: lazy success-only native bindings, definitive versus transient qualification, explicit filesystem/publication limits and Windows worker-start hardenings; missing-model advice remains documentary.
+Edited by: Partner-GPT 2026-11-09T15:00-06:00 — CP-stm-107 M2/M3 common-line custody and authenticated protocol-skew safety; no deployment claim.
 
 This document covers CP-stm-093 Parts A1/A2 and the **candidate Part-B Linux CPU broker**.
 Built code is not field or publication acceptance. Linux GPU support (Part C) and automatic
 cold-install model supply (CP-stm-097 Part B) have separate gates. The broker computes
 embeddings; project database authority stays with the plugin. Existing queue, public
 protocol, profile and availability contracts remain in force.
+
+## Common-line broker safety (CP-stm-107 M2/M3)
+
+Windows supervisor creation uses `STARTUPINFOEXW` / `PROC_THREAD_ATTRIBUTE_JOB_LIST`
+to enter the armed outer job atomically, still suspended. Membership is read back
+on the returned process handle. The client resumes the child **before** duplicating
+the job handle into it, then closes its own job handle last. A client death before
+transfer closes the last job handle and kills the child; a surviving post-transfer
+child is running and can execute its ordinary idle retirement. There is no new sweeper,
+breakaway flag, first-connection timer or change to the worker's inner-job topology.
+This launch path requires Windows 10 / Server 2016 or later and fails closed below it.
+The development FFI backend's separate publication qualification remains unchanged.
+
+A peer whose server possession proof verified but whose health envelope names another
+protocol is `protocol_incompatible`, not `proof_failed`. Discovery refuses it without a
+reconnect; monitor triage and either under-lock re-probe forbid termination and successor
+election. Election treats that authenticated response as life without consulting a possibly
+contradictory tree reading. No request text or vector is admitted. The public per-call
+availability reason remains `refused_profile`; the internal outcome distinguishes protocol
+incompatibility. An unauthenticated version claim or bad proof remains suspicious and
+repair-eligible. Current-version health stays strictly parsed; a foreign-version body is
+not interpreted as this build's schema. This corrects classification without a wire-version bump.
+
+Both serving lines must carry the protection for health-envelope protocol skew: a patched
+client cannot stop an older unpatched client from repairing a newer daemon. This assumes
+compatible framing, possession-proof flights and pre-handshake busy frames. Post-proof
+framing faults, version-skewed busy frames, and missing/non-string health version fields
+retain the existing suspicious/repairable classification. A future framing or protocol
+change needs its own compatibility policy for those cases before mixed-generation sharing.
+These are component changes, not a shared-live-realm qualification or deployment receipt.
 
 ## Truthful repair outcome (A1)
 
@@ -185,19 +215,20 @@ the base directory itself refuses. A new boot or PID namespace gets a
 new realm without opening/signalling old PID coordinates; prior small directories remain.
 
 Operational directories are owned by the current UID and private `0700`; files are `0600`.
-The initial qualified local filesystem classes are ext4 and tmpfs. **btrfs and xfs currently
-refuse too**: this affects default Fedora/openSUSE desktops and RHEL-family servers, not
-only remote mounts. Publication must either qualify them or explicitly exclude them and
-provide a SAMS-only records-base override that leaves OpenCode's state directory unchanged.
-Neither qualification nor that override is implemented by this audit follow-up. NFS/SMB, drvfs/9p, FUSE
-and unknown backing refuse rather than pretending flock proves locality. A socket uses a
+The qualified local filesystem classes are ext4, tmpfs, xfs and btrfs. xfs and btrfs, the
+defaults on RHEL-family servers and Fedora/openSUSE desktops, were added by the CP-stm-093 B
+publication follow-up after the Linux broker suites passed on each. NFS/SMB, drvfs/9p, FUSE,
+overlay and unknown backing refuse rather than pretending flock proves locality. No SAMS-only
+records-base override exists; one is deferred until there is evidence that users need SAMS
+records on such storage. A socket uses a
 qualified private runtime directory, an eligible local fallback, or a short private temporary
 directory when pathname length requires it. Durable ownership/counters stay in the state
 directory even if the socket directory is logout-cleared. SAMS does not chmod or claim
 another owner's paths. Select a private local `XDG_STATE_HOME` before launching when needed;
 this changes broker operational records, not where project state lives, **but also relocates
 the OpenCode host's own state**. It is not a SAMS-only remedy; do not make that change without
-accounting for the host relocation. The publication gate above remains open.
+accounting for the host relocation. A user whose state directory is on refused storage has
+word search only until such a location is chosen; that limit is disclosed, not hidden.
 
 The lease inode, accounting and epoch records are retained across ordinary idle/restarts.
 No automatic epoch purge or operator-safe "clear the counters and retry" command is provided.

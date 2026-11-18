@@ -521,18 +521,21 @@ export function resetSingletonScopeCache(): void {
 /* Backend                                                                    */
 /* ------------------------------------------------------------------------- */
 
-export function createWindowsCustodyBackend(): CustodyBackend {
+export type SupervisorSpawnStep = 'after-create' | 'after-readback' | 'after-resume' | 'after-transfer' | 'after-close';
+
+export function createWindowsCustodyBackend(
+  /** Test-only synchronous crash boundary observer; absent in production. */
+  onSupervisorSpawnStep?: (step: SupervisorSpawnStep, processId: number) => void,
+): CustodyBackend {
   const backend: CustodyBackend = {
     platform: 'win32',
     async probeSupport(): Promise<CustodyResult<void>> {
       if (process.platform !== 'win32') {
         return fail('platform_unsupported', `not windows: ${process.platform}`);
       }
-      // Nested jobs arrived in Windows 8 / Server 2012. On an earlier host the hierarchy
-      // cannot form, and §4.11.1a requires failing closed rather than degrading to the
-      // single-job design this topology replaced.
-      if (!w32.supportsNestedJobs()) {
-        return fail('platform_unsupported', 'nested job objects require Windows 8 / Server 2012 or later');
+      // CP-107 M2 needs atomic assignment at birth, not only nested-job support.
+      if (!w32.supportsJobList()) {
+        return fail('platform_unsupported', 'atomic job assignment requires Windows 10 / Server 2016 or later');
       }
       return succeed(undefined as void);
     },
@@ -550,7 +553,7 @@ export function createWindowsCustodyBackend(): CustodyBackend {
 
     /**
      * The §4.11.1a transaction. Rollback is normative: on any failure every acquired
-     * resource is disposed and **no partially built arrangement is returned or resumed**.
+     * resource is disposed and **no partially built arrangement is returned**.
      */
     async spawnCustodiedSupervisor(
       request: CustodyLaunchRequest,
@@ -591,42 +594,47 @@ export function createWindowsCustodyBackend(): CustodyBackend {
         return fail('custody_limit_readback_failed', armed.diagnostic);
       }
 
-      // 3. Spawn suspended. Bun.spawn cannot do this and silently ignores creation flags.
+      // 3. Create INSIDE the armed job, still suspended. There is no create→assign gap.
       const rendered = renderWin32Launch(request);
-      const spawn = w32.spawnSuspended(rendered.commandLine, rendered.environmentBlock, request.workingDirectory);
+      const spawn = w32.spawnSuspended(rendered.commandLine, rendered.environmentBlock, request.workingDirectory, outer);
       if (!spawn.ok || !spawn.spawned) {
         rollback();
         return fail('launch_failed', `CreateProcessW (${spawn.error})`);
       }
       spawned = spawn.spawned;
+      onSupervisorSpawnStep?.('after-create', spawned.pid);
 
-      // 4. Assign. FAIL CLOSED — never infer that assignment succeeded (§4.11.1a).
-      const assigned = w32.assignProcessToJob(outer, spawned.process);
-      if (!assigned.ok) {
+      // 4. Assert membership by the returned PROCESS handle, not the creation flag.
+      const member = w32.isProcessInJob(spawned.process, outer);
+      if (!member.ok || member.inJob !== true) {
         rollback();
-        return fail('tree_assignment_failed', `AssignProcessToJobObject (${assigned.error})`);
+        return fail('tree_assignment_failed', `IsProcessInJob (${member.error}, ${member.inJob})`);
       }
+      onSupervisorSpawnStep?.('after-readback', spawned.pid);
 
-      // 5. Transfer ownership INTO the supervisor. Its value is never communicated.
+      // 5. Resume BEFORE donating a handle. Otherwise a dead elector can strand a
+      // suspended sole job-owner, unable to run its idle-retirement clock (CP-107 M2).
+      const priorSuspendCount = w32.resumeThread(spawned.thread);
+      if (priorSuspendCount !== 1) {
+        rollback();
+        return fail('resume_failed', `ResumeThread prior count ${priorSuspendCount}`);
+      }
+      onSupervisorSpawnStep?.('after-resume', spawned.pid);
+
+      // 6. Transfer ownership INTO the now-running supervisor. Its value is never communicated.
       const dup = w32.duplicateHandleInto(spawned.process, outer);
       if (!dup.ok) {
         rollback();
         return fail('handle_transfer_failed', `DuplicateHandle (${dup.error})`);
       }
+      onSupervisorSpawnStep?.('after-transfer', spawned.pid);
 
-      // 6. The client closes its OWN handle. This is the step that makes the supervisor
+      // 7. The client closes its OWN handle LAST. This makes the supervisor
       //    sole owner, and the step whose omission §9.1 item 11's second control catches.
       w32.closeHandle(outer);
       handedOff = true;
       outer = w32.NULL_HANDLE;
-
-      // 7. Resume. Prior suspend count 1 is A0's canonical signature that CREATE_SUSPENDED
-      //    actually took effect; 0xFFFFFFFF is the documented failure value.
-      const priorSuspendCount = w32.resumeThread(spawned.thread);
-      if (priorSuspendCount === 0xffffffff) {
-        rollback();
-        return fail('resume_failed', 'ResumeThread returned -1');
-      }
+      onSupervisorSpawnStep?.('after-close', spawned.pid);
 
       // 8. Identity, including the start-time witness the PID-reuse guard needs.
       const token = w32.processStartToken(spawned.pid);
@@ -647,7 +655,7 @@ export function createWindowsCustodyBackend(): CustodyBackend {
         async dispose(): Promise<void> {
           // Observation resources ONLY. Does not terminate the supervisor and does not
           // close the transferred handle — that one is the supervisor's, and the client's
-          // copy was closed at step 6. The spawning client has no privileged role after
+          // copy was closed at step 7. The spawning client has no privileged role after
           // handoff (§4.11.4).
           w32.closeHandle(threadHandle);
           w32.closeHandle(supervisorHandle);
@@ -803,6 +811,18 @@ export function createWindowsCustodyBackend(): CustodyBackend {
             return fail('tree_not_found', `QueryInformationJobObject (${list.error})`);
           }
           return succeed<readonly number[]>(list.pids.slice(0, list.assigned));
+        },
+        async trimServerWorkingSets(): Promise<{ readonly trimmed: number; readonly failed: number }> {
+          // Best effort, once after READY (custody-backend.ts). The worker itself is not trimmed.
+          if (st.spent || st.innerJob === w32.NULL_HANDLE) return { trimmed: 0, failed: 0 };
+          const list = w32.readJobProcessIds(st.innerJob);
+          if (!list.ok || list.assigned === null) return { trimmed: 0, failed: 1 };
+          let trimmed = 0, failed = 0;
+          for (const pid of list.pids.slice(0, list.assigned)) {
+            if (pid === workerPid) continue;
+            if (w32.emptyProcessWorkingSet(pid, st.innerJob).ok) trimmed++; else failed++;
+          }
+          return { trimmed, failed };
         },
         async dispose(): Promise<void> {
           // No thread handle to close: an adopted process was never suspended, so none was

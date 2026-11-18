@@ -462,6 +462,10 @@ const FROZEN_TOOL_NAMES = [
   'sams_finding',
   // CP-stm-109 C2 adds the state-manager-only read-only citer lookup, under its own authority.
   'sams_citers',
+  // CP-stm-126 C3 adds the state-manager-only assessment record tool (session_agents writes), under its own authority.
+  'sams_assessment',
+  // CP-stm-128 C9 adds the read-only tool that follows recorded links, for every agent, under its own authority.
+  'sams_links',
 ] as const;
 
 /**
@@ -534,8 +538,16 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Re-pinned by CP-stm-108 stream B: migration 21 cp108_vector_space_switch (ISC 12818 registry), schema and seed
     // only via vector-switch-schema.ts after genuine 20, with the pre-lock/under-lock slot/name guard
     // (vectorSwitchSlotConflict). CP-062's own no-DDL claim below is unchanged. Previous pin 8c689386..
+    // Re-pinned by CP-stm-126 C1 (v2 line): migration 22 cp126_served_model_attribution (ISC 16470 provisional registry),
+    // four nullable session_agents columns and one partial index via served-model-schema.ts after genuine 21, with the
+    // pre-lock/under-lock slot/name guard (servedModelSlotConflict). CP-062's own no-DDL claim below is unchanged.
+    // Previous pin c1b53053..
+    // Re-pinned by CP-stm-128 C1 (sams-3.x line): migration 23 cp128_state_entry_links (slot confirmed by the porter, ISC
+    // 18352/19309), one nullable state_entries column and one partial index via entry-links-schema.ts after genuine 22, with
+    // the pre-lock/under-lock slot/name guard (entryLinksSlotConflict); its apply also forgets the per-connection journal
+    // image form (forgetJournalImageForm). CP-062's own no-DDL claim below is unchanged. Previous pin 9432102e..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('c1b53053a20bbe54c8a1d07e83b7facb347c74f293cf7b0eaf0233a171c167a5');
+      .toBe('28e4697efd4617ae77b2bd59105aa1ca0c3db1aed282983b2084e2592fa05e1f');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:
@@ -616,8 +628,19 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // 6cffced5 removes obsolete 8B state/file pending-status triggers at provenance install and vec startup
     // (the session trigger stays); c85ad25e merges an unseen rebuild record across a layout-only repair in
     // ensureIndexTables. No other schema-file or literal DDL change. Previous pin 60a865b4..
+    // Re-pinned at the CP-stm-108/111 N+2 member after reviewing 444b4a8b..1299fd74 (only 9b9de022): ensureIndexTables'
+    // startup probe also reads the three existing project_files query indexes (PROJECT_FILES_INDEX_NAMES) and re-creates
+    // any missing one with the unchanged PROJECT_FILES_INDEX_DDL under its existing lock. No new table, index, trigger or
+    // DDL text. Previous pin dd31e4c3..
+    // Re-pinned by CP-stm-126 C1 (v2 line): ensureIndexTables also refuses a foreign or skipped slot 22, or its missing
+    // predecessor 21, before reconstruction and under its existing lock (servedModelSlotConflict, read-only, declared in
+    // served-model-schema.ts; state-model:1460). Migration 22's columns and index are not in schema.ts (state-model:2143).
+    // No new table, index, trigger or DDL text. Previous pin 45fc803e..
+    // Re-pinned by CP-stm-128 C1 (sams-3.x line): ensureIndexTables also refuses a foreign or skipped slot 23 before
+    // reconstruction and under its existing lock (entryLinksSlotConflict, read-only, declared in entry-links-schema.ts).
+    // Migration 23's column and index are not in schema.ts. No new table, index, trigger or DDL text. Previous pin 9600ed7c..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('dd31e4c3e28f64b7d3e5a3ba4bcfcf66a8ac8bf7329762424b7d87976841a746');
+      .toBe('722603f0797a836c786dc8d8182092a64ef541e99836895da5832768347113e4');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {
@@ -680,6 +703,17 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // CP-086's file plus exactly CP-085's hunks (zero-context hunk bodies compared both ways),
     // so no hook, message part, push or payload is added beyond the two reviewed changes. The
     // file stays uniformly CRLF.
+    // CP-stm-107 P1: reviewed diff only forwards optional backupLifetime, preserving CRLF;
+    // no message part or Group-B mechanism added. Re-pinned on the final CRLF bytes (F3).
+    // CP-stm-107 P3a: optional synchronous stored-snapshot readers, per-view presence token,
+    // membership-qualified reconciliation and start-facts decoration. Absent deps retain v1;
+    // no hook or message part is appended. Intent checked against the diff and Fable review;
+    // message.ts remains uniform CRLF. Previous pin ca9c392f… .
+    // CP-stm-107 P3b: forHistory binds an immutable entry/callback; pending receipts
+    // cannot confirm rows, and an injected whole-store reader retains a late-event
+    // pending key. Without those deps, v1 still clears on removal and uses its exact
+    // stored/existing answers. No hook, message part or Group-B mechanism is added
+    // here. Intent checked against the diff and the targeted Opus source audit.
     // Re-pinned by CP-stm-094 (SAMS agent/cp-stm-094). Unlike the earlier re-pins, Part A8 DOES add
     // one CP-authorized message part: the federation fault event, at most once per initialized
     // instance, adopted ordinary-primary sessions only (subagents skipped) - `host.store` kind
@@ -690,9 +724,18 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // 'CP-stm-094 A8' exercises the boundary. The file stays uniformly CRLF. Previous pin 8ab7d301…
     // CP-stm-094 E then replaces the repository-ID readiness dependency (`opencodeProjectId`) with
     // `sessionScopeReady` passed to maintenance; no part, hook or payload. Previous pin 515d3392….
+    // CP-stm-107 BN: reviewed final3 + optional P1/P3 seams and the instance-shared F2 holder.
+    // Only history-bound clones coordinate in-flight delivery and keep inbox-pending fault text
+    // unacknowledged. v1's CP-094 fault part and all default paths stay as at 2e87a36.
+    // Targeted Opus audit, raw CRLF check and BN hook controls cover the composed intent;
+    // no new Group-B hook, provider or payload. Previous final3 pin 085a4dcf… .
+    // CP-stm-107 N2: reviewed 181cf3d3 adds keyed pending revisions only on history-bound native clones;
+    // default v1 acknowledgement values stay unchanged. Pin the immutable reviewed Git blob (also at 4ce3f0d0),
+    // not a hash derived from the working candidate. These bytes include seven LF-only added lines amid CRLF;
+    // no newline normalisation is performed. N2 C1 positive/negative tests cover pending vs delivered rows.
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('085a4dcf6c80b378e544ef6aac0241e54f90bde44778b2976d7042feacea3a40');
+      .toBe('f34a30f82f5a9780babd6373f70999b2e39ae68ae2b0e70da855774d900ad33d');
   });
 
   test('the registered hook set is frozen - none added', () => {

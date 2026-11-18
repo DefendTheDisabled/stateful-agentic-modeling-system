@@ -79,7 +79,7 @@ class MemorySocket extends EventEmitter {
 }
 const clients: BrokerClient[] = []; afterAll(async () => { for (const c of clients) await c.close(); });
 function delayedPeer(delayMs: number, configuredPatienceMs: number) {
-  const dir = join(root, `${++ordinal}`); mkdirSync(dir, { recursive: true });
+  const dir = join(root, `${++ordinal}`); mkdirSync(dir, { recursive: true, mode: 0o700 });
   const token = generateToken(); writeToken(dir, token); writeEndpoint(dir, freshEndpointName(dir));
   let connects = 0;
   const client = new BrokerClient({ runtimeDirectory: dir, expectedProfile: profile, foregroundEstablishmentPatienceMs: configuredPatienceMs,

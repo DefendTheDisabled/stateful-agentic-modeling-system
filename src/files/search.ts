@@ -12,12 +12,15 @@ import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { samsDebug } from '../core/debug.js';
 import { resolveSearchScope, searchScopeMode, searchSources, searchProjectFailure, openSearchProject, searchMeaningVerdict } from '../core/search-scope.js';
 import { withSearchReadSnapshot } from '../read/search-experiment.js';
-import { eligibleCutSql, QWEN3_8B_SPACE, type VectorSpace } from '../embedding/vector-space.js';
+import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
+import { requestSpaceId } from '../embedding/space-readers.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
-import { anyNomicFamily, consumerReadTable, defaultReaderSpaceResolver, requestSpaceFor,
+import { anyNomicFamily, consumerReadTable, defaultReaderSpaceResolver, requestSpaceWithScope,
   type ReaderSpaceResolver, type RequestSpace } from '../embedding/space-readers.js';
+import type { ScopeSpaceRecord } from '../core/scope-space.js';
 import type { SearchHomeContext, SearchProject, SearchScope, SearchListOutcomes } from '../core/search-scope.js';
 import { fileSourceReadContext, fileReadFlags, type FileReadManifest } from './source-read.js';
+import { turnBetweenTargets, yieldToLoop } from '../core/loop-yield.js';
 export type { SearchHomeContext } from '../core/search-scope.js';
 
 interface FTS5Row {
@@ -74,25 +77,32 @@ function embedFileQuery(embeddingProvider: EmbeddingProvider, query: string): Pr
 export interface FileRequestSpace {
   readonly space: RequestSpace;
   readonly fallback?: { readonly to: 'nomic' | 'words'; readonly reason: string; readonly detail?: string };
+  /** CP-stm-132 (file payload v3): when the searched homes were not all active in one llama space, the readable homes not
+   * active in the space most of them were in (each with its own active space ID; null when none is recorded). */
+  readonly off_space?: ScopeSpaceRecord['off_space'];
 }
 
 /** CP-stm-108 §12.7, one query space per request: the 8B only when every home's files consumer is active in
  * it and its query vector arrives within the provider's wait; otherwise nomic for every home. Unswitched
  * homes take today's single nomic call. With no nomic family left anywhere, the 8B loss is the call's result. */
 async function embedFileRequest(
-  dbs: readonly Database[], embeddingProvider: EmbeddingProvider, query: string, resolver?: ReaderSpaceResolver,
+  homes: readonly { readonly db: Database; readonly projectId: string }[], embeddingProvider: EmbeddingProvider, query: string,
+  resolver?: ReaderSpaceResolver,
 ): Promise<{ result: QueryVectorResult } & FileRequestSpace> {
-  if (requestSpaceFor(dbs, 'files') === 'qwen3-8b') {
-    const served = (resolver ?? defaultReaderSpaceResolver(embeddingProvider))(QWEN3_8B_SPACE.spaceId);
+  const dbs = homes.map(home => home.db);
+  const { space, scope } = requestSpaceWithScope(homes, 'files'), spaceId = requestSpaceId(space);
+  if (spaceId) {
+    const served = (resolver ?? defaultReaderSpaceResolver(embeddingProvider))(spaceId);
     const result: QueryVectorResult = served.provider ? await embedFileQuery(served.provider, query)
       : { vector: null, space: null, meaning_skipped: { reason: served.reason } };
-    if (result.vector) return { result, space: 'qwen3-8b' };
+    if (result.vector && result.space?.spaceId === spaceId) return { result, space };
     const missed = { reason: result.meaning_skipped?.reason ?? result.semantic_unavailable?.reason ?? 'unknown',
       ...(result.meaning_skipped?.detail ? { detail: result.meaning_skipped.detail } : {}) };
-    if (!anyNomicFamily(dbs, 'files')) return { result, space: 'qwen3-8b', fallback: { to: 'words', ...missed } };
+    if (!anyNomicFamily(dbs, 'files')) return { result: { ...result, vector: null }, space, fallback: { to: 'words', ...missed } };
     return { result: await embedFileQuery(embeddingProvider, query), space: 'nomic', fallback: { to: 'nomic', ...missed } };
   }
-  return { result: await embedFileQuery(embeddingProvider, query), space: 'nomic' };
+  // CP-stm-132: a mixed scope always lands here (its homes' active spaces differ, so the request is nomic, as before).
+  return { result: await embedFileQuery(embeddingProvider, query), space: 'nomic', ...(scope ? { off_space: scope.off_space } : {}) };
 }
 
 export interface FileProjectSearchOptions {
@@ -237,7 +247,7 @@ function prepareProjects(db: Database, params: FileSearchParams, scope: SearchSc
   for (const project of scope.projects) {
     let remote: Database | undefined;
     try {
-      const lease = project.home ? { db, vecLoaded: true } : openSearchProject(project);
+      const lease = project.home ? { db, vecLoaded: true } : openSearchProject(project, db);
       if (!lease) { scope.not_searched.push(searchProjectFailure(project, 'unavailable')); continue; }
       if (!project.home) remote = lease.db;
       targets.push({ project, ...lease, remote: !project.home, matches: hasMatchingManifest(lease.db, manifestFilterSql(params)) });
@@ -248,43 +258,76 @@ function prepareProjects(db: Database, params: FileSearchParams, scope: SearchSc
   }
   return targets;
 }
+/** One cross-project file search's merge state; each target adds to it in scope order. */
+interface FileSearchMerge {
+  readonly scope: SearchScope; readonly params: FileSearchParams; readonly queryResult: QueryVectorResult;
+  readonly requestSpace?: RequestSpace; readonly maxResults: number;
+  readonly sources: ReturnType<typeof searchSources<'hybrid' | 'keyword', FileList>>;
+  readonly candidates: Array<{ row: FileSearchResult; position: number; order: number }>;
+  totalMatches: number;
+}
+function fileSearchMerge(scope: SearchScope, params: FileSearchParams, queryResult: QueryVectorResult,
+  config?: SamsConfig, requestSpace?: RequestSpace): FileSearchMerge {
+  return { scope, params, queryResult, ...(requestSpace ? { requestSpace } : {}), candidates: [], totalMatches: 0,
+    maxResults: params.max_results ?? config?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS,
+    sources: searchSources<'hybrid' | 'keyword', FileList>(scope) };
+}
+/** One target's search (its own read snapshot, inside searchFileProject) and its rows and source record. */
+function searchFileTarget(merge: FileSearchMerge, target: PreparedProject, position: number): void {
+  const { project } = target, { params, queryResult, requestSpace, maxResults, sources, candidates } = merge;
+  try {
+    const outcomes: SearchListOutcomes<FileList> = new Map();
+    const output = target.matches
+      ? searchFileProject(target.db, { ...params, max_results: maxResults }, project.result_id, queryResult.vector,
+        undefined, { outcomes, filterAlreadyChecked: true, querySpace: queryResult.space, vecLoaded: target.vecLoaded, sourceRoot: project.root,
+          ...(requestSpace ? { requestSpace } : {}) })
+      : { results: [], total_matches: 0, truncated: false };
+    if (target.matches && ![...outcomes.values()].some(success => success)) {
+      (sources.not_searched ??= []).push(searchProjectFailure(project, 'error')); return;
+    }
+    const failed = [...outcomes].filter(([, success]) => !success).map(([list]) => list);
+    sources.searched.push(Object.assign({ project: project.name, project_id: project.result_id,
+      search: outcomes.has('meaning') ? 'hybrid' as const : 'keyword' as const,
+      ...(output.meaning_skipped || queryResult.meaning_skipped ? { meaning: {
+        status: output.meaning_skipped?.partial ? 'partial' as const : 'skipped' as const,
+        reason: (output.meaning_skipped ?? queryResult.meaning_skipped)!.reason } } : {}),
+      ...(failed.length ? { failed } : {}), ...(project.root === undefined ? {} : { root: project.root }) },
+      'file_index' in output ? { file_index: output.file_index } : {}));
+    merge.totalMatches += output.total_matches;
+    output.results.forEach((row, order) => candidates.push({ row, position, order }));
+  } catch (error) {
+    (sources.not_searched ??= []).push(searchProjectFailure(project, 'error'));
+  }
+}
+function finishFileMerge(merge: FileSearchMerge): FileSearchOutput {
+  const { candidates, maxResults, totalMatches } = merge;
+  candidates.sort((a, b) => (b.row.score - a.row.score) || (a.position - b.position) || (a.order - b.order));
+  return { sources: merge.sources, results: candidates.slice(0, maxResults).map(candidate => candidate.row), total_matches: totalMatches,
+    truncated: totalMatches > maxResults, ...queryLossFields(merge.queryResult) };
+}
 function finishFileSearch(
   targets: PreparedProject[], scope: SearchScope, params: FileSearchParams, queryResult: QueryVectorResult,
   config?: SamsConfig, requestSpace?: RequestSpace,
 ): FileSearchOutput {
-  const sources = searchSources<'hybrid' | 'keyword', FileList>(scope);
-  const maxResults = params.max_results ?? config?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS;
-  let totalMatches = 0;
-  const candidates: Array<{ row: FileSearchResult; position: number; order: number }> = [];
+  const merge = fileSearchMerge(scope, params, queryResult, config, requestSpace);
+  for (const [position, target] of targets.entries()) searchFileTarget(merge, target, position);
+  return finishFileMerge(merge);
+}
+/** CP-stm-125 D: the async entry's merge, with C's turn of the event loop (turnBetweenTargets) before each target's
+ * search, never inside one. A cross-project search held the loop for the sum of its homes' searches (30.9 s in the field;
+ * 2.6-5.8 s on copies of all 16 homes). Within this loop a stretch is now at most about LOOP_YIELD.sliceMs of work plus
+ * one home's search; no turn is taken while a checked connection is in a transaction. */
+async function finishFileSearchTurning(
+  db: Database, targets: PreparedProject[], scope: SearchScope, params: FileSearchParams, queryResult: QueryVectorResult,
+  config?: SamsConfig, requestSpace?: RequestSpace,
+): Promise<FileSearchOutput> {
+  const merge = fileSearchMerge(scope, params, queryResult, config, requestSpace);
+  const betweenTargets = turnBetweenTargets(scope.projects.length, () => [db, ...targets.map(target => target.db)], yieldToLoop);
   for (const [position, target] of targets.entries()) {
-    const { project } = target;
-    try {
-      const outcomes: SearchListOutcomes<FileList> = new Map();
-      const output = target.matches
-        ? searchFileProject(target.db, { ...params, max_results: maxResults }, project.result_id, queryResult.vector,
-          undefined, { outcomes, filterAlreadyChecked: true, querySpace: queryResult.space, vecLoaded: target.vecLoaded, sourceRoot: project.root,
-            ...(requestSpace ? { requestSpace } : {}) })
-        : { results: [], total_matches: 0, truncated: false };
-      if (target.matches && ![...outcomes.values()].some(success => success)) {
-        (sources.not_searched ??= []).push(searchProjectFailure(project, 'error')); continue;
-      }
-      const failed = [...outcomes].filter(([, success]) => !success).map(([list]) => list);
-      sources.searched.push(Object.assign({ project: project.name, project_id: project.result_id,
-        search: outcomes.has('meaning') ? 'hybrid' as const : 'keyword' as const,
-        ...(output.meaning_skipped || queryResult.meaning_skipped ? { meaning: {
-          status: output.meaning_skipped?.partial ? 'partial' as const : 'skipped' as const,
-          reason: (output.meaning_skipped ?? queryResult.meaning_skipped)!.reason } } : {}),
-        ...(failed.length ? { failed } : {}), ...(project.root === undefined ? {} : { root: project.root }) },
-        'file_index' in output ? { file_index: output.file_index } : {}));
-      totalMatches += output.total_matches;
-      output.results.forEach((row, order) => candidates.push({ row, position, order }));
-    } catch (error) {
-      (sources.not_searched ??= []).push(searchProjectFailure(project, 'error'));
-    }
+    await betweenTargets();
+    searchFileTarget(merge, target, position);
   }
-  candidates.sort((a, b) => (b.row.score - a.row.score) || (a.position - b.position) || (a.order - b.order));
-  return { sources, results: candidates.slice(0, maxResults).map(candidate => candidate.row), total_matches: totalMatches,
-    truncated: totalMatches > maxResults, ...queryLossFields(queryResult) };
+  return finishFileMerge(merge);
 }
 
 /** Synchronous entry stays keyword-only, even if a provider is passed. */
@@ -311,7 +354,7 @@ export async function executeFileSearchAsync(
   if (!searchScopeMode(params).report) {
     if (!embeddingProvider) return searchFileProject(db, params, context.project_id, null, config, { sourceRoot: context.root });
     if (!sanitizeFTS5Query(params.query) || !hasMatchingManifest(db, manifestFilterSql(params))) return { results: [], total_matches: 0, truncated: false };
-    const { result, ...request } = await embedFileRequest([db], embeddingProvider, params.query, spaceResolver);
+    const { result, ...request } = await embedFileRequest([{ db, projectId: context.project_id }], embeddingProvider, params.query, spaceResolver);
     onRequestSpace?.(request);
     return { ...searchFileProject(db, params, context.project_id, result.vector, config,
       { filterAlreadyChecked: true, querySpace: result.space, sourceRoot: context.root, requestSpace: request.space }), ...queryLossFields(result) };
@@ -323,8 +366,9 @@ export async function executeFileSearchAsync(
     // Inference exceptions remain call-level errors, outside every list/project catch.
     const request = embeddingProvider && targets.some(target => target.matches)
       // Only homes whose filters match are searched, so only they decide the request's space.
-      ? await embedFileRequest(targets.filter(target => target.matches).map(target => target.db), embeddingProvider, params.query, spaceResolver) : null;
+      ? await embedFileRequest(targets.filter(target => target.matches).map(target => ({ db: target.db, projectId: target.project.result_id })),
+        embeddingProvider, params.query, spaceResolver) : null;
     if (request) { const { result: _result, ...space } = request; onRequestSpace?.(space); }
-    return finishFileSearch(targets, scope, params, request?.result ?? { vector: null, space: null }, config, request?.space);
+    return await finishFileSearchTurning(db, targets, scope, params, request?.result ?? { vector: null, space: null }, config, request?.space);
   } finally { for (const target of targets) if (target.remote) target.db.close(); }
 }

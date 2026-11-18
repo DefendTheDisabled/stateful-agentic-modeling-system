@@ -71,7 +71,8 @@ if (import.meta.main) {
         const launch = await import('./ffi-linux-launch.js');
         if (!launch.consumeLinuxSupervisorLaunchInput()) process.exit(EXIT_SUPERVISOR_FATAL);
         const linux = await import('./adapter-linux.js');
-        const custody = new linux.LinuxCustody(parsed.value.runtimeDirectory);
+        const custody = new linux.LinuxCustody(parsed.value.runtimeDirectory,
+          parsed.value.executionProvider === 'llamacpp-cuda' ? 'llama' : 'cpu');
         const code = await runSupervisor(parsed.value, {
           custody, channel: new linux.LinuxChannel(custody, {}, '/tmp', parsed.value.endpoint),
           interpreterProof: executingInterpreterProof(import.meta.path, parsed.value.buildIdentity),

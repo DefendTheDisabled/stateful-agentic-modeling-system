@@ -63,9 +63,10 @@ import {
   clearUnkeyedDeliveries,
   confirmNoticeRows,
   copyForkRows,
+  readRecordedCarriers,
   readSessionView,
 } from '../injection/held-state.js';
-import { SAMS_NOTICE_PRODUCER, readHistoryView } from '../session/stored-history.js';
+import { SAMS_NOTICE_PRODUCER, readHistoryView, type HistoryView } from '../session/stored-history.js';
 import { shouldRunMaintenance, runProgrammaticMaintenance } from '../lifecycle/maintenance.js';
 import { SessionManager } from './session.js';
 import { parseExcludedAgents } from './system-instructions.js';
@@ -124,7 +125,7 @@ export interface NoticeStoreInput {
   kind?: 'event' | 'context';
 }
 
-export type NoticeStoreResult = 'stored' | 'existing' | 'refused';
+export type NoticeStoreResult = 'stored' | 'existing' | 'refused' | 'pending';
 
 /** What SAMS reads from a notice host's transform input. Every field may be absent. */
 export interface NoticeHostTransform {
@@ -178,6 +179,12 @@ export interface SessionForkInput {
   [key: string]: unknown;
 }
 
+/** CP107: admission has no served model and must not assert model-view membership. */
+export type HistoryRequestView = { served: { providerID: string; id: string; variant?: string } } | { storeOnly: true };
+/** Stored existence/obligation and reconstructed membership; never a delivery receipt. */
+export type HistoryReadResult = { status: 'available'; storedSnapshot: HistoryView; membership: 'served' | 'none' }
+  | { status: 'stale' | 'unavailable'; reason: string };
+
 /** Core dependencies injected into the MessageHandler */
 export interface MessageHandlerDeps {
   db: Database;
@@ -188,6 +195,12 @@ export interface MessageHandlerDeps {
   federationDb?: Database | null;
   /** Read-only connection to OpenCode session DB (for session indexing maintenance) */
   sessionDb?: Database | null;
+  /** CP107 P3: synchronous readers over THIS hook entry's already-materialized host history. */
+  readHistory?: (sessionId: string, carrierIds: readonly string[], view?: HistoryRequestView) => HistoryReadResult;
+  historyAvailable?: (sessionId: string) => boolean;
+  presenceEpoch?: (sessionId: string) => string | null;
+  /** Facts include their own leading separators; an empty-state start still carries them. */
+  startFacts?: (sessionId: string, agent: string | null) => string;
   /** Whether sqlite-vec extension is available */
   vecAvailable?: boolean;
   /** Configured activation mode (default: 'disabled' — Mode 2 hibernated, CP-047; CP-016) */
@@ -237,6 +250,8 @@ export interface MessageHandlerDeps {
    */
   backupOwner?: string;
   backgroundSignal?: AbortSignal | null;
+  /** CP107: a v2 Worker retains leases until close, and joins the activation drain. */
+  backupLifetime?: import('../host/v2/capabilities.js').SamsHostCapabilities['backupLifetime'];
   /** CP-stm-086 D8 test seam: replaces the backup Worker factory. */
   backupWorkerFactory?: BackupWorkerFactory | null;
   /**
@@ -294,7 +309,8 @@ export class MessageHandler {
   /** CP-stm-086 D8: the most recent backup launch (observability and tests; never awaited). */
   private lastBackupLaunch: BackupLaunch | null = null;
   /** CP-stm-094 A8: the federation fault event is reported at most once per instance, on confirmed insertion. */
-  private federationFaultReported = false;
+  private federationFault = { reported: false, inFlight: false };
+  private historyBound = false;
 
   constructor(deps: MessageHandlerDeps) {
     this.deps = deps;
@@ -302,6 +318,14 @@ export class MessageHandler {
     this.readToolWhitelist = deps.readToolWhitelist ?? new Set(DEFAULT_ACTIVATION_READ_TOOLS);
     this.hookEnabled = deps.hookEnabled ?? true;
     this.excludedAgents = parseExcludedAgents(JSON.stringify(this.deps.resolvedConfig.sams_excluded_agents));
+  }
+
+  /** CP107: bind one immutable history entry without replacing another invocation's deps. */
+  forHistory(history: Pick<MessageHandlerDeps, 'readHistory' | 'historyAvailable' | 'presenceEpoch' | 'startFacts' | 'onRuntimeReady'>): MessageHandler {
+    const handler = new MessageHandler({ ...this.deps, ...history });
+    handler.federationFault = this.federationFault;
+    handler.historyBound = true;
+    return handler;
   }
 
   /**
@@ -662,7 +686,7 @@ export class MessageHandler {
       maintenanceReady = true;
       this.absorbHostSignals(context);
       const generation = this.historyGeneration(context);
-      const history = this.readNoticeHistory(context);
+      const history = this.readNoticeHistory(context, { storeOnly: true });
       if (!history || history.present) return;
 
       // A start whose write is in flight, or a pending start (selected, not yet seen in stored
@@ -723,15 +747,18 @@ export class MessageHandler {
       return;
     }
     const sessionDb = this.readableSessionDb();
-    if (!sessionDb) {
+    if (!this.deps.readHistory && !sessionDb) {
       samsDebug.warn('message', 'Fork: OpenCode session store unavailable — no rows copied', { source, target });
       return;
     }
     try {
-      const targetView = readHistoryView(sessionDb, target);
+      const targetView = this.deps.readHistory ? this.readInjectedHistory(target, [])?.storedSnapshot : readHistoryView(sessionDb!, target);
+      if (!targetView) return;
       const copied = copyForkRows(this.deps.db, source, target, new Set(targetView.noticeKeys.keys()), messageIDMap);
-      const view = readSessionView(this.deps.db, sessionDb, target);
-      const changed = applyReconciliation(this.deps.db, target, view);
+      const injected = this.deps.readHistory ? this.readInjectedHistory(target, readRecordedCarriers(this.deps.db, target).carrierIds) : null;
+      const view = this.deps.readHistory ? injected?.storedSnapshot : readSessionView(this.deps.db, sessionDb!, target);
+      if (!view) return;
+      const changed = !this.deps.readHistory || injected?.membership === 'served' ? applyReconciliation(this.deps.db, target, view) : 0;
       const targetContext = this.deps.sessionManager.getSession(target);
       if (targetContext) targetContext.noticeHistory = null;
       samsDebug.info('message', 'Fork: delivery records copied and reconciled', { source, target, copied, changed });
@@ -772,7 +799,9 @@ export class MessageHandler {
     // Undo discards a pending start: never saved, or saved and now removed, the next opportunity
     // selects afresh (§4.5: a removed later start falls due again). Undo cleanup runs before the
     // next admission, so it cannot remove an admission still being saved.
-    if (pending.historyRemoval) context.pendingStart = null;
+    // v2's boundary reader reconciles the whole store. A late committed event must not
+    // discard a post-commit pending key: re-store it and let native per-key dedupe decide.
+    if (pending.historyRemoval && !this.deps.readHistory) context.pendingStart = null;
     context.recentTurns = [];
     context.ignoreTracking?.clear();
     context.noticeHistory = null;
@@ -785,7 +814,31 @@ export class MessageHandler {
    * (and the session reconciled) on every call. Returns null — selecting and sending nothing —
    * when the store cannot be read; an unreadable store is never treated as an empty one.
    */
-  private readNoticeHistory(context: SessionContext): NonNullable<SessionContext['noticeHistory']> | null {
+  private readNoticeHistory(context: SessionContext, requested?: HistoryRequestView): NonNullable<SessionContext['noticeHistory']> | null {
+    if (this.deps.readHistory) {
+      if (this.deps.historyAvailable && !this.deps.historyAvailable(context.session_id)) {
+        context.noticeHistory = null;
+        samsDebug.warn('message', 'Notice host: OpenCode session store unavailable or stale — deferring', { sessionId: context.session_id });
+        return null;
+      }
+      const epoch = this.deps.presenceEpoch?.(context.session_id);
+      const cached = context.noticeHistory;
+      const cachedEpoch = this.presenceEpochs.get(context.session_id);
+      if (epoch == null || cachedEpoch !== epoch) context.noticeHistory = null;
+      const result = this.readInjectedHistory(context.session_id, readRecordedCarriers(this.deps.db, context.session_id).carrierIds, requested);
+      if (!result) { context.noticeHistory = null; return null; }
+      const view = result.storedSnapshot;
+      // Admission only proves saved/existing and the start obligation, not held membership.
+      if (result.membership === 'served') applyReconciliation(this.deps.db, context.session_id, view);
+      if (context.pendingStart && view.noticeKeys.has(context.pendingStart.key)) context.pendingStart = null;
+      if (view.presence.present) {
+        context.pendingStart = null; // same pending-start reset as the v1 branch below
+        context.session_injected = true;
+        context.noticeHistory = epoch != null && cachedEpoch === epoch && cached?.present ? cached : view.presence;
+        if (epoch != null) this.presenceEpochs.set(context.session_id, epoch);
+      } else context.noticeHistory = null;
+      return context.noticeHistory ?? view.presence;
+    }
     const sessionDb = this.readableSessionDb();
     if (!sessionDb) {
       samsDebug.warn('message', 'Notice host: OpenCode session store unavailable — no start and no notice this call', {
@@ -823,6 +876,16 @@ export class MessageHandler {
       });
       return null;
     }
+  }
+
+  /** Tokens validate presence ONLY. Membership is read and reconciled for each served model. */
+  private readonly presenceEpochs = new Map<string, string>();
+
+  private readInjectedHistory(sessionId: string, carrierIds: readonly string[], requested?: HistoryRequestView): Extract<HistoryReadResult, { status: 'available' }> | null {
+    const result = this.deps.readHistory!(sessionId, carrierIds, requested);
+    if (result.status === 'available') return result;
+    samsDebug.warn('message', 'Notice host: OpenCode session store unavailable or stale — deferring', { sessionId, ...result });
+    return null;
   }
 
   /**
@@ -883,7 +946,8 @@ export class MessageHandler {
     // pending nor delivered. Its rows carry a key no stored notice has, so they never count as
     // held (the accepted residual of §4.2's bookkeeping); the next opportunity selects again.
     if (this.historyChangedSince(context, generation, 'Start selection overtaken by a history change — discarded')) return null;
-    const start = { key, text: this.formatStartBlock(result), selectionMs };
+    const start = { key, text: this.formatStartBlock(result) + (this.deps.startFacts?.(context.session_id,
+      context.agent_name ?? null) ?? ''), selectionMs };
     // Pending until stored history shows its key; reused by every later supply or store.
     context.pendingStart = start;
     return start;
@@ -906,7 +970,8 @@ export class MessageHandler {
    * confirmed: a successful store describes its write, not whether its notice survived the change.
    */
   private historyChangedSince(context: SessionContext, generation: number, message: string): boolean {
-    if (this.historyGeneration(context) === generation) return false;
+    if (this.historyGeneration(context) === generation
+        && (!this.deps.historyAvailable || this.deps.historyAvailable(context.session_id))) return false;
     context.noticeHistory = null;
     samsDebug.info('message', message, { sessionId: context.session_id });
     return true;
@@ -964,6 +1029,9 @@ export class MessageHandler {
       });
       return;
     }
+    // v2 CP-060 may have admitted only a waiting inbox item. A later history read alone
+    // confirms it; keep the same pending key for racing admission and the R5 fallback.
+    if (result === 'pending') return;
     // The store answered for its write; a removal recorded meanwhile may have removed it. Leave
     // the flags to the next read's reconciliation against what stored history actually holds.
     if (this.historyChangedSince(context, generation, 'Notice host: stored history changed while the start was stored — reconciling at the next call')) return;
@@ -1038,6 +1106,12 @@ export class MessageHandler {
         return;
       }
       if (result === 'refused') return;
+      if (result === 'pending') {
+        // Native inbox acceptance is not delivery. Keep the exact revisions under its
+        // key, unheld/unsaved, so ordinary reconciliation confirms the promoted row.
+        if (this.historyBound) acknowledgeChanges(this.deps.db, context.session_id, notice, key, false);
+        return;
+      }
       // Not acknowledged if a removal was recorded meanwhile (it may have removed this notice):
       // the changes stay pending, and recomputing the same list answers "existing" if it survived.
       if (this.historyChangedSince(context, generation, 'Notice host: stored history changed while the notice was stored — not acknowledged')) return;
@@ -1069,25 +1143,28 @@ export class MessageHandler {
     context: SessionContext,
     host: NoticeHostTransform | null,
   ): Promise<void> {
-    if (this.federationFaultReported || !this.deps.federationFault) return;
+    if (this.federationFault.reported || (this.historyBound && this.federationFault.inFlight) || !this.deps.federationFault) return;
     try {
       if (this.deps.sessionManager.isSubagentSession(context.session_id, this.deps.db)) return;
       const fault = this.deps.federationFault();
       if (!fault) return;
+      if (this.historyBound) this.federationFault.inFlight = true;
       if (host && host.requestOnly === 'refuse') {
         if (!host.store) return;
         const result = await host.store({ producer: SAMS_NOTICE_PRODUCER, key: fault.key, text: fault.text, kind: 'event' });
-        if (result === 'refused') return;
+        if (result === 'refused' || (this.historyBound && result === 'pending')) return;
       } else {
         output.messages.push(this.createInjectionMessage(fault.text, context.session_id));
       }
-      this.federationFaultReported = true;
+      this.federationFault.reported = true;
       samsDebug.info('message', 'Federation fault event reported', { sessionId: context.session_id, key: fault.key });
     } catch (err) {
       samsDebug.warn('message', 'Federation fault event not delivered (stays pending)', {
         sessionId: context.session_id,
         error: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      if (this.historyBound) this.federationFault.inFlight = false;
     }
   }
 
@@ -1141,6 +1218,7 @@ export class MessageHandler {
    * OpenCode rolled back after conversion). False when the store cannot be read.
    */
   private storedStartPresentOnOlderHost(context: SessionContext): boolean {
+    if (this.deps.readHistory) return this.readInjectedHistory(context.session_id, [])?.storedSnapshot.presence.present ?? false;
     const sessionDb = this.readableSessionDb();
     if (!sessionDb) return false;
     try {
@@ -1434,6 +1512,7 @@ export class MessageHandler {
         db: this.deps.db,
         owner: this.backupOwner,
         signal: this.deps.backgroundSignal ?? null,
+        lifetime: this.deps.backupLifetime,
         config: backupConfig,
         project: project.due ? {
           dbPath: this.deps.db.filename,

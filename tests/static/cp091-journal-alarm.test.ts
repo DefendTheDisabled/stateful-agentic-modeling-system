@@ -8,7 +8,9 @@
 import { describe, expect, test } from 'bun:test';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { Database } from 'bun:sqlite';
 import { createTestDb, cleanupDb } from '../fixtures/test-helpers.js';
+import { initializeProjectDatabase } from '../../src/core/migrations.js';
 import { JOURNALED_STATE_FIELDS, UNJOURNALED_STATE_COLUMNS } from '../../src/write/history.js';
 
 const SRC = join(import.meta.dir, '..', '..', 'src');
@@ -19,6 +21,7 @@ const EXPECTED_JOURNALED = [
   'subject_type', 'subject_id', 'epistemic_status', 'foundational', 'confidence', 'confidence_source',
   'merge_generation', 'injection_priority', 'supersedes_id', 'supersession_reason', 'preserve_until',
   'tags', 'triggers', 'metadata', 'actor_type', 'actor_id', 'executor_session_id', 'director_session_id',
+  'links', // CP-stm-128: added by migration 23, so the column list below is read from a migrated database
 ];
 
 /** The enumerated journaling entrances: top-level functions that journal what their UPDATE changes. */
@@ -73,14 +76,15 @@ function sourceFiles(dir: string): string[] {
 
 describe('T13 static alarm (an alarm, not proof)', () => {
   test('every state_entries column is classified exactly once, matching an independent list', () => {
-    const { db } = createTestDb();
+    const db = new Database(':memory:');
     try {
+      expect(initializeProjectDatabase(db).migrationResult.success).toBe(true);
       const columns = db.query<{ name: string }, []>('PRAGMA table_info(state_entries)').all().map(c => c.name).sort();
       const classified: string[] = [...JOURNALED_STATE_FIELDS, ...UNJOURNALED_STATE_COLUMNS];
       expect(new Set(classified).size).toBe(classified.length);
       expect([...classified].sort()).toEqual(columns);
       expect(([...JOURNALED_STATE_FIELDS] as string[]).sort()).toEqual([...EXPECTED_JOURNALED].sort());
-    } finally { cleanupDb(db); }
+    } finally { db.close(); }
   });
 
   test('no production UPDATE assigns a journaled field outside the enumerated entrances or exemptions', () => {

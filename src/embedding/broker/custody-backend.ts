@@ -284,7 +284,7 @@ export interface CustodyLaunchRequest {
  * ## The transfer point, which is the whole contract
  *
  * By the time this object exists, the client's own ownership handle has ALREADY been
- * closed and the supervisor is the sole owner (§4.11.1a step 5). **This interface
+ * closed and the running supervisor is the sole owner (§4.11.1a; CP-107 M2). **This interface
  * therefore exposes no client-held ownership handle, by construction** — a client that
  * retained one would prevent kill-on-owner-release, and the worker would be orphaned
  * holding the GPU allocation when the supervisor died.
@@ -369,6 +369,13 @@ export interface WorkerGenerationCustody {
    * assertion whose passing is not evidence of the property it names.
    */
   liveProcessIds(): Promise<CustodyResult<readonly number[]>>;
+  /**
+   * Windows only (CP-stm-108 follow-up). Once, after READY: trim the working set of every process in this tree except the
+   * worker itself, that is the llama-server. Windows cannot release the uploaded part of a mapped model (llama.cpp's
+   * unmap_fragment is a no-op there), so the whole GGUF otherwise stays in the server's working set. Best effort: it never
+   * refuses, kills or changes the generation, and its result is diagnostic only.
+   */
+  trimServerWorkingSets?(): Promise<{ readonly trimmed: number; readonly failed: number }>;
   /** Releases supervisor-side resources for this generation without terminating it. */
   dispose(): Promise<void>;
 }
@@ -496,9 +503,10 @@ export interface CustodyBackend {
   probeSupport(): Promise<CustodyResult<void>>;
 
   /**
-   * THE primary operation: create the outer tree, launch the supervisor into it suspended,
-   * transfer ownership to it, release the client's own claim, and resume — as ONE
-   * transaction (§4.11.1a).
+   * THE primary operation: establish the outer tree and return a running supervisor
+   * as its sole owner, as ONE transaction (§4.11.1a). On Windows, create inside the
+   * armed job suspended, read back membership, resume BEFORE transferring ownership,
+   * then close the client's own ownership handle last (CP-107 M2).
    *
    * The interface exposes this as a single operation rather than as the individual calls
    * precisely because every constituent step can fail, and a partial failure otherwise
@@ -507,10 +515,10 @@ export interface CustodyBackend {
    *
    * **Rollback is normative, not left to the implementer (§4.11.1a).** On failure at any
    * step the backend disposes every resource acquired so far — terminating an
-   * already-launched suspended supervisor, and releasing the client's own tree claim —
-   * and returns a failure. **A partially built custody arrangement is never returned and
-   * never resumed.** A caller receiving `ok: false` therefore owns nothing and must clean
-   * up nothing.
+   * already-launched supervisor, suspended or running, and releasing the client's own
+   * tree claim — and returns a failure. **A partially built custody arrangement is
+   * never returned.** A caller receiving `ok: false` therefore owns nothing and must
+   * clean up nothing.
    *
    * On success the supervisor is running, is the sole owner of the tree, and survives this
    * client's exit.
@@ -687,13 +695,17 @@ export interface CustodyBackend {
  * The existing Windows interface above remains its stronger tree contract.
  * Linux covers the exact admitted model owner; a model-free helper is not a tree.
  */
-export interface LinuxCustodyOwnership {
+interface LinuxCustodyOwnershipBase {
   readonly platform: 'linux';
   readonly guarantee: 'exact_admitted_model_owner';
-  readonly guardPolicy: string;
   readonly parentDeathSignal: 9;
   readonly allThreadFilter: 'verified';
 }
+export type LinuxCustodyOwnership = LinuxCustodyOwnershipBase & (
+  | { readonly guardPolicy: 'linux-x64-process-closure-core1/1' }
+  | { readonly guardPolicy: 'linux-x64-llama-worker/1'; readonly workerFilter: 'guard_freeze';
+    readonly serverGuardPolicy: 'linux-x64-llama-server/1'; readonly serverFilter: 'required_before_exec' }
+);
 export interface LinuxWorkerGenerationCustody {
   readonly platform: 'linux';
   readonly worker: ProcessIdentity;
@@ -732,6 +744,7 @@ export function linuxStartupDetail(cause: BrokerStartupDetail['cause'], retryabl
 }
 export interface LinuxCustodyBackend {
   readonly platform: 'linux';
+  readonly kind: 'cpu' | 'llama';
   readonly runtimeDirectory: string;
   readonly realmId: string;
   probeSupport(): Promise<CustodyResult<void>>;
@@ -751,6 +764,9 @@ export interface LinuxCustodyBackend {
   beginWorkerAttempt(actualChild: number, workerGeneration: string): void;
   recordWorkerRefusal(actualChild: number, workerGeneration: string, frame: unknown): void;
   admitWorkerGeneration(actualChild: number, workerGeneration: string, ack: unknown): LinuxWorkerGenerationCustody | null;
+  /** Synchronous independent verification/publication; current is rechecked at
+   * publication. No permission can race a generation's termination fence. */
+  admitServer(actualWorker: number, workerGeneration: string, ack: unknown, current: () => boolean): import('./protocol.js').LinuxServerGoFrame | null;
   markWorkerServing(workerGeneration: string): boolean;
   readStartupDetail(): BrokerStartupDetail | null;
   retire(): boolean;
