@@ -1,13 +1,10 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { parseCp060SkillForOpenCodeDiscovery } from '../../src/migration/agent-identity.js';
-import { installTemplates } from '../../src/plugin/installer.js';
 import matter from 'gray-matter';
 
 const STATE_MODEL_ROOT = resolve(import.meta.dir, '../../..');
-const DEPLOYED_ROOT = resolve(STATE_MODEL_ROOT, '..', 'test-home', 'config', 'opencode');
 const REMOVED_IDENTITY_SKILL_PATHS = [
   join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', 'sams-agent-identity-migration', 'SKILL.md'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', 'sams-agent-identity-migration', 'SKILL.md'),
@@ -21,19 +18,16 @@ const CALIBRATED_SKILL_PATHS = [
 const STATE_MIGRATION_PATHS = [
   join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', 'state-migration', 'SKILL.md'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', 'state-migration', 'SKILL.md'),
-  join(DEPLOYED_ROOT, 'skills', 'state-migration', 'SKILL.md'),
 ];
 
 const STATE_MANAGER_PATHS = [
   join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'agent', 'state-manager.md'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'agents', 'state-manager.md'),
-  join(DEPLOYED_ROOT, 'agent', 'state-manager.md'),
 ];
 
 const SAMS_SCHEMA_PATHS = [
   join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', 'sams-schema', 'SKILL.md'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', 'sams-schema', 'SKILL.md'),
-  join(DEPLOYED_ROOT, 'skills', 'sams-schema', 'SKILL.md'),
 ];
 
 const CP066_CURRENT_GOVERNED_PATHS = [
@@ -46,11 +40,6 @@ const CP066_CURRENT_GOVERNED_PATHS = [
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'tool-access-matrix.md'),
   join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS.md'),
 ];
-
-function withoutModelLine(content: string): string {
-  return content.replace(/^model_profiles:\r?\n(?:[ \t]+[^\n]*\n)*/mu, '')
-    .split(/(?<=\n)/u).filter(line => !/^(model|variant):/u.test(line)).join('');
-}
 
 describe('CP-060 post-success active-skill cleanup', () => {
   test('one-time identity skill is absent while source and staging calibrated copies stay discoverable', () => {
@@ -68,10 +57,9 @@ describe('CP-060 post-success active-skill cleanup', () => {
     }
   });
 
-  test('three state-migration copies are exact and the Agent-State annex is generalized', () => {
+  test('source and staging state-migration copies are exact and the Agent-State annex is generalized', () => {
     const copies = STATE_MIGRATION_PATHS.map(path => readFileSync(path));
     expect(copies[1]).toEqual(copies[0]);
-    expect(copies[2]).toEqual(copies[0]);
     for (const bytes of copies) {
       const content = bytes.toString('utf8');
       // CP-068 C-16: the annex keeps its general method and sheds one deployment's case record.
@@ -106,40 +94,16 @@ describe('CP-060 post-success active-skill cleanup', () => {
   });
 
   test('state-manager managed bodies match, source copies carry the recommended default, and new work routes correctly', () => {
-    // CP-stm-112: a deployed manager may legitimately differ from the bundle by the user controls and
-    // undeclared fields the shared resolver preserves (model, variant, profiles, disable, top_p, ...),
-    // so an ambient deployed copy cannot be held to frontmatter equality. The third copy is instead an
-    // owned installer fixture: a stale older body carrying user controls and the retired temperature.
-    const [canonical, staging] = STATE_MANAGER_PATHS.slice(0, 2).map(path => readFileSync(path, 'utf8'));
-    const owned = mkdtempSync(join(tmpdir(), 'cp112-agent-identity-'));
-    let installed: string;
-    try {
-      mkdirSync(join(owned, 'agent'), { recursive: true });
-      writeFileSync(join(owned, 'agent', 'state-manager.md'), canonical!
-        .replace('You are state-manager', 'You were state-manager')
-        .replace(/^model_profiles:\r?\n(?:[ \t]+[^\n]*\n)*/mu, 'model: test/custom\r\n')
-        .replace(/^(mode: subagent\r?\n)/mu, '$1disable: true\ntop_p: 0.5\ntemperature: 0.3\n'));
-      installTemplates(owned, join(STATE_MODEL_ROOT, 'sams', 'src', 'templates'));
-      installed = readFileSync(join(owned, 'agent', 'state-manager.md'), 'utf8');
-    } finally {
-      rmSync(owned, { recursive: true, force: true });
-    }
-    const userControl = /^(model|disable|top_p):/u;
-    const withoutUserControls = (content: string) =>
-      content.split(/(?<=\n)/u).filter(line => !userControl.test(line)).join('');
+    // Native registration and model profiles have runtime coverage in P5.
+    const [canonical, staging] = STATE_MANAGER_PATHS.map(path => readFileSync(path, 'utf8'));
     expect(staging).toBe(canonical);
-    // Stale owned text and the retired temperature are replaced; the user's controls survive.
-    expect(withoutUserControls(installed)).toBe(withoutModelLine(canonical!));
-    for (const line of [/^model: test\/custom\r?$/mu, /^disable: true\r?$/mu, /^top_p: 0\.5\r?$/mu]) expect(installed).toMatch(line);
-    expect(installed).not.toMatch(/^temperature:/mu);
-    expect(installed).not.toContain('You were state-manager');
     const profiles = [
       { alias: 'gpt-6.1-sol', model: 'openai/gpt-6.1-sol', variant: 'xhigh' },
       { alias: 'opus-5-5', model: 'anthropic/opus-5-5', variant: 'high' },
     ];
     expect(matter(canonical!).data.model_profiles).toEqual(profiles);
     expect(matter(staging!).data.model_profiles).toEqual(profiles);
-    const copies = [canonical!, staging!, installed];
+    const copies = [canonical!, staging!];
     for (const content of copies) {
       // CP-068 C-13 / change 6: the CP-060 cutover subsection is gone; only the two
       // action-level routing clauses survive, and they are a SS5 single-home guard.
@@ -153,8 +117,7 @@ describe('CP-060 post-success active-skill cleanup', () => {
       // change 4: identity is sourced from the session/delegation record, never from prose;
       // agent_role is admitted against the bounded vocabulary or written NULL.
       expect(content).not.toContain('otherwise derive agent_id, agent_role, task_type, quality_rating, and notes from the narrative content');
-      // CP-stm-109 C3: the row procedure moved to /sams-schema pattern 9, which this trigger calls; its rules are pinned there below.
-      expect(content).toContain('load `/sams-schema` and record a `session_agents` row for each agent assessed as its pattern 9 describes');
+      expect(content).toContain('first record each assessed agent with `sams_assessment`');
 
       // change 5: the compatibility sentence goes; the storage-normalisation sentence is the
       // single home of that fact and is what lets changes 23's ten schemas omit it.
@@ -169,10 +132,9 @@ describe('CP-060 post-success active-skill cleanup', () => {
     }
   });
 
-  test('three sams-schema copies are exact and document CP-066 SQL plans plus CP-067 scalar params', () => {
+  test('source and staging sams-schema copies are exact and document CP-066 SQL plans plus CP-067 scalar params', () => {
     const copies = SAMS_SCHEMA_PATHS.map(path => readFileSync(path));
     expect(copies[1]).toEqual(copies[0]);
-    expect(copies[2]).toEqual(copies[0]);
     for (const bytes of copies) {
       const content = bytes.toString('utf8');
       expect(content).toContain('Exact `migration_manifest` INSERT exception');
@@ -183,14 +145,14 @@ describe('CP-060 post-success active-skill cleanup', () => {
       expect(content).toContain('invalid_sql_param');
       // CP-060 change 4 (moved here by CP-stm-109 C3): identity comes from the session/delegation record; agent_role from the bounded vocabulary or NULL.
       expect(content).toContain('source `agent_id` from the session and delegation record (`session_info`, `delegation_events.callee_agent_id`)');
-      expect(content).toContain('set `agent_role` to a framework-established role when the vocabulary in the `session_agents` table above admits it and NULL otherwise');
+      expect(content).toContain('set `agent_role` to a framework-established role when the vocabulary in the `session_agents` table above admits it and omit it otherwise');
       expect(content).toContain('`task_type`, `task_description`, `quality_rating`, `notes`');
       expect(content).toContain("Where an agent's identity cannot be established, write the narrative entry and the rows you can, and report the gap.");
-      expect(content).toContain('surface the discrepancy for resolution and insert that row once the identity is resolved');
+      expect(content).toContain('surface the discrepancy for resolution and record that row once the identity is resolved');
     }
   });
 
-  test('current projections preserve CP-066 through CP-069 and publish CP-070 as SPEC v0.21.71', () => {
+  test('current projections preserve the CP-066 through CP-069 migration and SQL contracts', () => {
     for (const path of CP066_CURRENT_GOVERNED_PATHS) {
       const content = readFileSync(path, 'utf8');
       expect(content).not.toContain('migration_source_files');
@@ -200,8 +162,6 @@ describe('CP-060 post-success active-skill cleanup', () => {
 
     const spec = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS.md'), 'utf8');
     const changelog = readFileSync(join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS-changelog.md'), 'utf8');
-    expect(spec).toMatch(/^# SPEC-SAMS v0\.21\.71 — Stateful Agentic Modeling System$/mu);
-    expect(spec).toContain('**Version**: 0.21.71');
     // CP-066/CP-067 projections are unchanged by CP-068/CP-069/CP-070 and must still hold.
     expect(spec).toContain('WRITE_ALLOWED_TABLES.project_meta` remains UPDATE-only');
     expect(spec).toContain('one exact prevalidated `migration_manifest` INSERT plan is the sole exception');

@@ -7,12 +7,11 @@
  *     against the enum constants the write tools are built from;
  *   - the calls and homes the trimmed layers point to;
  *   - the latest-line-only header form (C14);
- *   - full-file parity, frontmatter included: eight source/staging assets and the six
- *     installer-derived deployed skills.
+ *   - full-file parity, frontmatter included, across eight source/staging assets.
  * Whole skill bodies are deliberately not frozen here; the exact scoped edits were
  * verified once, at implementation, by a separate acceptance record.
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import matter from 'gray-matter';
@@ -22,9 +21,6 @@ import { EPISTEMIC_STATUSES, SUBJECT_TYPES } from '../../src/types.js';
 const STATE_MODEL_ROOT = resolve(import.meta.dir, '../../..');
 const SAMS_ROOT = join(STATE_MODEL_ROOT, 'sams');
 const STAGING_ROOT = join(STATE_MODEL_ROOT, 'sams-opencode-config');
-// Path-derived like the other deployed-tier tests: from the canonical checkout this is the
-// live deployed tier; from a linked worktree it is that worktree's own isolated tier.
-const DEPLOYED_ROOT = resolve(STATE_MODEL_ROOT, '..', 'test-home', 'config', 'opencode');
 
 const text = (path: string): string => readFileSync(path, 'utf8').replace(/\r\n/gu, '\n');
 
@@ -48,10 +44,9 @@ type SkillName = keyof typeof SKILL_DESCRIPTIONS;
 const SKILLS = Object.keys(SKILL_DESCRIPTIONS) as SkillName[];
 const SYSTEM_LAYERS = ['base.md', 'state-update.md'] as const;
 
-function skillPath(tier: 'source' | 'staging' | 'deployed', skill: SkillName): string {
+function skillPath(tier: 'source' | 'staging', skill: SkillName): string {
   if (tier === 'source') return join(SAMS_ROOT, 'src', 'templates', 'skills', skill, 'SKILL.md');
-  if (tier === 'staging') return join(STAGING_ROOT, 'skills', skill, 'SKILL.md');
-  return join(DEPLOYED_ROOT, 'skills', skill, 'SKILL.md');
+  return join(STAGING_ROOT, 'skills', skill, 'SKILL.md');
 }
 
 function layerPath(tier: 'source' | 'staging', layer: (typeof SYSTEM_LAYERS)[number]): string {
@@ -225,14 +220,6 @@ describe('CP-stm-075 propagation parity (real bytes, frontmatter included)', () 
     expect(pairs).toHaveLength(8);
     for (const [source, staging] of pairs) {
       expect(readFileSync(staging).equals(readFileSync(source)), staging).toBe(true);
-    }
-  });
-
-  test('six installer-derived skills are byte-identical between source and the deployed tier', () => {
-    for (const skill of SKILLS) {
-      const deployed = skillPath('deployed', skill);
-      expect(existsSync(deployed), deployed).toBe(true);
-      expect(readFileSync(deployed).equals(readFileSync(skillPath('source', skill))), deployed).toBe(true);
     }
   });
 });

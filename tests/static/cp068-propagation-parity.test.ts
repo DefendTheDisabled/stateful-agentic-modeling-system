@@ -16,15 +16,12 @@ import { describe, expect, test } from 'bun:test';
  */
 
 const STATE_MODEL_ROOT = resolve(import.meta.dir, '../../..');
-const DEPLOYED_ROOT = resolve(STATE_MODEL_ROOT, '..', 'test-home', 'config', 'opencode');
 
 function read(path: string): string {
   return readFileSync(path, 'utf8').replace(/\r\n/gu, '\n');
 }
 
-/** Parity compares bodies BELOW the frontmatter block (CP-068 C-18): `installTemplates`
- *  preserves agent frontmatter, so the deployed `state-manager.md` `model:` line MAY differ
- *  by design, and whole-file equality would report that intentional difference as drift. */
+/** CP-068 compares managed bodies; its manager description has a separate check below. */
 function body(content: string): string {
   const match = /^---\n[\s\S]*?\n---\n/u.exec(content);
   return match ? content.slice(match[0].length) : content;
@@ -46,19 +43,11 @@ interface Asset {
   name: string;
   source?: string;
   staging?: string;
-  deployed?: string;
 }
 
-/** The C-18 manifest is PER-ASSET, not uniform. `base.md` and `state-update.md` have no
- *  deployed and no ACF copy; the four skills have no ACF mirror; the Partner prompts are
- *  deployed-only and are not installer-managed. ACF mirrors are inert and regenerate after
- *  release (SS12.1 step 7), so they are deliberately not asserted here.
- *
- *  CP-stm-074 appends the working-model curation reference LAST, deliberately: the existing
- *  tests below index `ASSETS[1..5]` by position, so a new row may only be added after them.
- *  The reference is installer-managed (`installer.ts` TEMPLATE_MANIFEST carries
- *  `skills/sams-state-update/references/working-model-curation.md`), so it has all three
- *  locations. It has no frontmatter, so `body()` returns it whole. */
+/** The source and staging part of the C-18 manifest. The native delivery checks are in P5.
+ *  CP-stm-074 appends the working-model curation reference last because the tests below
+ *  index `ASSETS[1..5]` by position. It has no frontmatter. */
 const ASSETS: Asset[] = [
   {
     name: 'base.md',
@@ -76,13 +65,11 @@ const ASSETS: Asset[] = [
     // NOTE the plural `agents/`. There is no `sams-opencode-config/agent/` (singular);
     // writing to the singular path silently creates a file nothing loads.
     staging: join(STATE_MODEL_ROOT, 'sams-opencode-config', 'agents', 'state-manager.md'),
-    deployed: join(DEPLOYED_ROOT, 'agent', 'state-manager.md'),
   },
   ...SKILLS.map(skill => ({
     name: `/${skill}`,
     source: join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', skill, 'SKILL.md'),
     staging: join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', skill, 'SKILL.md'),
-    deployed: join(DEPLOYED_ROOT, 'skills', skill, 'SKILL.md'),
   })),
   {
     name: 'sams-state-update/references/working-model-curation.md',
@@ -94,13 +81,7 @@ const ASSETS: Asset[] = [
       STATE_MODEL_ROOT, 'sams-opencode-config', 'skills',
       'sams-state-update', 'references', 'working-model-curation.md',
     ),
-    deployed: join(DEPLOYED_ROOT, 'skills', 'sams-state-update', 'references', 'working-model-curation.md'),
   },
-];
-
-const PARTNER_PROMPTS = [
-  join(DEPLOYED_ROOT, 'agent', 'partner-opus.md'),
-  join(DEPLOYED_ROOT, 'agent', 'partner-gpt.md'),
 ];
 
 const GENERIC_BODIES = ASSETS.map(asset => ({ name: asset.name, content: read(asset.source!) }));
@@ -114,19 +95,13 @@ describe('CP-068 T-11 propagation manifest parity', () => {
     }
   });
 
-  test('each asset exists at exactly the locations its C-18 row lists, and nowhere else', () => {
+  test('each C-18 asset exists in source and staging', () => {
     for (const asset of ASSETS) {
       expect(existsSync(asset.source!)).toBe(true);
       expect(existsSync(asset.staging!)).toBe(true);
-      expect(existsSync(asset.deployed ?? '')).toBe(asset.deployed !== undefined);
     }
 
-    // base.md and state-update.md have NO deployed copy -- the runtime loads source directly.
-    expect(existsSync(join(DEPLOYED_ROOT, 'system-instructions', 'base.md'))).toBe(false);
-    expect(existsSync(join(DEPLOYED_ROOT, 'system-instructions', 'state-update.md'))).toBe(false);
-
-    // Partner prompts are deployed-only: no source and no staging copy exists.
-    for (const path of PARTNER_PROMPTS) expect(existsSync(path)).toBe(true);
+    // Harness-owned Partner prompts are not SAMS-managed assets.
     expect(existsSync(join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'agent', 'partner-opus.md'))).toBe(false);
     expect(existsSync(join(STATE_MODEL_ROOT, 'sams-opencode-config', 'agents', 'partner-opus.md'))).toBe(false);
 
@@ -134,49 +109,17 @@ describe('CP-068 T-11 propagation manifest parity', () => {
     expect(existsSync(join(STATE_MODEL_ROOT, 'sams-opencode-config', 'agent'))).toBe(false);
   });
 
-  test('bodies below frontmatter are identical across every location the manifest lists', () => {
+  test('managed bodies below frontmatter are identical in source and staging', () => {
     for (const asset of ASSETS) {
       const sourceBody = body(read(asset.source!));
       expect({ asset: asset.name, match: body(read(asset.staging!)) === sourceBody }).toEqual({
         asset: asset.name,
         match: true,
       });
-      if (asset.deployed) {
-        expect({ asset: asset.name, match: body(read(asset.deployed)) === sourceBody }).toEqual({
-          asset: asset.name,
-          match: true,
-        });
-      }
     }
-
-    // The frontmatter field installTemplates preserves rather than flattens. Source and deployed
-    // agree here -- the shipped recommended default is what is currently deployed -- but they MAY
-    // diverge whenever a user sets a local model, which is the point of preserving it. The
-    // preservation mechanism is covered in tests/plugin/installer.test.ts against a synthetic
-    // value, so it does not depend on these two staying equal or staying different.
-    expect(read(ASSETS[2]!.source!)).toContain('model: openai/gpt-6.1-sol');
-    expect(read(ASSETS[2]!.deployed!)).toContain('model: openai/gpt-6.1-sol');
-
-    // CP-stm-074 C5d: `body()` strips frontmatter, so the loop above is blind to the
-    // caller-facing `description`. A deployed file with the correct body and a stale
-    // description would otherwise satisfy every assertion in this file. `installTemplates`
-    // preserves `model:` and nothing else in frontmatter, so description must be equal.
-    expect(frontmatterDescription(ASSETS[2]!.deployed!)).toBe(frontmatterDescription(ASSETS[2]!.source!));
   });
 
-  /** CP-stm-074 C5d changes the manager's caller-facing `description`. `body()` strips
-   *  frontmatter, so the body parity test above cannot see it: a description that propagated
-   *  to only one tier would pass every assertion there. `installTemplates` preserves the
-   *  deployed `model:` field and NOTHING else in frontmatter, so `description` is expected to
-   *  be equal at all three tiers. That is a different contract from model preservation, which
-   *  stays covered separately in tests/plugin/installer.test.ts against a synthetic value.
-   *
-   *  This test asserts the approved VALUE, at the two tiers this repository owns. Equality
-   *  with the DEPLOYED copy is asserted in the deployed-parity test above, alongside the
-   *  other deployed assertions, because deployment is a separate and separately-authorized
-   *  step (CP-stm-074 SS7.3 distinguishes source-side checks from deployed parity still
-   *  awaiting approved propagation). Splitting them this way keeps the approved-value check
-   *  runnable before propagation without ever reporting deployed parity it has not checked. */
+  /** CP-stm-074 C5d: the body parity above cannot see the caller-facing description. */
   test('C5d: the manager description carries the approved value at source and staging', () => {
     const manager = ASSETS[2]!;
     expect(manager.name).toBe('state-manager.md');
@@ -220,16 +163,9 @@ describe('CP-068 T-11 three-rule acceptance', () => {
     }
   });
 
-  test('rule 1 extends to every propagated copy, not just source', () => {
+  test('rule 1 extends to every staging copy, not just source', () => {
     for (const asset of ASSETS) {
-      for (const path of [asset.staging!, asset.deployed].filter(Boolean) as string[]) {
-        expect({ path, occurrences: read(path).split('principal-partner').length - 1 }).toEqual({
-          path,
-          occurrences: 0,
-        });
-      }
-    }
-    for (const path of PARTNER_PROMPTS) {
+      const path = asset.staging!;
       expect({ path, occurrences: read(path).split('principal-partner').length - 1 }).toEqual({
         path,
         occurrences: 0,
@@ -291,15 +227,6 @@ describe('CP-068 T-11 three-rule acceptance', () => {
       }
     }
 
-    // Partner prompts name their own agent in prose by design (rule 3), and after C-19
-    // carry no `on_behalf_of_actor_type` line at all. CP-stm-075 D03 retired the check for
-    // the sentence "attribution in the state-manager payload.": CP-agd-023 ROLE-R removed it
-    // from these harness-owned prompts, and the caller contract now lives in /sams-state-update.
-    for (const path of PARTNER_PROMPTS) {
-      const content = read(path);
-      expect(content).not.toContain('on_behalf_of_actor_type');
-      expect(content).toMatch(/Partner-(?:Opus|GPT)/u);
-    }
   });
 });
 

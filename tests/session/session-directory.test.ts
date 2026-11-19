@@ -285,23 +285,21 @@ describe('CP-stm-094 E3.1 - X leaves P for Q, then Y first claims P', () => {
 
   test('a failed read never mints a certificate that later bypasses the recovered attribution', () => {
     const index = new Database(':memory:');
-    const host = new Database(':memory:');
     const broken = new Database(':memory:');
     let ledgerReadable = false;
     const RETRY_MS = (sessionDirectory as Record<string, unknown>).TENURE_EVIDENCE_RETRY_MS as number;
     try {
       index.exec(SESSION_INDEX_DIRECTORIES_DDL);
-      host.exec('CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, time_created INTEGER)');
-      host.prepare('INSERT INTO session VALUES (?, ?, ?)').run('oldX', P, at('2026-10-05 00:00:00'));
+      const facts = { directory: P, time_created: at('2026-10-05 00:00:00') };
       const healthy = ownership(fed, 'Y', P);
-      expect(admitSession(index, host, 'oldX', healthy)).toEqual({ ok: false, reason: 'withheld', detail: 'foreign' });
+      expect(admitSession(index, 'oldX', healthy, facts)).toEqual({ ok: false, reason: 'withheld', detail: 'foreign' });
       // The same caller while the selected ledger cannot be read: no admission, so nothing to record.
       let clock = 0;
       const flaky = new SessionOwnership({
         projectPath: P, sourceKey: SOURCE, projectUuid: () => 'Y',
         federation: () => (ledgerReadable ? fed : broken), now: () => clock,
       });
-      const during = admitSession(index, host, 'oldX', flaky);
+      const during = admitSession(index, 'oldX', flaky, facts);
       expect(during).toEqual({ ok: false, reason: 'withheld', detail: 'evidence_unavailable' });
       recordCustody(index, 'oldX', during, SOURCE);
       expect(readCatalogRow(index, 'oldX')).toBeNull();
@@ -311,9 +309,9 @@ describe('CP-stm-094 E3.1 - X leaves P for Q, then Y first claims P', () => {
       expect(flaky.evidence().federation).toBe('error'); // not yet retried
       clock = RETRY_MS;
       expect(flaky.evidence().federation).toBe('available');
-      expect(admitSession(index, host, 'oldX', flaky)).toEqual({ ok: false, reason: 'withheld', detail: 'foreign' });
+      expect(admitSession(index, 'oldX', flaky, facts)).toEqual({ ok: false, reason: 'withheld', detail: 'foreign' });
     } finally {
-      broken.close(); host.close(); index.close();
+      broken.close(); index.close();
     }
   });
 });

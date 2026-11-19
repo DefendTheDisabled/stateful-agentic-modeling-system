@@ -12,6 +12,7 @@ import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEFAULT_FILE_AUTHORITY_PATTERNS, DEFAULT_FILE_CATEGORY_SUFFIXES } from '../../src/constants.js';
 import { readVectorConsumer } from '../../src/embedding/space-families.js';
+import { vectorFamily } from '../../src/embedding/vector-family.js';
 import { storeVector, type VectorTable } from '../../src/embedding/vector-space.js';
 import { processFile } from '../../src/files/indexer.js';
 import { FileScope } from '../../src/files/scope.js';
@@ -19,6 +20,7 @@ import { attachFileProducer, publishFileSourceReady, publishFileSourceScan } fro
 import { drainSpaceFamilies } from '../../src/lifecycle/space-migration.js';
 import { auditVectorCurrency } from '../../src/lifecycle/vector-currency.js';
 import { reconcileVectorConsumers, type SpaceSwitchEnvironment } from '../../src/lifecycle/space-switch.js';
+import { getStatus } from '../../src/read/status.js';
 import { indexNormalizedSessionMessage } from '../../src/session/session-embeddings.js';
 import { certifySession, directoryKey } from '../../src/session/session-directory.js';
 import { GPU_ATTR, unit } from '../fixtures/cp106-writer-fixture.js';
@@ -150,6 +152,72 @@ test('after the nomic purge: the currency audit finds nothing in a dropped legac
   expect(provenance()).toBe(1);
   expect(has8b(db, 'sessions', message)).toBe(true);
   expect(db.query('SELECT embedding_status FROM session_message_embeddings WHERE id=?').get(message)).toEqual({ embedding_status: 'complete' });
+});
+
+test('session status names the retained nomic counts, then labels pending legacy rows despite current 8B vectors', async () => {
+  const { db, root, provider, purge } = await switchedProject();
+  const status = async () => {
+    const project = (await getStatus({ readDb: db, federationDb: null, projectPath: root, embeddingProvider: null }, {})).projects[0];
+    if (!project || !('session_index' in project)) throw new Error('Expected a project status report');
+    return project.session_index;
+  };
+  expect((await status()).embedding_status_of).toContain('kept for rollback');
+  purge();
+  const [id] = index(db, 1, '8B-only session chunk after finalisation').rowIds;
+  await drainSpaceFamilies(db, provider, { owner: 't', resolver: resolverFor(provider) });
+  expect(has8b(db, 'sessions', id!)).toBe(true);
+  expect(await status()).toMatchObject({ by_embedding_status: { complete: 1, pending: 1 },
+    embedding_status_of: expect.stringContaining('no longer maintained') });
+});
+
+test('currency audits omit only the empty per-space lead scan and still complete or retain the checking flag', async () => {
+  const { db, entry, chunk, message } = await switchedProject();
+  for (const [consumer, id] of [['state', entry], ['files', chunk.id], ['sessions', message]] as const) {
+    const { lead: table } = set8b(consumer);
+    const { sourceRowidsSql, invalidation } = vectorFamily(table)!;
+    const key = `vector_checking:${table}`;
+    const flag = () => db.query('SELECT value FROM project_meta WHERE key=?').get(key);
+    const provenance = () => db.query('SELECT * FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').get(table, id);
+    db.query('INSERT INTO project_meta(key,value) VALUES (?,?)').run(key, 'true');
+    const before = provenance();
+    expect(before).not.toBeNull();
+    // Real nonempty source; the retired same-statement join cannot find a complete row without provenance.
+    expect(db.query(`SELECT MAX(rowid) AS id FROM (${sourceRowidsSql})`).get()).toEqual({ id });
+    const oldPage = db.query(`SELECT s.rowid FROM (${sourceRowidsSql}) s LEFT JOIN vector_provenance p
+      ON p.vec_table=? AND p.vec_rowid=s.rowid WHERE s.rowid>? AND s.rowid<=? AND s.status='complete' AND p.pid IS NULL
+      ORDER BY s.rowid LIMIT ?`);
+    expect(oldPage.all(table, 0, id, 128)).toEqual([]);
+    db.exec('SAVEPOINT no_provenance');
+    try {
+      db.query('DELETE FROM vector_provenance WHERE vec_table=? AND vec_rowid=?').run(table, id);
+      expect(provenance()).toBeNull();
+      expect(oldPage.all(table, 0, id, 128)).toEqual([]);
+    } finally { db.exec('ROLLBACK TO no_provenance; RELEASE no_provenance'); }
+    const traced = new Proxy(db, { get(target, prop) {
+      if (prop === 'query') return (sql: string) => {
+        expect(sql).not.toContain(sourceRowidsSql);
+        return target.query(sql);
+      };
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    } });
+    const result = { assessed: 1, findings: 0, quarantined: 0, missingProvenance: 0, queuedMissingProvenance: 0, interrupted: false };
+    expect(await auditVectorCurrency(traced, table, { repair: false })).toEqual(result);
+    expect(flag()).toEqual({ value: 'true' });
+    const abort = new AbortController();
+    expect(await auditVectorCurrency(traced, table, { signal: abort.signal, yield: async () => { abort.abort(); } }))
+      .toEqual({ ...result, interrupted: true });
+    expect(flag()).toEqual({ value: 'true' });
+    const trigger = invalidation[0]!;
+    db.exec(`DROP TRIGGER ${trigger.name}`);
+    expect(await auditVectorCurrency(traced, table)).toEqual(result);
+    expect(flag()).toEqual({ value: 'true' });
+    db.exec(trigger.sql);
+    expect(await auditVectorCurrency(traced, table)).toEqual(result);
+    expect(flag()).toBeNull();
+    expect(provenance()).toEqual(before);
+    expect(has8b(db, consumer, id)).toBe(true);
+  }
 });
 
 test('a purge during the currency audit (between slices) does not requeue rows or withdraw active provenance', async () => {

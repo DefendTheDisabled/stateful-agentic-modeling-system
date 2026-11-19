@@ -43,6 +43,7 @@ describe('SAMS template installer active migration-skill acceptance', () => {
         'skills/sams-backup-restore/SKILL.md',
         'skills/sams-state-update/references/working-model-curation.md',
         'skills/sams-state-update/references/maintenance.md', // CP-stm-119 C5
+        'skills/sams-state-update/references/evolving-state.md', // CP-stm-131
       ];
       expect(requiredMappings.every(source => TEMPLATE_MANIFEST.some(mapping => mapping.source === source && mapping.target === source))).toBe(true);
       expect(TEMPLATE_MANIFEST.some(mapping =>
@@ -85,6 +86,7 @@ describe('SAMS template installer active migration-skill acceptance', () => {
         'skills/sams-schema/SKILL.md',
         'skills/state-migration/SKILL.md',
         'skills/sams-backup-restore/SKILL.md',
+        'skills/sams-state-update/references/evolving-state.md',
       ]) {
         expect(readFileSync(join(configRoot, asset))).toEqual(readFileSync(join(templatesDir, asset)));
       }

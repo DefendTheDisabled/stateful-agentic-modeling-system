@@ -29,7 +29,7 @@ function raceFixture(rows: Row[] = [user('msg_initial')]) {
     await beforeStore?.();
     const existing = (f.host.messageRows.get(f.sid) ?? []).some(row => row.message.metadata?.stored_notice
       && (row.message.metadata.stored_notice as { key: string }).key === notice.key);
-    await f.host.session.synthetic({ sessionID: f.sid, text: notice.text, metadata: { stored_notice: notice } });
+    await f.host.session.synthetic({ sessionID: f.sid, text: notice.text, metadata: { stored_notice: { ...notice } } });
     f.host.promoteSynthetics(f.sid);
     await afterStore?.();
     return existing ? 'existing' : 'stored';
@@ -50,7 +50,7 @@ function raceFixture(rows: Row[] = [user('msg_initial')]) {
     await handler(entry.deps).handleChatMessage({ sessionID: f.sid, agent: 'build' }, output);
     const notices = output.notices as NoticeStoreInput[];
     if (save) for (const notice of notices) {
-      await f.host.session.synthetic({ sessionID: f.sid, text: notice.text, metadata: { stored_notice: notice } });
+      await f.host.session.synthetic({ sessionID: f.sid, text: notice.text, metadata: { stored_notice: { ...notice } } });
       f.host.promoteSynthetics(f.sid);
     }
     return notices;
@@ -165,7 +165,7 @@ describe('P3-T15 overlapping writer and admission retain per-invocation snapshot
         expect(admitted.map(row => row.key)).toEqual([f.requests[0].key]);
         release.release(); await work;
         if (!admissionFirst) for (const notice of admitted) {
-          await f.host.session.synthetic({ sessionID: f.sid, text: notice.text, metadata: { stored_notice: notice } });
+          await f.host.session.synthetic({ sessionID: f.sid, text: notice.text, metadata: { stored_notice: { ...notice } } });
           f.host.promoteSynthetics(f.sid);
         }
         f.gateStore(); await f.prepare();

@@ -1,15 +1,11 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { tmpdir } from 'node:os';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
-import { installTemplates } from '../../src/plugin/installer.js';
-import { STATE_MANAGER_DELIVERY_FAILURE } from '../../src/plugin/config-hook.js';
 import { describe, expect, test } from 'bun:test';
 import matter from 'gray-matter';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const PARENT_ROOT = resolve(ROOT, '..');
-const DEPLOYED_ROOT = resolve(PARENT_ROOT, '..', 'test-home', 'config', 'opencode');
 const FIXTURE_PATH = resolve(ROOT, 'tests/fixtures/cp061-traceability.json');
 
 type Status = 'implemented' | 'inherited-reverified' | 'split-live-gate' | 'deferred-pre-sync';
@@ -868,17 +864,6 @@ function validateAcceptedDeployedBoundary(
   return errors;
 }
 
-function deriveScopedDirtyPaths(root: string, paths: string[]): { index: string[]; worktree: string[] } {
-  const run = (args: string[]): string[] => gitText(root, args)
-    .split(/\r?\n/u).filter(Boolean).map(path => path.replace(/\\/gu, '/'));
-  const index = run(['diff', '--no-renames', '--cached', '--name-only', '--', ...paths]);
-  const worktree = new Set([
-    ...run(['diff', '--no-renames', '--name-only', '--', ...paths]),
-    ...run(['ls-files', '--others', '--exclude-standard', '--', ...paths]),
-  ]);
-  return { index: [...new Set(index)].sort(), worktree: [...worktree].sort() };
-}
-
 function selectCpLifecycleSource(projection: Record<string, unknown>, phase: 'PreSync' | 'Readiness'): string {
   const authority = projection.authority as { cpLifecycle: Fixture['authoritative']['cpLifecycle'] };
   const lifecycle = authority.cpLifecycle;
@@ -1124,29 +1109,6 @@ function validateFinalizationEvidence(records: FinalizationEvidenceRecord[], row
   return errors;
 }
 
-function validateActiveOwnership(mode: 'PreSync' | 'Readiness', rows: TraceRow[], gapIds: string[], evidence: Array<{ requirementId: string; evidenceSha256: string }>): string[] {
-  const errors: string[] = [];
-  const rowMap = new Map(rows.map(row => [row.id, row]));
-  const gaps = new Set(gapIds);
-  const evidenced = new Set(evidence.filter(item => /^[0-9a-f]{64}$/u.test(item.evidenceSha256)).map(item => item.requirementId));
-  const evidenceRequired = new Set(fixture.finalizationEvidenceContract.requiredEvidence.map(item => item.requirementId));
-  if (mode === 'Readiness' && gaps.size > 0) errors.push('readiness-gap-ledger-not-empty');
-  for (const owner of new Set(fixture.activeSurfaceInventory.flatMap(item => item.owningGapIds))) {
-    const row = rowMap.get(owner);
-    if (!row) { errors.push(`unknown-owner:${owner}`); continue; }
-    if (mode === 'PreSync'
-      && !gaps.has(owner)
-      && !fixture.activeSurfaceOwnershipContract.readiness.greenStatuses.includes(row.status)) {
-      errors.push(`presync-owner-neither-gap-nor-green:${owner}`);
-    }
-    if (mode === 'Readiness') {
-      if (!fixture.activeSurfaceOwnershipContract.readiness.greenStatuses.includes(row.status)) errors.push(`readiness-owner-not-green:${owner}`);
-      if (evidenceRequired.has(owner) && !evidenced.has(owner)) errors.push(`readiness-owner-missing-evidence:${owner}`);
-    }
-  }
-  return errors;
-}
-
 describe('CP-061 hermetic machine-readable traceability contract', () => {
   test('holds the exact 86-row and 34-hard-failure universes without reading parent authority files', () => {
     expect(fixture.schemaVersion).toBe(5);
@@ -1260,91 +1222,6 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     expect(Object.keys(fixture.partition1.changedFileRequirements.parent)).toEqual(parentPartitionFiles);
     expect(rowsById.get('T-32')!.status).toBe('implemented');
     expect(rowsById.get('INV-25')!.status).toBe('implemented');
-  });
-
-  test('validates accepted partition commit boundaries against live Git while freezing Partition-1 maps', () => {
-    const boundaries = fixture.acceptedPartitionCommitBoundaries;
-    const parentP1 = boundaries.parent.partitions[0]!;
-    const parentP3 = boundaries.parent.partitions[1]!;
-    const nestedP1 = boundaries.nested.partitions[0]!;
-    const deployedP4 = boundaries.deployed.partitions[0]!;
-    const adjacentBoundary = fixture.adjacentFollowOns[0]!.acceptedCommitBoundary;
-    expect(boundaries.parent.partitions.map(item => item.id)).toEqual(['Partition-1', 'Partition-3']);
-    expect(boundaries.nested.partitions.map(item => item.id)).toEqual(['Partition-1', 'Partition-2', 'Partition-3']);
-    expect(boundaries.deployed.partitions.map(item => item.id)).toEqual(['Partition-4']);
-
-    for (const [root, lane] of [
-      [PARENT_ROOT, boundaries.parent],
-      [ROOT, boundaries.nested],
-      [DEPLOYED_ROOT, boundaries.deployed],
-    ] as const) {
-      expect(lane.acceptedTerminal).toBe(lane.partitions.at(-1)!.terminal);
-      expect(isAncestor(root, lane.acceptedTerminal, 'HEAD')).toBe(true);
-      for (let index = 0; index < lane.partitions.length; index++) {
-        const boundary = lane.partitions[index]!;
-        expect(boundary.base).toMatch(/^[0-9a-f]{40}$/u);
-        expect(boundary.terminal).toMatch(/^[0-9a-f]{40}$/u);
-        expect(boundary.commits.at(-1)).toBe(boundary.terminal);
-        expect(deriveAcceptedCommits(root, boundary)).toEqual(boundary.commits);
-        if (index > 0) expect(boundary.base).toBe(lane.partitions[index - 1]!.terminal);
-      }
-    }
-
-    const expectedParentP1 = Object.keys(fixture.partition1.changedFileRequirements.parent).sort();
-    const expectedParentFull = Object.keys(fixture.partition1.fullImplementationChangedFileRequirements.parent).sort();
-    const actualParentP1 = deriveCommittedDelta(PARENT_ROOT, parentP1.base, parentP1.terminal);
-    const actualParentP3 = deriveCommittedDelta(PARENT_ROOT, parentP3.base, parentP3.terminal);
-    const actualParentFull = deriveCommittedDelta(
-      PARENT_ROOT,
-      fixture.partition1.diffBaselines.parent,
-      adjacentBoundary.cp061CumulativeParentTerminal,
-    );
-    expect(actualParentP1).toEqual(expectedParentP1);
-    expect(actualParentP3).toHaveLength(17);
-    expect(actualParentP3.every(path => !actualParentP1.includes(path))).toBe(true);
-    expect(actualParentFull).toEqual(expectedParentFull);
-    expect(exactPathSet([...actualParentP1, ...actualParentP3], actualParentFull)).toBe(true);
-    expect(adjacentBoundary.cp061CumulativeParentTerminal).toBe(adjacentBoundary.base);
-    expect(adjacentBoundary.changedPaths.every(path => !actualParentFull.includes(path))).toBe(true);
-    expect(exactPathSet([...actualParentP1, 'sams-opencode-config/unapproved-extra.md'], expectedParentP1)).toBe(false);
-    expect(exactPathSet([...actualParentFull, 'sams-opencode-config/unapproved-extra.md'], expectedParentFull)).toBe(false);
-
-    const expectedNestedP1 = Object.keys(fixture.partition1.changedFileRequirements.nested).sort();
-    const expectedNestedFull = Object.keys(fixture.partition1.fullImplementationChangedFileRequirements.nested).sort();
-    const newNestedSidecarPaths = fixture.replacementCapabilityGate.newPaths
-      .filter(ref => ref.startsWith('nested:'))
-      .map(ref => ref.slice('nested:'.length))
-      .sort();
-    const rawNestedFull = deriveCommittedDelta(ROOT, fixture.partition1.diffBaselines.nested, 'HEAD');
-    const actualNestedFull = rawNestedFull.filter(path => !newNestedSidecarPaths.includes(path));
-    expect(deriveCommittedDelta(ROOT, nestedP1.base, nestedP1.terminal)).toEqual(expectedNestedP1);
-    expect(newNestedSidecarPaths).toEqual([
-      'tests/fixtures/cp061-state-manager-replacement-contract.json',
-      'tests/fixtures/state-manager-replacement-witness.ts',
-      'tests/integration/state-manager-replacement-capability.test.ts',
-    ]);
-    expect(actualNestedFull).toEqual(expectedNestedFull);
-    expect(actualNestedFull).toContain('tests/fixtures/cp061-traceability.json');
-    expect(actualNestedFull).toContain('tests/static/state-management-traceability.test.ts');
-    expect(actualNestedFull).toContain('tests/static/state-management-transition.test.ts');
-    expect(rawNestedFull.filter(path => !newNestedSidecarPaths.slice(0, 2).includes(path))).not.toEqual(expectedNestedFull);
-    expect([...actualNestedFull, 'tests/fixtures/unapproved-sidecar-extra.json'].sort()).not.toEqual(expectedNestedFull);
-
-    const deployedDirty = deriveScopedDirtyPaths(DEPLOYED_ROOT, deployedP4.changedPaths!);
-    const deployedState: AcceptedDeployedBoundaryRuntimeState = {
-      observedBase: deployedP4.base,
-      observedTerminal: gitText(DEPLOYED_ROOT, ['rev-parse', deployedP4.terminal]),
-      actualCommits: deriveAcceptedCommits(DEPLOYED_ROOT, deployedP4),
-      actualChangedPaths: deriveCommittedDelta(DEPLOYED_ROOT, deployedP4.base, deployedP4.terminal),
-      currentHead: gitText(DEPLOYED_ROOT, ['rev-parse', 'HEAD']),
-      baseAncestorOfTerminal: isAncestor(DEPLOYED_ROOT, deployedP4.base, deployedP4.terminal),
-      headDescendsTerminal: isAncestor(DEPLOYED_ROOT, deployedP4.terminal, 'HEAD'),
-      scopedIndexClean: deployedDirty.index.length === 0,
-      scopedWorktreeClean: deployedDirty.worktree.length === 0,
-    };
-    expect(deployedP4.base).toBe(fixture.authoritative.partition1StartHeads.deployed);
-    expect(deployedP4.changedPaths).toHaveLength(27);
-    expect(validateAcceptedDeployedBoundary(deployedP4, deployedState)).toEqual([]);
   });
 
   test('hermetically rejects deployed historical boundary tip/path/ancestry/head drift while allowing descendant corrections', () => {
@@ -2136,80 +2013,6 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
       .toContain('dirty-project-worktree:testing');
   });
 
-  test('holds an independent exact active-surface inventory and finding ownership schema', () => {
-    const inventory = fixture.activeSurfaceInventory;
-    const refs = inventory.map(item => item.ref);
-    const gaps = new Set(fixture.currentExpectedPreSyncGapIds);
-    expect(new Set(refs).size).toBe(refs.length);
-
-    for (const item of inventory) {
-      parseQualifiedRef(item.ref);
-      expect(item.surfaceKind.trim().length).toBeGreaterThan(0);
-      expect(item.scannerRules.length).toBeGreaterThan(0);
-      const exactOwners = new Set<string>();
-      for (const ruleId of item.scannerRules) {
-        const rule = fixture.expectedFindingOwnership[ruleId];
-        expect(rule).toBeDefined();
-        expect(rule!.expectedFinding.trim().length).toBeGreaterThan(12);
-        for (const owner of rule!.ownerGapIds) exactOwners.add(owner);
-      }
-      expect(item.owningGapIds).toEqual([...exactOwners]);
-      for (const owner of item.owningGapIds) expect(gaps.has(owner)).toBe(true);
-    }
-    expect(fixture.activeSurfaceOwnershipContract.linksImmutableAcrossModes).toBe(true);
-    expect(validateActiveOwnership('PreSync', fixture.rows, fixture.currentExpectedPreSyncGapIds, [])).toEqual([]);
-    const ownerIds = new Set(inventory.flatMap(item => item.owningGapIds));
-    const readinessRows = fixture.rows.map(row => ownerIds.has(row.id) ? { ...row, status: 'implemented' as Status } : row);
-    const concreteEvidence = fixture.finalizationEvidenceContract.requiredEvidence.map((item, index) => ({
-      requirementId: item.requirementId,
-      evidenceSha256: (index + 1).toString(16).padStart(64, '0'),
-    }));
-    expect(validateActiveOwnership('Readiness', readinessRows, [], concreteEvidence)).toEqual([]);
-    const deferredOwnerRows = readinessRows.map(row => row.id === 'A-01' ? { ...row, status: 'deferred-pre-sync' as Status } : row);
-    expect(validateActiveOwnership('Readiness', deferredOwnerRows, [], concreteEvidence)).toContain('readiness-owner-not-green:A-01');
-    expect(validateActiveOwnership('Readiness', readinessRows, [], concreteEvidence.filter(item => item.requirementId !== 'A-01')))
-      .toContain('readiness-owner-missing-evidence:A-01');
-
-    for (const required of [
-      'nested:src/plugin/config.ts',
-      'nested:src/plugin/session.ts',
-      'nested:src/types.ts',
-      'nested:src/prompts/compaction/sams-aware.md',
-      'nested:src/prompts/compaction/standard-acf.md',
-      'nested:src/prompts/compaction/fresh-perspective.md',
-      'parent:sams-opencode-config/installation.md',
-      'parent:sams-opencode-config/initial-migration.md',
-      'parent:sams-opencode-config/rollback.md',
-      'parent:sams-opencode-config/AGENTS-sections/state-management.md',
-      'deployed:AGENTS.md',
-      'deployed:command/project-state-evolve.md',
-      'mirror:config/agent/state-manager.md',
-      'mirror:config/plugin/acf-compaction.ts',
-      'parent:Artifacts_Agents/proposal/archived/CP-061-sams-only-state-management-transition.md',
-      'parent:Artifacts_Agents/tests/cp061/pre-sync-baseline.json',
-      'parent:Artifacts_Agents/tests/cp061/finalization-evidence.json',
-    ]) expect(refs).toContain(required);
-
-    expect(inventory.find(item => item.ref === 'nested:src/migration/bootstrap.ts')).toMatchObject({
-      scannerRules: ['fresh-bootstrap'],
-      owningGapIds: ['A-01'],
-    });
-
-    const canonicalLayers = ['base', 'state-update', 'setup', 'onboarding'];
-    for (const layer of canonicalLayers) {
-      expect(refs).toContain(`nested:src/prompts/system-instructions/${layer}.md`);
-      expect(refs).toContain(`parent:sams-opencode-config/system-instructions/${layer}.md`);
-    }
-    const inventoryProjectTargets = inventory
-      .filter(item => item.surfaceKind.startsWith('project-target'))
-      .map(item => item.ref)
-      .sort();
-    const lockedProjectTargets = fixture.projectTargetBaselines
-      .map(record => `cohort:${record.project}/${record.targetPath}`)
-      .sort();
-    expect(inventoryProjectTargets).toEqual(lockedProjectTargets);
-  });
-
   test('keeps status truth, dynamic gap ledgers, and pre-terminal sequencing coherent', () => {
     const computedGaps = fixture.rows
       .filter(row => row.status === 'split-live-gate' || row.status === 'deferred-pre-sync')
@@ -2247,151 +2050,6 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     expect(fixture.closeoutContract.finalGreen).toBe(false);
     expect(fixture.closeoutContract.authorizedLiveStateUpdates).toBe(1);
     expect(fixture.closeoutContract.terminalImmutability).toContain('state-manager return is terminal evidence');
-  });
-
-  test('freezes historical replacement sidecars without letting their old blockers govern current retirement', () => {
-    const gate = fixture.replacementCapabilityGate;
-    const correction = fixture.sourceDefectCorrectionGate;
-    const roots = { nested: ROOT, parent: PARENT_ROOT, deployed: DEPLOYED_ROOT } as const;
-    const gitPaths = (root: string, args: string[]): string[] => gitText(root, args)
-      .split(/\r?\n/u).filter(Boolean).map(path => path.replace(/\\/gu, '/')).sort();
-    const dirtyPaths = (root: string, expectedPaths: string[]): string[] => [...new Set([
-      ...gitPaths(root, ['diff', '--no-renames', '--cached', '--name-only', '--diff-filter=ACDMRTUXB', '--', ...expectedPaths]),
-      ...gitPaths(root, ['diff', '--no-renames', '--name-only', '--diff-filter=ACDMRTUXB', '--', ...expectedPaths]),
-      ...gitPaths(root, ['ls-files', '--others', '--exclude-standard', '--', ...expectedPaths]),
-    ])].sort();
-
-    expect(gate.schemaVersion).toBe(5);
-    expect(gate.status).toBe('BLOCKED_BEHAVIORAL_PROOF');
-    expect(gate.sourceBehaviorChanged).toBe(true);
-    expect(gate.schemaSelectDirectSamsSqlAccepted).toBe(true);
-    expect(gate.schemaInsertDirectSamsSqlAccepted).toBe(true);
-    expect(gate.schemaTransportNormalization).toBe('none');
-    expect(gate.historicalFindingStatuses).toEqual({
-      'B-01': 'VERIFIED_FIX', 'B-02': 'VERIFIED_FIX', 'B-03': 'OPEN_BLOCKER', 'B-04': 'OPEN_BLOCKER',
-    });
-    expect(gate.confirmedBlockerIds).toEqual(['B-03', 'B-04']);
-    expect(Object.values(gate.sourceDefectStatuses)).toEqual([
-      'VERIFIED_FIX', 'VERIFIED_FIX', 'VERIFIED_FIX', 'VERIFIED_FIX', 'VERIFIED_FIX',
-    ]);
-
-    const historical = gate.acceptedSidecarBoundary;
-    expect(historical).toMatchObject({
-      schemaVersion: 1,
-      status: 'accepted-historical',
-      diffMode: 'no-renames',
-      currentHeadPolicy: 'accepted-commit-or-descendant',
-      scopeSeparation: {
-        preSyncProjectionMembership: false,
-        cp061RowsGapsMapsMembership: false,
-        cp061CumulativeMapsMembership: false,
-      },
-    });
-    for (const owner of ['nested', 'parent'] as const) {
-      const boundary = historical.owners[owner];
-      expect(boundary.acceptedCommit).toMatch(/^[0-9a-f]{40}$/u);
-      expect(gitPaths(roots[owner], ['show', '--format=', '--no-renames', '--name-only', '--diff-filter=ACDMRTUXB', boundary.acceptedCommit, '--']))
-        .toEqual([...boundary.expectedPaths].sort());
-      expect(isAncestor(roots[owner], boundary.acceptedCommit, 'HEAD')).toBe(true);
-    }
-    expect(historical.owners.nested.acceptedCommit).toBe('03e0b4989e1f636e7a6341b88682e7b94aa40e90');
-    expect(historical.owners.parent.acceptedCommit).toBe('642c76db08497076f40991b31ac39c8fda51c9d7');
-
-    expect(correction).toMatchObject({
-      schemaVersion: 1,
-      status: 'pending-or-tip',
-      disposition: 'bounded-source-defect-correction',
-      scopeSeparation: {
-        preSyncProjectionMembership: false,
-        cp061RowsGapsMapsMembership: false,
-        cp061CumulativeMapsMembership: false,
-        expectedRowCountUnchanged: 86,
-        expectedPreSyncGapCountUnchanged: 37,
-        immutableMechanicalReceiptChanged: false,
-      },
-    });
-    expect(correction.newPaths).toEqual([
-      'nested:tests/read/sams-schema-examples.test.ts',
-      'parent:Artifacts_Agents/tests/cp061/2026-07-17T20-58-59-06-00_state-manager-source-defect-correction/correction-receipt.json',
-      'parent:Artifacts_Agents/tests/cp061/2026-07-17T20-58-59-06-00_state-manager-source-defect-correction/report.md',
-    ]);
-    const qualified = {
-      nested: correction.nestedPaths.map(ref => ref.slice('nested:'.length)),
-      parent: correction.parentPaths.map(ref => ref.slice('parent:'.length)),
-      deployed: correction.deployedPaths.map(ref => ref.slice('deployed:'.length)),
-    };
-    for (const owner of ['nested', 'parent', 'deployed'] as const) {
-      const boundary = correction.pendingOrTipBoundary.owners[owner];
-      expect(boundary.acceptedBase).toBe(correction.authorizedStartingHeads[owner]);
-      expect(qualified[owner]).toEqual(boundary.expectedPaths);
-      expect(isAncestor(roots[owner], boundary.acceptedBase, 'HEAD')).toBe(true);
-      const dirty = dirtyPaths(roots[owner], boundary.expectedPaths);
-      if (dirty.length > 0) {
-        expect(dirty).toEqual([...boundary.expectedPaths].sort());
-      } else {
-        expect(gitPaths(roots[owner], ['show', '--format=', '--no-renames', '--name-only', '--diff-filter=ACDMRTUXB', 'HEAD', '--']))
-          .toEqual([...boundary.expectedPaths].sort());
-        expect(isAncestor(roots[owner], boundary.acceptedBase, 'HEAD^')).toBe(true);
-      }
-    }
-
-    const computedGaps = fixture.rows
-      .filter(row => row.status === 'split-live-gate' || row.status === 'deferred-pre-sync')
-      .map(row => row.id);
-    expect(fixture.rows).toHaveLength(86);
-    expect(computedGaps).toHaveLength(35);
-    expect(fixture.currentExpectedPreSyncGapIds).toEqual(computedGaps);
-    expect(rowsById.get('C-12')!.status).toBe('implemented');
-    expect(rowsById.get('T-18')!.status).toBe('implemented');
-    expect(fixture.currentExpectedPreSyncGapIds).not.toContain('C-12');
-    expect(fixture.currentExpectedPreSyncGapIds).not.toContain('T-18');
-
-    const projection = JSON.stringify(fixture.preSyncProjection);
-    expect(projection).not.toContain('replacementCapabilityGate');
-    expect(projection).not.toContain('sourceDefectCorrectionGate');
-    expect(canonicalSha256(fixture.preSyncProjection)).toBe('804b1f2fb077b754996c40e875cf532167f9d2449a491a383949c8be6e45673b');
-    const fullMaps = {
-      nested: Object.keys(fixture.partition1.fullImplementationChangedFileRequirements.nested),
-      parent: Object.keys(fixture.partition1.fullImplementationChangedFileRequirements.parent),
-    };
-    for (const ref of correction.newPaths) {
-      const parsed = parseQualifiedRef(ref);
-      if (parsed.repo === 'nested' || parsed.repo === 'parent') expect(fullMaps[parsed.repo]).not.toContain(parsed.path);
-    }
-
-    const historicalReceipt = resolve(PARENT_ROOT, gate.evidenceRoot.slice('parent:'.length), 'mechanical-capability-receipt.json');
-    const historicalReport = resolve(PARENT_ROOT, gate.evidenceRoot.slice('parent:'.length), 'report.md');
-    expect(createHash('sha256').update(readFileSync(historicalReceipt)).digest('hex'))
-      .toBe('5e6dd678d176098079df0c8b4b949e28b4f1a1f7441c3b6e6eb5af67d8fde233');
-    expect(createHash('sha256').update(readFileSync(historicalReport)).digest('hex'))
-      .toBe('fa3fe2ed79a7dd378b922c83015cb80b734fea6855f6b9b8a396524ad93ae4ac');
-
-    const independentContract = JSON.parse(
-      read(resolve(ROOT, 'tests/fixtures/cp061-state-manager-replacement-contract.json')),
-    ) as {
-      schemaVersion: number;
-      gateVerdict: string;
-      assurance: string;
-      requirementMap: Record<string, string[]>;
-      blockers: Array<{ id: string; status: 'VERIFIED_FIX' | 'OPEN_BLOCKER' }>;
-      agentPerformanceDualOutput: { sourceDefects: Array<{ id: string; status: 'VERIFIED_FIX'; maintenanceSubfinding: boolean }> };
-      verifiedAuditFindings: Array<{ id: string }>;
-      observationContract: { oracle: { consumesWitnessResult: boolean } };
-    };
-    expect(independentContract.schemaVersion).toBe(5);
-    expect(independentContract.gateVerdict).toBe(gate.status);
-    expect(independentContract.assurance).toBe(gate.assurance);
-    expect(Object.keys(independentContract.requirementMap).sort()).toEqual([...gate.executableRequirementIds].sort());
-    expect(Object.fromEntries(independentContract.blockers.map(item => [item.id, item.status])))
-      .toEqual(gate.historicalFindingStatuses);
-    expect(independentContract.blockers.filter(item => item.status === 'OPEN_BLOCKER').map(item => item.id))
-      .toEqual(gate.confirmedBlockerIds);
-    expect(Object.fromEntries(independentContract.agentPerformanceDualOutput.sourceDefects.map(item => [item.id, item.status])))
-      .toEqual(gate.sourceDefectStatuses);
-    expect(independentContract.agentPerformanceDualOutput.sourceDefects.slice(2).every(item => item.maintenanceSubfinding)).toBe(true);
-    for (const id of Object.keys(gate.sourceDefectStatuses)) expect(JSON.stringify(independentContract.requirementMap)).not.toContain(id);
-    expect(independentContract.verifiedAuditFindings.map(finding => finding.id)).toEqual(gate.verifiedAuditFindingIds);
-    expect(independentContract.observationContract.oracle.consumesWitnessResult).toBe(false);
   });
 
   test('retains fresh-no-markdown and exact focused C-01/C-02/C-11/T-33 surfaces', () => {
@@ -2445,63 +2103,26 @@ describe('CP-061 canonical-to-staging synchronization contract', () => {
     for (const ref of localIdentitySkillRefs) expect(existsSync(localQualifiedPath(ref))).toBe(false);
   });
 
-  test('corrected assets are three-location exact with only the deployed manager model exception', () => {
+  test('corrected source and staging assets preserve live fallback and assessment guidance', () => {
     const correctedIds = ['state-manager', 'fallback-state-update', 'sams-schema'];
     const corrected = correctedIds.map(id => fixture.managedAssetThreeLocationMap.find(asset => asset.id === id));
     expect(corrected.every(Boolean)).toBe(true);
-    const withoutModel = (content: string): string => content
-      .replace(/^model_profiles:\r?\n(?:[ \t]+[^\n]*\n)*/mu, '')
-      .split('\n')
-      .filter(line => !/^(model|variant):/u.test(line))
-      .join('\n');
-
     for (const asset of corrected) {
       const canonicalPath = localQualifiedPath(asset!.canonical);
       const stagingPath = localQualifiedPath(asset!.staging);
-      const deployedPath = resolve(DEPLOYED_ROOT, parseQualifiedRef(asset!.deployed).path);
       const canonical = read(canonicalPath);
       const staging = read(stagingPath);
       expect(staging).toBe(canonical);
       if (asset!.id === 'state-manager') {
-        // CP-stm-112: a deployed manager may differ from the bundle only by the user controls and
-        // undeclared fields the shared resolver preserves. An owned installer fixture checks that;
-        // an ambient deployed copy cannot. These lines record the shipped recommended default.
         expect(matter(canonical).data.model_profiles).toEqual(profiles);
         expect(matter(staging).data.model_profiles).toEqual(profiles);
-        const owned = mkdtempSync(resolve(tmpdir(), 'cp112-traceability-'));
-        try {
-          mkdirSync(resolve(owned, 'agent'), { recursive: true });
-          const prior = readFileSync(canonicalPath, 'utf8')
-            .replace('You are state-manager', 'You were state-manager')
-            .replace(/^model_profiles:\r?\n(?:[ \t]+[^\n]*\n)*/mu, 'model: test/custom\r\n')
-            .replace(/^(mode: subagent\r?\n)/mu, '$1disable: true\ntop_p: 0.5\ntemperature: 0.3\n');
-          writeFileSync(resolve(owned, 'agent/state-manager.md'), prior);
-          installTemplates(owned, resolve(ROOT, 'src/templates'));
-          const installed = read(resolve(owned, 'agent/state-manager.md')).split('\n');
-          const preserved = /^(model|disable|top_p):/u;
-          expect(installed.filter(line => !preserved.test(line))).toEqual(withoutModel(canonical).split('\n'));
-          for (const line of ['model: test/custom', 'disable: true', 'top_p: 0.5']) expect(installed).toContain(line);
-        } finally {
-          rmSync(owned, { recursive: true, force: true });
-        }
         expect(canonical).toContain('before any markdown preflight, access, or persistence, you MUST load `/fallback-state-update`');
-      } else {
-        expect(read(deployedPath)).toBe(canonical);
       }
     }
 
     const fallback = read(localQualifiedPath(corrected[1]!.canonical));
     expect(fallback).toContain('Apply changes through the available, authorized file-editing capability; never use Git checkout or restore as the writer.');
     expect(fallback).not.toContain('mcp_edit');
-
-    const stateUpdater = resolve(DEPLOYED_ROOT, 'agent/state-updater.md');
-    const deployedConfig = resolve(DEPLOYED_ROOT, 'opencode.json');
-    const deployedIcm = resolve(DEPLOYED_ROOT, 'icm.jsonc');
-    const deployedAgents = resolve(DEPLOYED_ROOT, 'AGENTS.md');
-    expect(existsSync(stateUpdater)).toBe(false);
-    for (const activeDiscoverySurface of [deployedConfig, deployedIcm, deployedAgents]) {
-      expect(read(activeDiscoverySurface)).not.toMatch(/state-updater/iu);
-    }
 
     const historicalStateUpdate = read(resolve(ROOT, 'src/templates/skills/sams-state-update/SKILL.md'));
     const historicalSchema = read(resolve(ROOT, 'src/templates/skills/sams-schema/SKILL.md'));
@@ -2532,19 +2153,16 @@ describe('CP-061 canonical-to-staging synchronization contract', () => {
     // The bounded vocabulary and its nullability keep their single home in the schema skill.
     expect(historicalSchema).toContain('`principal`, `partner`, `associate`, `assistant`, `state-manager`, `acf-explorer` (nullable)');
 
-    // State-Manager is the surface that admits or nulls the reported role, and that sources
-    // identity from the session and delegation record rather than from narrative prose.
-    const managerBody = read(resolve(ROOT, 'src/templates/agent/state-manager.md'));
-    expect(managerBody).toContain('source `agent_id` from the session and delegation record');
-    expect(managerBody).toContain('set `agent_role` to a framework-established role when the vocabulary in `/sams-schema` admits it and NULL otherwise');
+    // Pattern 9 is the current home of assessment identity and role handling.
+    expect(historicalSchema).toContain('source `agent_id` from the session and delegation record');
+    expect(historicalSchema).toContain('set `agent_role` to a framework-established role when the vocabulary in the `session_agents` table above admits it and omit it otherwise');
     for (const ref of fixture.identitySkillAbsence) {
       const parsed = parseQualifiedRef(ref);
       if (parsed.repo === 'nested' || parsed.repo === 'parent') expect(existsSync(localQualifiedPath(ref))).toBe(false);
-      if (parsed.repo === 'deployed') expect(existsSync(resolve(DEPLOYED_ROOT, parsed.path))).toBe(false);
     }
   });
 
-  test('staging operator documents state the adopted, migration, fallback, and updater transition contract', () => {
+  test('staging operator documents state the adoption, migration, and fallback authority boundaries', () => {
     const stagingRoot = resolve(PARENT_ROOT, 'sams-opencode-config');
     const installation = read(resolve(stagingRoot, 'installation.md'));
     const initialMigration = read(resolve(stagingRoot, 'initial-migration.md'));
@@ -2560,16 +2178,11 @@ describe('CP-061 canonical-to-staging synchronization contract', () => {
 
     expect(installation).toMatch(/four dynamically delivered system layers/iu);
     for (const layer of ['Base', 'State-update', 'Setup', 'Onboarding']) expect(installation).toContain(layer);
-    expect(installation).toContain('ten managed installer assets');
     expect(installation).toContain('skills/sams-backup-restore/SKILL.md');
     expect(installation).toContain('skills/sams-state-update/references/working-model-curation.md');
     expect(installation).toContain('CP-039 write-tool restrictions apply whether `hook_enabled` is `true` or `false`');
-    expect(installation).toContain('CP-061 Milestone 2 hard-removed State-Updater from both OpenCode discovery paths');
     expect(installation).toContain('Do not recreate the retired agent or its permissions');
-    // CP-stm-112: operators learn the same-window registration, the opt-out and the exact failure notice.
-    expect(installation).toContain('**Same-window state-manager registration (CP-stm-112).**');
-    expect(installation).toContain('`state_manager_definition: "external"`');
-    expect(installation).toContain(STATE_MANAGER_DELIVERY_FAILURE);
+    expect(installation).toContain('`state_manager_definition: "external"`'); // Still used by native registration.
 
     expect(initialMigration).toContain('State Transition Hold');
     expect(initialMigration).toContain('PASS — adopted validation succeeds');
@@ -2593,7 +2206,6 @@ describe('CP-061 canonical-to-staging synchronization contract', () => {
     expect(stateManagement).toContain('State updates go through `state-manager` using `markdown_legacy`');
     expect(stateManagement).toContain('Only manifest-listed project paths may be transformed');
     expect(stateManagement).toContain('State Transition Hold');
-    expect(stateManagement).toContain('CP-061 Milestone 2 hard-removed State-Updater from both OpenCode discovery paths');
     expect(stateManagement).toContain('Milestone 3 owns project-cohort transformation');
     expect(activeOperatorDocs).not.toMatch(/staging-only partition|Later authorized retirement|remains discoverable/iu);
 

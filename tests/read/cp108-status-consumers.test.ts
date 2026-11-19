@@ -82,6 +82,7 @@ test.skipIf(process.platform !== 'win32')('G-REGRESS gate: an unswitched project
   const without = await status(db, { provider: nomic(), config: null });
   expect(JSON.stringify(withContext)).toBe(JSON.stringify(without));
   expect(withContext.vector_provenance.consumers).toBeUndefined();
+  expect(withContext.session_index).not.toHaveProperty('embedding_status_of');
   expect(JSON.stringify(withContext.vector_provenance.tables)).not.toContain('"role"');
   expect(withContext.embedding_service.models).toBeUndefined();
   // Control on the same path: the computer selecting the 8B puts a second model in play.
