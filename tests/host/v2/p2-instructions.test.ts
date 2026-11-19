@@ -1,8 +1,9 @@
-/** CP-stm-107 N2: v1 byte preservation against the independently owned N+2.1 control. */
+/** CP-stm-107 N2: instruction composition and the retained N+2.1 byte controls. */
 import { afterEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { SystemInstructionHandler } from '../../../src/plugin/system-instructions.js';
+import { loadBaseInstructions, loadSamsCheckInstructions, loadSetupInstructions } from '../../../src/prompts/loader.js';
 import {
   instructionCases, instructionFixture, PENDING_ID, SESSION_ID, setPending, setStartFit,
   type InstructionCase,
@@ -58,17 +59,24 @@ test('N2 CP119 Maintenance is the field-exact fact suffix, not stable rules; its
   }
 });
 
-describe('P2-T9 v1 N+2.1 frozen-control byte oracle', () => {
+describe('P2-T9 instruction composition and retained N+2.1 oracle', () => {
   for (const fixture of instructionCases) for (const pending of [false, true]) for (const fit of [false, true]) {
     test(`${fixture.name}/pending=${pending}/fit=${fit}`, () => {
       const { db, handler } = setup(fixture, pending, fit);
       const combined = handler.getInstructions(fixture.agent, fixture.subagent, SESSION_ID);
-      const expected = new BuildNInstructions(db, { ...BUILD_N_DEFAULTS, state_update_agents: [...fixture.agents] })
-        .getInstructions(fixture.agent, fixture.subagent, SESSION_ID);
-      console.log('BN_INSTRUCTION_ORACLE', JSON.stringify({ case: fixture.name, pending, fit,
-        sha256: expected === null ? null : createHash('sha256').update(expected).digest('hex'),
-        bytes: expected === null ? 0 : Buffer.byteLength(expected) }));
-      expect(combined).toBe(expected);
+      if (fixture.name === 'setup') {
+        // Setup now describes v2 only. Check its composition, not equality to retired v1 text.
+        expect(combined).toBe([
+          loadBaseInstructions(), loadSamsCheckInstructions(), loadSetupInstructions(), `Your session ID: ${SESSION_ID}`,
+        ].join('\n\n'));
+      } else {
+        const expected = new BuildNInstructions(db, { ...BUILD_N_DEFAULTS, state_update_agents: [...fixture.agents] })
+          .getInstructions(fixture.agent, fixture.subagent, SESSION_ID);
+        console.log('BN_INSTRUCTION_ORACLE', JSON.stringify({ case: fixture.name, pending, fit,
+          sha256: expected === null ? null : createHash('sha256').update(expected).digest('hex'),
+          bytes: expected === null ? 0 : Buffer.byteLength(expected) }));
+        expect(combined).toBe(expected);
+      }
 
       // Exercise a cold split path, not just the combined getter's cached result.
       const split = setup(fixture, pending, fit).handler;
