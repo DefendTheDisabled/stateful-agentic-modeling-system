@@ -81,7 +81,7 @@ export { startMCPBridge } from './plugin/mcp-bridge.js';
 
 // Session Access Layer (§5.8)
 export {
-  openSessionDb, sessionList, sessionRead, sessionSearch, sessionInfo,
+  sessionList, sessionRead, sessionSearch, sessionInfo,
 } from './session/session-access.js';
 export {
   processSessionBatch, indexSessionPart, chunkMessage, generateContentPreview, cleanupOrphanedEmbeddings,

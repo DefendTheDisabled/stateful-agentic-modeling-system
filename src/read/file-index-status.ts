@@ -53,7 +53,7 @@ export function fileIndexStatus(db: Database, ownConfig?: Partial<FileScopeConfi
       : state.exception_files !== null && state.exception_bound !== null && state.exception_files > state.exception_bound
         ? { switch_deferral: 'Source exceptions exceed the automatic-switch bound; restore access or deliberately exclude affected sources after inspecting the examples.' } : {}),
     examples, vector_cleanup_pending: state.vector_cleanup_pending,
-    vector_progress: 'See vector_provenance for per-space file coverage; source readiness does not establish inference completion.',
+    vector_progress: 'See vector_provenance for per-space file coverage and refusals; source readiness does not establish inference completion. unembeddable_chunks describes only the nomic family.',
     // CP-stm-111 v0.5.1: pieces the model cannot read (refused before inference); still found by words.
     unembeddable_chunks: unembeddableCounts(db, 'vec_project_files'),
     ...(state.reason ? { reason: state.reason } : {}),

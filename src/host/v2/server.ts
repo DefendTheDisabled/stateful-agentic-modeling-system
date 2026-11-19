@@ -2,7 +2,7 @@ import type { Context, Plugin } from '@sams/opencode-v2';
 import type { EmbeddingProvider } from '../../types.js';
 import { initializePlugin, shutdownPlugin, type SAMSPluginState } from '../../plugin/index.js';
 import { Activation } from './activation.js';
-import { capabilities, INDEXING_INACTIVE } from './capabilities.js';
+import { capabilities } from './capabilities.js';
 import { resolveConfig, type ConfigSource } from '../../plugin/config.js';
 import { admitStoredSchemas } from './admission.js';
 import { configuredModelAbsence } from './model-availability.js';
@@ -45,7 +45,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     activation.own('session-bulk-reader',()=>bulk.close());
     let nativeRunner: SessionIndexRunner | undefined;
     const sessionRuntime=host.sessionRuntime!;
-    host.sessionRuntime=input=>{ const value=sessionRuntime(input); nativeRunner=value.runner; delete value.unavailable; return value; };
+    host.sessionRuntime=input=>{ const value=sessionRuntime(input); nativeRunner=value.runner; return value; };
     // Cross-project write targets now close with their last call-scoped holder. Cleanup drains this activation's
     // calls before shutdown; a module-wide close here would instead invalidate a peer Location's live hold.
     host.releaseTargetCache = () => {};

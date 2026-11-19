@@ -54,7 +54,7 @@ export type OutageSelector = keyof typeof TOASTS;
 export const PLUGIN_OPTION_NAMES = ['projectRoots', 'projectRootsExclude', 'federationRoot', 'stateManager'] as const;
 export type PluginOptionName = (typeof PLUGIN_OPTION_NAMES)[number];
 export interface Toast { readonly title: string; readonly message: string; readonly variant: 'info' | 'warning'; readonly duration: number }
-export interface Outage {
+export type Outage = {
   readonly location: LocationRef;
   readonly scope: 'realm' | 'local';
   readonly sessionID?: string;
@@ -62,7 +62,7 @@ export interface Outage {
   readonly selector: OutageSelector;
   readonly invalidOptions?: readonly PluginOptionName[];
   readonly setupAction?: string;
-}
+};
 export function outageToast(event: Outage): Toast {
   const toast = TOASTS[event.selector];
   if (event.selector === 'entered:operator_change' && event.setupAction) return { ...toast, message: event.setupAction };

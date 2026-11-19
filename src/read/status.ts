@@ -562,7 +562,11 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       ...(vectorError ? { vector_error: vectorError } : {}),
       session_numbers_ahead: sessionNumbersAhead, ...(sessionNumbersError ? { session_numbers_error: sessionNumbersError } : {}) },
     maintenance, session_index: { session_embedding_cursor: value('session_embedding_cursor'),
-      by_embedding_status: sessionCounts, last_run: lastRun,
+      by_embedding_status: sessionCounts,
+      ...(sessionLegacy === 'active' ? {} : { embedding_status_of: sessionLegacy === 'unused'
+        ? "nomic's legacy family; these statuses are no longer maintained for embedding progress. See vector_provenance.consumers for the active family."
+        : `nomic's family, ${sessionLegacy === 'retained' ? 'kept for rollback' : 'being made again'}; the active family is in vector_provenance.consumers` }),
+      last_run: lastRun,
       last_full_run: lastFullRun, scope: sessionScopeStatus(db, anomalies),
       ...(native ? { indexing: native.sessionIndexing } : {}),
       ...(deps.statusHostView?.sessionReconciliation ? { v2_reconciliation: deps.statusHostView.sessionReconciliation(db) } : {}) },

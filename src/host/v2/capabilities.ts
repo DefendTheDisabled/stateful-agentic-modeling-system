@@ -35,8 +35,6 @@ export interface SamsHostCapabilities {
   modelWork?: boolean;
 }
 
-export const INDEXING_INACTIVE = 'Session indexing is not yet available on OpenCode v2; existing session indexes are read-only.';
-
 /** Native history readers are separate. Never run the v1 discovery, indexer or tripwire. */
 export function capabilities(activation: Activation, configureDebug: (config: SamsConfig) => void): SamsHostCapabilities {
   // CP-stm-132 D: registered in the realm's corpus registry under this activation; its release at Cleanup removes the entry.
@@ -51,7 +49,6 @@ export function capabilities(activation: Activation, configureDebug: (config: Sa
       // Dormant legacy latch for shared internals; the typed native status view replaces it.
       pipeline: createLivenessState(),
       runner: { start: () => 'skipped_no_session_db', whenIdle: () => Promise.resolve(), resumePending: () => Promise.resolve(0) },
-      unavailable: INDEXING_INACTIVE,
     }),
     installTemplates: () => {}, // Native registrations replace the v1 installer.
     readiness: {

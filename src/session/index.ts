@@ -6,7 +6,6 @@
  */
 
 export {
-  openSessionDb,
   resolveOpenCodeDbPath,
   resolveOpenCodeProjectId,
   getLatestUserAgent,

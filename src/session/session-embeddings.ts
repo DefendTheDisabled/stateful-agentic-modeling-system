@@ -43,6 +43,7 @@ import {
   recordCustody,
   SESSION_DIRECTORY_SQL,
   type Admission,
+  type HostSessionFacts,
   type SessionOwnership,
 } from './session-directory.js';
 
@@ -548,6 +549,14 @@ function classifyMessageHead(head: MessageHead, roleNotice: MessageRoleNotice): 
   };
 }
 
+/** Retained v1 indexing reads its own host facts; the shared admission rule never opens host history. */
+function admitLegacySession(samsDb: Database, sessionDb: Database, sessionId: string, ownership: SessionOwnership): Admission {
+  const row = ownership.sourceKey
+    ? sessionDb.query<HostSessionFacts, [string]>(SESSION_DIRECTORY_SQL).get(sessionId)
+    : null;
+  return admitSession(samsDb, sessionId, ownership, row);
+}
+
 /**
  * CP-stm-094 E: a session's admission, re-read inside each slice (audit S1: membership is
  * re-checked after every yield) and cached for the slice only. Replaces the repository-id
@@ -562,7 +571,7 @@ function admissionFor(
 ): Admission {
   let admission = cache.get(sessionId);
   if (admission === undefined) {
-    admission = admitSession(samsDb, sessionDb, sessionId, ownership);
+    admission = admitLegacySession(samsDb, sessionDb, sessionId, ownership);
     cache.set(sessionId, admission);
   }
   return admission;
@@ -1156,7 +1165,7 @@ export function indexSessionPageSync(options: {
     const head = readMessageHead(sessionDb, first.message_id);
     if (
       head && isOversized(head)
-      && admitSession(samsDb, sessionDb, head.session_id, ownership).ok
+      && admitLegacySession(samsDb, sessionDb, head.session_id, ownership).ok
       && !messageHasIndexRows(samsDb, head.session_id, resolveMessagePosition(sessionDb, head.session_id, first.message_id, head.time_created))
     ) {
       page.prepared = { messageId: first.message_id, roleNotice: readMessageRoleNotice(sessionDb, first.message_id, head, onOversizedRead) };
@@ -1595,7 +1604,7 @@ export async function indexSessionPart(options: {
       mode: 'replace-if-changed',
       // CP-stm-094 E2/E3.4: admitted, and its certificate/source written, in the text transaction.
       custody: {
-        admit: () => admitSession(samsDb, sessionDb, part.sessionID, ownership),
+        admit: () => admitLegacySession(samsDb, sessionDb, part.sessionID, ownership),
         sourceKey: ownership.sourceKey,
       },
     });
@@ -1728,7 +1737,7 @@ export function createRealtimeIndexGate(options: {
     if (isActive && !isActive()) return false;
     if (!ownership) return false;
     try {
-      return admitSession(samsDb, sessionDb, sessionId, ownership).ok;
+      return admitLegacySession(samsDb, sessionDb, sessionId, ownership).ok;
     } catch {
       return false;
     }

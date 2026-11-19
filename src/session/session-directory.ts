@@ -668,15 +668,11 @@ export type Admission =
  */
 export function admitSession(
   samsDb: Database,
-  sessionDb: Database,
   sessionId: string,
   ownership: SessionOwnership,
-  facts?: HostSessionFacts | null,
+  row: HostSessionFacts | null,
 ): Admission {
   if (!ownership.sourceKey) return { ok: false, reason: 'no_source' };
-  const row = facts !== undefined
-    ? facts
-    : sessionDb.query<HostSessionFacts, [string]>(SESSION_DIRECTORY_SQL).get(sessionId);
   if (!row) return { ok: false, reason: 'gone' };
   const catalog = readCatalogRow(samsDb, sessionId);
   if (catalog?.directory_key) {

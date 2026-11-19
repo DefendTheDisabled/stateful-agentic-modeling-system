@@ -95,8 +95,10 @@ declare module '@sams/opencode-v2' {
     | { readonly type: 'shell'; readonly shellID: string; readonly command: string; readonly status: string; readonly exit?: number; readonly output?: unknown }
   );
   export interface StoredNotice { readonly producer: string; readonly key: string; readonly kind?: 'event' | 'context' }
+  /** The generated Promise SDK's JSON value shape for synthetic message metadata. */
+  type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
   export interface SyntheticInput {
-    sessionID: string; id?: string; text: string; description?: string; metadata?: Record<string, unknown>;
+    sessionID: string; id?: string; text: string; description?: string; metadata?: Readonly<Record<string, JsonValue>>;
     delivery?: 'steer' | 'queue'; resume?: boolean;
   }
   /** Promise synthetic unwraps the endpoint's sole data member. A waiting inbox item is NOT proof of a stored row. */

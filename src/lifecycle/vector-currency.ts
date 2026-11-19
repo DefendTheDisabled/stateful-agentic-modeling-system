@@ -6,6 +6,7 @@ import { ENTRY_TYPES } from '../types.js';
 import { EMBEDDING_BATCH_SIZE } from '../constants.js';
 import { missingProvenanceTriggers } from '../core/schema.js';
 import { vectorFamily, vectorFamilies, vectorFamilySourcesPresent } from '../embedding/vector-family.js';
+import { spaceFamilySetForTable } from '../embedding/space-families.js';
 import { embedDocumentAttributed, embedDocumentBatchAttributed } from '../write/embedding.js';
 import { cosineSimilarity } from '../utils/math.js';
 import { prepareDocumentInput } from '../embedding/text-preparation.js';
@@ -122,8 +123,11 @@ export async function auditVectorCurrency(db: Database, table: VectorTable,
   }
   if (result.interrupted) return result;
   // A complete row without provenance is an older writer's result, not a trusted vector.
+  // Compiled per-space leads derive 'complete' from provenance on this same (table, rowid),
+  // so their missing-provenance page cannot match. Skip the scan, not the final flag check.
   let sourceCursor = 0;
-  const sourceMaximum = db.query<{ id: number | null }, []>(`SELECT MAX(rowid) AS id FROM (${family.sourceRowidsSql})`).get()?.id ?? 0;
+  const sourceMaximum = spaceFamilySetForTable(table)?.lead === table ? 0
+    : db.query<{ id: number | null }, []>(`SELECT MAX(rowid) AS id FROM (${family.sourceRowidsSql})`).get()?.id ?? 0;
   while (!result.interrupted && sourceCursor < sourceMaximum) {
     if (stopped()) return result;
     const rows = db.query<{ id: number }, [string, number, number, number]>(`

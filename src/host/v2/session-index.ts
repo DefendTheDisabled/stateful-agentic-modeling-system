@@ -322,7 +322,7 @@ export function createSessionIndexer(
           await slice.maybeYield();
           continue;
         }
-        const initialAdmission = admitSession(db, host, session.id, ownership, source.facts(session.id));
+        const initialAdmission = admitSession(db, session.id, ownership, source.facts(session.id));
         if (!initialAdmission.ok) {
           const reason = initialAdmission.detail ?? initialAdmission.reason;
           const indexed = count(id);
@@ -349,7 +349,7 @@ export function createSessionIndexer(
           revision,
           signature,
           admit: () => {
-            const admission = admitSession(db, host, id, ownership, source.facts(id));
+            const admission = admitSession(db, id, ownership, source.facts(id));
             if (!admission.ok) throw new Error('native session lost custody');
             return admission;
           },

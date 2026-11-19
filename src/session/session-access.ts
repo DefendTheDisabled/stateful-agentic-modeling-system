@@ -1,8 +1,7 @@
 /**
  * Session Access Layer — Core Session Access Logic (§5.8)
  *
- * Opens and caches a read-only connection to OpenCode's session SQLite.
- * Implements the 4 session tool functions.
+ * Implements the session tools over supplied read-only host connections and SAMS's indexes.
  * Implements hybrid search (FTS5 from sams.db + vec0 from sams.db, fused via RRF).
  *
  * ⚠ OpenCode DB is READ-ONLY — SAMS never writes to it (§5.8, §2.6)
@@ -38,7 +37,6 @@ import { samsDebug } from '../core/debug.js';
 import { hostXdgDir } from '../plugin/config.js';
 import {
   allOnce,
-  bindSessionSource,
   catalogShape,
   directoryCandidateSql,
   getOnce,
@@ -55,11 +53,6 @@ import { searchMeaningVerdict } from '../core/search-scope.js';
 import { admitDatabaseFrom, admitRemoteDatabase } from '../core/remote-admission.js';
 import { anyNomicFamily, consumerReadTable, defaultReaderSpaceResolver, requestSpaceFor,
   type ReaderSpaceResolver, type RequestSpace } from '../embedding/space-readers.js';
-
-// ─── Module-level cached connection ────────────────────────────
-
-let cachedSessionDb: Database | null = null;
-let sessionDbAttempted = false;
 
 /**
  * Resolve the filesystem path to OpenCode's session DB.
@@ -83,50 +76,6 @@ export function resolveOpenCodeDbPath(environment: NodeJS.ProcessEnv = process.e
   if (!dataHome) return null;
 
   return join(dataHome, 'opencode', 'opencode.db');
-}
-
-/**
- * Discover and open read-only connection to OpenCode session DB.
- * Path: OPENCODE_DB override, else {XDG_DATA_HOME}/opencode/opencode.db
- * Opens lazily on first call, cached thereafter.
- * Returns null if DB not found or cannot be opened.
- *
- * ⚠ PRAGMA query_only = ON prevents accidental writes
- * ⚠ busy_timeout = 2000 prevents blocking on concurrent OpenCode writes
- */
-export function openSessionDb(): Database | null {
-  if (cachedSessionDb) return cachedSessionDb;
-  if (sessionDbAttempted) return null;
-
-  sessionDbAttempted = true;
-
-  const dbPath = resolveOpenCodeDbPath();
-  if (!dbPath) return null;
-
-  try {
-    const db = new Database(dbPath, { readonly: true });
-    db.exec('PRAGMA query_only = ON');
-    db.exec('PRAGMA busy_timeout = 2000');
-
-    // Verify the session table exists
-    const check = db.query<{ name: string }, []>(
-      "SELECT name FROM sqlite_master WHERE type='table' AND name='session'"
-    ).get();
-    if (!check) {
-      db.close();
-      return null;
-    }
-
-    // CP-stm-094 E2: the actual store address, captured at this open.
-    bindSessionSource(db, dbPath);
-    cachedSessionDb = db;
-    return db;
-  } catch (err) {
-    samsDebug.warn('session-access', `Cannot open OpenCode session DB at ${dbPath}`, {
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return null;
-  }
 }
 
 /** CP-stm-079 C-B3: OpenCode is the authority; absence/error never means root. */

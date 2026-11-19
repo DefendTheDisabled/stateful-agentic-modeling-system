@@ -32,7 +32,7 @@ export function noticeWriter(context: Context, sessionID: string, deps: HistoryD
   return { store, accepted };
 }
 
-/** No K2 policy input exists. Production always selects allow; refuse is only a fixture seam. */
+/** The context handler in work.ts reads the host's notices.requestOnly policy; absent policy defaults to allow. */
 export type NoticePolicy = 'allow' | 'refuse';
 export const tailMessage = (text: string) => ({ role: 'user', content: [{ type: 'text', text }] });
 

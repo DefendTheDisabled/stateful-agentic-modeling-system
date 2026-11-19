@@ -1831,6 +1831,8 @@ export interface ProjectStatusReport {
   session_index: {
     indexing?: StatusHostView['sessionIndexing'];
     session_embedding_cursor: string | null; by_embedding_status: Record<string, number>;
+    /** The legacy counts do not describe active embedding progress when sessions are off nomic. */
+    embedding_status_of?: string;
     /** Recorded health of the last run of any kind, not a claim about a run currently in progress. */
     last_run: SessionIndexRunHealth;
     /**
