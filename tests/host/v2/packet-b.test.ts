@@ -18,6 +18,9 @@ import { closeCachedTargetDbs, openFederation, openTargetDb } from '../../../src
 import { logMode3Retrievals } from '../../../src/plugin/tools.js';
 import { rateRetrieval } from '../../../src/read/feedback.js';
 import { parseStateUpdateAgents, SystemInstructionHandler } from '../../../src/plugin/system-instructions.js';
+import { loadSetupInstructions } from '../../../src/prompts/loader.js';
+import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
+import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';
 import { fixture } from './p1-fixtures.js';
 import { fakeHost } from './fake-host.js';
 import { fixture as stateFixture, federationFixture, seed, body, meta, UUID, OTHER } from '../../fixtures/cp084.js';
@@ -172,6 +175,38 @@ test('packet b config virtual fill matches successful v1 create/backfill across 
   writeFileSync(path, '{"backup_enabled":false}');
   resolveConfig(f.directory, f.environment);
   expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ backup_enabled: false, hook_enabled: true });
+});
+
+test('packet b native fresh home shows setup until a director is configured, without writing sams.json', async () => {
+  for (const configured of [false, true]) {
+    const root = createIsolatedTestDir('fresh-native-setup');
+    const directory = join(root, 'project'), config = join(root, 'xdg', 'opencode');
+    const configFile = join(config, 'sams.json'), projectFile = join(directory, 'sams.json');
+    mkdirSync(directory, { recursive: true }); mkdirSync(config, { recursive: true });
+    const supplied = '{"state_update_agents":"primary"}';
+    if (configured) writeFileSync(configFile, supplied);
+    const environment = { ...buildCurrentIsolatedChildEnvironment(), HOME: root,
+      XDG_CONFIG_HOME: join(root, 'xdg'), OPENCODE_CONFIG_DIR: config };
+    const host = fakeHost(directory);
+    host.options = { projectRoots: [root], federationRoot: false };
+    const cleanup = await setup(host, { environment, embeddingProvider: null });
+    try {
+      expect(host.registeredAgents.has('state-manager')).toBe(true);
+      expect(host.registeredSkills.has('state-migration')).toBe(true);
+      const sessionID = 'ses_fresh_setup';
+      host.sessions.set(sessionID, { id: sessionID });
+      const event = { sessionID, agent: 'plan', system: [] as Array<{ type: 'text'; text: string }>, messages: [], tools: {} };
+      await host.request('context', event);
+      const text = event.system.map(part => part.text).join('\n');
+      expect(text.includes(loadSetupInstructions().trim())).toBe(!configured);
+      expect(text).not.toContain('<!-- Edited by:');
+      expect(text).toContain('Adoption has not started.');
+      expect(text).toContain('Normal SAMS state instructions and payloads are withheld');
+      expect(existsSync(projectFile)).toBe(false);
+      expect(existsSync(configFile)).toBe(configured);
+      if (configured) expect(readFileSync(configFile, 'utf8')).toBe(supplied);
+    } finally { await cleanup(); }
+  }
 });
 
 test('packet b reference plus virtual defaults carries v1 production agent lists, not its live federation', () => {

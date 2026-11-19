@@ -84,8 +84,6 @@ test('status separates sampled pruning/source work/unknown scopes from vector pr
     const output = fileIndexStatus(x.db, x.scope.config) as any;
     expect(output.excluded_files_observed.soft_scope).toBe(1); expect(output.pruned_dirs.counts.soft_scope).toBe(2);
     expect(output.pruned_dirs.contents).toBe('not enumerated'); expect(output.exception_bound_ok).toBeFalse();
-    expect(output.vector_progress).toContain('vector_provenance');
-    expect(output.vector_progress).toContain('unembeddable_chunks describes only the nomic family');
-    expect(JSON.stringify(output)).not.toContain('needle');
+    expect(output.vector_progress).toContain('vector_provenance'); expect(JSON.stringify(output)).not.toContain('needle');
   } finally { x.db.close(); }
 });

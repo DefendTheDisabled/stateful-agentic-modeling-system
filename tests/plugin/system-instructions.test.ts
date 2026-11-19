@@ -1393,16 +1393,15 @@ describe('CP-stm-094 G-B - installation setup reaches the initial pre-adoption p
   const STATE_UPDATE = loadStateUpdateInstructions();
   const SAMS_CHECK = loadSamsCheckInstructions();
   const LIFECYCLE_HEADING = '## SAMS Lifecycle Setup / Onboarding';
-  const FEDERATION_HEADING = '### Federation — an installation choice';
+  const FEDERATION_HEADING = '### Federation — workspace and project roots';
   // The whole existing setup, not only the new paragraph: agent choice, model choice, restart.
   const WHOLE_SETUP = [
     '## SAMS Setup Required',
-    'Subagents return setup needs to their caller; the primary director handles installation choices.',
+    'Subagents return setup needs to their caller',
     FEDERATION_HEADING,
-    '### `state_update_agents` — Who helps gather state data?',
-    '### State-Manager Model Selection',
-    '### After Setup — Restart Required',
-    'This setup prompt appears only until `state_update_agents` is configured.',
+    '### Directors — `state_update_agents`',
+    '### State-manager and applying changes',
+    'Configuring `state_update_agents` ends this setup layer',
   ];
 
   test('initial unconfigured not_started gets the whole existing setup, then lifecycle withholding, and no payload layers', () => {
@@ -1412,17 +1411,17 @@ describe('CP-stm-094 G-B - installation setup reaches the initial pre-adoption p
     expect(text.startsWith(SETUP)).toBe(true);
     for (const part of WHOLE_SETUP) expect(text).toContain(part);
     // Installation and restart precede the adoption diagnosis (restart-before-adoption order).
-    expect(text.indexOf('### After Setup — Restart Required')).toBeLessThan(text.indexOf(LIFECYCLE_HEADING));
+    expect(text.indexOf('**OpenCode service restart**')).toBeLessThan(text.indexOf(LIFECYCLE_HEADING));
     expect(text).toContain('Adoption has not started.');
     expect(text).toContain('Normal SAMS state instructions and payloads are withheld because migration_status is "not_started"');
     expect(text).not.toContain(BASE);
     expect(text).not.toContain(STATE_UPDATE);
     // Consent, deferral and isolation are distinct actions; no implicit write.
     expect(text).toContain('obtain consent before writing');
-    expect(text).toContain('If the user defers, leave the key unset and do not repeat the question in this conversation');
-    expect(text).toContain('set `federation_root: null` for isolation');
-    expect(text).toContain('A selected marker/config/environment or explicit isolation needs no question.');
-    expect(text).toContain('An unavailable explicit selection needs correction or remounting, not another group chosen silently.');
+    expect(text).toContain('If it reports `unconfigured`');
+    expect(text).toContain('Leave a deferred choice unchanged');
+    expect(text).toContain('`false` for isolation');
+    expect(text).toContain('Diagnose an unavailable explicit choice rather than substituting a workspace.');
   });
 
   test('a subagent session receives the same text, whose first instruction returns setup needs to its caller', () => {
@@ -1484,7 +1483,7 @@ describe('CP-stm-094 G-B - installation setup reaches the initial pre-adoption p
 
   test('the onboarding prompt points to the setup paragraph instead of restating a federation method', () => {
     const onboarding = loadOnboardingInstructions();
-    expect(onboarding).toContain('During initial `not_started` setup with unconfigured installation settings, use the federation paragraph in SAMS Setup Required.');
+    expect(onboarding).toContain('During initial `not_started` setup with unconfigured installation settings, use the federation section in SAMS Setup Required.');
     expect(onboarding).not.toContain('ask the user to approve the proposed workspace root');
   });
 

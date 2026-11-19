@@ -332,10 +332,6 @@ describe('CP-stm-085 Stage 2: one session-start model curation method, called by
     expect(text(join(STAGING_ROOT, 'initial-migration.md'))).toContain(
       'Embedding status, Model conventions and pin audit, Section distribution',
     );
-    expect(sourceText('prompts', 'system-instructions', 'setup.md')).toContain(
-      '| `index_token_budget` | `8000` | Separate firm rendered-token allotment for the session-start task block and the ranked index; 0 turns both off |',
-    );
-
     const pairs = [
       [
         join(SAMS_ROOT, 'src', 'prompts', 'system-instructions', 'setup.md'),

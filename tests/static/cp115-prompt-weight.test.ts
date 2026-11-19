@@ -6,7 +6,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { loadBaseInstructions, loadPrompt, loadSamsCheckInstructions, loadStateUpdateInstructions, stripLeadingComment } from '../../src/prompts/loader.js';
+import { loadBaseInstructions, loadOnboardingInstructions, loadSamsCheckInstructions, loadSetupInstructions, loadStateUpdateInstructions, stripLeadingComment } from '../../src/prompts/loader.js';
 
 const ROOT = join(import.meta.dir, '..', '..');
 const read = (p: string) => readFileSync(join(ROOT, p), 'utf8').replace(/\r\n/g, '\n');
@@ -42,6 +42,8 @@ describe('CP-stm-115 L0: provenance comments stay in the files and are not sent'
       ['src/prompts/system-instructions/base.md', loadBaseInstructions()],
       ['src/prompts/system-instructions/state-update.md', loadStateUpdateInstructions()],
       ['src/prompts/system-instructions/sams-check.md', loadSamsCheckInstructions()],
+      ['src/prompts/system-instructions/setup.md', loadSetupInstructions()],
+      ['src/prompts/system-instructions/onboarding.md', loadOnboardingInstructions()],
     ] as const) {
       const raw = readFileSync(join(ROOT, file), 'utf8');
       expect(raw.startsWith('<!--')).toBe(true);
@@ -49,8 +51,6 @@ describe('CP-stm-115 L0: provenance comments stay in the files and are not sent'
       expect(loaded.includes('Edited by:') || loaded.includes('Author:')).toBe(false);
       expect(raw.endsWith(loaded)).toBe(true);
     }
-    // Prompts without a leading comment come back byte-identical.
-    expect(loadPrompt('system-instructions/setup.md')).toBe(readFileSync(join(ROOT, 'src/prompts/system-instructions/setup.md'), 'utf8'));
   });
 });
 
@@ -147,6 +147,6 @@ describe('CP-stm-115 M and C12: state-manager text', () => {
 
   test('setup text no longer promises state-manager the State-update layer', () => {
     expect(SETUP).not.toContain('State-manager ALWAYS receives state-update instructions');
-    expect(SETUP).toContain('State-manager has its own instructions for carrying out state requests and does not take this layer');
+    expect(SETUP).toContain('State-manager has its own instructions and does not receive the state-update layer');
   });
 });
