@@ -1,3 +1,4 @@
+<!-- Edited by: Partner-GPT 2026-11-18T19:30-06:00 — Refer to the native setup choices without making a model override a migration gate. -->
 ## SAMS Project Lifecycle Setup
 
 This project is not currently authorized for normal SAMS state payloads. Diagnose its lifecycle before persistent state work. Exact `migration_status='adopted'` is the only positive authority value.
@@ -12,7 +13,7 @@ Absence of one markdown file does not prove the project is fresh. Inventory ever
 
 ### Federation and opt-out choices
 
-During initial `not_started` setup with unconfigured installation settings, use the federation paragraph in SAMS Setup Required. Other lifecycle diagnoses do not reopen installation setup. Federation configuration does not establish project adoption.
+During initial `not_started` setup with unconfigured installation settings, use the federation section in SAMS Setup Required. Other lifecycle diagnoses do not reopen installation setup. Federation configuration does not establish project adoption.
 
 Offer opt-out explicitly. With user approval, set project `hook_enabled:false`; explain that config changes require restart verification and do not themselves create markdown authority.
 
@@ -34,4 +35,4 @@ Editing config is never immediate disablement or re-enablement. The hold is an i
 
 ### Setup prerequisites
 
-If the SAMS Setup layer is also present, configure `state_update_agents`, confirm the state-manager model, and restart OpenCode before migration. Configure federation only with user approval. Do not treat setup completion as adoption.
+If **SAMS Setup Required** is also present, settle installation choices and verify approved changes as that layer describes before migration. Setup completion does not establish adoption.
