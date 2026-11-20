@@ -64,7 +64,8 @@ export function attachOutageRoute(owner: string, location: LocationRef, emit: Em
         episode: `${router.id}:${health.episodeEpoch}`, selector: `entered:${embeddingRecoveryClass(health.reason)}` as OutageSelector }));
       return { location: route.location, realmID: router.id, realmEnabled: route.shared, outages: [...outages, ...route.local.values()] };
     },
-    disable(selector: Extract<OutageSelector, `disabled:${string}`>, invalidOptions?: readonly PluginOptionName[]): void {
+    disable(selector: Extract<OutageSelector, `disabled:${string}`>, invalidOptions?: readonly PluginOptionName[],
+      setupAction?: string): void {
       if (router.routes.get(owner) !== route) return;
       route.shared = false; route.refused = true;
       const prior = route.local.get('');
@@ -73,12 +74,14 @@ export function attachOutageRoute(owner: string, location: LocationRef, emit: Em
         // Stable across an owner reload: one warning per selected Location, also
         // discoverable by late clients through currentAvailability.
         episode: `${router.id}:disabled:${JSON.stringify(route.location)}`, selector,
-        ...(invalidOptions ? { invalidOptions: Object.freeze([...invalidOptions]) } : {}) });
+        ...(invalidOptions ? { invalidOptions: Object.freeze([...invalidOptions]) } : {}), ...(setupAction ? { setupAction } : {}) });
       route.local.clear();
       route.local.set('', event);
       send(route, event);
     },
     refuseNewerDatabase(): void { this.disable('disabled:newer_database'); },
+    /** Release item D: the pre-migration backup failed; detail is its cause and remedy, shown as the message. */
+    refuseUnbackedMigration(detail: string): void { this.disable('disabled:backup_failed', undefined, detail); },
     /** Owner-only adapter for project-local producers (Build N wires its local
      * broker notice here at merge). No realm health write or peer fan-out. */
     local(payload: FrozenToastPayload, sessionID?: string, setupAction?: string): void {

@@ -16,6 +16,7 @@ import { initializePlugin, shutdownPlugin, type SAMSPluginState } from '../../sr
 import { getMigrationManifest } from '../../src/core/migrations.js';
 import { loadExtensions } from '../../src/core/database.js';
 import { fakeHost } from '../host/v2/fake-host.js';
+import { outageToast, type Outage } from '../../src/host/v2/rpc.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { AttributedMockEmbeddingProvider } from '../fixtures/cp106-vectors.js';
@@ -53,15 +54,16 @@ function world(label: string, samsJson: Record<string, unknown> = {}) {
 type World = ReturnType<typeof world>;
 
 /** OpenCode v2's own path: the host mounts SAMS's setup in this project, then evicts it. */
-async function startAndStop(w: World): Promise<{ state: SAMSPluginState | undefined; error?: unknown }> {
+async function startAndStop(w: World): Promise<{ state: SAMSPluginState | undefined; error?: unknown; warnings: Outage[] }> {
   let state: SAMSPluginState | undefined;
+  const host = fakeHost(w.project);
   try {
-    const cleanup = await setup(fakeHost(w.project), { environment: w.environment, embeddingProvider: new AttributedMockEmbeddingProvider(),
+    const cleanup = await setup(host, { environment: w.environment, embeddingProvider: new AttributedMockEmbeddingProvider(),
       observe: (_activation, s) => { state = s; } });
     await cleanup();
-    return { state };
+    return { state, warnings: host.rpcEvents };
   } catch (error) {
-    return { state, error };
+    return { state, error, warnings: host.rpcEvents };
   }
 }
 
@@ -200,13 +202,16 @@ describe('refusals', () => {
     writeFileSync(blocker, 'x');
     const w = world('upgrade-blocked', { backup_path: blocker });
     placeFixture(w, oldest!);
-    const { state, error } = await startAndStop(w);
+    const { state, error, warnings } = await startAndStop(w);
+    // SAMS stays off in this project and says why, as for a newer database; other plugins are not disturbed.
+    expect(error).toBeUndefined();
     expect(state).toBeUndefined();
-    expect(String(error)).toContain('MIGRATION_BACKUP_FAILED');
-    expect(String(error)).toContain(`from schema ${oldest!.schema} to ${tip}`);
-    expect(String(error)).toContain('Nothing was changed');
-    expect(String(error)).toMatch(/needs about \d+(\.\d)? (MB|GB) free/);
-    expect(String(error)).toContain('"backup_path"');
+    expect(warnings.map(event => event.selector)).toEqual(['disabled:backup_failed']);
+    const message = outageToast(warnings[0]!).message;
+    expect(message).toContain(`from schema ${oldest!.schema} to ${tip}`);
+    expect(message).toContain('Nothing was changed');
+    expect(message).toMatch(/needs about \d+(\.\d)? (MB|GB) free/);
+    expect(message).toContain('"backup_path"');
     expect(stampsOf(open(w.dbPath))).toEqual(oldest!.stamps);
   });
 });

@@ -21,12 +21,12 @@
  *   `scripts/restore-backup.ts`, which lists these files.
  */
 
-import { readdir, unlink } from 'node:fs/promises';
+import { readdir, stat, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { getMigrationManifest } from '../core/migrations.js';
 import { samsDebug } from '../core/debug.js';
 import { SAMSError } from '../errors.js';
-import { backupSpaceNeeded, describeSize, getDefaultBackupConfig, PREMIGRATION_BACKUP_PREFIX, type BackupConfig,
+import { backupSpaceNeededFor, describeSize, getDefaultBackupConfig, PREMIGRATION_BACKUP_PREFIX, type BackupConfig,
   type PremigrationStep } from './backup.js';
 import { launchBackupJob, type BackupLaunchRequest } from './backup-launcher.js';
 
@@ -173,12 +173,21 @@ export async function prunePremigrationBackups(backupDir: string, keep: number =
 
 /** The migration was refused because its backup could not be taken; the database is unchanged. */
 export class PremigrationBackupError extends SAMSError {
-  constructor(readonly dbPath: string, readonly step: PremigrationStep, readonly backupDir: string, readonly reason: string) {
+  constructor(readonly dbPath: string, readonly step: PremigrationStep, readonly backupDir: string, readonly reason: string,
+    readonly neededBytes: number) {
     super('MIGRATION_BACKUP_FAILED', `SAMS did not upgrade ${dbPath} from schema ${step.fromVersion} to ${step.toVersion}. `
       + `SAMS backs a database up before it upgrades it, and that backup failed: ${reason}. Nothing was changed. While `
-      + `it is made, the backup needs about ${describeSize(backupSpaceNeeded(dbPath))} free in ${backupDir} `
+      + `it is made, the backup needs about ${describeSize(neededBytes)} free in ${backupDir} `
       + '(the finished file is smaller). Free that space, or set "backup_path" in sams.json to a folder on another '
-      + 'drive, then start SAMS again.');
+      + 'drive, then restart OpenCode.');
     this.name = 'PremigrationBackupError';
   }
+}
+
+/** The refusal for a failed pre-migration backup, sized with asynchronous file reads (setup's thread only waits). */
+export async function premigrationRefusal(dbPath: string, step: PremigrationStep, backupDir: string,
+  reason: string): Promise<PremigrationBackupError> {
+  let bytes = 0;
+  for (const path of [dbPath, `${dbPath}-wal`]) { try { bytes += (await stat(path)).size; } catch { /* absent */ } }
+  return new PremigrationBackupError(dbPath, step, backupDir, reason, backupSpaceNeededFor(bytes));
 }

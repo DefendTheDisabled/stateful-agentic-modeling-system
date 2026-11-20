@@ -118,6 +118,11 @@ export function describeSize(bytes: number): string {
 export function backupSpaceNeeded(dbPath: string): number {
   let bytes = 0;
   for (const path of [dbPath, `${dbPath}-wal`]) { try { bytes += statSync(path).size; } catch { /* absent */ } }
+  return backupSpaceNeededFor(bytes);
+}
+
+/** {@link backupSpaceNeeded} for a database and log of ytes together. */
+export function backupSpaceNeededFor(bytes: number): number {
   return bytes + Math.max(128 * 1024 ** 2, Math.ceil(bytes * 0.15));
 }
 

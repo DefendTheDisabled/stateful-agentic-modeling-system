@@ -52,7 +52,7 @@ function tui(directory: string, current: () => Promise<unknown> = async () => ({
 
 test('P6-T1: closed five selectors preserve urgency, duration and factual v2 recovery', () => {
   expect(Object.keys(TOASTS).filter(key => !key.startsWith('disabled:'))).toEqual(Object.keys(V1));
-  expect(rpc.events.outage.schema.properties.selector.enum).toEqual([...Object.keys(V1), 'disabled:newer_database', 'disabled:outside_project_roots', 'disabled:invalid_options']);
+  expect(rpc.events.outage.schema.properties.selector.enum).toEqual([...Object.keys(V1), 'disabled:newer_database', 'disabled:backup_failed', 'disabled:outside_project_roots', 'disabled:invalid_options']);
   expect(rpc.events.outage.schema.additionalProperties).toBe(false);
   expect(rpc.events.outage.schema.required).toContain('location');
   for (const selector of Object.keys(V1) as Array<keyof typeof V1>) {

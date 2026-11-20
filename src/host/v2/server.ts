@@ -29,7 +29,7 @@ import { createSessionIndexer, indexStatus } from './session-index.js';
 import type { SessionIndexRunner } from '../../session/session-index-run.js';
 import { dirname, join } from 'node:path';
 import { backupBeforeMigration, migrationStepFrom, premigrationBackupConfig, premigrationBackupDir,
-  PremigrationBackupError, prunePremigrationBackups } from '../../lifecycle/premigration-backup.js';
+  premigrationRefusal, prunePremigrationBackups } from '../../lifecycle/premigration-backup.js';
 
 export interface SetupOptions {
   environment?: NodeJS.ProcessEnv;
@@ -88,6 +88,28 @@ export async function setup(context: Context, options: SetupOptions = {}) {
       return activation.cleanup;
     }
     outage.admit();
+    // Release item D: before initializePlugin migrates an existing database, back it up in the backup Worker and
+    // wait; the copy never runs on this thread. Admission above already read the stamps: an ordinary start, with
+    // nothing to migrate, does no further work here. A backup that cannot be made leaves SAMS off in this project,
+    // with the cause and remedy in a warning, as a database from a newer SAMS does.
+    const projectDb = join(paths.project, '.state', 'sams.db');
+    const migration = migrationStepFrom(projectVersion);
+    let backupFolder: string | undefined;
+    if (migration) {
+      const backupConfig = premigrationBackupConfig(host.resolvedConfig.backup_path);
+      const backup = await backupBeforeMigration({ dbPath: projectDb, projectRoot: paths.project, step: migration,
+        config: backupConfig, owner: activation.owner, signal: activation.abort.signal, lifetime: host.backupLifetime });
+      if (!backup.ok) {
+        if (activation.abort.signal.aborted) return activation.cleanup;
+        const refusal = await premigrationRefusal(projectDb, migration, premigrationBackupDir(backupConfig, paths.project),
+          backup.reason);
+        sink('premigration-backup-failed', { message: refusal.message, ...migration });
+        outage.refuseUnbackedMigration(refusal.message);
+        return activation.cleanup;
+      }
+      backupFolder = dirname(backup.path);
+      sink('premigration-backup', { path: backup.path, sizeBytes: backup.sizeBytes, ...migration });
+    }
     await registerTemplates(context, activation, pluginOptions.stateManager, host.resolvedConfig.state_manager_definition);
     const availability = options.embeddingProvider === undefined ? configuredModelAbsence(host.resolvedConfig)
       : { provider: options.embeddingProvider, modelWork: options.embeddingProvider !== null };
@@ -105,21 +127,6 @@ export async function setup(context: Context, options: SetupOptions = {}) {
           ignored: `Ignored in this OpenCode home: ${ignoredKeys.join(', ')} (set only by the home's SAMS configuration).` } : {}),
         observation: 'SAMS reads sams.json on OpenCode v2 without writing it. Missing keys take defaults or higher-priority layers; invalid present values are not diagnosed here.' },
     };
-    // Release item D: before initializePlugin migrates an existing database, back it up in the backup Worker and
-    // wait; the copy never runs on this thread. Admission above already read the stamps: an ordinary start, with
-    // nothing to migrate, does no further work here.
-    const projectDb = join(paths.project, '.state', 'sams.db');
-    const migration = migrationStepFrom(projectVersion);
-    const backupConfig = premigrationBackupConfig(host.resolvedConfig.backup_path);
-    const backupDir = premigrationBackupDir(backupConfig, paths.project);
-    let backupFolder: string | undefined;
-    if (migration) {
-      const backup = await backupBeforeMigration({ dbPath: projectDb, projectRoot: paths.project, step: migration,
-        config: backupConfig, owner: activation.owner, signal: activation.abort.signal, lifetime: host.backupLifetime });
-      if (!backup.ok) throw new PremigrationBackupError(projectDb, migration, backupDir, backup.reason);
-      backupFolder = dirname(backup.path);
-      sink('premigration-backup', { path: backup.path, sizeBytes: backup.sizeBytes, ...migration });
-    }
     const state = initializePlugin({ projectPath: paths.project, environment: paths.environment,
       embeddingProvider, host,
       onLocalBrokerNotice: kind => outage.local(FROZEN_TOAST_PAYLOADS[kind === 'unavailable'
