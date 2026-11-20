@@ -25,6 +25,7 @@ import { readdirSync, existsSync, readFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GUARD_CONTRACT_METHODS } from '../../src/write/embedding-process-guard.js';
+import { SESSION_INDEX_DIRECTORIES_DDL } from '../../src/session/session-directory.js';
 
 const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const SRC_ROOT = join(PACKAGE_ROOT, 'src');
@@ -550,8 +551,11 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // 18352/19309), one nullable state_entries column and one partial index via entry-links-schema.ts after genuine 22, with
     // the pre-lock/under-lock slot/name guard (entryLinksSlotConflict); its apply also forgets the per-connection journal
     // image form (forgetJournalImageForm). CP-062's own no-DDL claim below is unchanged. Previous pin 9432102e..
+    // CP-stm-107 M1: only the import of SESSION_INDEX_DIRECTORIES_DDL changes. Migration code
+    // and SQL are unchanged; the schema arm below pins the relocated literal to its original bytes.
+    // Previous pin 28e4697e..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('28e4697efd4617ae77b2bd59105aa1ca0c3db1aed282983b2084e2592fa05e1f');
+      .toBe('38eccab33cbccee10200ccc98a82709e8454442846485ac06a4d882fe606be73');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:
@@ -643,8 +647,13 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Re-pinned by CP-stm-128 C1 (sams-3.x line): ensureIndexTables also refuses a foreign or skipped slot 23 before
     // reconstruction and under its existing lock (entryLinksSlotConflict, read-only, declared in entry-links-schema.ts).
     // Migration 23's column and index are not in schema.ts. No new table, index, trigger or DDL text. Previous pin 9600ed7c..
+    // CP-stm-107 M1 moves one existing catalog DDL literal to session-directory.ts, so the reader
+    // need not load the schema initializer. Compare the moved literal to the original runtime
+    // bytes at 6ca903df as well as pinning the new schema.ts. Previous schema pin 722603f0..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('722603f0797a836c786dc8d8182092a64ef541e99836895da5832768347113e4');
+      .toBe('a9713ace86ca1e97547fb1dce9dec78d64d53af1de937ad1716d6c7f43d610a9');
+    expect(createHash('sha256').update(SESSION_INDEX_DIRECTORIES_DDL, 'utf8').digest('hex'))
+      .toBe('5836a0e8eadc79847dfafabbbb828913202d19f201fda14aa38d7da2c75cc4e9');
   });
 
   test('files CP-062 CREATED carry no DDL, host-DB access, or Group-B shape', () => {
