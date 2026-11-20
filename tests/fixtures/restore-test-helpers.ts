@@ -109,7 +109,11 @@ export function makeDamagedDb(path: string): void {
     db.exec('PRAGMA journal_mode = WAL');
     db.exec('CREATE TABLE g1_probe(x TEXT)');
     const insert = db.prepare('INSERT INTO g1_probe VALUES (?)');
-    try { for (let i = 0; i < 3000; i++) insert.run(`row-${i}-${'y'.repeat(60)}`); } finally { insert.finalize(); }
+    // One transaction: 3,000 autocommitted inserts each sync the WAL, about 30 s on Windows (measured
+    // 2026-11-20), which spent the whole test timeout before the restore began. The pages are the same.
+    db.exec('BEGIN');
+    try { for (let i = 0; i < 3000; i++) insert.run(`row-${i}-${'y'.repeat(60)}`); db.exec('COMMIT'); }
+    finally { if (db.inTransaction) db.exec('ROLLBACK'); insert.finalize(); }
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
   } finally {
     db.close();

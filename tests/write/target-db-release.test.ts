@@ -233,23 +233,37 @@ describe('concurrent writes to one target share its connection and keep it until
 });
 
 describe('raw statements on long-lived connections are finalized', () => {
-  /** Records statements made by prepare() outside query() on any connection, as the CP-125 site probe did. */
-  function rawPrepares(): { statements: () => { isFinalized?: boolean }[]; restore: () => void } {
-    const proto = Database.prototype as unknown as Record<'query' | 'prepare', (...a: unknown[]) => unknown>;
-    const query = proto.query, prepare = proto.prepare;
+  /**
+   * Records statements made by prepare() outside query() on the given connections, as the CP-125 site probe did. It
+   * wraps each connection's own methods, not Database.prototype: watchStatements (core/slow-statement.ts) gives every
+   * connection it watches its own prepare/query, bound to the prototype methods at open, so a later prototype patch
+   * never sees those calls. On Bun 1.3.14 query() goes through prepare(); the depth count keeps those out.
+   */
+  function rawPrepares(...connections: Database[]): { statements: () => { isFinalized?: boolean }[]; restore: () => void } {
     const made: { isFinalized?: boolean }[] = [];
+    const restores: (() => void)[] = [];
     let inQuery = 0;
-    proto.query = function (this: Database, ...a: unknown[]) { inQuery++; try { return query.apply(this, a); } finally { inQuery--; } };
-    proto.prepare = function (this: Database, ...a: unknown[]) {
-      const statement = prepare.apply(this, a) as { isFinalized?: boolean };
-      if (!inQuery) made.push(statement);
-      return statement;
-    };
-    return { statements: () => made, restore: () => { proto.query = query; proto.prepare = prepare; } };
+    for (const connection of connections) {
+      const conn = connection as unknown as Record<'query' | 'prepare', (...a: unknown[]) => unknown>;
+      const own = { query: Object.getOwnPropertyDescriptor(conn, 'query'), prepare: Object.getOwnPropertyDescriptor(conn, 'prepare') };
+      const query = conn.query, prepare = conn.prepare;
+      conn.query = function (this: Database, ...a: unknown[]) { inQuery++; try { return query.apply(this, a); } finally { inQuery--; } };
+      conn.prepare = function (this: Database, ...a: unknown[]) {
+        const statement = prepare.apply(this, a) as { isFinalized?: boolean };
+        if (!inQuery) made.push(statement);
+        return statement;
+      };
+      restores.push(() => {
+        for (const key of ['query', 'prepare'] as const) {
+          if (own[key]) Object.defineProperty(conn, key, own[key]!); else delete (conn as Partial<typeof conn>)[key];
+        }
+      });
+    }
+    return { statements: () => made, restore: () => { for (const restore of restores) restore(); } };
   }
 
   test('a local write leaves no raw prepared statement unfinalized on the home connection (write/pipeline.ts INSERT)', async () => {
-    const raw = rawPrepares();
+    const raw = rawPrepares(local, fed);
     try {
       const result = await writeEntry(local, { type: 'observation', title: 'local', content: 'A local write, not cross-project.' },
         provider(), ctx(), fed, SOURCE);
@@ -262,7 +276,7 @@ describe('raw statements on long-lived connections are finalized', () => {
   });
 
   test('createCrossProjectNotification leaves no unfinalized statement on the federation connection', () => {
-    const raw = rawPrepares();
+    const raw = rawPrepares(fed);
     try {
       createCrossProjectNotification(fed, SOURCE, TARGET, 'title', `${TARGET}:9`, 'agent');
       expect(raw.statements().length).toBe(1);

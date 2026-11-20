@@ -7,6 +7,7 @@ import { BOOT_ADMISSION_MANIFEST, BootCliDatabase, buildBootTarget, classifyBoot
   splitProcessCommandLine, type BootCliRuntime, type DiscoveryPolicy, type ServiceInspection } from '../../src/cli/ensure-boot-indexes.js';
 import { getMigrationManifest } from '../../src/core/migrations.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 
 const clear = (): ServiceInspection => ({ ok: true, daily: [], other: [] });
 const blocked = (): ServiceInspection => ({ ok: true, daily: [{ pid: 101, name: 'bun.exe', codePath: null }], other: [] });
@@ -474,7 +475,7 @@ describe('entrypoint, usage, and absence of plugin activation dependencies', () 
   test('real executable prebuilds ONLY a private fixture while the daily service remains up (force bypasses CIM only)', () => {
     const path = fixture(), before = sourceRows(path);
     const result = Bun.spawnSync([process.execPath, '--no-env-file', resolve(import.meta.dir, '../../scripts/v2/ensure-boot-indexes.ts'),
-      '--db', path, '--force-without-service-check'], { cwd: resolve(import.meta.dir, '../..'), env: process.env,
+      '--db', path, '--force-without-service-check'], { cwd: resolve(import.meta.dir, '../..'), env: buildCurrentIsolatedChildEnvironment(),
       stdout: 'pipe', stderr: 'pipe' });
     expect(result.exitCode).toBe(0);
     const stdout = result.stdout.toString();

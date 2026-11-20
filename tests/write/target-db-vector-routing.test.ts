@@ -66,39 +66,54 @@ const WRAPPED_OPS: DbOp[] = ['loadExtension', 'exec', 'run', 'query', 'prepare']
 /**
  * Record every outermost Database call. With `failLoadPath`, loadExtension is forwarded to the
  * REAL loader with that (nonexistent) path instead, so SQLite itself fails the load.
+ *
+ * `open` names connections already open when instrumentation starts. watchStatements
+ * (core/slow-statement.ts) gives each connection it watches its own exec/run/query/prepare, bound
+ * to the prototype's methods when the connection opens, so a prototype wrapper never sees those
+ * connections' calls; their own methods are wrapped as well, and restored with the prototype.
  */
-function instrumentDatabase(options: { failLoadPath?: string; failSourceLookup?: Database } = {}): Instrumentation {
+function instrumentDatabase(options: { failLoadPath?: string; failSourceLookup?: Database; open?: Database[] } = {}): Instrumentation {
   const proto = Database.prototype as unknown as Record<DbOp, (...args: unknown[]) => unknown>;
   const originals = Object.fromEntries(WRAPPED_OPS.map(op => [op, proto[op]])) as Record<DbOp, (...args: unknown[]) => unknown>;
   const events: DbEvent[] = [];
+  const restoreOwn: (() => void)[] = [];
   let depth = 0;
-  for (const op of WRAPPED_OPS) {
-    proto[op] = function (this: Database, ...args: unknown[]) {
-      const outermost = depth === 0;
-      const event: DbEvent = { conn: this, op, sql: typeof args[0] === 'string' ? args[0] : null, error: null };
-      if (outermost) events.push(event);
-      depth++;
-      try {
-        if (op === 'query' && this === options.failSourceLookup
-          && event.sql?.includes("SELECT value FROM project_meta WHERE key = 'project_uuid'")) {
-          throw new Error('forced post-commit source identity lookup failure');
-        }
-        if (op === 'loadExtension' && options.failLoadPath !== undefined) {
-          return originals.loadExtension.call(this, options.failLoadPath);
-        }
-        return originals[op].apply(this, args);
-      } catch (err) {
-        event.error = err instanceof Error ? err.message : String(err);
-        throw err;
-      } finally {
-        depth--;
+  const wrap = (op: DbOp, original: (...args: unknown[]) => unknown) => function (this: Database, ...args: unknown[]) {
+    const outermost = depth === 0;
+    const event: DbEvent = { conn: this, op, sql: typeof args[0] === 'string' ? args[0] : null, error: null };
+    if (outermost) events.push(event);
+    depth++;
+    try {
+      if (op === 'query' && this === options.failSourceLookup
+        && event.sql?.includes("SELECT value FROM project_meta WHERE key = 'project_uuid'")) {
+        throw new Error('forced post-commit source identity lookup failure');
       }
-    };
+      if (op === 'loadExtension' && options.failLoadPath !== undefined) {
+        return original.call(this, options.failLoadPath);
+      }
+      return original.apply(this, args);
+    } catch (err) {
+      event.error = err instanceof Error ? err.message : String(err);
+      throw err;
+    } finally {
+      depth--;
+    }
+  };
+  for (const op of WRAPPED_OPS) proto[op] = wrap(op, originals[op]);
+  for (const conn of options.open ?? []) {
+    const own = conn as unknown as Record<DbOp, (...args: unknown[]) => unknown>;
+    for (const op of WRAPPED_OPS) {
+      const descriptor = Object.getOwnPropertyDescriptor(own, op);
+      if (!descriptor) continue;
+      own[op] = wrap(op, descriptor.value as (...args: unknown[]) => unknown);
+      restoreOwn.push(() => Object.defineProperty(own, op, descriptor));
+    }
   }
   return {
     events,
     restore: () => {
       for (const op of WRAPPED_OPS) proto[op] = originals[op];
+      for (const restore of restoreOwn.splice(0)) restore();
     },
   };
 }
@@ -315,7 +330,8 @@ async function routedWrite(
 
   const content = `Routed ${operation} content for the ${scenario} scenario.`;
   const ctx = sessionContext();
-  instrumentation = instrumentDatabase({ failLoadPath: options.failLoadPath, failSourceLookup: options.failSourceLookup ? local : undefined });
+  instrumentation = instrumentDatabase({ failLoadPath: options.failLoadPath, failSourceLookup: options.failSourceLookup ? local : undefined,
+    open: [local] });
   let entryId: string;
   try {
     if (operation === 'write') {

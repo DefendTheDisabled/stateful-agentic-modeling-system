@@ -7,6 +7,10 @@
  * 20 distinct query() texts it caches; a 21st text, or any prepare() statement, is finalized by garbage collection
  * alone, and until then Windows refuses to rename the file (EBUSY). A POSIX rename succeeds on an open file, so the
  * rename checks run on Windows; the finalization checks run everywhere.
+ *
+ * Bun 1.4.x (measured on 1.4.2 and 1.4.4, 2026-11-20): close() finalizes every cached query() text, however many, so
+ * the 21-text pair no longer discriminates there and its plain half is expected to release the file; a prepare()
+ * statement still stays open until garbage collection, so the prepare() pair remains the discriminating control.
  */
 import { describe, expect, test } from 'bun:test';
 import { Database, type Statement } from 'bun:sqlite';
@@ -17,6 +21,8 @@ import { SearchLeaseDatabase } from '../../src/core/search-scope.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 const WINDOWS = process.platform === 'win32';
+/** Bun 1.3's close() finalizes only its first 20 cached query() texts; later Buns finalize them all (see header). */
+const QUERY_CACHE_CAPPED_AT_20 = Bun.version.startsWith('1.3.');
 
 function renameNow(file: string): string {
   try { renameSync(file, `${file}.moved`); renameSync(`${file}.moved`, file); return 'renamed'; }
@@ -73,11 +79,11 @@ describe('control pairs: the same statements, a plain Database versus a Finalizi
     }
   });
 
-  test.if(WINDOWS)('21 distinct query texts alone: the plain Database keeps the file open; the FinalizingDatabase does not', () => {
+  test.if(WINDOWS)('21 distinct query texts alone: on Bun 1.3 the plain Database keeps the file open; the FinalizingDatabase never does', () => {
     const plainFile = freshFile(), plain = new Database(plainFile);
     const plainKept = exercise(plain, 21, 0);
     plain.close();
-    expect(renameNow(plainFile)).toBe('EBUSY');
+    expect(renameNow(plainFile)).toBe(QUERY_CACHE_CAPPED_AT_20 ? 'EBUSY' : 'renamed');
 
     const finFile = freshFile(), fin = new FinalizingDatabase(finFile);
     const finKept = exercise(fin, 21, 0);
