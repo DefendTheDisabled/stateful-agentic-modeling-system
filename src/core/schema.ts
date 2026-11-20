@@ -491,6 +491,22 @@ CREATE INDEX IF NOT EXISTS idx_files_embedding_status ON project_files(embedding
 
 const PROJECT_FILES_INDEX_NAMES = ['idx_files_file_id', 'idx_files_section', 'idx_files_embedding_status'] as const;
 
+/**
+ * The three project_files query indexes, created when project_files exists and any is missing; true when it created
+ * them. For a run of migrations that included migration 2: migration 1 creates them, and migration 2 rebuilds
+ * project_files without them. ensureIndexTables repairs that too, but runs before the migrations, so a fresh
+ * database lacked them until its second start (found by the release upgrade tests, tests/upgrade). Idempotent.
+ */
+export function ensureProjectFileIndexes(db: Database): boolean {
+  const names = new Set(db.query<{ name: string }, []>(`SELECT name FROM sqlite_master WHERE name IN (
+    'project_files', 'project_file_manifest', 'idx_files_file_id', 'idx_files_section', 'idx_files_embedding_status')`)
+    .all().map(row => row.name));
+  if (!names.has('project_files') || !names.has('project_file_manifest')) return false;
+  if (PROJECT_FILES_INDEX_NAMES.every(name => names.has(name))) return false;
+  db.exec(PROJECT_FILES_INDEX_DDL);
+  return true;
+}
+
 const SESSION_MESSAGE_EMBEDDINGS_DDL = `CREATE TABLE IF NOT EXISTS session_message_embeddings (
     id              INTEGER PRIMARY KEY,
     session_id      TEXT    NOT NULL,

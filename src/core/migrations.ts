@@ -39,6 +39,7 @@ import {
   vectorProvenanceSlotConflict,
   vectorProvenancePredecessorConflict,
   installFileKeywordTriggers,
+  ensureProjectFileIndexes,
 } from './schema.js';
 import {
   FILE_LAYOUT_MIGRATION_VERSION, FILE_LAYOUT_MIGRATION_NAME,
@@ -1325,6 +1326,8 @@ export function initializeProjectDatabase(db: Database): {
   }
 
   const migrationResult = runMigrations(db);
+  // A run that applied migration 2 (every fresh database does) leaves project_files without its query indexes.
+  if (migrationResult.success && migrationResult.applied.includes(2)) ensureProjectFileIndexes(db);
 
   return { migrationResult };
 }
