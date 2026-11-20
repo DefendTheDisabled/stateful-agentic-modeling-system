@@ -25,16 +25,20 @@ for (const ev of ['uncaughtException', 'unhandledRejection']) process.on(ev, (e:
 type Mode = 'throw' | 'self' | 'timer' | 'read';
 type Eff = { phase: string; cat: string; api: string; at: string; n: number };
 const effects = new Map<string, Eff>(), passthrough: Record<string, number> = {}, misses = ['Bun.env', 'import.meta.env', 'native loader/module/asset reads', 'native env reads (os.homedir)', 'stdio writes'];
+const workerRoot = 'src/host/v2/search-reader-worker.ts', workerHooks: string[] = [];
 let phase = 'cold';
 
 /** True (and recorded) when the first packet-root stack frame exists; runtime-internal callers are passed through and only counted. */
-function hit(cat: string, api: string): boolean {
+function hit(cat: string, api: string, workerHook?: string): boolean {
   let at: string | null = null;
   for (const line of (new Error().stack ?? '').split('\n')) { // top-level module frames can lack :line:col; the actor's own frames never count
     const m = /\(([^()]+?)(?::(\d+):\d+)?\)\s*$/.exec(line) ?? /^\s*at\s+([^()\s][^()]*?)(?::(\d+):\d+)?\s*$/.exec(line), f = m ? norm(m[1]!) : '';
     if (f !== self && f.startsWith(root)) { at = f.slice(root.length) + (m![2] ? `:${m![2]}` : ''); break; }
   }
   if (!at) { passthrough[cat] = (passthrough[cat] ?? 0) + 1; return false; }
+  if (workerHook && rels.includes(workerRoot) && at.split(':')[0] === workerRoot && !workerHooks.includes(workerHook)) {
+    workerHooks.push(workerHook); return true;
+  }
   const key = `${phase}|${cat}|${api}|${at}`, e = effects.get(key);
   if (e) e.n++; else effects.set(key, { phase, cat, api, at, n: 1 });
   return true;
@@ -67,7 +71,17 @@ wrap(R('node:child_process'), ['spawn', 'spawnSync', 'exec', 'execSync', 'execFi
 wrap(G, ['Worker'], 'worker', 'throw', 'globalThis'); wrap(R('node:worker_threads'), ['Worker'], 'worker', 'throw', 'node:worker_threads');
 wrap(P, ['exit', 'abort', 'kill', 'reallyExit', 'chdir', 'umask', 'emitWarning', 'setUncaughtExceptionCaptureCallback', 'binding', '_linkedBinding'], 'process', 'throw', 'process');
 wrap(P, ['dlopen'], 'ffi', 'throw', 'process'); wrap(R('bun:ffi'), ['dlopen'], 'ffi', 'throw', 'bun:ffi'); wrap(B, ['plugin'], 'host', 'throw', 'Bun');
-wrap(P, ['on', 'once', 'addListener', 'prependListener', 'prependOnceListener', 'off', 'removeListener', 'removeAllListeners'], 'listener', 'self', 'process'); wrap(G, ['addEventListener'], 'listener', 'self', 'globalThis');
+wrap(P, ['on', 'once', 'addListener', 'prependListener', 'prependOnceListener', 'off', 'removeListener', 'removeAllListeners'], 'listener', 'self', 'process');
+const addEvent = G.addEventListener;
+put(G, 'addEventListener', function (this: unknown, type: string, listener: unknown, ...options: unknown[]) {
+  if (!hit('listener', 'globalThis.addEventListener', type === 'message' && typeof listener === 'function' && !options.length ? 'message' : undefined)) {
+    return addEvent.call(this, type, listener, ...options);
+  }
+}, 'globalThis.addEventListener');
+put(G, 'postMessage', (msg?: { ready?: unknown; protocol?: unknown; closure?: unknown }) => {
+  const ready = msg?.ready === true && msg.protocol === 1 && typeof msg.closure === 'string' && /^[0-9a-f]{64}$/.test(msg.closure);
+  hit('host', 'globalThis.postMessage', ready ? 'ready' : undefined);
+}, 'globalThis.postMessage');
 for (const [o, l] of [[G, 'globalThis'], [R('node:timers'), 'node:timers'], [R('node:timers/promises'), 'node:timers/promises']] as const) wrap(o, TM, 'timer', 'timer', l);
 wrap(P, ['nextTick'], 'timer', 'timer', 'process'); wrap(B, ['sleep', 'sleepSync'], 'timer', 'timer', 'Bun');
 wrap(P, ['cwd', 'uptime'], 'fact', 'read', 'process'); wrap(R('node:os'), lower(R('node:os')), 'fact', 'read', 'node:os');
@@ -124,6 +138,6 @@ const count = (ph: string) => list.filter(e => e.phase === ph).reduce((n, e) => 
 const code = list.length ? 1 : importError || uncaught.length ? 3 : 0;
 console.log(JSON.stringify({
   ok: code === 0, bun: Bun.version, osCache: 'uncontrolled', packetRoot: packetArg, roots: rels, bootMs, instrumentMs, coldMs, warmMs, warmPasses: WARM, baselineHeapUsed, heapUsed, globals,
-  effects: list, categories, anchors: { once: count('cold'), warm: count('warm') }, passthrough, importError, uncaught, guardMisses: misses,
+  effects: list, categories, workerHooks, anchors: { once: count('cold'), warm: count('warm') }, passthrough, importError, uncaught, guardMisses: misses,
 }));
 process.exit(code);

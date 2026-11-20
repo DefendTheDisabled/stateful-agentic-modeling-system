@@ -26,7 +26,7 @@ test('T10/T11: verify the committed closure, all sentinel bytes and a relocated 
     writeFileSync(path, original);
   }
   const root = join(relocated, SEARCH_READER_ROOTS[0]), original = readFileSync(root, 'utf8');
-  const edge = "'../embedding/broker/client.js'";
+  const edge = "'../../embedding/broker/client.js'";
   for (const load of [`import ${edge}`, `export * from ${edge}`, `void import(${edge})`, `void require(${edge})`]) {
     writeFileSync(root, `${original}\n${load};\n`);
     expect(() => verifySearchReaderClosure(relocated)).toThrow(`Forbidden search reader dependency: ${client}`);
@@ -46,15 +46,22 @@ function probe(root: string, roots: readonly string[]) {
   return { exit: child.exitCode, receipt: JSON.parse(output) };
 }
 
-test('T10: the fresh snapshot import is effect-free; the only global is Worker-local debug state', () => {
+test('T10: the Worker entry installs a listener and acknowledges ready; its closure has no other effects', () => {
   const { exit, receipt } = probe(source, SEARCH_READER_ROOTS);
   expect({ exit, error: receipt.importError, effects: receipt.effects }).toEqual({ exit: 0, error: null, effects: [] });
   expect(receipt).toMatchObject({ ok: true, bun: Bun.version, roots: SEARCH_READER_ROOTS });
   expect(receipt.globals.accepted).toEqual(['__samsDebugState']);
+  expect(receipt.workerHooks).toEqual(['message', 'ready']);
   expect(receipt.globals.warm).toEqual({ added: [], removed: [], changed: [] });
   expect(receipt.coldMs).toBeLessThanOrEqual(1000);
   expect(receipt.heapUsed).toBeGreaterThan(0);
   expect(receipt.warmMs).toBeGreaterThanOrEqual(0);
+}, 15000);
+
+test('T10: importing the main reader neither starts a Worker nor installs a realm slot or listeners', () => {
+  const { exit, receipt } = probe(source, ['src/host/v2/search-reader.ts']);
+  expect({ exit, error: receipt.importError, effects: receipt.effects }).toEqual({ exit: 0, error: null, effects: [] });
+  expect(receipt.workerHooks).toEqual([]);
 }, 15000);
 
 test('T10: the actor detects real effect calls, including importer-caught exceptions', () => {
