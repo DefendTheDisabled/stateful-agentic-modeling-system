@@ -58,7 +58,7 @@ test('P4-T8 one-snapshot delegated ancestry: roots, grandchildren, independent f
   } finally { db.close(); }
 });
 
-test('P4-T5 read-only aggregate and ancestry settle under concurrent WAL writes; no read snapshot across await', async () => {
+test('P4-T5 read-only page and ancestry settle under concurrent WAL writes; no read snapshot across await', async () => {
   const root=mkdtempSync(join(tmpdir(),'cp107-p4-wal-')), file=join(root,'opencode.db');
   const db=v2Database(file); db.exec('PRAGMA journal_mode=WAL'); seedSession(db,'root');
   const reader=sessionDatabase('dev',{OPENCODE_DB:file});

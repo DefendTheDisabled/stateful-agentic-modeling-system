@@ -50,7 +50,7 @@ test('P4-T3 v1 fixture comparison settles summary raw text, empty rows and non-t
   db.close();
 });
 
-test('P4-T3 previous-v2 actual old encodings upgrade at S9; bulk aggregate keeps the same native-compaction eligibility',async()=>{
+test('P4-T3 previous-v2 actual old encodings upgrade at S9; listing counts compaction rows that are not public',async()=>{
   const upgrade=await decoder(),db=v2Database();seedSession(db,'ses_previous');
   const inputs=[
     {type:'assistant',data:{agent:'build',model,providerState:{step:1},time:{created:1000},content:[{type:'text',text:'',state:{}},{type:'text',text:'Old answer',state:{signature:'text'}}]}},
@@ -62,7 +62,7 @@ test('P4-T3 previous-v2 actual old encodings upgrade at S9; bulk aggregate keeps
     expect(rows[0].native).toEqual({step:1});expect(rows[0].content[1].native).toEqual({signature:'text'});
     expect(rows[1].metadata.recent).toBe('kept text');expect(rows[2].native.messages).toEqual([]);
     expect(publicProjection(rows).map(r=>r.content)).toEqual(['Old answer','Old summary']);
-    expect(listSessions(db,{},listScope(),new Map())[0].message_count).toBe(publicProjection(rows).length);
+    expect(listSessions(db,{},listScope(),new Map())[0]).toMatchObject({message_count:3,agents:['compaction']});
     const fresh=[...rows,{id:id(53),type:'compaction',status:'running',reason:'auto',summary:'',time:{created:4}},
       {id:id(54),type:'compaction',status:'failed',reason:'auto',error:{type:'unknown',message:'failed'},time:{created:5}}];
     expect(publicProjection(fresh).length).toBe(2);

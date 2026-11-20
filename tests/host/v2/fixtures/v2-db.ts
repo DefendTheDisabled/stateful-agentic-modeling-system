@@ -34,6 +34,8 @@ CREATE TABLE session_v2 (
 );
 CREATE INDEX session_v2_parent_idx ON session_v2(parent_id);
 CREATE UNIQUE INDEX session_message_session_seq_idx ON session_message(session_id,seq);
+CREATE INDEX session_message_session_type_seq_idx ON session_message(session_id,type,seq);
+CREATE INDEX session_message_session_time_created_id_idx ON session_message(session_id,time_created,id);
 CREATE TABLE session_part (
   message_id text NOT NULL REFERENCES session_message(id) ON DELETE CASCADE,
   session_id text NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE,
@@ -48,10 +50,12 @@ export function v2Database(path = ':memory:') {
   db.exec(V2_DDL);
   return db;
 }
-export function seedSession(db: Database, id: string, options: { project?: string; directory?: string; parent?: string; fork?: string } = {}) {
+export function seedSession(db: Database, id: string, options: { project?: string; directory?: string; parent?: string; fork?: string;
+  agent?: string; created?: number; updated?: number } = {}) {
   db.query("INSERT OR IGNORE INTO project (id,worktree,time_created,time_updated,sandboxes) VALUES (?, 'C:/repository', 1, 1, '[]')").run(options.project ?? 'p');
-  db.query(`INSERT INTO session_v2 (id,project_id,parent_id,fork_session_id,slug,directory,version,time_created,time_updated)
-    VALUES (?,?,?,?,?,?,'test',1,1)`).run(id, options.project ?? 'p', options.parent ?? null, options.fork ?? null, id, options.directory ?? 'C:/repository/sub-a');
+  db.query(`INSERT INTO session_v2 (id,project_id,parent_id,fork_session_id,slug,directory,version,agent,time_created,time_updated)
+    VALUES (?,?,?,?,?,?,'test',?,?,?)`).run(id, options.project ?? 'p', options.parent ?? null, options.fork ?? null, id,
+    options.directory ?? 'C:/repository/sub-a', options.agent ?? null, options.created ?? 1, options.updated ?? options.created ?? 1);
 }
 export function seedMessage(db: Database, sessionID: string, seq: number, type: string, data: object, id = `msg_${sessionID}_${seq}`) {
   db.query('INSERT INTO session_message (id,session_id,type,seq,time_created,time_updated,data) VALUES (?,?,?,?,?,?,?)')
