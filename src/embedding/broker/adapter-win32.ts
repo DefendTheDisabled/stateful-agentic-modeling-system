@@ -69,6 +69,9 @@ import { TREE_DEATH_VERIFICATION_MS, TREE_DEATH_VERIFICATION_POLL_MS } from './c
 import * as w32 from './ffi-win32.js';
 import { buildCommandLine, encodeEnvironmentBlock } from './launch.js';
 
+/** The 'error' listener every accepted socket gets: see the connection handler in createRestrictedEndpoint. */
+const ignorePeerGone = (): void => { /* 'close' follows and its owner releases the connection */ };
+
 /**
  * Render a platform-neutral {@link CustodyLaunchRequest} into the two Windows-specific
  * artifacts `CreateProcessW` needs.
@@ -1434,6 +1437,10 @@ export function createWindowsChannelAdapter(): ChannelAdapter {
       let refused = 0;
       const server: Server = createServer();
       server.on('connection', (socket: Socket) => {
+        // A peer that goes away before a write lands is an EPIPE 'error' on this socket; unheard, Bun 1.4.x exits
+        // the process (measured on 1.4.2 and 1.4.4, 2026-11-20; 1.3.14 did not). 'close' follows, and its owner
+        // releases the connection, so the error itself needs no handling here.
+        socket.on('error', ignorePeerGone);
         if (phase === 'restricting') {
           refused += 1;
           socket.destroy();

@@ -28,6 +28,9 @@ import {
   verifyLinuxServerGuard, type LinuxWorkerRelease, type LinuxServerRelease,
 } from './linux-bootstrap.js';
 
+/** The 'error' listener every accepted socket gets: see the connection handler in createEndpoint. */
+const ignorePeerGone = (): void => { /* 'close' follows and its owner releases the connection */ };
+
 export interface LinuxPathFacts {
   readonly platform: 'linux';
   readonly ownerUid: number;
@@ -511,7 +514,12 @@ export class LinuxChannel {
     try { lstatSync(endpoint); throw new Error('linux_endpoint_occupied'); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     let permitted = false, refused = 0;
-    const server = createServer(socket => { if (permitted) onConnection(socket); else { refused++; socket.destroy(); } });
+    const server = createServer(socket => {
+      // A peer that goes away before a write lands is an EPIPE 'error' on this socket; unheard, Bun 1.4.x exits the
+      // process. 'close' follows, and its owner releases the connection.
+      socket.on('error', ignorePeerGone);
+      if (permitted) onConnection(socket); else { refused++; socket.destroy(); }
+    });
     try {
       await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(endpoint, resolve); });
       chmodSync(endpoint, 0o600);
