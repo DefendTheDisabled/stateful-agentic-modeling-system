@@ -10,6 +10,7 @@ import { createOwlCorpusCache, bindOwlCorpusCache, releaseOwlCorpusCache } from 
 import { createPageMemoCache, bindPageMemoCache, releasePageMemoCache } from '../../read/search-page-memo.js';
 import type { FileWatchFactory } from '../../files/watcher.js';
 import { watchProjectFiles } from './file-watcher.js';
+import { bindSearchReader, type SearchReaderBinding } from './search-reader.js';
 
 export interface SamsHostCapabilities {
   resolvedConfig?: SamsConfig;
@@ -31,6 +32,8 @@ export interface SamsHostCapabilities {
   releaseTargetCache?: () => void;
   backupLifetime?: { run: OwnedRun; waitForClose: true };
   bindSearchCaches?: (db: Database) => void;
+  searchReader?: SearchReaderBinding;
+  teardownCheckpointNoWait?: true;
   /** No model-free GPU measurement or recovery bookkeeping has a function on the contained v2 lane. */
   modelWork?: boolean;
 }
@@ -41,6 +44,7 @@ export function capabilities(activation: Activation, configureDebug: (config: Sa
   const corpus = createOwlCorpusCache(activation.owner), memo = createPageMemoCache();
   activation.own('search-caches', () => { releaseOwlCorpusCache(corpus); releasePageMemoCache(memo); });
   return {
+    searchReader: bindSearchReader(activation), teardownCheckpointNoWait: true,
     bindSearchCaches: db => { bindOwlCorpusCache(db, corpus); bindPageMemoCache(db, memo); },
     owner: activation.owner, abort: activation.abort, run: activation.run, schedule: activation.schedule.bind(activation), configureDebug,
     watchFiles: (project, scope, events) => watchProjectFiles(project, scope, events, activation.record),

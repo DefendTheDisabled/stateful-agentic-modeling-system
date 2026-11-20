@@ -132,6 +132,7 @@ import {
   ContentEditError,
 } from '../errors.js';
 import { executeFileSearchAsync, type FileRequestSpace } from '../files/search.js';
+import type { SearchReaderBinding } from '../host/v2/search-reader.js';
 import {
   resolveOpenCodeProjectId,
   resolveProjectFilter,
@@ -198,6 +199,7 @@ export interface ToolRegistrationDeps {
    */
   sessionPipeline?: SessionPipelineState;
   sessionOperations?: SessionOperations;
+  fileSearchReader?: SearchReaderBinding;
   /** CP-stm-107: native bulk reads for the console funnel, separate from legacy sessionDb. */
   funnelHost?: import('../console/funnel.js').FunnelInput['funnelHost'];
   /** Native parent fact for sams_finding attribution; not a legacy host DB handle. */
@@ -1684,7 +1686,7 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.file_search = {
-    description: FILE_SEARCH_DESCRIPTION,
+    description: deps.fileSearchReader ? `${FILE_SEARCH_DESCRIPTION} max_results must be a whole number from 1 to 200.` : FILE_SEARCH_DESCRIPTION,
     args: {
       query: z.string().describe('Search query (natural language or keywords)'),
       file_category: z.string().optional().describe('Filter by file category'),
@@ -1703,15 +1705,18 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       let errorCode: string | null = null;
       let text: string;
       try {
-        const { projectId, projectUuid } = readProjectMeta(deps.db);
         const result = await executeFileSearchAsync(
           deps.db,
           args as unknown as FileSearchParams,
           deps.embeddingProvider,
-          { project_id: projectId, project_uuid: projectUuid, root: deps.projectPath },
+          () => {
+            const { projectId, projectUuid } = readProjectMeta(deps.db);
+            return { project_id: projectId, project_uuid: projectUuid, root: deps.projectPath };
+          },
           deps.federationDb,
           deps.resolvedConfig,  // CP-050 (1e): file_search_max_results authority
           undefined, request => { requestSpace = request; },
+          deps.fileSearchReader && { reader: deps.fileSearchReader, signal: ctx.abort },
         );
         // CP-stm-099 Part E (§8): an oversized chunk is shown by its location, so it cannot hide the rows below it.
         const annotated = withSemanticUnavailable(result, deps.embeddingProvider) as typeof result & Record<string, unknown>;

@@ -1090,6 +1090,7 @@ export function shutdownPlugin(state?: SAMSPluginState): void | Promise<void> {
   // 2. WAL checkpoint
   if (s.db) {
     try {
+      if (s.host?.teardownCheckpointNoWait) s.db.exec('PRAGMA busy_timeout = 0');
       s.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     } catch {
       // Ignore checkpoint errors during shutdown

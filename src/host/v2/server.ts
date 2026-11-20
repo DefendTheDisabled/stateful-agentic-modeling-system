@@ -120,6 +120,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
       outage.local(FROZEN_TOAST_PAYLOADS['entered:operator_change'], undefined, embeddingProvider.setup_action);
     }
     const statusHostView: StatusHostView = {
+      searchReader: host.searchReader?.status,
       sessionPipeline: { host: 'v2', indexing: 'active', observation: 'Native v2 text-only background indexing; search admits reconciled homes only.' },
       sessionIndexing: { active: true, existing_indexes: 'writable', observation: 'Imported coordinates reconcile once per project; no remote writes from search.' },
       sessionReconciliation: db=>indexStatus(db)??{state:'not yet reconciled on v2'},

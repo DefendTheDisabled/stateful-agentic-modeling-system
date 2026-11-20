@@ -1327,7 +1327,8 @@ export interface SearchNotSearched {
   project_id?: string;
   project?: string;
   /** file_indexing_off (release item M): file_search only, this project's file_include_patterns is empty. */
-  reason: 'unresolved' | 'unavailable' | 'error' | 'no_federation' | 'file_indexing_off';
+  reason: 'unresolved' | 'unavailable' | 'error' | 'no_federation' | 'file_indexing_off' | 'search_reader';
+  detail?: string;
 }
 
 /** CP-stm-106: table refusals are not realm outages or failed search lists. No clocks or payloads. */
@@ -1786,6 +1787,7 @@ export interface StateReplacementInfo {
 }
 /** Optional host projection; omitted by v1. No legacy liveness fields are implied. */
 export interface StatusHostView {
+  searchReader?: () => import('./host/v2/search-reader.js').SearchReaderStatus;
   sessionPipeline: { host: 'v2'; indexing: 'inactive' | 'active'; observation: string };
   sessionIndexing: { active: boolean; existing_indexes: 'read-only' | 'writable'; observation: string };
   sessionReconciliation?: (db: import('bun:sqlite').Database) => unknown;
@@ -1879,6 +1881,7 @@ export interface ProjectStatusReport {
   /** CP-stm-106: project data, compared with this process's actually observed space, if any. */
   vector_provenance?: Record<string, unknown>;
   configuration?: StatusHostView['configuration'];
+  search_reader?: ReturnType<NonNullable<StatusHostView['searchReader']>>;
   session_pipeline?: unknown;
   /**
    * CP-stm-094 A (local project only): the selected federation (`selected`, `disabled`,

@@ -660,6 +660,7 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       }
     }
     if (native) report.configuration = native.configuration;
+    if (native?.searchReader) report.search_reader = native.searchReader();
     report.session_pipeline = native?.sessionPipeline ?? (deps.sessionPipeline ? {
       ...deps.sessionPipeline, observation: 'Recorded process-local liveness latch, not current indexing health',
     } : 'unknown');

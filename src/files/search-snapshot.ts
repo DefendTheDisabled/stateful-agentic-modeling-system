@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import type { FileSearchParams, FileSearchOutput, FileSearchResult, FileCategory, WriteAuthority, MeaningSkipped } from '../types.js';
 import { FILE_SEARCH_MAX_RESULTS, FILE_SEARCH_RRF_K, FILE_SEARCH_VEC_K, FILE_FTS5_WEIGHTS, OVERFETCH_MULTIPLIER, VEC0_MAX_K } from '../constants.js';
-import type { SamsConfig } from '../plugin/config.js';
+import type { FileScopeConfig } from './scope.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { samsDebug } from '../core/debug.js';
 import { searchMeaningVerdict, type SearchListOutcomes } from '../core/search-scope.js';
@@ -20,6 +20,7 @@ interface VecRow extends ChunkBody { id: number; file_id: number; section_headin
 interface ManifestJoinRow extends FileReadManifest { file_category: FileCategory; write_authority: WriteAuthority }
 interface ManifestFilterSql { sql: string; params: string[] }
 export type FileList = 'keyword' | 'meaning';
+type FileSnapshotConfig = Partial<FileScopeConfig> & { file_search_max_results?: number };
 
 function computeRRF(
   fts5Results: Array<{ id: number; rank: number }>, vecResults: Array<{ id: number; rank: number }>, kFts: number, kVec: number,
@@ -65,13 +66,13 @@ export interface FileProjectSearchOptions {
 /** Acceptance seam: one supplied database, optional precomputed vector, no inference or dispatch. */
 export function searchFileProject(
   db: Database, params: FileSearchParams, projectId: string, queryEmbedding: Float32Array | null = null,
-  config?: SamsConfig, options?: FileProjectSearchOptions,
+  config?: FileSnapshotConfig, options?: FileProjectSearchOptions,
 ): FileSearchOutput {
   return withSearchReadSnapshot(db, () => searchFileProjectSnapshot(db, params, projectId, queryEmbedding, config, options));
 }
 function searchFileProjectSnapshot(
   db: Database, params: FileSearchParams, projectId: string, queryEmbedding: Float32Array | null,
-  config?: SamsConfig, options?: FileProjectSearchOptions,
+  config?: FileSnapshotConfig, options?: FileProjectSearchOptions,
 ): FileSearchOutput {
   const sanitizedQuery = sanitizeFTS5Query(params.query);
   if (!sanitizedQuery) return { results: [], total_matches: 0, truncated: false };

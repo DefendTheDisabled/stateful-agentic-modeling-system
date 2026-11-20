@@ -12,6 +12,7 @@ import { observationHost } from './observations.js';
 import { servedModelReader } from './served-model-reader.js';
 import { funnelReader } from './console-funnel.js';
 import type { StatusHostView } from '../../types.js';
+import { missingSearchReader } from './search-reader.js';
 
 const unavailableReason = 'SAMS session history is unavailable: no native session operations were supplied.';
 const unavailable = () => ({ unavailable: true as const, error: unavailableReason, reason: unavailableReason });
@@ -73,6 +74,7 @@ export async function registerTools(context: Context, activation: Activation, st
     federation: state.federation,
     projectPath: state.projectPath, sessionDb: state.sessionDb, vecAvailable: state.vecAvailable,
     resolvedConfig: state.resolvedConfig, sessionPipeline: state.sessionPipeline, statusHostView,
+    fileSearchReader: state.host?.searchReader ?? missingSearchReader(),
     sessionOperations: sessionOperations(context, state, () => bulk.get(), () => activation.admitting),
     observationHost: observationHost(() => bulk.get()),
     funnelHost: () => funnelReader(bulk.get()),

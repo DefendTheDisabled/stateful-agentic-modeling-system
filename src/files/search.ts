@@ -10,6 +10,7 @@ import { FILE_SEARCH_MAX_RESULTS } from '../constants.js';
 import type { SamsConfig } from '../plugin/config.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { resolveSearchScope, searchScopeMode, searchSources, searchProjectFailure, openSearchProject } from '../core/search-scope.js';
+import { admitDatabaseFrom } from '../core/remote-admission.js';
 import { requestSpaceId } from '../embedding/space-readers.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
 import { defaultReaderSpaceResolver } from '../embedding/space-query.js';
@@ -21,6 +22,8 @@ import { fileIndexingOff } from './scope.js';
 import { searchFileProject, manifestFilterSql, hasMatchingManifest,
   type FileList } from './search-snapshot.js';
 import { turnBetweenTargets, yieldToLoop } from '../core/loop-yield.js';
+import { SearchReaderError, type SearchReaderBinding } from '../host/v2/search-reader.js';
+import type { FileHomeInput } from '../host/v2/search-reader-worker.js';
 export type { SearchHomeContext } from '../core/search-scope.js';
 export type { FileProjectSearchOptions } from './search-snapshot.js';
 
@@ -67,7 +70,7 @@ async function embedFileRequest(
   return { result: await embedFileQuery(embeddingProvider, query), space: 'nomic', ...(scope ? { off_space: scope.off_space } : {}) };
 }
 
-interface PreparedProject { project: SearchProject; db: Database; vecLoaded: boolean; remote: boolean; matches: boolean }
+interface PreparedProject { project: SearchProject; db: Database; vecLoaded: boolean; remote: boolean; matches: boolean; held?: boolean }
 function prepareProjects(db: Database, params: FileSearchParams, scope: SearchScope, localOff = false): PreparedProject[] {
   const targets: PreparedProject[] = [];
   for (const project of scope.projects) {
@@ -101,16 +104,42 @@ function fileSearchMerge(scope: SearchScope, params: FileSearchParams, queryResu
     maxResults: params.max_results ?? config?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS,
     sources: searchSources<'hybrid' | 'keyword', FileList>(scope) };
 }
-/** One target's search (its own read snapshot, inside searchFileProject) and its rows and source record. */
-function searchFileTarget(merge: FileSearchMerge, target: PreparedProject, position: number): void {
+export interface NativeFileSearch { reader: SearchReaderBinding; signal: AbortSignal }
+type FileReaderCall = NativeFileSearch & { db: Database; federation?: Database | null };
+function checkFileConnection(db: Database): void {
+  if (db.inTransaction) throw new SearchReaderError('SEARCH_READER_UNAVAILABLE', 'unexpected open transaction');
+}
+
+function readFileTarget(call: FileReaderCall, source: Database, input: FileHomeInput, target?: PreparedProject) {
+  const path = source.filename, peer = target?.remote ? target.project : undefined;
+  const check = () => {
+    try {
+      if (source.filename !== path || !source.query('SELECT 1').get()) throw new Error('source connection changed');
+      if (peer) {
+        if (!call.federation?.query('SELECT 1 FROM projects WHERE id=? AND active=1 AND name=? AND path=? AND db_relative=?')
+          .get(peer.id, peer.name, peer.path!, peer.db_relative!)) throw new Error('registration changed');
+        admitDatabaseFrom(call.db, path);
+      }
+    } catch {
+      throw new SearchReaderError('SEARCH_READER_STALE', `${input.projectId}: registration or admission changed while waiting; retry`);
+    }
+    checkFileConnection(call.db);
+    if (source !== call.db) checkFileConnection(source);
+  };
+  checkFileConnection(call.db);
+  if (source !== call.db) checkFileConnection(source);
+  // The availability flag belongs to the source handle, not to the activation's internal handle.
+  if (input.vector) {
+    try { input.vecLoaded = !!source.query('SELECT vec_version()').get(); } catch { /* same missing extension verdict */ }
+  }
+  return call.reader.read({ kind: 'file-home', db: { path, route: peer ? 'file-peer' : 'file-own' }, input }, call.signal, check,
+    peer && target ? held => { target.held = held; } : undefined);
+}
+
+/** The same merge/qualification applies to a local snapshot and to a closed Worker reply. */
+function searchFileTarget(merge: FileSearchMerge, target: PreparedProject, position: number, native?: FileReaderCall): void | Promise<void> {
   const { project } = target, { params, queryResult, requestSpace, maxResults, sources, candidates } = merge;
-  try {
-    const outcomes: SearchListOutcomes<FileList> = new Map();
-    const output = target.matches
-      ? searchFileProject(target.db, { ...params, max_results: maxResults }, project.result_id, queryResult.vector,
-        undefined, { outcomes, filterAlreadyChecked: true, querySpace: queryResult.space, vecLoaded: target.vecLoaded, sourceRoot: project.root,
-          ...(requestSpace ? { requestSpace } : {}) })
-      : { results: [], total_matches: 0, truncated: false };
+  const accept = (output: FileSearchOutput, outcomes: SearchListOutcomes<FileList>) => {
     if (target.matches && ![...outcomes.values()].some(success => success)) {
       (sources.not_searched ??= []).push(searchProjectFailure(project, 'error')); return;
     }
@@ -124,10 +153,35 @@ function searchFileTarget(merge: FileSearchMerge, target: PreparedProject, posit
       'file_index' in output ? { file_index: output.file_index } : {}));
     merge.totalMatches += output.total_matches;
     output.results.forEach((row, order) => candidates.push({ row, position, order }));
+  };
+  const refuse = (error: unknown) => {
+    // The incumbent may come from another packet copy and have a different Error subclass identity.
+    const readerError = native && error instanceof Error && error.message.startsWith('SEARCH_READER_');
+    if (native?.signal.aborted || readerError && error.message.startsWith('SEARCH_READER_DISPOSED:')) throw error;
+    (sources.not_searched ??= []).push(readerError
+      ? { ...searchProjectFailure(project, 'search_reader'), detail: error.message }
+      : searchProjectFailure(project, 'error'));
+  };
+  try {
+    const outcomes: SearchListOutcomes<FileList> = new Map();
+    if (!target.matches) return accept({ results: [], total_matches: 0, truncated: false }, outcomes);
+    const projectOptions = { filterAlreadyChecked: true, querySpace: queryResult.space, sourceRoot: project.root,
+      ...(requestSpace ? { requestSpace } : {}) };
+    if (native) return readFileTarget(native, target.db, {
+      ...projectOptions, params: fileReadParams(params, maxResults), projectId: project.result_id,
+      vector: queryResult.vector, vecLoaded: false, collect: true,
+    }, target).then(({ result, outcomes }) => accept(result, new Map(outcomes))).catch(refuse);
+    accept(searchFileProject(target.db, { ...params, max_results: maxResults }, project.result_id, queryResult.vector,
+      undefined, { outcomes, ...projectOptions, vecLoaded: target.vecLoaded }), outcomes);
   } catch (error) {
-    (sources.not_searched ??= []).push(searchProjectFailure(project, 'error'));
+    refuse(error);
   }
 }
+const fileReadParams = ({ query, file_category, file_path_pattern, section_heading }: FileSearchParams, max_results: number) =>
+  ({ query, file_category, file_path_pattern, section_heading, max_results });
+const fileReadConfig = ({ file_include_patterns, file_exclude_patterns, file_scope_exclude_patterns, file_scope_allow_patterns,
+  file_index_code_extensions, file_category_suffixes, file_authority_patterns }: SamsConfig) => ({ file_include_patterns,
+  file_exclude_patterns, file_scope_exclude_patterns, file_scope_allow_patterns, file_index_code_extensions, file_category_suffixes, file_authority_patterns });
 function finishFileMerge(merge: FileSearchMerge): FileSearchOutput {
   const { candidates, maxResults, totalMatches } = merge;
   candidates.sort((a, b) => (b.row.score - a.row.score) || (a.position - b.position) || (a.order - b.order));
@@ -148,13 +202,16 @@ function finishFileSearch(
  * one home's search; no turn is taken while a checked connection is in a transaction. */
 async function finishFileSearchTurning(
   db: Database, targets: PreparedProject[], scope: SearchScope, params: FileSearchParams, queryResult: QueryVectorResult,
-  config?: SamsConfig, requestSpace?: RequestSpace,
+  config?: SamsConfig, requestSpace?: RequestSpace, native?: FileReaderCall,
 ): Promise<FileSearchOutput> {
   const merge = fileSearchMerge(scope, params, queryResult, config, requestSpace);
   const betweenTargets = turnBetweenTargets(scope.projects.length, () => [db, ...targets.map(target => target.db)], yieldToLoop);
   for (const [position, target] of targets.entries()) {
     await betweenTargets();
-    searchFileTarget(merge, target, position);
+    native?.signal.throwIfAborted();
+    if (position === 0) native?.reader.check();
+    const searched = searchFileTarget(merge, target, position, native);
+    if (searched) await searched;
   }
   return finishFileMerge(merge);
 }
@@ -178,18 +235,38 @@ export function executeFileSearch(
 /** Async entry embeds once after some scoped project's filter check succeeds. */
 export async function executeFileSearchAsync(
   db: Database, params: FileSearchParams, embeddingProvider: EmbeddingProvider | null,
-  home: SearchHomeContext | string, federationDb?: Database | null, config?: SamsConfig,
-  spaceResolver?: ReaderSpaceResolver, onRequestSpace?: (request: FileRequestSpace) => void,
+  home: SearchHomeContext | string | (() => SearchHomeContext), federationDb?: Database | null, config?: SamsConfig,
+  spaceResolver?: ReaderSpaceResolver, onRequestSpace?: (request: FileRequestSpace) => void, native?: NativeFileSearch,
 ): Promise<FileSearchOutput> {
-  const context = homeContext(home);
-  // Release item M (K-03 c): file indexing off here means no local rows are read, before any query embedding.
+  const call = native && { ...native, db, federation: federationDb };
+  const maxResults = params.max_results ?? config?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS;
+  const checkNative = () => { call!.reader.check(); call!.signal.throwIfAborted(); checkFileConnection(db); };
+  if (call) {
+    if (!Number.isInteger(maxResults) || maxResults < 1 || maxResults > 200) {
+      throw new SearchReaderError('SEARCH_REQUEST_UNSUPPORTED', `max_results must be a whole number from 1 to 200 (got ${maxResults})`);
+    }
+    checkNative();
+  }
+  const context = homeContext(typeof home === 'function' ? home() : home);
+  // Release item M (K-03 c): off is decided before any file rows, embedding or reader job.
   const localOff = config ? fileIndexingOff(config) : false;
   if (!searchScopeMode(params).report) {
     if (localOff) return { results: [], total_matches: 0, truncated: false };
-    if (!embeddingProvider) return searchFileProject(db, params, context.project_id, null, config, { sourceRoot: context.root });
+    const options = { sourceRoot: context.root };
+    if (!embeddingProvider) return call ? (await readFileTarget(call, db, { ...options, params: fileReadParams(params, maxResults),
+      projectId: context.project_id, vector: null, vecLoaded: false, collect: false,
+      config: config && fileReadConfig(config) })).result
+      : searchFileProject(db, params, context.project_id, null, config, options);
     if (!sanitizeFTS5Query(params.query) || !hasMatchingManifest(db, manifestFilterSql(params))) return { results: [], total_matches: 0, truncated: false };
     const { result, ...request } = await embedFileRequest([{ db, projectId: context.project_id }], embeddingProvider, params.query, spaceResolver);
     onRequestSpace?.(request);
+    if (call) {
+      checkNative();
+      const reply = await readFileTarget(call, db, { ...options, params: fileReadParams(params, maxResults), projectId: context.project_id,
+        vector: result.vector, querySpace: result.space, requestSpace: request.space, filterAlreadyChecked: true, vecLoaded: false, collect: false,
+        config: config && fileReadConfig(config) });
+      return { ...reply.result, ...queryLossFields(result) };
+    }
     return { ...searchFileProject(db, params, context.project_id, result.vector, config,
       { filterAlreadyChecked: true, querySpace: result.space, sourceRoot: context.root, requestSpace: request.space }), ...queryLossFields(result) };
   }
@@ -203,6 +280,7 @@ export async function executeFileSearchAsync(
       ? await embedFileRequest(targets.filter(target => target.matches).map(target => ({ db: target.db, projectId: target.project.result_id })),
         embeddingProvider, params.query, spaceResolver) : null;
     if (request) { const { result: _result, ...space } = request; onRequestSpace?.(space); }
-    return await finishFileSearchTurning(db, targets, scope, params, request?.result ?? { vector: null, space: null }, config, request?.space);
-  } finally { for (const target of targets) if (target.remote) target.db.close(); }
+    if (call) checkNative();
+    return await finishFileSearchTurning(db, targets, scope, params, request?.result ?? { vector: null, space: null }, config, request?.space, call);
+  } finally { for (const target of targets) if (target.remote && !target.held) target.db.close(); }
 }
