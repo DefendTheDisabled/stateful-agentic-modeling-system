@@ -14,24 +14,29 @@ import { BOOT, MACHINE, device, facts, record } from '../fixtures/cp121-selectio
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 test('CP121 decision table: CUDA0 at need, one MiB below, missing, foreign and damaged are distinct', () => {
-  const need = 9836;
-  for (const [input, mode, basis] of [
-    [facts({ record: { state: 'ok', value: record({ devices: [device(need)] }) } }), 'gpu', 'detected_gpu'],
-    // Below the 8B need smaller tiers fit, but neither has Linux admission (4B also lacks P4); FC-3 reports unadmitted.
-    [facts({ record: { state: 'ok', value: record({ devices: [device(need - 1)] }) } }), 'cpu_only', 'gpu_unadmitted'],
-    [facts(), 'cpu_only', 'no_measurement'],
-    [facts({ record: readGpuDetectionRecord('fixture', MACHINE, () => encodeGpuDetectionRecord(record({ machineId: '2'.repeat(32) }))) }), 'cpu_only', 'no_measurement'],
-    [facts({ record: readGpuDetectionRecord('fixture', MACHINE, () => '{') }), 'gpu', 'record_unreadable'],
-    [facts({ record: readGpuDetectionRecord('fixture', MACHINE, () => { throw Object.assign(new Error(), { code: 'EACCES' }); }) }), 'gpu', 'record_unreadable'],
+  const need = 9836, q4 = 'Qwen3-Embedding-4B/q8_0/tq1', q06 = 'Qwen3-Embedding-0.6B/q8_0/tq1';
+  for (const [input, mode, space, basis] of [
+    [facts({ record: { state: 'ok', value: record({ devices: [device(need)] }) } }), 'gpu', DEFAULT_ENGINE_GPU_SPACE, 'detected_gpu'],
+    // Release item B (CP-122 D4): the Linux 4B and 0.6B rows are admitted, so the 8B need minus one gives the 4B,
+    // the 4B need minus one the 0.6B, and only below the 0.6B need does the processor apply (gpu_below_need).
+    [facts({ record: { state: 'ok', value: record({ devices: [device(need - 1)] }) } }), 'gpu', q4, 'detected_gpu'],
+    [facts({ record: { state: 'ok', value: record({ devices: [device(6273)] }) } }), 'gpu', q06, 'detected_gpu'],
+    [facts({ record: { state: 'ok', value: record({ devices: [device(2330)] }) } }), 'gpu', q06, 'detected_gpu'],
+    [facts({ record: { state: 'ok', value: record({ devices: [device(2329)] }) } }), 'cpu_only', DEFAULT_ENGINE_GPU_SPACE, 'gpu_below_need'],
+    [facts(), 'cpu_only', DEFAULT_ENGINE_GPU_SPACE, 'no_measurement'],
+    [facts({ record: readGpuDetectionRecord('fixture', MACHINE, () => encodeGpuDetectionRecord(record({ machineId: '2'.repeat(32) }))) }), 'cpu_only', DEFAULT_ENGINE_GPU_SPACE, 'no_measurement'],
+    [facts({ record: readGpuDetectionRecord('fixture', MACHINE, () => '{') }), 'gpu', DEFAULT_ENGINE_GPU_SPACE, 'record_unreadable'],
+    [facts({ record: readGpuDetectionRecord('fixture', MACHINE, () => { throw Object.assign(new Error(), { code: 'EACCES' }); }) }), 'gpu', DEFAULT_ENGINE_GPU_SPACE, 'record_unreadable'],
   ] as const) {
     const result = defaultEmbeddingSelection('linux', input);
-    expect([result.mode, result.gpuSpace, result.basis.kind]).toEqual([mode, DEFAULT_ENGINE_GPU_SPACE, basis]);
+    expect([result.mode, result.gpuSpace, result.basis.kind]).toEqual([mode, space, basis]);
   }
   expect(readGpuDetectionRecord('fixture', MACHINE, () => { throw Object.assign(new Error(), { code: 'ENOENT' }); })).toEqual({ state: 'no_measurement' });
 });
 test('CP121 CUDA0 lookup: not Vulkan shared memory, largest memory or first array entry', () => {
+  // Below every admitted Linux tier (0.6B: 2,330 MiB), so only a wrongly chosen larger device could give GPU mode.
   for (const devices of [[{ ...device(33474, 'Vulkan'), deviceType: 'integrated' as const }],
-    [device(33474, 'Vulkan'), device(9835)], [device(65536, 'CUDA', 1), device(9835)]]) {
+    [device(33474, 'Vulkan'), device(2329)], [device(65536, 'CUDA', 1), device(2329)]]) {
     expect(defaultEmbeddingSelection('linux', facts({ record: { state: 'ok', value: record({ devices }) } })).mode).toBe('cpu_only');
   }
   expect(defaultEmbeddingSelection('linux', facts({ record: { state: 'ok', value: record({ devices: [device(1, 'CUDA', 1), device(9836)] }) } })).basis)
@@ -56,7 +61,7 @@ test('CP121 sticky selection: no last-check outcome or installation-file conditi
     expect(defaultEmbeddingSelection('linux', input)).toMatchObject({ mode: 'gpu', basis: { kind: 'detected_gpu', totalMiB: 16384 } });
   }
   // No installation paths occur in the policy's input: deleting runtime/GGUF/receipt cannot undo it.
-  expect(defaultEmbeddingSelection('linux', facts({ record: { state: 'ok', value: record({ devices: [device(8192)] }) } })).mode).toBe('cpu_only');
+  expect(defaultEmbeddingSelection('linux', facts({ record: { state: 'ok', value: record({ devices: [device(2329)] }) } })).mode).toBe('cpu_only');
 });
 test('CP122 extends Windows facts; unsupported platforms still do zero detection reads', () => {
   let reads = 0;

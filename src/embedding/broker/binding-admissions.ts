@@ -25,7 +25,8 @@ export const BINDING_ADMISSIONS = [
       + 'CPU, full registered corpus (F2-cpu): 8B vs Windows CUDA (200 texts) min .99964@4096, vs fp32 min .99921, stored (200) min .99966',
     qualification: 'Linux x86-64 NVIDIA only. Not measured: 8B full offload (CUDA kernels, memory, cold start, release) and native Linux '
       + 'hardware (WSL2 only). 9,836 MiB need and Linux cost row provisional; pins measured on the partial-offload start. '
-      + 'Under WSL the startup free-memory check cannot see Windows-side GPU use' },
+      + 'Under WSL, start reads the whole GPU\'s free memory with the Windows driver\'s nvidia-smi (release item B, state-model:1456 #9); '
+      + 'a point-in-time read, not a reservation' },
   { binding: 'llamacpp-cuda/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-4B/q8_0/tq1',
     basis: 'CP-stm-122: Gate 1 CUDA Q8_0 vs fp32 mean .999496/min .999271 (report 81)',
     qualification: 'Windows x64 b11811 only; memory derived-provisional (P2); CPU-made sentinels (P3); P4 constants; '
@@ -33,6 +34,16 @@ export const BINDING_ADMISSIONS = [
   { binding: 'llamacpp-cuda/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-0.6B/q8_0/tq1',
     basis: 'CP-stm-108 B2 G-PAR Q8_0 vs fp32 mean .99919/min .99822',
     qualification: 'Windows x64 b11811 only; sentinels made on Windows CUDA (P3); D1/D2 delivery checks on the candidate' },
+  // Release item B (state-model:1456 #10; CP-stm-122 D4 at QA level, per Sean's Nov 3 run-once direction).
+  { binding: 'llamacpp-cuda-linux/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-4B/q8_0/tq1',
+    basis: 'CP-stm-122 D4 at QA level (release item B): one WSL2 run through the production Linux broker path, b11811 Linux CUDA bundle',
+    qualification: 'Linux x86-64 NVIDIA only; WSL2 only, native Linux untested; QA run, not a G1 parity grid' },
+  { binding: 'llamacpp-cuda-linux/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-0.6B/q8_0/tq1',
+    basis: 'CP-stm-122 D4 at QA level (release item B): WSL2 runs through the production Linux broker and guarded worker, b11811 Linux '
+      + 'CUDA bundle, full offload: READY with the 8 Windows-CUDA-made sentinels, 8 documents and 4 queries returned at unit norm, '
+      + 'a second start byte-identical; peak addition 1,329 MiB (Windows-measured 1,306) beside the live Windows 8B. '
+      + 'Earlier: CP-121 F1 vs Windows CUDA min .9999999',
+    qualification: 'Linux x86-64 NVIDIA only; WSL2 only, native Linux untested; a QA run, not a G1 parity grid; Linux cost row provisional' },
   { binding: 'llamacpp-vulkan/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-8B/q8_0/tq1',
     basis: 'CP-stm-122 §3.5: 12 texts Vulkan vs CUDA mean .999854/min .999824; shifted .47',
     qualification: 'Windows x64 b11811; one AMD integrated device/driver; supported, not optimized; per-start sentinels and timing guard other devices' },

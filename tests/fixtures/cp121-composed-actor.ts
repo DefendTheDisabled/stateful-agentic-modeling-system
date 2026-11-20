@@ -8,7 +8,7 @@ import { installComposedSource, type ComposedFixture } from './cp121-composed-so
 import { QI1_QUERY_INSTRUCTION } from '../../src/embedding/text-preparation.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 const mode = process.argv[2] ?? 'serve';
-assert(['serve', 'unadmitted', 'system_config', 'config_output', 'runtime_library', 'libgomp', 'device', 'nomic', 'stop_start',
+assert(['serve', 'unadmitted', 'system_config', 'config_output', 'runtime_library', 'libgomp', 'device', 'nomic', 'stop_start', 'stray_library',
   'native-timeout', 'native-null', 'native-early', 'native-packet', 'native-xattr-probe', 'native-xattr-server',
   'native-wsl-short', 'native-wsl-enough', 'native-wsl-unreadable', 'native-wsl-native'].includes(mode));
 const root = mkdtempSync(join(tmpdir(), `cp121-composed-${mode}-`)), modelsRoot = join(root, 'models');
@@ -49,6 +49,8 @@ const fixture: ComposedFixture = { admission: mode !== 'unadmitted', mutant: pro
   readdirSync(dirname(exe)).filter(name => name === 'llama-server' || /\.so(?:\.|$)/.test(name))
     .map(name => stamp(`${build}/${name}`)), systemConfigPath: join(root, 'system-config.ini') };
 if (mode === 'system_config') writeFileSync(fixture.systemConfigPath!, 'PUBLIC FIXTURE ONLY\n');
+// Release item B (#3): an unpinned backend beside the server, written after the pins are stamped.
+if (mode === 'stray_library') writeFileSync(join(dirname(exe), 'libggml-vulkan.so'), 'PUBLIC STRAY FIXTURE\n');
 if (mode.startsWith('native-')) fixture.nativeAudit = mode;
 if (mode === 'stop_start') fixture.mutant = 'stop-on-guarded';
 writeFileSync(join(modelsRoot, 'cp121-fixture.json'), JSON.stringify(fixture));
@@ -116,7 +118,7 @@ try {
     const refused = await wait(() => readSpaceRefusal(runtimeDirectory));
     assert.equal(refused.kind, 'model_setup_refused', 'FIXTURE setup refusal, not GPU incident');
     assert.equal(refused.cause, mode === 'unadmitted' ? 'binding_not_admitted' : mode === 'system_config' || mode === 'config_output' ? 'system_config'
-      : mode === 'device' ? 'device' : 'runtime_library', 'FIXTURE composed refusal cause');
+      : mode === 'device' ? 'device' : mode === 'stray_library' ? 'artifact' : 'runtime_library', 'FIXTURE composed refusal cause');
     const firstRefusal = readFileSync(join(runtimeDirectory, 'space-refusal'), 'utf8');
     assert.equal((await embedDocumentAttributed(providers.foreground, 'same deterministic refusal')).vector, null);
     assert.equal(readFileSync(join(runtimeDirectory, 'space-refusal'), 'utf8'), firstRefusal, 'deterministic_refusal_stays_sticky');
@@ -127,7 +129,8 @@ try {
     else {
       assert(linuxText.includes('no nomic GPU fallback'), 'FIXTURE no outage downgrade');
       assert(linuxText.includes(refused.cause === 'system_config' ? '/etc/llama.cpp/config.ini'
-        : refused.cause === 'device' ? '/dev/dxg' : 'GLIBCXX_3.4.32'), 'FIXTURE actionable closed Linux text');
+        : refused.cause === 'device' ? '/dev/dxg' : refused.cause === 'artifact' ? 'a model or runtime artifact cannot be verified'
+        : 'GLIBCXX_3.4.32'), 'FIXTURE actionable closed Linux text');
     }
     console.log(JSON.stringify({ fixture: true, mode, refusal: refused.cause, linuxText, schema: custody.readOwnership().status, runtimeDirectory }));
   } else {
