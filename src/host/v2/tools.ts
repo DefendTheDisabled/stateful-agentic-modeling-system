@@ -73,7 +73,8 @@ export async function registerTools(context: Context, activation: Activation, st
     federation: state.federation,
     projectPath: state.projectPath, sessionDb: state.sessionDb, vecAvailable: state.vecAvailable,
     resolvedConfig: state.resolvedConfig, sessionPipeline: state.sessionPipeline, statusHostView,
-    sessionOperations: sessionOperations(context, state, () => bulk.get()), observationHost: observationHost(() => bulk.get()),
+    sessionOperations: sessionOperations(context, state, () => bulk.get(), () => activation.admitting),
+    observationHost: observationHost(() => bulk.get()),
     funnelHost: () => funnelReader(bulk.get()),
     hostSessionParent: async id => {
       const session = await context.session.get({ sessionID: id });

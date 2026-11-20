@@ -159,7 +159,8 @@ export function listSessions(db: Database, params: SessionListParams, scope: Ses
     origin: parent_id === null ? 'direct' : 'delegated', ...(parent_id === null ? {} : { parent_id }) }));
 }
 
-export function sessionOperations(context: Context, state: SAMSPluginState, getDatabase: () => Database): SessionOperations {
+export function sessionOperations(context: Context, state: SAMSPluginState, getDatabase: () => Database,
+  admitting?: () => boolean): SessionOperations {
   const source = new S9Source(context.session);
   const meta = () => {
     const rows = state.readDb!.query<{ key: string; value: string }, []>("SELECT key, value FROM project_meta WHERE key IN ('project_name', 'project_uuid')").all();
@@ -203,7 +204,7 @@ export function sessionOperations(context: Context, state: SAMSPluginState, getD
         synthetic_marking: 'Native synthetics are marked; v1-migrated assistant text has no recoverable part-level synthetic flag (SAMS-11)' };
     }),
     search: params => guarded(async () => {
-      try { return await searchIndexedSessions(state,getDatabase(),params); }
+      try { return await searchIndexedSessions(state,getDatabase(),params,admitting); }
       catch(error) { if (error instanceof IndexNotReady) return {unavailable:true,error:'session index unavailable',reason:error.message}; throw error; }
     }),
     async homeHint(sessionID) {

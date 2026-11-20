@@ -1,6 +1,8 @@
 /** P7 publication boundary: never send an unreconciled home into a ranking arm. No remote writes. */
 import { Database } from 'bun:sqlite';
 import { watchStatements } from '../../core/slow-statement.js';
+import { turnBetweenTargets, yieldToLoop } from '../../core/loop-yield.js';
+import { SearchLeaseDatabase } from '../../core/search-scope.js';
 import { join } from 'node:path';
 import type { SAMSPluginState } from '../../plugin/index.js';
 import type { SessionSearchParams } from '../../types.js';
@@ -11,7 +13,14 @@ import { indexProgress } from './session-index.js';
 
 export class IndexNotReady extends Error {}
 
-export async function searchIndexedSessions(state: SAMSPluginState, host: Database, params: SessionSearchParams) {
+interface RemoteTarget { id: string; name: string; path: string; db_relative: string; created_at: string }
+const remoteLabel = 'project-session-search';
+class SessionSearchLease extends SearchLeaseDatabase {
+  protected override statementLabel(): string { return remoteLabel; }
+}
+
+export async function searchIndexedSessions(state: SAMSPluginState, host: Database, params: SessionSearchParams,
+  admitting: () => boolean = () => true) {
   const local = state.readDb!,
     fed = state.federationReadDb ?? state.federationDb;
   const values = new Map(
@@ -93,10 +102,11 @@ export async function searchIndexedSessions(state: SAMSPluginState, host: Databa
       })),
     );
   };
-  const remote = async (path: string, name: string) => {
+  const remote = async (path: string, name: string, lease = false) => {
     admitDatabaseFrom(fed, path);
     admitRemoteDatabase(path);
-    const db = watchStatements(new Database(path, { readonly: true, strict: true }), 'project-session-search');
+    const db = lease ? new SessionSearchLease(path, { readonly: true, strict: true })
+      : watchStatements(new Database(path, { readonly: true, strict: true }), remoteLabel);
     try {
       db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000');
       db.query('PRAGMA schema_version').get();
@@ -116,19 +126,29 @@ export async function searchIndexedSessions(state: SAMSPluginState, host: Databa
       failures.push({ project: name, error: String(error) });
     }
     if (!fed) failures.push({ project: '*', error: 'Federation unavailable; only this project was searched' });
-    else
-      for (const p of fed
-        .query<{ id: string; name: string; path: string; db_relative: string }, []>(
-          'SELECT id,name,path,db_relative FROM projects WHERE active=1',
-        )
-        .all()) {
-        if (p.id === values.get('project_uuid')) continue;
+    else {
+      const targets = fed.query<RemoteTarget, []>('SELECT id,name,path,db_relative,created_at FROM projects WHERE active=1')
+        .all().filter(p => p.id !== values.get('project_uuid'));
+      const betweenRemotes = turnBetweenTargets(targets.length,
+        () => [local, host, fed, state.db, state.internalDb, state.federationDb].filter(db => db != null), yieldToLoop);
+      for (const [i, p] of targets.entries()) {
+        if (i > 0) {
+          // The preceding remote has finalized its statements and closed. No read snapshot crosses this turn.
+          await betweenRemotes();
+          if (!admitting() || state.readDb !== local || (state.federationReadDb ?? state.federationDb) !== fed)
+            throw new IndexNotReady('session index search activation or federation changed between projects; retry');
+        }
         try {
-          await remote(join(p.path, p.db_relative), p.name);
+          if (i > 0 && !fed.query('SELECT 1 FROM projects WHERE id=? AND active=1 AND name=? AND path=? AND db_relative=? AND created_at=?')
+            .get(p.id, p.name, p.path, p.db_relative, p.created_at))
+            throw new IndexNotReady(`${p.name}: registration changed between projects; retry`);
+          // Admit the path again at the open; read() tests the fresh source and P7 epoch around the search.
+          await remote(join(p.path, p.db_relative), p.name, targets.length > 1);
         } catch (error) {
           failures.push({ project: p.name, error: String(error) });
         }
       }
+    }
   }
   results.sort((a, b) => b.score - a.score);
   return {

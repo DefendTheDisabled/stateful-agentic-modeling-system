@@ -39,8 +39,9 @@ export class FinalizingDatabase extends Database {
   readonly #statements: Statement[] = [];
   constructor(...args: ConstructorParameters<typeof Database>) {
     super(...args);
-    watchStatements(this, projectLabel('project-target', this.filename));
+    watchStatements(this, this.statementLabel());
   }
+  protected statementLabel(): string { return projectLabel('project-target', this.filename); }
   // Bun 1.3.14 query() goes through prepare(); 1.4.2 bypasses it for native-owned query statements.
   override prepare(...args: unknown[]): any {
     const statement = (super.prepare as (...a: unknown[]) => Statement).apply(this, args);
