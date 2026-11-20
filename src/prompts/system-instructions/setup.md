@@ -1,4 +1,4 @@
-<!-- Edited by: Partner-GPT 2026-11-18T19:30-06:00 — Describe v2 configuration, native registration and service restart. -->
+<!-- Edited by: Partner-Opus 2026-11-20T15:10-06:00 — CP-stm-097 B §8.3: embedding model setup section. -->
 ## SAMS Setup Required
 
 Setup does not establish project adoption or authorize normal state payloads. Subagents return setup needs to their caller; the primary director discusses the choices with the user. Show the settings and their files and obtain consent before writing.
@@ -12,6 +12,10 @@ Select who receives state-update instructions: `"primary"` (primary agents), an 
 Federation shares cross-project search and coordination while state stays in each project. Check federation in `sams_status`. If it reports `unconfigured`, or root options are set without `federationRoot`, offer a workspace or isolation once. Leave a deferred choice unchanged. Diagnose an unavailable explicit choice rather than substituting a workspace.
 
 In the OpenCode service config, the SAMS entry under `plugins` takes `options`. `projectRoots` and `projectRootsExclude` list absolute project-storage roots to admit and exclude; exclusions take precedence. With either root option set, `federationRoot` selects the absolute workspace folder (its `.sams` holds the shared database) or `false` for isolation, the default. Without root options, use `federation_root` in `sams.json` to override ordinary discovery.
+
+### Embedding model
+
+Semantic search needs an embedding model on this computer; keyword search works without one. `sams_model_setup` with `check` shows this computer's options, their download and disk sizes, what each would run, and a recommendation. The choice, and the download it costs, are the user's: discuss the options and run `install` only with the option they choose. An option that needs a configuration change is written only with the user's consent, like the settings above.
 
 ### State-manager and applying changes
 

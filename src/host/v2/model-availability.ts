@@ -58,6 +58,6 @@ export function configuredModelAbsence(config: SamsConfig): ConfiguredModelAvail
   return unavailable({
     localUnavailable: { reason: 'broker_composition_refused', detail: 'model_artifacts_missing',
       missing_artifacts: [...missing],
-      explanation: 'Semantic search is unavailable: the embedding model files are not installed in this OpenCode home. Keyword search works; new entries stay pending until embeddings are available.' },
+      explanation: 'Semantic search is unavailable: the embedding model files are not installed in the model folder this service uses. Keyword search works; new entries stay pending until embeddings are available. sams_model_setup can install them.' },
   });
 }

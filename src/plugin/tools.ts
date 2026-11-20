@@ -102,7 +102,10 @@ import { getState, executeSamsSQL, executeMaintenanceSQL, resolveActiveStateEndp
 import { citedCurrencyNoteClauses } from '../read/cited-currency.js';
 import { computeContentHash } from '../injection/anti-feedback.js';
 import { computeObservedRevision } from '../injection/revision.js';
-import { SAMS_SQL_MAINTENANCE_PERMISSION, SEARCH_RANKING_FAMILY, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
+import { SAMS_MODEL_INSTALL_PERMISSION, SAMS_SQL_MAINTENANCE_PERMISSION, SEARCH_RANKING_FAMILY, SESSION_SEARCH_MAX_RESULTS } from '../constants.js';
+
+/** CP-stm-097 B §8.1, verbatim. */
+const MODEL_SETUP_DESCRIPTION = "Installs SAMS's embedding model files on this computer. check reads the graphics card (NVIDIA through nvidia-smi), the installed model files, the model selection and the configuration keys that control it, and free disk, and lists the options this computer can use: each option's download and disk size, what SAMS would run after installing it, any configuration change it needs, and a recommendation. It downloads and writes nothing. install downloads one option's files from their publishers (llama.cpp's GitHub release, Hugging Face), checks each against SAMS's pinned SHA-256, and only then places them in the shared model folder, replacing nothing. It passes OpenCode's permission check for sams_model_install, runs in the background and returns at once; progress appears in check and sams_status. An install uses up to 8.91 GB of the user's network and 9.08 GB of disk: the choice is the user's. cancel stops the install with the given job id and keeps its partial downloads for resuming. This tool does not change SAMS configuration. New files take effect after a coordinated OpenCode service restart; a model change re-embeds the projects that follow this computer's selection, in the background.";
 import { rateRetrieval } from '../read/feedback.js';
 import type { StatusHostView } from '../types.js';
 import { admitDatabaseFrom, admitRemoteDatabase } from '../core/remote-admission.js';
@@ -202,6 +205,13 @@ export interface ToolRegistrationDeps {
   observationHost?: ObservationHost;
   /** CP-stm-126 C2: the host's read of an assessed session's replies (v2 native S9); absent elsewhere, so rows read unknown. */
   hostSessionReader?: HostSessionReader | null;
+  /** CP-stm-097 B: supplied by the v2 host only; registers sams_model_setup. No v1 or MCP grant. */
+  modelSetup?: ModelSetupHost;
+}
+export interface ModelSetupHost {
+  readonly environment: NodeJS.ProcessEnv;
+  /** A fresh read of the configuration layers the service resolves the embedding selection from. */
+  readonly layers: () => import('../embedding/setup/plan.js').EmbeddingConfigLayers;
 }
 
 // CP-022.15: ToolContext and ToolDefinition imported from @opencode-ai/plugin
@@ -1418,6 +1428,40 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       }
     },
   };
+
+  if (deps.modelSetup) {
+    const host = deps.modelSetup;
+    tools.sams_model_setup = {
+      description: MODEL_SETUP_DESCRIPTION,
+      args: {
+        action: z.enum(['check', 'install', 'cancel']).describe('"check" | "install" | "cancel". check is read-only.'),
+        option: z.string().optional().describe("An option id from check's output. Required for install; with check, also lists that option's exact files, URLs, sizes and SHA-256."),
+        job: z.string().optional().describe('For cancel: the job id that install or check reported.'),
+        from: z.string().optional().describe("For install: absolute path, on the computer running OpenCode, of a folder holding the option's files under their published names. They are copied into the model folder's staging, verified and used without network access; the folder is not changed."),
+      },
+      execute: async (args, ctx) => {
+        let permissionError: unknown;
+        try {
+          // Loaded on first call: plugin initialization does no setup work (T-BOOT).
+          const setup = await import('../embedding/setup/tool.js');
+          const context = { platform: process.platform, arch: process.arch, environment: host.environment, layers: host.layers };
+          const option = args.option as string | undefined, job = args.job as string | undefined, from = args.from as string | undefined;
+          if (args.action === 'check') return await setup.checkText(context, option);
+          if (args.action === 'cancel') return setup.cancelText(context, job);
+          return await setup.installText(context, option, from, async approval => {
+            try {
+              await ctx.ask({ permission: SAMS_MODEL_INSTALL_PERMISSION, patterns: [approval.option], always: [approval.option], metadata: approval.metadata });
+            } catch (error) { permissionError = error; throw error; }
+          }, ctx.abort);
+        } catch (error) {
+          // A deny, decline or cancellation propagates unchanged (no job, claim or write follows); anything else is
+          // reported with a fixed code, never raw text that could carry a path or a proxy URL.
+          if (error === permissionError || ctx.abort?.aborted) throw error;
+          return `sams_model_setup failed: ${(error as NodeJS.ErrnoException)?.code ?? (error as Error)?.name ?? 'error'}.`;
+        }
+      },
+    };
+  }
 
   tools.sams_status = {
     description: "Inspect SAMS's recorded integrity and progress for this project or named registered projects: entries by embedding status and how many marked complete lack a stored vector, how many carry a session number ahead of the project's session count, the last recorded maintenance run and what it skipped, session-index cursors, status counts and the last run's outcome and write/claim failures, and cross-project notification counts. For this project only, it also reports the selected federation, this project's registration or their failure, this process's recorded embedding-service condition and session-pipeline status, not other running instances'. Read-only; lists anomalies found. An unreadable vector table gives an unknown count, not zero. A missing or unreadable session-index run record is unknown, not evidence of health. For cleanup-only runs or an embedding drain that did not run, indexing health is not established and undrained fields say 'not run'. These checks do not certify search completeness, index freshness or notification delivery. Also reports observed word-match-index mode (ready, degraded, needs-build, disabled, not-used-by-this-release or unknown), pending-row counts, retained search/fetch size against its 1 GB review point and degraded reads/record-write losses known to this process. Unavailable figures are unknown, not zero. It also lists curation candidates per project (entries awaiting a summary, oversized entries, groups identical after ignoring dates and whitespace, fragment clusters, entries merged three or more times, entries whose rated-useful evidence comes only from earlier versions' ratings, not renewed since written), up to ten each with counts; candidates are for review, not defects. Long entries in exact sections project-identity, project-status and standing-decisions are counted separately as long_by_design, not listed as oversized candidates. Each project's curation report also gives its sampled session-start fit (start_fit): whether recent starts showed model entries as summary lines for lack of room, the latest sample and its condition tag, and the current start-fit assessments and whether one covers it. Samples are compositions on observed start days, not every start; 'no record' means nothing has been sampled, not that the start fits. " + STATUS_CONSOLE_SENTENCE,

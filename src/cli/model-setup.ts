@@ -1,0 +1,54 @@
+/** CP-stm-097 B §5.8: SAMS model setup in the foreground, without the OpenCode service.
+ *   bun <SAMS package>/src/cli/model-setup.ts check [<option>] | install <option> [--from <folder>] | status
+ *     [--models-root <absolute path>] [--runtime-root <absolute path>]
+ * It runs the same module, claims and job records as the sams_model_setup tool. It cannot see the service's
+ * configuration, so outcomes are provision-only; sams_status reports the service's model folder and broker root to match. */
+import { isAbsolute } from 'node:path';
+import { checkText, installText, waitForJob, type SetupContext } from '../embedding/setup/tool.js';
+import { inspectOption, setupOptions } from '../embedding/setup/catalog.js';
+import { latestJobView } from '../embedding/setup/jobs.js';
+import { cancelJob, inProcess, runningJob } from '../embedding/setup/install.js';
+import { resolveModelsRoot } from '../embedding/broker/constants.js';
+
+const USAGE = 'usage: model-setup.ts check [<option>] | install <option> [--from <folder>] | status [--models-root <path>] [--runtime-root <path>]';
+function parse(argv: readonly string[]) {
+  const positional: string[] = [], flags: Record<string, string> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg.startsWith('--')) {
+      const value = argv[++i];
+      if (!['--from', '--models-root', '--runtime-root'].includes(arg) || value === undefined) throw new Error(USAGE);
+      if (!isAbsolute(value)) throw new Error(`${arg} must be an absolute path`);
+      flags[arg.slice(2)] = value;
+    } else positional.push(arg);
+  }
+  return { command: positional[0], option: positional[1], flags };
+}
+export async function main(argv: readonly string[], print: (text: string) => void = text => console.log(text)): Promise<number> {
+  let parsed;
+  try { parsed = parse(argv); } catch (error) { print((error as Error).message); return 2; }
+  const { command, option, flags } = parsed;
+  const ctx: SetupContext = { platform: process.platform, arch: process.arch, environment: process.env,
+    ...(flags['models-root'] ? { modelsRoot: flags['models-root'] } : {}), ...(flags['runtime-root'] ? { runtimeRoot: flags['runtime-root'] } : {}) };
+  if (command === 'check') { print(await checkText(ctx, option)); return 0; }
+  if (command === 'status') {
+    const root = ctx.modelsRoot ?? resolveModelsRoot();
+    print(`Model folder (M): ${root}`);
+    for (const candidate of setupOptions(ctx.platform, ctx.arch)) print(`- ${candidate.id}: ${(await inspectOption(root, candidate)).state}`);
+    const view = await latestJobView(root, inProcess);
+    print(view ? `Latest setup job ${view.job.id} (${view.job.option}): ${view.display}${view.job.cause ? ` (${view.job.cause})` : ''}${view.job.outcome ? ` — ${view.job.outcome}` : ''}`
+      : 'No setup job recorded.');
+    return 0;
+  }
+  if (command !== 'install' || !option) { print(USAGE); return 2; }
+  // Interrupting cancels the job cleanly; a killed process leaves the same resumable state, reported as interrupted.
+  const onInterrupt = () => { const root = ctx.modelsRoot ?? resolveModelsRoot(), job = runningJob(root); if (job) cancelJob(root, job.id); };
+  process.once('SIGINT', onInterrupt);
+  try {
+    print(await installText(ctx, option, flags.from, null));
+    const result = await waitForJob(ctx);
+    if (result) print(result);
+    return result && !/: (installed|measured) /.test(result) ? 1 : 0;
+  } finally { process.off('SIGINT', onInterrupt); }
+}
+if (import.meta.main) process.exit(await main(process.argv.slice(2)));

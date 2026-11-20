@@ -1,0 +1,279 @@
+/** CP-stm-097 B T-PLACE, T-REC, T-DET, T-JOB, T-PERM on Windows-shaped synthetic pins: a tiny engine ZIP, a tiny
+ * "GGUF" and nomic-path files, served by an in-memory fetch through the real downloadVerified. */
+import { afterAll, describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { deflateRawSync } from 'node:zlib';
+import { verifyModelArtifacts, type ModelArtifact } from '../../../src/core/model-artifacts.js';
+import type { SetupOption } from '../../../src/embedding/setup/catalog.js';
+import { downloadVerified } from '../../../src/embedding/setup/fetch.js';
+import { cancelJob, decisionNeeded, planDigest, runningJob, startInstall, type InstallRequest } from '../../../src/embedding/setup/install.js';
+import { claimPath, createClaim, currentOwner, latestClaim, latestJobView, releasedPath, writeJob, jobStaging, type ClaimRecord } from '../../../src/embedding/setup/jobs.js';
+import type { PlannedOption } from '../../../src/embedding/setup/plan.js';
+import { GPU_DETECTION_SCHEMA } from '../../../src/embedding/default-selection.js';
+import { windowsBootId, windowsMachineId } from '../../../src/embedding/gpu-identity.js';
+
+const base = mkdtempSync(join(process.env.TEMP ?? '/tmp', 'cp097b-install-'));
+afterAll(() => rmSync(base, { recursive: true, force: true }));
+const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+const bytes = (seed: string, n = 4096) => new Uint8Array(Buffer.alloc(n, seed));
+function zip(entries: readonly [string, Uint8Array][], method: 0 | 8 = 8): Uint8Array {
+  const locals: Buffer[] = [], centrals: Buffer[] = [];
+  let offset = 0;
+  for (const [name, data] of entries) {
+    const body = method === 8 ? deflateRawSync(data) : Buffer.from(data), nameBytes = Buffer.from(name);
+    const local = Buffer.alloc(30); local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(body.length, 18); local.writeUInt32LE(data.length, 22); local.writeUInt16LE(nameBytes.length, 26);
+    const central = Buffer.alloc(46); central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(method, 10); central.writeUInt32LE(body.length, 20); central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(nameBytes.length, 28); central.writeUInt32LE(offset, 42);
+    locals.push(local, nameBytes, body); centrals.push(central, nameBytes);
+    offset += 30 + nameBytes.length + body.length;
+  }
+  const cd = Buffer.concat(centrals), end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(entries.length, 8); end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(cd.length, 12); end.writeUInt32LE(offset, 16);
+  return new Uint8Array(Buffer.concat([...locals, cd, end]));
+}
+
+const ENGINE_DIR = 'llama.cpp/test-win', GGUF_PATH = 'Test/Model-GGUF/model.gguf';
+const engineData: [string, Uint8Array][] = [['llama-server.exe', bytes('s')], ['ggml.dll', bytes('g', 8192)], ['ggml-cuda.dll', bytes('c')]];
+const modelData: [string, string, Uint8Array][] = [[GGUF_PATH, 'model.gguf', bytes('m', 65536)],
+  ['nomic-ai/nomic-embed-text-v1.5/config.json', 'config.json', bytes('n', 100)]];
+const archive = zip([...engineData, ['unpinned.txt', bytes('u', 10)]]);
+const pin = (path: string, data: Uint8Array): ModelArtifact => ({ path, bytes: data.length, sha256: sha(data) });
+const engineFiles = engineData.map(([name, data]) => pin(`${ENGINE_DIR}/${name}`, data));
+const ggufPin = pin(GGUF_PATH, modelData[0]![2]);
+const OPTION: SetupOption = {
+  id: 'qwen3-0.6b-cuda', kind: 'qwen', manifest: ggufPin.sha256, label: 'Qwen3-Embedding-0.6B/q8_0/tq1',
+  engine: { provider: 'llamacpp-cuda', directory: ENGINE_DIR, files: engineFiles,
+    archives: [{ artifact: pin('engine.zip', archive), url: 'https://example.test/engine.zip', name: 'engine.zip' }] },
+  models: modelData.map(([path, name, data]) => ({ artifact: pin(path, data), url: `https://example.test/${name}`, name })),
+  receipt: { path: 'Test/Model-GGUF/sams-artifact-receipt.json', artifacts: [ggufPin, ...engineFiles] },
+};
+const served = new Map<string, Uint8Array>([['https://example.test/engine.zip', archive], ...modelData.map(([, name, data]) => [`https://example.test/${name}`, data] as const)]);
+const PLANNED = { id: OPTION.id, option: OPTION, outcome: 'runs_by_default', edits: [], notes: [], install: { state: 'absent', files: [], missingBytes: 0 },
+  downloadBytes: 0, diskBytes: 0, requiredFreeBytes: 0 } as unknown as PlannedOption;
+
+interface Harness { readonly M: string; readonly R: string; readonly fetched: string[]; request(over?: Partial<InstallRequest>): InstallRequest }
+let count = 0;
+function harness(options: { onFetch?: (url: string) => void | Promise<void>; body?: (url: string) => Uint8Array } = {}): Harness {
+  const dir = join(base, String(count++)), M = join(dir, 'M'), R = join(dir, 'R');
+  mkdirSync(M, { recursive: true }); mkdirSync(R, { recursive: true });
+  const fetched: string[] = [];
+  const fetchImpl = (async (input: string | URL | Request) => {
+    const url = String(input instanceof Request ? input.url : input);
+    fetched.push(url);
+    await options.onFetch?.(url);
+    const data = options.body?.(url) ?? served.get(url);
+    if (!data) return new Response('missing', { status: 404 });
+    return new Response(data as unknown as BodyInit, { status: 200, headers: { 'content-length': String(data.length) } });
+  }) as typeof fetch;
+  return { M, R, fetched, request: over => ({ option: OPTION, platform: 'win32', modelsRoot: M, runtimeRoot: R, environment: {},
+    planned: PLANNED, replan: async () => PLANNED,
+    download: (target, destination, o) => downloadVerified(target, destination, { ...o, fetchImpl, retryDelaysMs: [1, 1, 1] }),
+    detect: { cuda: async () => ({ bootId: null, atMs: Date.now(), outcome: 'measured' as const }) }, ...over }) };
+}
+async function run(h: Harness, over?: Partial<InstallRequest>) {
+  const started = await startInstall(h.request(over));
+  if (started.kind === 'busy' || started.kind === 'claimed_elsewhere') throw new Error(`${started.kind}: ${started.detail}`);
+  return started.job.done;
+}
+const listM = (M: string): string[] => {
+  const out: string[] = [];
+  const walk = (dir: string, rel: string) => { for (const name of readdirSync(dir)) {
+    const path = join(dir, name), r = rel ? `${rel}/${name}` : name;
+    if (statSync(path).isDirectory()) { if (name !== '.sams-setup') walk(path, r); } else out.push(r);
+  } };
+  walk(M, ''); return out.sort();
+};
+
+describe('T-PLACE: only verified files reach M; nothing is replaced', () => {
+  test('a fresh install places exactly the pinned files and leaves other files untouched', async () => {
+    const h = harness();
+    mkdirSync(join(h.M, 'Other'), { recursive: true }); writeFileSync(join(h.M, 'Other', 'keep.bin'), 'keep');
+    const record = await run(h);
+    expect(record.state).toBe('installed');
+    expect(listM(h.M)).toEqual([...OPTION.models.map(s => s.artifact.path), ...engineFiles.map(f => f.path), 'Other/keep.bin',
+      'Test/Model-GGUF/sams-artifact-receipt.json'].sort());
+    expect(readFileSync(join(h.M, 'Other', 'keep.bin'), 'utf8')).toBe('keep');
+    expect(existsSync(join(h.M, ENGINE_DIR, 'unpinned.txt'))).toBe(false);
+    expect(existsSync(jobStaging(h.M, record.id))).toBe(false);
+  });
+  test('a corrupt download never reaches M: one re-download, then integrity_mismatch', async () => {
+    const h = harness({ body: url => url.endsWith('model.gguf') ? bytes('x', 65536) : served.get(url)! });
+    const record = await run(h);
+    expect(record).toMatchObject({ state: 'failed', cause: 'integrity_mismatch' });
+    expect(h.fetched.filter(u => u.endsWith('model.gguf')).length).toBe(2);
+    expect(existsSync(join(h.M, GGUF_PATH))).toBe(false);
+  });
+  test('an existing equal file is reused; a different one is reported and untouched', async () => {
+    const reuse = harness();
+    mkdirSync(join(reuse.M, 'Test', 'Model-GGUF'), { recursive: true }); writeFileSync(join(reuse.M, GGUF_PATH), modelData[0]![2]);
+    expect((await run(reuse)).state).toBe('installed');
+    expect(reuse.fetched.some(u => u.endsWith('model.gguf'))).toBe(false);
+    const differ = harness();
+    mkdirSync(join(differ.M, 'Test', 'Model-GGUF'), { recursive: true }); writeFileSync(join(differ.M, GGUF_PATH), bytes('z', 65536));
+    expect(await run(differ)).toMatchObject({ state: 'failed', cause: 'existing_differs' });
+    expect(readFileSync(join(differ.M, GGUF_PATH))[0]).toBe('z'.charCodeAt(0));
+  });
+  test('a destination parent that is a link (junction) stops with existing_differs', async () => {
+    const h = harness(), elsewhere = join(base, `elsewhere-${count}`);
+    mkdirSync(elsewhere, { recursive: true }); mkdirSync(join(h.M, 'Test'), { recursive: true });
+    symlinkSync(elsewhere, join(h.M, 'Test', 'Model-GGUF'), 'junction');
+    expect(await run(h)).toMatchObject({ state: 'failed', cause: 'existing_differs' });
+    expect(readdirSync(elsewhere)).toEqual([]);
+  });
+  test('a dangling link at a pinned path counts as existing', async () => {
+    const h = harness();
+    mkdirSync(join(h.M, 'nomic-ai', 'nomic-embed-text-v1.5'), { recursive: true });
+    try { symlinkSync(join(base, 'no-such-target'), join(h.M, 'nomic-ai', 'nomic-embed-text-v1.5', 'config.json'), 'file'); }
+    catch { return; } // Windows without the symbolic-link privilege: the Linux run covers this case.
+    expect(await run(h)).toMatchObject({ state: 'failed', cause: 'existing_differs' });
+  });
+  test('T-PLACE-6: a file another process creates at the pinned path during setup is never replaced', async () => {
+    let h: Harness;
+    h = harness({ onFetch: url => { if (url.endsWith('model.gguf')) {
+      mkdirSync(join(h.M, 'Test', 'Model-GGUF'), { recursive: true }); writeFileSync(join(h.M, GGUF_PATH), bytes('o', 65536));
+    } } });
+    expect(await run(h)).toMatchObject({ state: 'failed', cause: 'existing_differs' });
+    expect(readFileSync(join(h.M, GGUF_PATH))[0]).toBe('o'.charCodeAt(0));
+  });
+  test('T-PLACE-7: an interrupted engine placement resumes; an extra or mismatched member stops', async () => {
+    const resume = harness();
+    mkdirSync(join(resume.M, ENGINE_DIR), { recursive: true });
+    writeFileSync(join(resume.M, ENGINE_DIR, 'ggml.dll'), engineData[1]![1]);
+    expect((await run(resume)).state).toBe('installed');
+    expect(readdirSync(join(resume.M, ENGINE_DIR)).sort()).toEqual(['ggml-cuda.dll', 'ggml.dll', 'llama-server.exe']);
+    const extra = harness();
+    mkdirSync(join(extra.M, ENGINE_DIR), { recursive: true }); writeFileSync(join(extra.M, ENGINE_DIR, 'ggml-extra.dll'), 'x');
+    expect(await run(extra)).toMatchObject({ state: 'failed', cause: 'existing_differs' });
+    const mismatch = harness();
+    mkdirSync(join(mismatch.M, ENGINE_DIR), { recursive: true }); writeFileSync(join(mismatch.M, ENGINE_DIR, 'ggml.dll'), bytes('q', 8192));
+    expect(await run(mismatch)).toMatchObject({ state: 'failed', cause: 'existing_differs' });
+    expect(readFileSync(join(mismatch.M, ENGINE_DIR, 'ggml.dll'))[0]).toBe('q'.charCodeAt(0));
+  });
+});
+
+describe('T-REC: the receipt binds the verified bytes', () => {
+  test('after an install the service rehashes nothing, and the receipt covers the whole bundle including reused engine files', async () => {
+    const h = harness();
+    mkdirSync(join(h.M, ENGINE_DIR), { recursive: true }); writeFileSync(join(h.M, ENGINE_DIR, 'ggml.dll'), engineData[1]![1]);
+    expect((await run(h)).state).toBe('installed');
+    const receiptPath = join(h.M, OPTION.receipt!.path);
+    const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+    expect(receipt.files.map((f: { path: string }) => f.path).sort()).toEqual(OPTION.receipt!.artifacts.map(a => a.path).sort());
+    const check = await verifyModelArtifacts(h.M, { artifacts: OPTION.receipt!.artifacts, receiptPath });
+    expect(check).toMatchObject({ ok: true, rehashed: 0 });
+    // A changed time is rehashed; changed bytes of the same size are refused.
+    writeFileSync(join(h.M, ENGINE_DIR, 'ggml.dll'), bytes('w', 8192));
+    expect(await verifyModelArtifacts(h.M, { artifacts: OPTION.receipt!.artifacts, receiptPath })).toMatchObject({ ok: false, reason: 'artifact_hash' });
+  });
+  test('a receipt that cannot be written leaves receipt_unwritten; a later install writes it without a download', async () => {
+    const h = harness();
+    mkdirSync(join(h.M, OPTION.receipt!.path), { recursive: true }); // a directory where the receipt belongs
+    const first = await run(h);
+    expect(first.state).toBe('installed');
+    expect(first.outcome).toMatch(/receipt_unwritten/);
+    rmSync(join(h.M, OPTION.receipt!.path), { recursive: true });
+    const fetchedBefore = h.fetched.length;
+    expect((await run(h)).state).toBe('installed');
+    expect(h.fetched.length).toBe(fetchedBefore);
+    expect(existsSync(join(h.M, OPTION.receipt!.path))).toBe(true);
+  });
+});
+
+describe('T-DET: detection outcomes after the engine install', () => {
+  const currentBoot = (R: string) => writeFileSync(join(R, 'gpu-detection.json'), JSON.stringify({ schema: GPU_DETECTION_SCHEMA,
+    machineId: windowsMachineId(), devices: [{ backend: 'CUDA', index: 0, name: 'card', vendor: 'NVIDIA', deviceType: 'discrete', totalMiB: 16310 }],
+    measuredAtMs: 1, measuredBootId: windowsBootId(), measuredBuild: 'b11811-x' }));
+  test('null without a current-boot record stops with detection_retry; with one it continues', async () => {
+    const none = harness();
+    expect(await run(none, { detect: { cuda: async () => null } })).toMatchObject({ state: 'failed', cause: 'detection_retry' });
+    const ok = harness(); currentBoot(ok.R);
+    expect((await run(ok, { detect: { cuda: async () => null } })).state).toBe('installed');
+  });
+  test('a failed detection keeps the engine and stops before the model download', async () => {
+    const h = harness();
+    const record = await run(h, { detect: { cuda: async () => ({ bootId: null, atMs: 1, outcome: 'failed' as const, cause: 'probe_failed' as const }) } });
+    expect(record).toMatchObject({ state: 'failed', cause: 'detection_failed:probe_failed' });
+    expect(readdirSync(join(h.M, ENGINE_DIR)).length).toBe(3);
+    expect(h.fetched.some(u => u.endsWith('model.gguf'))).toBe(false);
+  });
+  test('needs_decision only when the measured outcome changes, and it settles the claim', async () => {
+    const h = harness();
+    const changed = await run(h, { replan: async () => ({ ...PLANNED, outcome: 'runs_after_edits' }) as PlannedOption });
+    expect(changed.state).toBe('needs_decision');
+    expect(h.fetched.some(u => u.endsWith('model.gguf'))).toBe(false);
+    expect((await run(h)).state).toBe('installed'); // the newly chosen install proceeds in the same service
+    expect(decisionNeeded(PLANNED, { ...PLANNED, diskBytes: 5 } as PlannedOption)).toBe(false);
+    expect(decisionNeeded(PLANNED, { ...PLANNED, unavailable: 'x' } as PlannedOption)).toBe(true);
+    expect(decisionNeeded({ ...PLANNED, outcome: 'runs_after_edits' } as PlannedOption, PLANNED)).toBe(false);
+  });
+});
+
+describe('T-JOB: one writer per model folder', () => {
+  test('the same plan joins the running job; another source is busy; cancel reaches only the named job', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const h = harness({ onFetch: () => gate });
+    const first = await startInstall(h.request());
+    expect(first.kind).toBe('started');
+    expect((await startInstall(h.request())).kind).toBe('joined');
+    expect((await startInstall(h.request({ from: join(base, 'files') }))).kind).toBe('busy');
+    const id = first.kind === 'started' ? first.job.id : '';
+    expect(cancelJob(h.M, crypto.randomUUID())).toBeNull();
+    expect(cancelJob(h.M, id)?.id).toBe(id);
+    release();
+    const record = await (first as { job: { done: Promise<{ state: string }> } }).job.done;
+    expect(record.state).toBe('cancelled');
+    expect(runningJob(h.M)).toBeUndefined();
+  });
+  test('claims are exclusive; a dead owner is superseded; live, unknown and unreadable owners are busy; a release marker settles', async () => {
+    const h = harness(), owner = await currentOwner();
+    const claim = (n: number, over: Partial<ClaimRecord['owner']> = {}): ClaimRecord => ({ schema: 'sams.model-setup.claim/1', n,
+      jobId: crypto.randomUUID(), planDigest: 'd', option: 'nomic-cpu', owner: { ...owner, ...over }, startedAtMs: 1 });
+    const race = await Promise.all([createClaim(h.M, claim(0)), createClaim(h.M, claim(0))]);
+    expect(race.filter(Boolean).length).toBe(1);
+    rmSync(claimPath(h.M, 0));
+    const child = Bun.spawn([process.execPath, '-e', 'setTimeout(() => {}, 30000)'], { stdout: 'ignore', stderr: 'ignore' });
+    try {
+      await createClaim(h.M, claim(0, { pid: child.pid }));
+      expect((await latestClaim(h.M, () => false)).kind).toBe('held');
+      child.kill(); await child.exited;
+      expect(await latestClaim(h.M, () => false)).toMatchObject({ kind: 'settled', by: 'dead' });
+    } finally { child.kill(); }
+    await createClaim(h.M, claim(1, { host: 'another-host' }));
+    expect(await latestClaim(h.M, () => false)).toMatchObject({ kind: 'held', liveness: 'unknown' });
+    writeFileSync(releasedPath(h.M, 1), '');
+    expect(await latestClaim(h.M, () => false)).toMatchObject({ kind: 'settled', by: 'released' });
+    writeFileSync(claimPath(h.M, 2), '{partial');
+    expect((await latestClaim(h.M, () => false)).kind).toBe('held');
+    expect((await startInstall(h.request())).kind).toBe('claimed_elsewhere');
+  });
+  test('a killed job is reported interrupted, never resumes itself, and the same plan resumes from its partials', async () => {
+    const h = harness(), owner = await currentOwner();
+    const child = Bun.spawn([process.execPath, '-e', '0'], { stdout: 'ignore' }); await child.exited;
+    const request = h.request(), digest = planDigest(request), id = crypto.randomUUID();
+    await createClaim(h.M, { schema: 'sams.model-setup.claim/1', n: 0, jobId: id, planDigest: digest, option: OPTION.id,
+      owner: { ...owner, pid: child.pid }, startedAtMs: 1 });
+    await writeJob(h.M, { schema: 'sams.model-setup.job/1', id, claim: 0, option: OPTION.id, planDigest: digest, source: 'network',
+      state: 'running', phase: 'engine_download', bytesDone: 10, bytesTotal: archive.length, startedAtMs: 1, updatedAtMs: 2, owner: { ...owner, pid: child.pid } });
+    const downloads = join(jobStaging(h.M, id), 'downloads');
+    mkdirSync(downloads, { recursive: true }); writeFileSync(join(downloads, 'engine.zip'), archive); // completed before the kill
+    expect((await latestJobView(h.M, () => false))?.display).toBe('interrupted');
+    expect(runningJob(h.M)).toBeUndefined();
+    const other = await run(h, { from: join(base, 'no-such-folder') });
+    expect(other).toMatchObject({ state: 'failed', cause: 'source_unavailable' }); // a different source does not adopt
+    expect(existsSync(join(jobStaging(h.M, id), 'downloads', 'engine.zip'))).toBe(true);
+    expect((await run(h)).state).toBe('installed');
+    expect(h.fetched.some(u => u.endsWith('engine.zip'))).toBe(false); // adopted, not downloaded again
+  });
+  test('join-only and invalid join settings refuse', async () => {
+    const h = harness();
+    await expect(startInstall(h.request({ environment: { SAMS_BROKER_JOIN_ONLY: '1' } }))).rejects.toMatchObject({ code: 'join_only' });
+    await expect(startInstall(h.request({ environment: { SAMS_BROKER_JOIN_ONLY: 'yes' } }))).rejects.toMatchObject({ code: 'join_only' });
+    expect(existsSync(join(h.M, '.sams-setup'))).toBe(false);
+  });
+});

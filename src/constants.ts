@@ -43,6 +43,8 @@ export const SAMS_WRITE_TOOLS = [
  *  re-prompts (fixes field-test Finding F). A
  *  fixed pattern equal to this key would be project/process-scoped, not session-scoped. */
 export const SAMS_SQL_MAINTENANCE_PERMISSION = 'sams_sql:maintenance';
+/** CP-stm-097 B: OpenCode's permission check for a model install; no default rule is shipped (D17). */
+export const SAMS_MODEL_INSTALL_PERMISSION = 'sams_model_install';
 
 /** Class-B state_entries columns allowed through sams_sql maintenance mode (§5.1, CP-052). */
 export const STATE_ENTRIES_MAINTENANCE_SAFE_COLUMNS = new Set([

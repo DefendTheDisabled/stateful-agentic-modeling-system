@@ -5,6 +5,7 @@ import { initializePlugin, shutdownPlugin, type SAMSPluginState } from '../../pl
 import { Activation } from './activation.js';
 import { capabilities } from './capabilities.js';
 import { resolveConfig, type ConfigSource } from '../../plugin/config.js';
+import type { EmbeddingConfigLayers } from '../../embedding/setup/plan.js';
 import { admitStoredSchemas } from './admission.js';
 import { configuredModelAbsence } from './model-availability.js';
 import type { StatusHostView } from '../../types.js';
@@ -140,7 +141,13 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     // Stop the live watcher before draining any handler that may be using its DB.
     activation.register(() => state.fileWatcher?.stop());
     registerCotenancyProbe(activation, state, paths.home);
-    await registerTools(context, activation, state, paths.environment, statusHostView,bulk);
+    // CP-stm-097 B: model setup re-reads the same layers, the same way, when it is called; nothing runs here.
+    const modelSetup = { environment: paths.environment, layers: () => {
+      const embeddingLayers: { value?: EmbeddingConfigLayers } = {};
+      resolveConfig(paths.project, paths.environment, { persist: false, sources: [], homeOnlyPaths: roots.contained, ignoredKeys: [], embeddingLayers });
+      return embeddingLayers.value!;
+    } };
+    await registerTools(context, activation, state, paths.environment, statusHostView, bulk, modelSetup);
     await registerShaping(context, activation, state);
     await registerCompaction(context, activation);
     const work = await registerWork(context, activation, state);
