@@ -2,7 +2,9 @@
 import { expect, test } from 'bun:test';
 import { join } from 'node:path';
 for (const mode of ['unadmitted', 'serve', 'system_config', 'config_output', 'runtime_library', 'device', 'libgomp', 'nomic',
-  'stop_start', 'native-timeout', 'native-null', 'native-early', 'native-packet', 'native-xattr-probe', 'native-xattr-server']) {
+  'stop_start', 'native-timeout', 'native-null', 'native-early', 'native-packet', 'native-xattr-probe', 'native-xattr-server',
+  // Release item B (#9): the WSL shared-GPU guard on the same guarded probe path.
+  'native-wsl-short', 'native-wsl-enough', 'native-wsl-unreadable', 'native-wsl-native']) {
   test.skipIf(process.platform !== 'linux')(`CP121 model-free composed client->election->supervisor->worker->shim: ${mode}`, async () => {
     const c = Bun.spawn([process.execPath, '--no-env-file', '--conditions=browser', join(import.meta.dir, '../fixtures/cp121-composed-actor.ts'), mode],
       { env: { ...process.env, BUN_BE_BUN: '1' }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });

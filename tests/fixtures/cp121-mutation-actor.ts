@@ -43,12 +43,14 @@ const facts = { recordPath: join(root, selection.GPU_DETECTION_RECORD_FILE), mac
   record: { state: 'ok' as const, value: record }, lastCheck: null };
 assert.equal(selection.defaultEmbeddingSelection('linux', { ...facts, record: { state: 'record_unreadable' } }).mode, 'gpu', 'unreadable_cpu');
 assert.equal(selection.defaultEmbeddingSelection('linux', { ...facts, record: { state: 'ok', value: { ...record,
-  devices: [{ ...device(33474), index: 1 }, device(8192)] } } }).mode, 'cpu_only', 'first_device');
+  devices: [{ ...device(33474), index: 1 }, device(2329)] } } }).mode, 'cpu_only', 'first_device'); // below every admitted Linux tier
 assert(!defaultSelectionStatusText({ facts, selection: selection.defaultEmbeddingSelection('linux', facts) }, {
   ...facts, lastCheck: { bootId, atMs: 999, outcome: 'failed' },
 }).includes('not currently observed'), 'stale_check');
 const artifact = (path: string) => ({ path, bytes: path.length, sha256: createHash('sha256').update(path).digest('hex') });
-const artifacts = ['server', 'library'].map(artifact), gguf = artifact('gguf');
+// Release item B (#3): the server's folder holds exactly its pins, so the failed-exit arm below is still reached.
+const artifacts = ['bundle/server', 'bundle/library'].map(artifact), gguf = artifact('gguf');
+mkdirSync(join(root, 'bundle'));
 for (const pin of [...artifacts, gguf]) writeFileSync(join(root, pin.path), pin.path);
 const receiptPath = join(root, 'full-receipt');
 assert.equal((await prepareModelArtifacts(root, { artifacts: [...artifacts, gguf], receiptPath })).ok, true);
@@ -61,7 +63,7 @@ Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
 try {
   writeFileSync(facts.recordPath, selection.encodeGpuDetectionRecord(record));
   const before = readFileSync(facts.recordPath, 'utf8');
-  const check = await measureLinuxGpu({ runtimeRoot: root, modelsRoot: root, facts, artifacts, executable: join(root, 'server'),
+  const check = await measureLinuxGpu({ runtimeRoot: root, modelsRoot: root, facts, artifacts, executable: join(root, 'bundle', 'server'),
     receiptPath, systemConfigPath: join(root, 'absent-config'), probe: async () => ({ exitCode: 2,
       text: 'CUDA0: public (16384 MiB, 10000 MiB free)\n', overflow: false, timedOut: false, aborted: false }) });
   assert.equal(check?.outcome, 'failed', 'failed_exit_success');

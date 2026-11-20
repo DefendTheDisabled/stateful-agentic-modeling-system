@@ -34,6 +34,9 @@ export function installComposedSource(modelsRoot: string): void {
         source = replace(source, 'const refused = spaceBrokerPrecondition(space, options);', 'const refused = null;');
       } else if (args.path.endsWith('llama-native.ts') && fixture.systemConfigPath) {
         source = replace(source, "path = '/etc/llama.cpp/config.ini'", `path = ${JSON.stringify(fixture.systemConfigPath)}`);
+        // Release item B (#9): a WSL test host has a real /dev/dxg and nvidia-smi, which never name the fixture GPU.
+        // Fixture starts are native unless an arm passes its own stand-ins (cp121-native-audit-parent wsl modes).
+        source = replace(source, "WSL_GPU_DEVICE = '/dev/dxg'", `WSL_GPU_DEVICE = ${JSON.stringify(join(modelsRoot, '..', 'cp121-absent-dxg'))}`);
       } else if (args.path.endsWith('worker-llama.ts')) {
         source = replace(source, 'executingInterpreterProof(import.meta.path,', 'executingInterpreterProof(Bun.main,');
         source = replace(source, 'if (import.meta.main) {', 'if (true) {');

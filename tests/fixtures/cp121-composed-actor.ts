@@ -9,7 +9,8 @@ import { QI1_QUERY_INSTRUCTION } from '../../src/embedding/text-preparation.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 const mode = process.argv[2] ?? 'serve';
 assert(['serve', 'unadmitted', 'system_config', 'config_output', 'runtime_library', 'libgomp', 'device', 'nomic', 'stop_start',
-  'native-timeout', 'native-null', 'native-early', 'native-packet', 'native-xattr-probe', 'native-xattr-server'].includes(mode));
+  'native-timeout', 'native-null', 'native-early', 'native-packet', 'native-xattr-probe', 'native-xattr-server',
+  'native-wsl-short', 'native-wsl-enough', 'native-wsl-unreadable', 'native-wsl-native'].includes(mode));
 const root = mkdtempSync(join(tmpdir(), `cp121-composed-${mode}-`)), modelsRoot = join(root, 'models');
 writeFileSync(join(root, 'OWNER'), 'CP121 A3 model-free fixture; NOT real model, CUDA execution or admission evidence\n');
 const build = 'llama.cpp/b11811-ubuntu-cuda-13.4-x64', ggufPath = 'Qwen/Qwen3-Embedding-8B-GGUF/Qwen3-Embedding-8B-Q8_0.gguf';
@@ -42,8 +43,10 @@ if (mode === 'device' || mode === 'libgomp') {
   }
   chmodSync(exe, 0o755);
 }
+// Release item B (#3): the server's folder must hold exactly its pinned names, so this copy's bundle-local
+// libgomp is pinned too; the libgomp case still removes it before stamping.
 const fixture: ComposedFixture = { admission: mode !== 'unadmitted', mutant: process.argv[3], gguf: stamp(ggufPath), runtime:
-  readdirSync(dirname(exe)).filter(name => name === 'llama-server' || /\.so(?:\.|$)/.test(name) && !name.startsWith('libgomp'))
+  readdirSync(dirname(exe)).filter(name => name === 'llama-server' || /\.so(?:\.|$)/.test(name))
     .map(name => stamp(`${build}/${name}`)), systemConfigPath: join(root, 'system-config.ini') };
 if (mode === 'system_config') writeFileSync(fixture.systemConfigPath!, 'PUBLIC FIXTURE ONLY\n');
 if (mode.startsWith('native-')) fixture.nativeAudit = mode;

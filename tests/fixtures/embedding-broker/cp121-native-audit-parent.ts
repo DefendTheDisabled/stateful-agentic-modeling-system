@@ -1,6 +1,6 @@
 /** Released, guarded worker stand-in: actual native startup/HTTP/kill, public fixture vectors only. */
 import assert from 'node:assert/strict';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { installComposedSource } from '../cp121-composed-source.js';
 const [modelsRoot, root, mode, mutant] = process.argv.slice(2) as [string, string, string, string];
@@ -17,14 +17,42 @@ let server: { pid: number; startTicks: string } | null = null, calls = 0, native
 const marker = join(root, 'cp121-audit-shim-mode');
 writeFileSync(marker, mode === 'native-early' ? 'early' : mode === 'native-packet' ? 'packet'
   : mode.startsWith('native-xattr') ? mutant === 'xattr-as-errno' ? 'xattr-errno' : 'xattr' : 'normal');
+// Release item B (#9): a fixture nvidia-smi through the same guarded probe path. 'shared' modes name an existing
+// stand-in for /dev/dxg; native-wsl-native names an absent one, so the tool must never run.
+const wsl = mode.startsWith('native-wsl-') ? { device: join(root, mode === 'native-wsl-native' ? 'absent-dxg' : 'fixture-dxg'),
+  smi: join(root, 'fixture-nvidia-smi'), ran: join(root, 'fixture-nvidia-smi-ran') } : null;
+if (wsl) {
+  if (mode !== 'native-wsl-native') writeFileSync(wsl.device, '');
+  const free = mode === 'native-wsl-short' ? 10 : 15000, row = mode === 'native-wsl-unreadable' ? '[N/A]' : String(free);
+  writeFileSync(wsl.smi, '#!/usr/bin/python3\nimport json, os, sys\n'
+    + `open(${JSON.stringify(wsl.ran)}, 'w').write(json.dumps({'argv': sys.argv[1:], 'env': sorted(os.environ)}))\n`
+    + `print('another fixture GPU, 1')\nprint('public model-free fixture, ${row}')\n`, { mode: 0o755 });
+}
 const start = () => startLlamaNative({ modelsRoot, scratchRoot: root, profile: buildLlamaComparedCore(1, 'linux'),
+  ...(wsl ? { wslGpuDevicePath: wsl.device, wslNvidiaSmiPath: wsl.smi } : {}),
   systemConfigPath: join(root, 'absent-system-config'), linux: { workerGeneration: 'e'.repeat(32), worker, scope, interpreterProof: proof,
     async serverGuarded(frame) { calls++; server = frame.server;
       if (mode === 'native-null' && calls === 1) return null;
       return { ...scope, schema: 'sams.broker.linux-server-release/1', type: 'server_go', workerGeneration: frame.workerGeneration,
         server: frame.server, worker: frame.worker }; } } });
 try {
-  if (mode.startsWith('native-xattr')) {
+  if (wsl && ['native-wsl-short', 'native-wsl-unreadable'].includes(mode)) {
+    const failed = await start().then(() => null, error => error);
+    assert(failed instanceof LlamaFailure);
+    assert.deepEqual([failed.kind, failed.cause], mode === 'native-wsl-short' ? ['gpu_incident', 'gpu_out_of_memory'] : ['model_setup_refused', 'device'], 'wsl_guard_class');
+    assert.equal(calls, 0, 'wsl_guard_before_model_server');
+  } else if (wsl) {
+    native = await start(); assert(native, 'wsl_guard_admits');
+  }
+  if (wsl) {
+    if (mode === 'native-wsl-native') assert(!existsSync(wsl.ran), 'native_linux_never_runs_nvidia_smi');
+    else {
+      const ran = JSON.parse(readFileSync(wsl.ran, 'utf8'));
+      assert.deepEqual(ran.argv, ['--query-gpu=name,memory.free', '--format=csv,noheader,nounits'], 'wsl_smi_argv');
+      // PEP 538 adds LC_CTYPE inside Python itself under an empty environment; nothing else may appear.
+      assert.deepEqual(ran.env.filter((k: string) => k !== 'LC_CTYPE'), [], 'wsl_smi_empty_environment');
+    }
+  } else if (mode.startsWith('native-xattr')) {
     const failed = await start().then(() => null, error => error);
     assert(failed instanceof LlamaFailure); assert.equal(failed.kind, 'model_setup_refused', 'xattr_setup_class');
     assert.equal(failed.cause, 'artifact', 'xattr_artifact_not_device_or_incident');
