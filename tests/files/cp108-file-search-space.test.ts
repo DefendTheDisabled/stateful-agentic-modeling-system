@@ -5,7 +5,8 @@
 import { afterEach, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { searchMeaningVerdict } from '../../src/core/search-scope.js';
-import { executeFileSearchAsync, searchFileProject } from '../../src/files/search.js';
+import { executeFileSearchAsync } from '../../src/files/search.js';
+import { searchFileProject } from '../../src/files/search-snapshot.js';
 import { anyNomicFamily, consumerReadTable, requestSpaceFor, type ReaderSpaceResolver } from '../../src/embedding/space-readers.js';
 import { prepareDocumentForSpace } from '../../src/embedding/text-preparation.js';
 import { QWEN3_8B_ATTRIBUTION } from '../../src/embedding/vector-space.js';

@@ -8,7 +8,7 @@ import { FileScope } from '../../src/files/scope.js';
 import { processFile } from '../../src/files/indexer.js';
 import { fileSourceReadContext } from '../../src/files/source-read.js';
 import { attachFileProducer, publishFileSourceScan, publishFileSourceReady } from '../../src/files/source-state.js';
-import { searchFileProject } from '../../src/files/search.js';
+import { searchFileProject } from '../../src/files/search-snapshot.js';
 import { fileIndexStatus } from '../../src/read/file-index-status.js';
 
 function fixture() { const db = new Database(':memory:'); applySchema(db); const root = mkdtempSync(join(tmpdir(), 'cp111-read-')); return { db, root, scope: new FileScope() }; }

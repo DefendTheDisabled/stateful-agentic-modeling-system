@@ -20,7 +20,7 @@ import { performBackup, getDefaultBackupConfig } from '../../src/lifecycle/backu
 import { indexSessionPart } from '../../src/session/session-embeddings.js';
 import { sessionSearch } from '../../src/session/session-access.js';
 import { backfillFileEmbeddings, cleanupFileEmbeddingOrphans } from '../../src/files/indexer.js';
-import { searchFileProject } from '../../src/files/search.js';
+import { searchFileProject } from '../../src/files/search-snapshot.js';
 import { createOpenCodeTestDb, PROJECT_IDS, testOwnership } from '../session/session-test-helpers.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { EMBEDDING_MODEL_ID } from '../../src/constants.js';

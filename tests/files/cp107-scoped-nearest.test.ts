@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from 'bun:test';
 import * as nearest from '../../src/embedding/vec0-nearest.js';
-import { searchFileProject } from '../../src/files/search.js';
+import { searchFileProject } from '../../src/files/search-snapshot.js';
 import { formatSearchOutputText } from '../../src/plugin/search-output.js';
 import { presentFileSearchPage } from '../../src/plugin/file-search-page.js';
 import { attestTestVectors, TEST_VECTOR_SPACE } from '../fixtures/cp106-vectors.js';

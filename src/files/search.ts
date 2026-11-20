@@ -18,8 +18,8 @@ import { anyNomicFamily, requestSpaceWithScope,
 import type { ScopeSpaceRecord } from '../core/scope-space.js';
 import type { SearchHomeContext, SearchProject, SearchScope, SearchListOutcomes } from '../core/search-scope.js';
 import { fileIndexingOff } from './scope.js';
-import { searchFileProject as searchFileProjectInSnapshot, manifestFilterSql, hasMatchingManifest,
-  type FileList, type FileProjectSearchOptions } from './search-snapshot.js';
+import { searchFileProject, manifestFilterSql, hasMatchingManifest,
+  type FileList } from './search-snapshot.js';
 import { turnBetweenTargets, yieldToLoop } from '../core/loop-yield.js';
 export type { SearchHomeContext } from '../core/search-scope.js';
 export type { FileProjectSearchOptions } from './search-snapshot.js';
@@ -65,14 +65,6 @@ async function embedFileRequest(
   }
   // CP-stm-132: a mixed scope always lands here (its homes' active spaces differ, so the request is nomic, as before).
   return { result: await embedFileQuery(embeddingProvider, query), space: 'nomic', ...(scope ? { off_space: scope.off_space } : {}) };
-}
-
-/** Acceptance seam: one supplied database, optional precomputed vector, no inference or dispatch. */
-export function searchFileProject(
-  db: Database, params: FileSearchParams, projectId: string, queryEmbedding: Float32Array | null = null,
-  config?: SamsConfig, options?: FileProjectSearchOptions,
-): FileSearchOutput {
-  return searchFileProjectInSnapshot(db, params, projectId, queryEmbedding, config, options);
 }
 
 interface PreparedProject { project: SearchProject; db: Database; vecLoaded: boolean; remote: boolean; matches: boolean }
