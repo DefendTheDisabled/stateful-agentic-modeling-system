@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from 'bun:test';
+import { afterEach, expect, spyOn, test } from 'bun:test';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -15,7 +15,7 @@ import { Activation } from '../../../src/host/v2/activation.js';
 import { CONFIG_DEFAULTS } from '../../../src/plugin/config.js';
 import { indexNormalizedSessionMessage } from '../../../src/session/session-embeddings.js';
 import { certifySession, directoryKey, retagSessionSource } from '../../../src/session/session-directory.js';
-import { QWEN3_8B_ATTRIBUTION, storeVector } from '../../../src/embedding/vector-space.js';
+import { QWEN3_8B_ATTRIBUTION, canStoreInto, storeVector } from '../../../src/embedding/vector-space.js';
 import { prepareDocumentForSpace } from '../../../src/embedding/text-preparation.js';
 import { publicProjection } from '../../../src/host/v2/session-tools.js';
 import { createEmbeddingRecoveryRuntime } from '../../../src/lifecycle/embedding-recovery-runtime.js';
@@ -532,6 +532,27 @@ test('P7 pending drain releases after one batch so live indexing can proceed wit
   const deadline=Date.now()+5000;while(!f.db.query('SELECT 1 FROM session_message_embeddings WHERE session_id=?').get('live')&&Date.now()<deadline)await Bun.sleep(5);
   await runner.whenIdle();expect((await searchIndexedSessions(f.state,f.host,{query:'LIVE_DURING_DRAIN'})).results).toHaveLength(1);
   expect(f.db.query<{n:number},[]>('SELECT count(*) n FROM session_message_embeddings WHERE embedding_status=\'pending\'').get()!.n).toBeGreaterThan(0);
+});
+
+test('CP-107 S1: pending-only native drain does not read candidate rows from a purged nomic family', async () => {
+  const f = fixture();
+  const [id] = f.old('pending', 0, 'NOMIC_PENDING');
+  expect(id).toBeDefined();
+  const nomicId = f.db.query<{ space_id: string }, []>("SELECT space_id FROM vector_table_spaces WHERE vec_table='vec_session_messages'").get()!.space_id;
+  reconcileVectorConsumers(f.db, { backstopFederation: { kind: 'none' }, selection: { gpuSpace: Q.spaceId, retiredSpaces: [nomicId] },
+    mode: 'gpu', canServe: () => true, vecLoaded: true });
+  const provider = new ProvenanceMockEmbeddingProvider(); f.state.backgroundEmbeddingProvider = provider;
+  expect(canStoreInto(f.db, 'vec_session_messages', provider.embeddingMode ?? 'gpu').allowed).toBe(false);
+  f.db.query("UPDATE session_message_embeddings SET embedding_status='pending' WHERE id=?").run(id!);
+  expect(f.db.query("SELECT id FROM session_message_embeddings WHERE embedding_status='pending' AND session_id IN (SELECT session_id FROM session_index_directories WHERE directory_key IS NOT NULL) ORDER BY id LIMIT 128").all()).toEqual([{ id }]);
+  const query = spyOn(f.db, 'query'), embed = spyOn(provider, 'embedDocumentBatchAttributed');
+  const runner = createSessionIndexer(f.state, f.activation, () => f.host);
+  try {
+    expect(await runner.resumePending()).toBe(0);
+    expect(query.mock.calls.some(([sql]) => /SELECT id FROM session_message_embeddings WHERE embedding_status='pending'/.test(sql))).toBe(false);
+    expect(embed).not.toHaveBeenCalled();
+  } finally { query.mockRestore(); embed.mockRestore(); }
+  expect(f.db.query('SELECT embedding_status FROM session_message_embeddings WHERE id=?').get(id!)).toEqual({ embedding_status: 'pending' });
 });
 
 test('P7 excluded-session eligibility reaches vec0 before k, not after unsafe hits fill the page',async()=>{

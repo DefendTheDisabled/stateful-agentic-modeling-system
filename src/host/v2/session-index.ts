@@ -19,6 +19,8 @@ import {
   ORPHAN_CLEANUP_TX_BUDGET_MS,
 } from '../../session/session-embeddings.js';
 import { nudgeDrains } from '../../write/embedding-route.js';
+import { canStoreInto } from '../../embedding/vector-space.js';
+import { samsDebug } from '../../core/debug.js';
 
 export const P7_KEY = 'session_v2_index';
 
@@ -663,12 +665,19 @@ export function createSessionIndexer(
     },
 
     async resumePending() {
-      if (!activation.admitting || !state.backgroundEmbeddingProvider || !state.vecAvailable) return 0;
+      const provider = state.backgroundEmbeddingProvider;
+      if (!activation.admitting || !provider || !state.vecAvailable) return 0;
       const lease = tryAcquireSingleFlight('session-index-run', state.dbPath, activation.owner, 'pending_only');
       if (!lease) return 0;
       try {
         return await activation.run('session-index-pending', async () => {
           if (!activation.admitting) return 0;
+          // Purged nomic status rows can still be pending but can never feed this legacy drain.
+          const admission = canStoreInto(db, 'vec_session_messages', provider.embeddingMode ?? 'gpu');
+          if (!admission.allowed) {
+            samsDebug.info('session-embeddings', 'Session embedding drain not claimed', { reason: admission.reason });
+            return 0;
+          }
           const ids = db
             .query<{ id: number }, []>(
               `SELECT id FROM session_message_embeddings WHERE embedding_status='pending'
@@ -679,7 +688,7 @@ export function createSessionIndexer(
           if (!ids.length) return 0;
           const release = activation.registry.claim(activation.owner, state.dbPath, 'session_message_embeddings', ids);
           try {
-            return await embedPendingChunks(db, state.backgroundEmbeddingProvider!, ids.length, slicer(), {
+            return await embedPendingChunks(db, provider, ids.length, slicer(), {
               rowIds: ids,
               eligible: () => activation.admitting,
             });
