@@ -10,8 +10,13 @@ import {
 } from '../../core/model-artifact-data.js';
 import { bindingAdmitted } from '../broker/binding-admissions.js';
 import { modelClosureFor } from '../broker/execution-profile.js';
+import { TOKENIZER_CLOSURE } from '../broker/production.js';
 import { llamaBindingFor } from '../broker/llama-selection.js';
 import { llamaModel } from '../llama-models.js';
+
+/** Load witness for T-BOOT (tests/host/v2/p2-tools.test.ts P2-T8): every setup entry point imports this module, and
+ * activation must not. Set at module evaluation; nothing reads it in production. */
+(globalThis as Record<symbol, unknown>)[Symbol.for('sams.cp097b.setup.loaded')] = true;
 
 export const SETUP_OPTION_IDS = ['qwen3-8b-cuda', 'qwen3-4b-cuda', 'qwen3-0.6b-cuda', 'qwen3-8b-vulkan', 'qwen3-4b-vulkan',
   'qwen3-0.6b-vulkan', 'vulkan-measure', 'nomic-gpu', 'nomic-cpu'] as const;
@@ -41,8 +46,8 @@ export interface SetupOption {
   readonly nomicBinding?: 'cpu/q8' | 'webgpu/fp16';
 }
 
-const TOKENIZER_CLOSURE = ['tokenizer.json', 'tokenizer_config.json'];
-/** The nomic set the service checks for a binding: its model closure plus the tokenizer closure (production.ts:147-155). */
+/** The nomic set the service checks for a binding: its model closure plus the tokenizer closure, both the service's own
+ * lists (production.ts expectedModelArtifacts), so the two cannot drift (audit S05). */
 export function nomicSet(binding: 'cpu/q8' | 'webgpu/fp16'): readonly ModelArtifact[] {
   const [executionProvider, dtype] = binding.split('/') as ['cpu' | 'webgpu', 'q8' | 'fp16'];
   return [...modelClosureFor({ executionProvider, dtype }), ...TOKENIZER_CLOSURE].map(file => {
@@ -131,16 +136,19 @@ export async function inspectFiles(modelsRoot: string, artifacts: readonly Model
       continue;
     }
     const link = LINUX_LINK_TARGETS.get(basename(artifact.path));
+    // Absence is missing; any other read error is unreadable, never missing (audit M14).
+    const failed = (error: unknown): FileState => (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable';
     if (info.isSymbolicLink()) {
-      const text = await readlink(path).catch(() => null);
+      let text: string;
+      try { text = await readlink(path); } catch (error) { reports.push({ path: artifact.path, state: failed(error) }); continue; }
       if (!link || text !== link) { reports.push({ path: artifact.path, state: 'mismatch' }); continue; }
       try { info = await lstat(join(modelsRoot, artifact.path, '..', link), { bigint: true }); }
-      catch { reports.push({ path: artifact.path, state: 'missing' }); continue; }
+      catch (error) { reports.push({ path: artifact.path, state: failed(error) }); continue; }
       // A two-step chain: libX.so -> libX.so.0 -> libX.so.0.N.M.
       if (info.isSymbolicLink()) {
         const next = LINUX_LINK_TARGETS.get(link);
         try { info = next ? await lstat(join(modelsRoot, artifact.path, '..', next), { bigint: true }) : info; }
-        catch { reports.push({ path: artifact.path, state: 'missing' }); continue; }
+        catch (error) { reports.push({ path: artifact.path, state: failed(error) }); continue; }
       }
     } else if (link && process.platform === 'linux') { reports.push({ path: artifact.path, state: 'mismatch' }); continue; }
     if (!info.isFile() || info.size !== BigInt(artifact.bytes)) { reports.push({ path: artifact.path, state: 'mismatch' }); continue; }

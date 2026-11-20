@@ -13,6 +13,7 @@ import { claimPath, createClaim, currentOwner, latestClaim, latestJobView, relea
 import type { PlannedOption } from '../../../src/embedding/setup/plan.js';
 import { GPU_DETECTION_SCHEMA } from '../../../src/embedding/default-selection.js';
 import { windowsBootId, windowsMachineId } from '../../../src/embedding/gpu-identity.js';
+import { LLAMA_CPP_BUILD } from '../../../src/core/model-artifact-data.js';
 
 const base = mkdtempSync(join(process.env.TEMP ?? '/tmp', 'cp097b-install-'));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
@@ -185,14 +186,27 @@ describe('T-REC: the receipt binds the verified bytes', () => {
 });
 
 describe('T-DET: detection outcomes after the engine install', () => {
-  const currentBoot = (R: string) => writeFileSync(join(R, 'gpu-detection.json'), JSON.stringify({ schema: GPU_DETECTION_SCHEMA,
-    machineId: windowsMachineId(), devices: [{ backend: 'CUDA', index: 0, name: 'card', vendor: 'NVIDIA', deviceType: 'discrete', totalMiB: 16310 }],
-    measuredAtMs: 1, measuredBootId: windowsBootId(), measuredBuild: 'b11811-x' }));
-  test('null without a current-boot record stops with detection_retry; with one it continues', async () => {
+  const BUILD = `${LLAMA_CPP_BUILD.tag}-${LLAMA_CPP_BUILD.commit}`;
+  const currentBoot = (R: string, build = BUILD, backend = 'CUDA') => writeFileSync(join(R, 'gpu-detection.json'), JSON.stringify({ schema: GPU_DETECTION_SCHEMA,
+    machineId: windowsMachineId(), devices: [{ backend, index: 0, name: 'card', vendor: 'NVIDIA', deviceType: 'discrete', totalMiB: 16310 }],
+    measuredAtMs: 1, measuredBootId: windowsBootId(), measuredBuild: build }));
+  test('null without a qualifying current-boot record stops with detection_retry; with one it continues', async () => {
     const none = harness();
     expect(await run(none, { detect: { cuda: async () => null } })).toMatchObject({ state: 'failed', cause: 'detection_retry' });
+    const otherBuild = harness(); currentBoot(otherBuild.R, 'b11810-0000000');
+    expect(await run(otherBuild, { detect: { cuda: async () => null } })).toMatchObject({ state: 'failed', cause: 'detection_retry' });
     const ok = harness(); currentBoot(ok.R);
     expect((await run(ok, { detect: { cuda: async () => null } })).state).toBe('installed');
+  });
+  test('an installed engine is measured again: an older success never vouches for a runtime that now fails (M10)', async () => {
+    const h = harness();
+    expect((await run(h)).state).toBe('installed');
+    rmSync(join(h.M, GGUF_PATH)); currentBoot(h.R); // the old success stays on disk
+    let calls = 0;
+    const record = await run(h, { detect: { cuda: async () => { calls++; return { bootId: null, atMs: 1, outcome: 'failed' as const, cause: 'runtime_library' as const }; } } });
+    expect(calls).toBe(1);
+    expect(record).toMatchObject({ state: 'failed', cause: 'detection_failed:runtime_library' });
+    expect(existsSync(join(h.M, GGUF_PATH))).toBe(false);
   });
   test('a failed detection keeps the engine and stops before the model download', async () => {
     const h = harness();
@@ -210,6 +224,76 @@ describe('T-DET: detection outcomes after the engine install', () => {
     expect(decisionNeeded(PLANNED, { ...PLANNED, diskBytes: 5 } as PlannedOption)).toBe(false);
     expect(decisionNeeded(PLANNED, { ...PLANNED, unavailable: 'x' } as PlannedOption)).toBe(true);
     expect(decisionNeeded({ ...PLANNED, outcome: 'runs_after_edits' } as PlannedOption, PLANNED)).toBe(false);
+    // A different configuration change from the approved one is a new decision (M10).
+    const edit = (value: string) => ({ ...PLANNED, outcome: 'runs_after_edits', edits: [{ file: 'G', key: 'embedding_gpu_space', value }] }) as unknown as PlannedOption;
+    expect(decisionNeeded(edit('a'), edit('a'))).toBe(false);
+    expect(decisionNeeded(edit('a'), edit('b'))).toBe(true);
+  });
+});
+
+describe('Audit round 1 fixes: admission, the existing engine, receipts', () => {
+  test('two overlapping calls in one process: the same plan joins and another plan is busy; one claim only (M01)', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const h = harness({ onFetch: () => gate });
+    const [a, b, c] = await Promise.all([startInstall(h.request()), startInstall(h.request()), startInstall(h.request({ from: join(base, 'other') }))]);
+    expect([a.kind, b.kind].sort()).toEqual(['joined', 'started']);
+    expect(c.kind).toBe('busy');
+    expect(readdirSync(join(h.M, '.sams-setup')).filter(n => /^claim-\d+\.json$/.test(n))).toEqual(['claim-0.json']);
+    release();
+    const job = a.kind === 'started' ? a.job : (b as { job: { done: Promise<{ state: string }> } }).job;
+    expect((await job.done).state).toBe('installed');
+  });
+  test('a claim is published whole: no temporary file is left, and a record for another claim number does not settle it (M02)', async () => {
+    const h = harness(), owner = await currentOwner();
+    const claim: ClaimRecord = { schema: 'sams.model-setup.claim/1', n: 0, jobId: crypto.randomUUID(), planDigest: 'd', option: 'nomic-cpu', owner, startedAtMs: 1 };
+    const child = Bun.spawn([process.execPath, '-e', 'setTimeout(() => {}, 30000)'], { stdout: 'ignore', stderr: 'ignore' });
+    try {
+      expect(await createClaim(h.M, { ...claim, owner: { ...owner, pid: child.pid } })).toBe(true);
+      expect(readdirSync(join(h.M, '.sams-setup'))).toEqual(['claim-0.json']);
+      await writeJob(h.M, { schema: 'sams.model-setup.job/1', id: claim.jobId, claim: 7, option: 'nomic-cpu', planDigest: 'd', source: 'network',
+        state: 'installed', phase: 'finishing', bytesDone: 0, bytesTotal: 0, startedAtMs: 1, updatedAtMs: 1, owner });
+      expect((await latestClaim(h.M, () => false)).kind).toBe('held');
+    } finally { child.kill(); }
+  });
+  test('a complete engine folder holding an extra file stops before detection and before any download (M06)', async () => {
+    const h = harness();
+    expect((await run(h)).state).toBe('installed');
+    rmSync(join(h.M, GGUF_PATH));
+    writeFileSync(join(h.M, ENGINE_DIR, 'ggml-extra.dll'), 'x');
+    let detected = false;
+    const before = h.fetched.length;
+    const record = await run(h, { detect: { cuda: async () => { detected = true; return { bootId: null, atMs: 1, outcome: 'measured' as const }; } } });
+    expect(record).toMatchObject({ state: 'failed', cause: 'existing_differs' });
+    expect(detected).toBe(false);
+    expect(h.fetched.length).toBe(before);
+    expect(existsSync(join(h.M, ENGINE_DIR, 'ggml-extra.dll'))).toBe(true);
+  });
+  test('a different-size file at a pinned model path stops before the engine is fetched (M06)', async () => {
+    const h = harness();
+    mkdirSync(join(h.M, 'Test', 'Model-GGUF'), { recursive: true }); writeFileSync(join(h.M, GGUF_PATH), 'short');
+    expect(await run(h)).toMatchObject({ state: 'failed', cause: 'existing_differs' });
+    expect(h.fetched).toEqual([]);
+    expect(readFileSync(join(h.M, GGUF_PATH), 'utf8')).toBe('short');
+  });
+  test('an unchanged receipt is left alone on a repeat install (M05)', async () => {
+    const h = harness();
+    expect((await run(h)).state).toBe('installed');
+    const receipt = join(h.M, OPTION.receipt!.path), before = statSync(receipt, { bigint: true }).mtimeNs;
+    await Bun.sleep(20);
+    expect((await run(h)).state).toBe('installed');
+    expect(statSync(receipt, { bigint: true }).mtimeNs).toBe(before);
+  });
+  test('a from folder inside the model folder\'s .sams-setup is refused (M03)', async () => {
+    const h = harness();
+    await expect(startInstall(h.request({ from: join(h.M, '.sams-setup', 'staging') }))).rejects.toMatchObject({ code: 'source_unavailable' });
+  });
+  test('a caller cancelled before admission starts nothing (M07)', async () => {
+    const h = harness(), abort = new AbortController();
+    abort.abort(new DOMException('cancelled', 'AbortError'));
+    await expect(startInstall(h.request(), abort.signal)).rejects.toThrow();
+    expect(existsSync(join(h.M, '.sams-setup')) ? readdirSync(join(h.M, '.sams-setup')).filter(n => n.startsWith('claim-')) : []).toEqual([]);
+    expect(runningJob(h.M)).toBeUndefined();
   });
 });
 

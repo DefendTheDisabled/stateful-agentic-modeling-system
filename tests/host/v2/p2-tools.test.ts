@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from 'bun:test';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
@@ -11,7 +11,7 @@ import { world, call, text } from './p2-fixtures.js';
 
 test('P2-T1: all nineteen direct definitions (the N+2.1 sixteen, CP-stm-126 sams_assessment, CP-stm-128 sams_links, release item M sams_adopt) share schemas/descriptions and round-trip text', async () => {
   const { host, definitions, activation } = await world();
-  expect(host.directTools()).toHaveLength(19);
+  expect(host.directTools()).toHaveLength(19); // world() builds tools without the v2 setup host, so sams_model_setup is absent
   expect(host.tools.has('sams_assessment')).toBe(true);
   expect(host.tools.has('sams_links')).toBe(true);
   expect(host.tools.has('sams_citers')).toBe(true);
@@ -139,12 +139,41 @@ test('P2: session tools explicitly report unavailable, never empty-success; obse
   expect(legacyQueries).toBe(0);
 });
 
-test('P2-T8: setup exposes only the native eighteen tools and never constructs MCP bridge', async () => {
+test('CP-stm-097 B T-BOOT (run time): a fresh composed activation registers sams_model_setup and loads no setup module', () => {
+  const child = Bun.spawnSync([process.execPath, '--no-env-file', fileURLToPath(new URL('../../fixtures/cp097b/boot-child.ts', import.meta.url))],
+    { stdout: 'pipe', stderr: 'pipe', env: process.env });
+  const line = child.stdout.toString().trim().split('\n').at(-1) ?? '';
+  expect(child.exitCode, child.stderr.toString().slice(-2000)).toBe(0);
+  expect(JSON.parse(line)).toEqual({ before: false, after: false, tool: true, tools: 20, control: true });
+});
+
+test('CP-stm-097 B T-PERM-1 (composed): install asserts sams_model_install with its plan; a denial starts nothing', async () => {
+  const f = fixture('cp097b-perm');
+  const host = fakeHost(f.directory);
+  const cleanup = await setup(host, { environment: f.environment, embeddingProvider: null });
+  try {
+    const { resolveModelsRoot } = await import('../../../src/embedding/broker/constants.js');
+    const M = resolveModelsRoot();
+    expect(M).not.toMatch(/[\\/]DTD[\\/]\.sams[\\/]/i); // the isolation harness's model folder, never the live one
+    const denial = new Error('deny');
+    let seen: Record<string, unknown> | undefined;
+    host.permission.assert = async input => { seen = input as unknown as Record<string, unknown>; throw denial; };
+    await expect(host.invoke('sams_model_setup', { action: 'install', option: 'nomic-cpu' }, call())).rejects.toBe(denial);
+    expect(seen).toMatchObject({ action: 'sams_model_install', resources: ['nomic-cpu'], metadata: { option: 'nomic-cpu', model_folder: M } });
+    expect(existsSync(join(M, '.sams-setup'))).toBe(false);
+  } finally { await cleanup(); }
+});
+
+test('P2-T8: setup exposes only the native twenty tools and never constructs MCP bridge', async () => {
   const f = fixture('cp107-p2-tools');
   const host = fakeHost(f.directory);
   const cleanup = await setup(host, { environment: f.environment, embeddingProvider: null });
   try {
-    expect(host.directTools()).toHaveLength(19); // N+2.1's sixteen, CP-stm-126's sams_assessment and CP-stm-128's sams_links and release item M's sams_adopt
+    // N+2.1's sixteen, CP-stm-126's sams_assessment, CP-stm-128's sams_links, release item M's sams_adopt and
+    // CP-stm-097 B's sams_model_setup
+    expect(host.directTools()).toHaveLength(20);
+    expect(host.tools.has('sams_adopt')).toBe(true);
+    expect(host.tools.has('sams_model_setup')).toBe(true);
     expect(host.tools.has('sams_get_context')).toBe(false);
     const root = new URL('../../../src/host/v2/', import.meta.url);
     for (const file of readdirSync(root).filter(name => name.endsWith('.ts'))) {

@@ -651,7 +651,8 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
         const { modelSetupStatus } = await import('../embedding/setup/status.js');
         report.embedding_service.model_setup = await modelSetupStatus({ platform: process.platform, arch: process.arch,
           environment: deps.modelSetup.environment, mode: deps.resolvedConfig?.embedding_mode, gpuSpace: deps.resolvedConfig?.embedding_gpu_space,
-          provider: deps.embeddingProvider.embeddingDefaultSelection?.selection.launchSelection?.provider });
+          provider: deps.embeddingProvider.embeddingDefaultSelection?.selection.launchSelection?.provider,
+          brokerEnabled: deps.resolvedConfig?.embedding_broker_enabled });
       }
     }
     if (native) report.configuration = native.configuration;

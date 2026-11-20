@@ -12,7 +12,8 @@ import { requiredLlamaTotalMiB } from '../broker/llama-capacity.js';
 import { bindingAdmitted } from '../broker/binding-admissions.js';
 import { llamaBindingFor } from '../broker/llama-selection.js';
 import { linuxGpuSetupAction } from '../visibility.js';
-import { optionFiles, setupOptions, sumBytes, type OptionInstall, type SetupOption, type SetupOptionId } from './catalog.js';
+import { basename } from 'node:path';
+import { LINUX_LINK_TARGETS, optionFiles, setupOptions, sumBytes, type OptionInstall, type SetupOption, type SetupOptionId } from './catalog.js';
 import { GLIBC_FLOOR, type LinuxFacts, type NvidiaRead } from './probe.js';
 
 /** The layers config.ts resolves the embedding selection from (resolveConfigDetailed's modeLayers), with their files. */
@@ -35,7 +36,7 @@ export interface PlanMachine {
   /** The real detection records, as activation reads them (readDefaultSelectionFacts). */
   readonly facts: DefaultSelectionFacts | undefined;
   readonly installed: ReadonlyMap<SetupOptionId, OptionInstall>;
-  /** Partial or complete downloads already in staging, by published file name. */
+  /** Partial or complete downloads in staging that this option's install would adopt, keyed `<option id>:<published name>`. */
   readonly staged: ReadonlyMap<string, number>;
   readonly freeBytes: number | null;
   readonly nowMs: number;
@@ -80,7 +81,8 @@ export function optionForSelection(view: Pick<SelectionView, 'mode' | 'gpuSpace'
   if (view.mode === 'cpu_only') return 'nomic-cpu';
   const label = view.gpuSpace.split('@')[0]!;
   if (label === DEFAULT_NOMIC_GPU_SPACE) return platform === 'win32' ? 'nomic-gpu' : null;
-  const model = llamaModelForSpace(view.gpuSpace) ?? llamaModelForSpace(label);
+  // Exact, as activation resolves it: a space ID with another manifest suffix is not this catalogue's (audit M09c).
+  const model = llamaModelForSpace(view.gpuSpace);
   if (!model) return null;
   const size = model.modelName.slice('Qwen3-Embedding-'.length).toLowerCase();
   return `qwen3-${size}-${view.provider === 'llamacpp-vulkan' ? 'vulkan' : 'cuda'}` as SetupOptionId;
@@ -141,7 +143,9 @@ function editsFor(target: SetupOption, after: SelectionView, layers: EmbeddingCo
     view = simulateSelection(applyEdits(layers, edits), facts);
   }
   const label = target.id === 'nomic-gpu' ? DEFAULT_NOMIC_GPU_SPACE : target.label!;
-  if (view.gpuSpace.split('@')[0] !== label) edits.push({ file: view.spaceFile, key: 'embedding_gpu_space', value: label });
+  if (optionForSelection(view, layers.platform) !== target.id && view.gpuSpace !== label) {
+    edits.push({ file: view.spaceFile, key: 'embedding_gpu_space', value: label });
+  }
   return { edits };
 }
 
@@ -151,9 +155,15 @@ function analyse(option: SetupOption, machine: PlanMachine, layers: EmbeddingCon
   const sizes = sizing(option, machine, install);
   const base = { id: option.id, option, install, ...sizes, edits: [] as ConfigEdit[] };
   const unavailable = (reason: string): PlannedOption => ({ ...base, unavailable: reason, outcome: 'blocked', notes });
-  const card0 = machine.nvidia?.find(card => card.index === 0);
   const cuda0 = realCuda0(machine.facts), vulkan = vulkanRecord(machine.facts);
+  // A real CUDA0 record governs which card the floors apply to; nvidia-smi's index 0 is only a preview (audit M09).
+  const smi0 = machine.nvidia?.find(card => card.index === 0);
+  const card0 = cuda0 ? machine.nvidia?.find(card => card.name === cuda0.name) ?? smi0 : smi0;
   let factsAfter: DefaultSelectionFacts | undefined = machine.facts, pending: string | null = null;
+  // The shared v2 service embeds only through the broker: nothing is offered under embedding_broker_enabled false.
+  if (layers && !layers.brokerEnabled) {
+    return { ...base, outcome: 'blocked', blocked: 'embedding_broker_enabled is false; the shared OpenCode v2 service runs embeddings only through the broker', notes };
+  }
 
   if (option.kind === 'qwen' || option.id === 'vulkan-measure') {
     const provider = option.engine!.provider;
@@ -190,7 +200,8 @@ function analyse(option: SetupOption, machine: PlanMachine, layers: EmbeddingCon
       return { ...base, outcome: layers ? 'measurement_pending' : 'provision_only', notes: ['Installs only the Vulkan engine and measures; check then offers what the measurement allows.'] };
     } else {
       if (cuda0) return unavailable('a CUDA0 detection record makes the backend CUDA, so Vulkan options are not offered');
-      if (card0) return unavailable('this computer has an NVIDIA card, which uses the CUDA options');
+      // With no CUDA0 record a real Vulkan measurement governs, as activation selects it, even beside an NVIDIA card.
+      if (card0 && !vulkan) return unavailable('this computer has an NVIDIA card, which uses the CUDA options');
       if (!vulkan) pending = 'run vulkan-measure first, or install this option and let its detection decide';
       else if (!vulkan.devices.some(d => d.backend === 'Vulkan' && d.deviceType !== 'integrated' && !isNvidia(d))) {
         return unavailable('Vulkan detection found no discrete non-NVIDIA card (integrated graphics are not a Qwen candidate)');
@@ -234,10 +245,14 @@ function sizing(option: SetupOption, machine: PlanMachine, install: OptionInstal
   const missing = new Set(install.files.filter(f => f.state === 'missing').map(f => f.path));
   const engineFiles = option.engine?.files ?? [];
   const engineNeeded = install.files.length ? engineFiles.some(f => missing.has(f.path)) : engineFiles.length > 0;
-  const remaining = (source: { name: string; artifact: { bytes: number } }) => Math.max(0, source.artifact.bytes - (machine.staged.get(source.name) ?? 0));
+  // Only staging this option's install would adopt counts (same plan digest, settled), keyed `<option>:<name>` (audit M08).
+  const remaining = (source: { name: string; artifact: { bytes: number } }) =>
+    Math.max(0, source.artifact.bytes - (machine.staged.get(`${option.id}:${source.name}`) ?? 0));
   const archives = engineNeeded ? option.engine!.archives : [];
   const models = option.models.filter(source => !install.files.length || missing.has(source.artifact.path));
-  const engineBytes = engineNeeded ? sumBytes(engineFiles) : 0, modelBytes = sumBytes(models.map(s => s.artifact));
+  // Disk added: the engine members still missing, each regular file once (a Linux link adds no bytes).
+  const engineAdded = engineFiles.filter(f => !LINUX_LINK_TARGETS.has(basename(f.path)) && (!install.files.length || missing.has(f.path)));
+  const engineBytes = engineNeeded ? sumBytes(engineAdded) : 0, modelBytes = sumBytes(models.map(s => s.artifact));
   const downloadBytes = archives.reduce((n, s) => n + remaining(s), 0) + models.reduce((n, s) => n + remaining(s), 0);
   // Engine phase: remaining archives plus the unpacked engine. The archives are deleted before the model phase,
   // which then needs the remaining model bytes beside the placed engine. Each phase leaves 1 GiB free.

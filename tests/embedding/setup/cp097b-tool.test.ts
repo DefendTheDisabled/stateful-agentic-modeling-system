@@ -83,7 +83,38 @@ describe('T-STAT: embedding_service.model_setup', () => {
     expect(block.setup_action).toMatch(/Moving them aside is the user's decision/);
     rmSync(join(dir, 'onnx'), { recursive: true }); writeFileSync(join(dir, 'onnx'), 'a file where a directory belongs');
     block = await status() as typeof block;
-    expect(block.files.counts.unreadable ?? block.files.counts.missing).toBeGreaterThan(0);
+    // A read error other than absence is unreadable, never missing (M14). POSIX reports ENOTDIR here; Windows reports
+    // the path as absent (ENOENT), which is missing there.
+    if (process.platform === 'win32') expect(block.files.counts).toEqual({ present: 3, missing: 1 });
+    else {
+      expect(block.files.counts.unreadable).toBe(1);
+      expect(block.files.counts.missing).toBeUndefined();
+      expect(block.setup_action).toBeUndefined();
+    }
+  });
+  test('no install action where an install cannot run: a join-only home, a broker-disabled home (M14)', async () => {
+    const M = join(base, 'stat-gated');
+    const joined = await modelSetupStatus({ platform: 'win32', arch: 'x64', environment: { SAMS_BROKER_JOIN_ONLY: '1' }, mode: 'gpu',
+      gpuSpace: 'nomic-embed-text-v1.5/fp16/tp1', modelsRoot: M, runtimeRoot: 'R' }) as { setup_action?: string };
+    expect(joined.setup_action).toMatch(/joins another home's embedding service/);
+    const disabled = await modelSetupStatus({ platform: 'win32', arch: 'x64', environment: {}, mode: 'gpu', brokerEnabled: false,
+      gpuSpace: 'nomic-embed-text-v1.5/fp16/tp1', modelsRoot: M, runtimeRoot: 'R' }) as { setup_action?: string };
+    expect(disabled.setup_action).toMatch(/embedding_broker_enabled is false/);
+  });
+  test('a cold Windows route with a Vulkan measurement names the Vulkan option, not CUDA (M14)', async () => {
+    const R = join(base, 'stat-vulkan-R'); mkdirSync(R, { recursive: true });
+    const { windowsBootId, windowsMachineId } = await import('../../../src/embedding/gpu-identity.js');
+    const { GPU_DETECTION_SCHEMA } = await import('../../../src/embedding/default-selection.js');
+    const { LLAMA_CPP_BUILD } = await import('../../../src/core/model-artifact-data.js');
+    writeFileSync(join(R, 'gpu-detection-vulkan.json'), JSON.stringify({ schema: GPU_DETECTION_SCHEMA, machineId: windowsMachineId(),
+      devices: [{ backend: 'Vulkan', index: 0, name: 'AMD Radeon RX 7800 XT', vendor: 'AMD', deviceType: 'discrete', totalMiB: 16368 }],
+      measuredAtMs: 1, measuredBootId: windowsBootId(), measuredBuild: `${LLAMA_CPP_BUILD.tag}-${LLAMA_CPP_BUILD.commit}` }));
+    const block = await modelSetupStatus({ platform: 'win32', arch: 'x64', environment: {}, mode: 'gpu', gpuSpace: 'Qwen3-Embedding-8B/q8_0/tq1',
+      modelsRoot: join(base, 'stat-vulkan-M'), runtimeRoot: R }) as { needed_option: string };
+    expect(block.needed_option).toBe('qwen3-8b-vulkan');
+    const cold = await modelSetupStatus({ platform: 'win32', arch: 'x64', environment: {}, mode: 'gpu', gpuSpace: 'Qwen3-Embedding-8B/q8_0/tq1',
+      modelsRoot: join(base, 'stat-vulkan-M'), runtimeRoot: join(base, 'stat-empty-R') }) as { needed_option: string };
+    expect(cold.needed_option).toBe('qwen3-8b-cuda'); // control: no record, the CUDA default
   });
   test('Linux needs the 36-name engine and the GGUF, with no nomic GPU set; a Qwen receipt makes files verified', async () => {
     const block = await modelSetupStatus({ platform: 'linux', arch: 'x64', environment: {}, mode: 'gpu', gpuSpace: 'Qwen3-Embedding-8B/q8_0/tq1',
@@ -131,13 +162,27 @@ describe('T-TOOL-1, T-BOOT, T-PKT', () => {
     } };
     walk(src);
     expect(offenders).toEqual([]);
+    // Dynamic imports of setup modules exist only at the two first-use sites; P2-T8 checks activation at run time.
+    const dynamic: string[] = [];
+    const scan = (dir: string) => { for (const name of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, name.name);
+      if (name.isDirectory()) { if (!path.endsWith(join('embedding', 'setup'))) scan(path); continue; }
+      // Value imports only: a type-position import('…').Type (types.ts, tools.ts) loads nothing.
+      if (name.name.endsWith('.ts') && /(?<![\w.])import\(\s*['"][^'"]*embedding\/setup\/[^'"]*['"]\s*\)(?!\s*\.\s*[A-Z])/.test(readFileSync(path, 'utf8'))) dynamic.push(path.slice(src.length + 1).replaceAll('\\', '/'));
+    } };
+    scan(src);
+    expect(dynamic.sort()).toEqual(['plugin/tools.ts', 'read/status.ts']);
   });
   test('the notices, guide, tool and CLI ship in the packet closure; no model or engine file is tracked', () => {
     expect(PACKET_OPERATOR_RESOURCES).toContain('THIRD-PARTY-NOTICES.md');
     expect(PACKET_OPERATOR_RESOURCES).toContain('docs/model-setup.md');
     const root = join(import.meta.dir, '..', '..', '..');
     for (const path of ['THIRD-PARTY-NOTICES.md', 'docs/model-setup.md', 'src/cli/model-setup.ts', 'src/embedding/setup/tool.ts']) expect(existsSync(join(root, path))).toBe(true);
-    const tracked = Bun.spawnSync(['git', '-C', root, 'ls-files'], { stdout: 'pipe' }).stdout.toString().split('\n');
+    const listed = Bun.spawnSync(['git', '-C', root, 'ls-files'], { stdout: 'pipe' });
+    const tracked = listed.stdout.toString().split('\n').filter(Boolean);
+    // The listing must be real for its absence check to mean anything (M15): it includes the files just checked.
+    expect(listed.exitCode).toBe(0);
+    for (const path of ['THIRD-PARTY-NOTICES.md', 'docs/model-setup.md', 'src/cli/model-setup.ts']) expect(tracked).toContain(path);
     expect(tracked.filter(path => /\.(?:gguf|onnx)$|llama-server(?:\.exe)?$|cublas|cudart/i.test(path))).toEqual([]);
   });
 });
@@ -152,17 +197,31 @@ describe('placement seams', () => {
     finally { placementOps.link = real; }
     expect(readdirSync(dir)).toEqual([]);
   });
-  test('a final name that is not the verified file gets no stamp (no receipt)', async () => {
-    const M = join(base, 'identity'), staged = join(base, 'identity-staged.bin');
-    mkdirSync(M, { recursive: true }); writeFileSync(staged, Buffer.alloc(pin.bytes));
-    const { stat } = await import('node:fs/promises');
-    const mtimeNs = (await stat(staged, { bigint: true })).mtimeNs.toString();
-    const real = placementOps.link;
-    placementOps.link = (from, to) => copyFile(from, to); // an equal-size different file at the final name
-    try {
-      const placed = await placeFile(M, pin, staged, { ...pin, mtimeNs }, []);
-      expect(placed.stamp).toBeNull();
-    } finally { placementOps.link = real; }
+  test('a final name that is not the verified file gets no stamp (no receipt), even with equal size and mtime', async () => {
+    const { stat, utimes } = await import('node:fs/promises');
+    const when = new Date('2026-01-01T00:00:00Z');
+    const one = async (substitute: boolean) => {
+      const M = join(base, `identity-${substitute}`), staged = join(base, `identity-staged-${substitute}.bin`);
+      mkdirSync(M, { recursive: true }); writeFileSync(staged, Buffer.alloc(pin.bytes));
+      await utimes(staged, when, when);
+      const mtimeNs = (await stat(staged, { bigint: true })).mtimeNs.toString();
+      const real = placementOps.link;
+      // The substitute is an equal-size copy given the same mtime, so only file identity can tell them apart (M04).
+      if (substitute) placementOps.link = async (from, to) => { await copyFile(from, to); await utimes(to, when, when); };
+      try { return (await placeFile(M, pin, staged, { ...pin, mtimeNs }, [])).stamp; }
+      finally { placementOps.link = real; }
+    };
+    expect(await one(true)).toBeNull();
+    expect(await one(false)).not.toBeNull(); // control: the real hard link is the verified file
+  });
+  test('the CLI exits non-zero when nothing was installed, and prints both roots (M12)', async () => {
+    const { main } = await import('../../../src/cli/model-setup.js');
+    const ctx = context(), out: string[] = [];
+    expect(await main(['install', 'nope', '--models-root', ctx.M, '--runtime-root', ctx.runtimeRoot!], line => out.push(line))).toBe(1);
+    expect(out.join('\n')).toMatch(new RegExp(`Model folder \\(M\\): ${ctx.M.replaceAll('\\', '\\\\')}; broker runtime \\(R\\): `));
+    expect(await main(['install'], () => {})).toBe(2);
+    expect(await main(['install', 'nomic-gpu', '--from', 'relative'], () => {})).toBe(2);
+    expect(readdirSync(ctx.M)).toEqual([]);
   });
   test('the setup options are the catalogue the CP lists', () => {
     expect(setupOptions('win32', 'x64').map(o => o.id)).toEqual(['qwen3-8b-cuda', 'qwen3-4b-cuda', 'qwen3-0.6b-cuda', 'qwen3-8b-vulkan',

@@ -34,7 +34,8 @@ would run after it, any configuration change it needs, and a recommendation. Col
 | `nomic-gpu` (Windows) | nomic-embed-text-v1.5 fp16 ONNX set | 0.27 GB | 0.27 GB |
 | `nomic-cpu` (Windows, Linux x86-64) | nomic-embed-text-v1.5 quantized ONNX set (processor mode) | 0.14 GB | 0.14 GB |
 
-Every Windows GPU option includes the nomic GPU set: the Windows service runs no embedding work without it. On Linux,
+Every Windows Qwen option includes the nomic GPU set: the Windows service runs no embedding work without it
+(`vulkan-measure` installs only the Vulkan engine, to measure). On Linux,
 `check` offers the CUDA tiers this SAMS version admits there (the 8B today; the 4B and 0.6B once admitted) and has no
 nomic GPU path; a card below every admitted tier's need uses processor mode, which is a separate vector space and the
 user's choice, never a remedy for a failing GPU. macOS and Linux arm64 have no
@@ -112,9 +113,12 @@ tool action. `check` reports which options are installed.
 2. Stop setups, the OpenCode services and any model service still running from M; an old model generation can outlive a
    restart by up to about 34 minutes.
 3. Move only the identified unused files into a dated quarantine folder. Never move unknown or shared files or another
-   option's receipt. Shared members: the engine directory (`llama.cpp/b11811-…`) among the tiers of one backend, a GGUF
-   between the CUDA and Vulkan options of its tier, `config.json` / `tokenizer.json` / `tokenizer_config.json` between
-   the nomic sets, and the nomic GPU set (`onnx/model_fp16.onnx` and those three) for every Windows GPU option.
+   option's receipt. Receipts sit beside each GGUF: `M/Qwen/Qwen3-Embedding-<size>-GGUF/sams-artifact-receipt.json`
+   (CUDA) and `sams-artifact-receipt-vulkan.json` (Vulkan); move a tier's receipt with its GGUF only when no option of
+   that tier remains. `check <option>` lists each option's exact files. Shared members: the engine directory
+   (`llama.cpp/b11811-…`) among the tiers of one backend, a GGUF between the CUDA and Vulkan options of its tier,
+   `config.json` / `tokenizer.json` / `tokenizer_config.json` between the nomic sets, and the nomic GPU set
+   (`onnx/model_fp16.onnx` and those three) for every Windows Qwen option.
 4. Keep a verified copy for recovery: the upstream file may no longer be available.
 5. Delete the quarantine only after the remaining models have been confirmed working.
 

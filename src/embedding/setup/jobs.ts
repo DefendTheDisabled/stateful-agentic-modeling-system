@@ -1,7 +1,7 @@
 /** CP-stm-097 B §5.4 steps 1–2: immutable numbered claims and atomically replaced job records under M/.sams-setup.
  * A claim is superseded only when settled: its job record is final, its owner's death is established in the
  * owner's own platform, host and (Linux) boot and PID namespace, or the user created claim-<n>.released. */
-import { mkdir, readFile, readdir, readlink, rename, unlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, readFile, readdir, readlink, rename, unlink, writeFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { readLinuxBootId } from '../gpu-identity.js';
@@ -74,9 +74,12 @@ export async function readJob(modelsRoot: string, id: string): Promise<JobRecord
 }
 export const isFinal = (job: JobRecord | null): boolean => !!job && (FINAL_STATES as readonly string[]).includes(job.state);
 
-/** Claim numbers present, ascending. */
+/** Claim numbers present, ascending. A folder that exists but cannot be listed throws: its claims are unknown (busy). */
 export async function claimNumbers(modelsRoot: string): Promise<number[]> {
-  const names = await readdir(setupDirectory(modelsRoot)).catch(() => [] as string[]);
+  const names = await readdir(setupDirectory(modelsRoot)).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [] as string[];
+    throw error;
+  });
   return names.map(name => /^claim-(\d+)\.json$/.exec(name)?.[1]).filter((n): n is string => !!n).map(Number).sort((a, b) => a - b);
 }
 export type ClaimView =
@@ -89,7 +92,9 @@ export async function latestClaim(modelsRoot: string, inProcess: (jobId: string)
   if (!numbers.length) return { kind: 'none' };
   const n = numbers.at(-1)!;
   const claim = await readJson(claimPath(modelsRoot, n)).then(value => validClaim(value, n)).catch(() => null);
-  const job = claim ? await readJob(modelsRoot, claim.jobId) : null;
+  const read = claim ? await readJob(modelsRoot, claim.jobId) : null;
+  // A record settles only the claim it names, for the plan that claim was taken for.
+  const job = read && claim && read.claim === n && read.planDigest === claim.planDigest ? read : null;
   if (claim && isFinal(job)) return { kind: 'settled', n, claim, job, by: 'final' };
   const released = await readFile(releasedPath(modelsRoot, n)).then(() => true, () => false);
   if (released) return { kind: 'settled', n, claim, job, by: 'released' };
@@ -97,11 +102,19 @@ export async function latestClaim(modelsRoot: string, inProcess: (jobId: string)
   const liveness = await ownerLiveness(claim.owner, inProcess, claim.jobId);
   return liveness === 'dead' ? { kind: 'settled', n, claim, job, by: 'dead' } : { kind: 'held', n, claim, job, liveness };
 }
-/** Creates claim n exclusively; false when another job created it first. */
+/** Creates claim n exclusively; false when another job created it first. The record is written whole to a private
+ * temporary file and published by a hard link, which never replaces a name, so a crash cannot leave a partial claim. */
 export async function createClaim(modelsRoot: string, claim: ClaimRecord): Promise<boolean> {
   await mkdir(setupDirectory(modelsRoot), { recursive: true });
-  try { await writeFile(claimPath(modelsRoot, claim.n), JSON.stringify(claim) + '\n', { flag: 'wx' }); return true; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false; throw error; }
+  const path = claimPath(modelsRoot, claim.n), temporary = `${path}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, JSON.stringify(claim) + '\n', { flag: 'wx' });
+    await link(temporary, path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw error;
+  } finally { await unlink(temporary).catch(() => {}); }
 }
 /** Atomic replace of this job's own record. */
 export async function writeJob(modelsRoot: string, job: JobRecord): Promise<void> {

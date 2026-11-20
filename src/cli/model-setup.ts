@@ -4,10 +4,10 @@
  * It runs the same module, claims and job records as the sams_model_setup tool. It cannot see the service's
  * configuration, so outcomes are provision-only; sams_status reports the service's model folder and broker root to match. */
 import { isAbsolute } from 'node:path';
-import { checkText, installText, waitForJob, type SetupContext } from '../embedding/setup/tool.js';
+import { checkText, installJob, jobResultText, type SetupContext } from '../embedding/setup/tool.js';
 import { inspectOption, setupOptions } from '../embedding/setup/catalog.js';
 import { latestJobView } from '../embedding/setup/jobs.js';
-import { cancelJob, inProcess, runningJob } from '../embedding/setup/install.js';
+import { inProcess, type JobHandle } from '../embedding/setup/install.js';
 import { resolveModelsRoot } from '../embedding/broker/constants.js';
 
 const USAGE = 'usage: model-setup.ts check [<option>] | install <option> [--from <folder>] | status [--models-root <path>] [--runtime-root <path>]';
@@ -34,6 +34,7 @@ export async function main(argv: readonly string[], print: (text: string) => voi
   if (command === 'status') {
     const root = ctx.modelsRoot ?? resolveModelsRoot();
     print(`Model folder (M): ${root}`);
+    print(`Broker runtime (R): ${ctx.runtimeRoot ?? 'as the service resolves it'}`);
     for (const candidate of setupOptions(ctx.platform, ctx.arch)) print(`- ${candidate.id}: ${(await inspectOption(root, candidate)).state}`);
     const view = await latestJobView(root, inProcess);
     print(view ? `Latest setup job ${view.job.id} (${view.job.option}): ${view.display}${view.job.cause ? ` (${view.job.cause})` : ''}${view.job.outcome ? ` — ${view.job.outcome}` : ''}`
@@ -41,14 +42,24 @@ export async function main(argv: readonly string[], print: (text: string) => voi
     return 0;
   }
   if (command !== 'install' || !option) { print(USAGE); return 2; }
-  // Interrupting cancels the job cleanly; a killed process leaves the same resumable state, reported as interrupted.
-  const onInterrupt = () => { const root = ctx.modelsRoot ?? resolveModelsRoot(), job = runningJob(root); if (job) cancelJob(root, job.id); };
-  process.once('SIGINT', onInterrupt);
+  // An interrupt before admission stops admission; after it, it cancels the admitted job (whose partials are kept).
+  const abort = new AbortController();
+  let job: JobHandle | undefined;
+  const onInterrupt = () => { if (job) job.abort.abort(new DOMException('cancelled', 'AbortError')); else abort.abort(new DOMException('cancelled', 'AbortError')); };
+  process.on('SIGINT', onInterrupt);
   try {
-    print(await installText(ctx, option, flags.from, null));
-    const result = await waitForJob(ctx);
-    if (result) print(result);
-    return result && !/: (installed|measured) /.test(result) ? 1 : 0;
+    print(`Model folder (M): ${ctx.modelsRoot ?? resolveModelsRoot()}; broker runtime (R): ${ctx.runtimeRoot ?? 'as the service resolves it'}`);
+    const admitted: { readonly text: string; readonly job?: JobHandle } = await installJob(ctx, option, flags.from, null, abort.signal)
+      .catch(error => {
+        if (abort.signal.aborted) return { text: 'Cancelled before the install started; nothing was changed.' };
+        throw error;
+      });
+    print(admitted.text);
+    job = admitted.job;
+    if (!job) return 1; // refused, busy, claimed elsewhere or cancelled: nothing was installed
+    const record = await job.done;
+    print(jobResultText(record));
+    return record.state === 'installed' || record.state === 'measured' ? 0 : 1;
   } finally { process.off('SIGINT', onInterrupt); }
 }
 if (import.meta.main) process.exit(await main(process.argv.slice(2)));

@@ -144,6 +144,24 @@ function linkOrder(engine: SetupEngine): string[] {
 }
 const isExecutable = (mode: number) => (mode & 0o111) !== 0;
 
+/** A complete existing engine folder, before detection runs from it (audit M06): exactly the pinned names, each a
+ * regular file or its pinned relative link, Linux llama-server executable. Metadata only; detection and the receipt
+ * step verify contents. Anything else stops with existing_differs and nothing is changed. */
+export async function checkEngineDirectory(modelsRoot: string, engine: SetupEngine): Promise<void> {
+  const directory = join(modelsRoot, engine.directory);
+  await realDirectories(modelsRoot, engine.directory);
+  const pinned = new Map(engine.files.map(file => [basename(file.path), file])), links = new Set(linkOrder(engine));
+  const names = await readdir(directory);
+  for (const name of names) {
+    const pin = pinned.get(name), entry = pin ? await lstat(join(directory, name)) : null;
+    const ok = !!entry && (links.has(name)
+      ? entry.isSymbolicLink() && await readlink(join(directory, name)) === LINUX_LINK_TARGETS.get(name)
+      : entry.isFile() && entry.size === pin!.bytes && (name !== 'llama-server' || isExecutable(entry.mode)));
+    if (!ok) throw new SetupStop('existing_differs', `${engine.directory}/${name}`);
+  }
+  if (names.length !== pinned.size) throw new SetupStop('existing_differs', `${engine.directory} does not hold exactly the pinned files`);
+}
+
 /** Step 5's placement. Creates M/<build directory> exclusively, or checks every entry of an existing one (an
  * interrupted placement resumes); then adds only the missing members, regular files first and links after. */
 export async function placeEngine(modelsRoot: string, engine: SetupEngine, stagingRootDir: string,

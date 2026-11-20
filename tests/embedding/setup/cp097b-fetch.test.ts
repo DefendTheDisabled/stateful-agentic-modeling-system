@@ -4,7 +4,7 @@
  * The fixture certificate is test-only; tests/fixtures/cp097b/README.md says how it was made. */
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { open, type FileHandle } from 'node:fs/promises';
 import { createConnection, createServer as createNetServer, type AddressInfo, type Server as NetServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -65,13 +65,15 @@ const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest(
 const sleeps: number[] = [];
 const fakeSleep = async (ms: number, signal?: AbortSignal) => { signal?.throwIfAborted(); sleeps.push(ms); };
 const serveFull: Handler = (_req, io) => { io.head(200, { 'Content-Length': payload.length }); io.write(payload); io.end(); };
-const serveRanged: Handler = (req, io) => {
+/** Serves `body` whole, or from `Range: bytes=N-` as a 206. */
+const serveBody = (body: Uint8Array): Handler => (req, io) => {
   const range = /^bytes=(\d+)-$/.exec(req.headers.range ?? '');
-  if (!range) return serveFull(req, io, 0);
+  if (!range) { io.head(200, { 'Content-Length': body.length }); io.write(body); return io.end(); }
   const from = Number(range[1]);
-  io.head(206, { 'Content-Length': payload.length - from, 'Content-Range': `bytes ${from}-${payload.length - 1}/${payload.length}` });
-  io.write(payload.subarray(from)); io.end();
+  io.head(206, { 'Content-Length': body.length - from, 'Content-Range': `bytes ${from}-${body.length - 1}/${body.length}` });
+  io.write(body.subarray(from)); io.end();
 };
+const serveRanged = serveBody(payload);
 /** Sends `bytes` of the response body and then neither more nor a close: the client sees a stall. */
 const sendThenHold = (io: Io, status: number, from: number, bytes: number) => {
   io.head(status, status === 206
@@ -79,6 +81,25 @@ const sendThenHold = (io: Io, status: number, from: number, bytes: number) => {
     : { 'Content-Length': payload.length });
   if (bytes > 0) io.write(payload.subarray(from, from + bytes));
 };
+/** A response body that records its cancellation. Its cancel takes `delayMs` to finish, so a cancel nobody waits for is
+ * still unfinished when the download settles; with `hang` it never finishes at all. The stream stays open after its
+ * chunks, as a body still in flight does. */
+function trackedBody(options: { delayMs?: number; hang?: boolean; chunks?: Uint8Array[] } = {}) {
+  const state = { cancelled: false, cancelCalls: 0 };
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) { for (const chunk of options.chunks ?? [new Uint8Array(10)]) controller.enqueue(chunk); },
+    async cancel() {
+      state.cancelCalls++;
+      if (options.hang) return new Promise<void>(() => {});
+      await new Promise(resolve => setTimeout(resolve, options.delayMs ?? 150));
+      state.cancelled = true;
+    },
+  });
+  return { body, state };
+}
+/** A fetch whose answers the test composes; the real `preconnect` keeps it a `typeof fetch`. */
+const fakeFetch = (respond: (url: string, init?: RequestInit) => Response | Promise<Response>) =>
+  Object.assign(async (input: string | URL | Request, init?: RequestInit) => respond(String(input), init), { preconnect: fetch.preconnect }) as unknown as typeof fetch;
 
 let dir = '', dest = '', part = '';
 beforeEach(() => {
@@ -313,17 +334,6 @@ describe('T-FETCH-3 redirects', () => {
     expect(origin.log).toHaveLength(1);
   });
 
-  test('the body of a redirect that is followed is cancelled, not left open', async () => {
-    let cancelled = false;
-    const real = fetch;
-    const fetchImpl = Object.assign(async (input: string, init?: RequestInit) => input.endsWith('/start')
-      ? new Response(new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(10)); }, cancel() { cancelled = true; } }), { status: 302, headers: { Location: url('/file.bin') } })
-      : real(input, init), { preconnect: real.preconnect }) as unknown as typeof fetch;
-    await run({ fetchImpl }, target('/start'));
-    expect(cancelled).toBe(true);
-    downloaded();
-  });
-
   test('a redirect with no Location is not a usable source', async () => {
     origin.handler = (_req, io) => { io.head(302, { 'Content-Length': 0 }); io.end(); };
     expect(await causeOf(run())).toBe('source_unavailable');
@@ -360,6 +370,69 @@ describe('T-FETCH-4 stalls, retries and abort', () => {
     await run({ stallTimeoutMs: 300 });
     expect(origin.log).toHaveLength(6);
     expect(sleeps).toEqual([11, 11, 11, 11, 11]);
+    downloaded();
+  });
+
+  test('a source that ignores Range and re-sends the same prefix before every stall is no progress: network after the three waits', async () => {
+    const prefix = 10 * 1024;
+    origin.handler = (_req, io) => sendThenHold(io, 200, 0, prefix); // always a 200 from byte zero, whatever was asked
+    expect(await causeOf(run({ stallTimeoutMs: 300 }))).toBe('network');
+    expect(origin.log).toHaveLength(4);
+    expect(origin.log.slice(1).map(r => r.headers.range)).toEqual(Array(3).fill(`bytes=${prefix}-`)); // it was asked to resume, each time
+    expect(sleeps).toEqual([11, 22, 33]);
+    expect(statSync(part).size).toBe(prefix);
+  });
+
+  test('restarts from zero that each reach a new size are progress: the budget resets and the transfer finishes', async () => {
+    const step = 8 * 1024;
+    origin.handler = (req, io, n) => n >= 5 ? serveFull(req, io, n) : sendThenHold(io, 200, 0, (n + 1) * step); // a 200 from zero, further each time
+    await run({ stallTimeoutMs: 300 });
+    expect(origin.log).toHaveLength(6);
+    expect(sleeps).toEqual([11, 11, 11, 11, 11]);
+    downloaded();
+  });
+
+  test('a partial larger than the pinned size holds nothing: steady progress from zero still resets the budget', async () => {
+    writeFileSync(part, Buffer.alloc(payload.length + 12 * 1024, 1)); // deleted at the start; its size is not a high-water mark
+    const step = 8 * 1024;
+    origin.handler = (req, io, n) => {
+      if (n >= 5) return serveRanged(req, io, n);
+      const from = n === 0 ? 0 : Number(/^bytes=(\d+)-$/.exec(req.headers.range ?? '')![1]);
+      sendThenHold(io, n === 0 ? 200 : 206, from, step);
+    };
+    await run({ stallTimeoutMs: 300 });
+    expect(sleeps).toEqual([11, 11, 11, 11, 11]);
+    downloaded();
+  });
+
+  test('what the partial already holds when the call starts is not progress: later attempts must pass it', async () => {
+    writeFileSync(part, payload.subarray(0, 20 * 1024)); // a valid prefix from an earlier run
+    const steps = [10 * 1024, 3 * 1024, 1 * 1024];
+    origin.handler = (req, io, n) => {
+      if (n > 3) { io.head(500, { 'Content-Length': 0 }); return io.end(); }
+      // The first answer ignores Range (a 200 from zero, 5 KiB); then 15, 18 and 19 KiB: none passes the 20 KiB it started with.
+      if (n === 0) return sendThenHold(io, 200, 0, 5 * 1024);
+      sendThenHold(io, 206, Number(/^bytes=(\d+)-$/.exec(req.headers.range ?? '')![1]), steps[n - 1]!);
+    };
+    expect(await causeOf(run({ stallTimeoutMs: 300 }))).toBe('network');
+    expect(origin.log).toHaveLength(4);
+    expect(sleeps).toEqual([11, 22, 33]);
+    expect(statSync(part).size).toBe(19 * 1024);
+  });
+
+  test('the one integrity re-download is a new download: it gets a fresh budget and a fresh baseline', async () => {
+    const step = 8 * 1024, head = 40 * 1024;
+    const corrupt = Buffer.from(payload.subarray(head)); corrupt[0] ^= 0xff;
+    origin.handler = (req, io, n) => {
+      const from = /^bytes=(\d+)-$/.exec(req.headers.range ?? '')?.[1];
+      if (n === 0) return sendThenHold(io, 200, 0, head); // the first download reaches 40 KiB and stalls
+      if (n === 1) { io.head(206, { 'Content-Length': corrupt.length, 'Content-Range': `bytes ${head}-${payload.length - 1}/${payload.length}` }); io.write(corrupt); return io.end(); } // …and completes with a bad tail
+      if (n >= 7) return serveRanged(req, io, n);
+      sendThenHold(io, from ? 206 : 200, Number(from ?? 0), step); // the re-download advances 8 KiB per request, each below that old mark
+    };
+    await run({ stallTimeoutMs: 250 });
+    expect(origin.log).toHaveLength(8);
+    expect(sleeps).toEqual([11, 11, 11, 11, 11, 11]);
     downloaded();
   });
 
@@ -475,6 +548,61 @@ describe('T-FETCH-5 digest verification', () => {
   });
 });
 
+// ---- T-FETCH-7 (audit M11): every response body the download owns is cancelled, and the cancel awaited ----
+describe('T-FETCH-7 owned response bodies', () => {
+  const full = (tracked: ReturnType<typeof trackedBody>, headers: Record<string, string> = {}) =>
+    new Response(tracked.body, { status: 200, headers: { 'Content-Length': String(payload.length), ...headers } });
+
+  test('the body of a redirect that is followed is cancelled, and the cancel awaited, before the next hop', async () => {
+    const tracked = trackedBody();
+    const fetchImpl = fakeFetch((u, init) => u.endsWith('/start')
+      ? new Response(tracked.body, { status: 302, headers: { Location: url('/file.bin') } }) : fetch(u, init));
+    await run({ fetchImpl }, target('/start'));
+    expect(tracked.state.cancelled).toBe(true);
+    downloaded();
+  });
+
+  test.each([
+    ['a 404', (t: ReturnType<typeof trackedBody>) => new Response(t.body, { status: 404 }), 'source_unavailable'],
+    ['a 407 from a proxy', (t: ReturnType<typeof trackedBody>) => new Response(t.body, { status: 407 }), 'proxy_refused'],
+    ['a 500 with no retries left', (t: ReturnType<typeof trackedBody>) => new Response(t.body, { status: 500 }), 'network'],
+    ['a gzip-labelled 200', (t: ReturnType<typeof trackedBody>) => full(t, { 'Content-Encoding': 'gzip' }), 'source_mismatch'],
+    ['a 200 of the wrong length', (t: ReturnType<typeof trackedBody>) => new Response(t.body, { status: 200, headers: { 'Content-Length': String(payload.length - 1) } }), 'source_mismatch'],
+  ] as const)('the body of %s is cancelled and awaited before the download throws', async (_label, respond, cause) => {
+    const tracked = trackedBody();
+    expect(await causeOf(run({ fetchImpl: fakeFetch(() => respond(tracked)), retryDelaysMs: [] }))).toBe(cause);
+    expect(tracked.state.cancelled).toBe(true);
+  });
+
+  test('a cancel that never settles does not hang the download', async () => {
+    const tracked = trackedBody({ hang: true });
+    const started = Date.now();
+    expect(await causeOf(run({ fetchImpl: fakeFetch(() => new Response(tracked.body, { status: 404 })) }))).toBe('source_unavailable');
+    expect(tracked.state.cancelCalls).toBe(1);
+    expect(Date.now() - started).toBeLessThan(5_000);
+  }, 15_000);
+
+  test('when the output file cannot be opened the body is cancelled first, and the error is the file-system error', async () => {
+    const tracked = trackedBody();
+    const denied = Object.assign(new Error('simulated permission failure'), { code: 'EACCES' });
+    const error = await run({ fetchImpl: fakeFetch(() => full(tracked)), openFile: async () => { throw denied; } }).then(() => null, (e: unknown) => e);
+    expect(error).toBe(denied);
+    expect(tracked.state.cancelled).toBe(true);
+  });
+
+  test('a body that runs past the pinned size is cancelled and awaited as it is refused', async () => {
+    const tracked = trackedBody({ chunks: [payload, new Uint8Array(100)] });
+    expect(await causeOf(run({ fetchImpl: fakeFetch(() => full(tracked)), retryDelaysMs: [] }))).toBe('source_mismatch');
+    expect(tracked.state.cancelled).toBe(true);
+  });
+
+  test('a caller abort that stops the read loop leaves the body cancelled and awaited', async () => {
+    const tracked = trackedBody(), controller = new AbortController(), reason = new Error('cancelled by the caller');
+    await expect(run({ fetchImpl: fakeFetch(() => full(tracked)), signal: controller.signal, onBytes: () => controller.abort(reason) })).rejects.toBe(reason);
+    expect(tracked.state.cancelled).toBe(true);
+  });
+});
+
 // ---- T-FETCH-6: the proxy exception, in a child Bun process whose environment carries the proxy variables ----
 interface ProxySeen { request: string; headers: Record<string, string> }
 const PROXY_USER = 'proxyuser', PROXY_PASSWORD_ENCODED = 's3cr%40t', PROXY_PASSWORD = 's3cr@t';
@@ -544,6 +672,42 @@ const redirectingOrigin: Handler = (req, io, n) => req.path === '/start'
   ? (io.head(302, { Location: `https://redirect.test:${origin.port}/final`, 'Content-Length': 0 }), io.end())
   : serveRanged(req, io, n);
 
+// The same proxy at the job boundary: a whole install job in the child, through the real downloadVerified and no seams.
+const installChildScript = join(fixtures, 'install-child.ts');
+const jobPayload = Buffer.alloc(40 * 1024, 'jobfile-'); // secret-free filler, so every byte the job leaves under M can be searched
+interface JobOutput { stdout: string; stderr: string; out: string; M: string; result: { record?: { state: string; cause?: string; outcome: string; option: string; source: string }; refused?: string; thrown?: string } }
+async function installChild(env: Record<string, string>, downloadUrl: string): Promise<JobOutput> {
+  const out = mkdtempSync(join(root, 'job-')), M = join(out, 'M'), R = join(out, 'R');
+  mkdirSync(M); mkdirSync(R);
+  const process_ = Bun.spawn([process.execPath, '--no-env-file', installChildScript, downloadUrl, String(jobPayload.length), digest(jobPayload), M, R], {
+    cwd: out, stdout: 'pipe', stderr: 'pipe',
+    // The fixture CA reaches the real fetch the way a user's own CA would, through the environment the process starts with.
+    env: { ...inheritedEnvironment(), NODE_EXTRA_CA_CERTS: join(fixtures, 'localhost-cert.pem'), ...env },
+  });
+  const [stdout, stderr] = await Promise.all([new Response(process_.stdout).text(), new Response(process_.stderr).text()]);
+  await process_.exited;
+  let result: JobOutput['result'] = { thrown: 'unparsed' };
+  try { result = JSON.parse(stdout.trim().split('\n').pop()!); } catch { /* the raw output is asserted on below */ }
+  return { stdout, stderr, out, M, result };
+}
+/** Every file and directory under `dir`, dot-directories included, with the content of each file. */
+function walkTree(dir: string, rel = ''): Array<{ path: string; content: string | null }> {
+  const found: Array<{ path: string; content: string | null }> = [];
+  for (const name of readdirSync(dir)) {
+    const full = join(dir, name), path = rel ? `${rel}/${name}` : name;
+    if (statSync(full).isDirectory()) found.push({ path, content: null }, ...walkTree(full, path));
+    else found.push({ path, content: readFileSync(full, 'latin1') });
+  }
+  return found;
+}
+/** The credential, in any form, is in nothing a whole job emitted or left: output, request log, any name or content under the temp tree. */
+function expectNoSecretAnywhere(output: Pick<JobOutput, 'stdout' | 'stderr' | 'out'>, tree = walkTree(output.out)) {
+  const haystacks = [output.stdout, output.stderr, JSON.stringify(origin.log)];
+  for (const entry of tree) { haystacks.push(entry.path); if (entry.content !== null) haystacks.push(entry.content); }
+  for (const text of haystacks) for (const secret of SECRETS) expect(text).not.toContain(secret);
+}
+const jobRecordFile = (tree: ReturnType<typeof walkTree>) => tree.find(entry => /^M\/\.sams-setup\/job-[^/]+\.json$/.test(entry.path));
+
 describe('T-FETCH-6 proxy (Bun reads HTTPS_PROXY / NO_PROXY itself; credentials stay with the proxy)', () => {
   beforeEach(() => { proxy.seen.length = 0; proxy.password = PROXY_PASSWORD; });
 
@@ -605,5 +769,45 @@ describe('T-FETCH-6 proxy (Bun reads HTTPS_PROXY / NO_PROXY itself; credentials 
     expect(output.result.cause).toBe('network');
     expect(proxy.seen).toHaveLength(0);
     expectNoSecret(output);
+  }, 60_000);
+
+  test('calibration: the job-boundary secret search finds the credential in a name, a content or the output, in every form', () => {
+    const clean = { stdout: '', stderr: '', out: '' }, none = [{ path: 'M/ok.json', content: '{}' }];
+    expectNoSecretAnywhere(clean, none); // the negative case must pass…
+    for (const secret of SECRETS) { // …and each positive case must not
+      expect(() => expectNoSecretAnywhere(clean, [{ path: `M/${secret}.json`, content: null }])).toThrow();
+      expect(() => expectNoSecretAnywhere(clean, [{ path: 'M/a.json', content: `{"outcome":"x ${secret} y"}` }])).toThrow();
+      expect(() => expectNoSecretAnywhere({ ...clean, stderr: `boom ${secret}` }, none)).toThrow();
+    }
+  });
+
+  test('job boundary: a whole install job through the proxy is installed, and the credential is in no record, name, content or output', async () => {
+    origin.handler = serveBody(jobPayload);
+    const output = await installChild(proxyEnv(), `https://origin.test:${origin.port}/file.bin`);
+    expect(output.result.record).toMatchObject({ state: 'installed', option: 'nomic-cpu', source: 'network' });
+    expect(output.result.record!.outcome).toMatch(/^Installed nomic-cpu \(1 files\)/);
+    expect(readFileSync(join(output.M, 'x', 'file.bin')).equals(jobPayload)).toBe(true);
+    const basic = `Basic ${Buffer.from(`${PROXY_USER}:${PROXY_PASSWORD}`).toString('base64')}`;
+    expect(proxy.seen.map(s => s.request)).toEqual([`CONNECT origin.test:${origin.port}`]);
+    expect(proxy.seen[0]!.headers['proxy-authorization']).toBe(basic);
+    expect(origin.log.map(r => r.path)).toEqual(['/file.bin']);
+    expectCleanRequests();
+    const tree = walkTree(output.out);
+    expect(JSON.parse(jobRecordFile(tree)!.content!)).toMatchObject({ state: 'installed' }); // the record the search covers is the final one
+    expectNoSecretAnywhere(output, tree);
+  }, 60_000);
+
+  test('job boundary: a whole install job whose proxy refuses the credential fails with proxy_refused, and the credential is in nothing it wrote', async () => {
+    proxy.password = 'a-different-password';
+    origin.handler = serveBody(jobPayload);
+    const output = await installChild(proxyEnv(), `https://origin.test:${origin.port}/file.bin`);
+    expect(output.result.record).toMatchObject({ state: 'failed', cause: 'proxy_refused' });
+    expect(output.result.record!.outcome).toMatch(/^proxy_refused: /);
+    expect(proxy.seen.map(s => s.request)).toEqual([`CONNECT origin.test:${origin.port}`]);
+    expect(origin.log).toHaveLength(0);
+    expect(existsSync(join(output.M, 'x', 'file.bin'))).toBe(false);
+    const tree = walkTree(output.out);
+    expect(JSON.parse(jobRecordFile(tree)!.content!)).toMatchObject({ state: 'failed', cause: 'proxy_refused' });
+    expectNoSecretAnywhere(output, tree);
   }, 60_000);
 });
