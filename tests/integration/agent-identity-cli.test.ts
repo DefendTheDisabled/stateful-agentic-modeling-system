@@ -111,6 +111,7 @@ import {
   type AgentIdentityCliResult,
 } from '../../src/cli/agent-identity-migration.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
+import { privateParent, skipWithout } from '../fixtures/external-material.js';
 
 async function runAgentIdentityCli(
   command: AgentIdentityCliCommand,
@@ -141,7 +142,9 @@ const TEST_APPROVED_BUN_EXECUTABLE_SHA256 = '648b29d72198fabde1300863f9ea0511f18
 const TEST_APPROVED_GIT_EXECUTABLE_PATH = String.raw`C:\Program Files\Git\cmd\git.exe`;
 const TEST_APPROVED_GIT_EXECUTABLE_SHA256 = '34a408843194be320d8a87a3c12cd5c7d2e08d03b24567a41db32e21d12569d2' as const;
 const TEST_NESTED_ROOT = resolve(import.meta.dir, '..', '..');
-const TEST_STATE_MODEL_ROOT = resolve(TEST_NESTED_ROOT, '..');
+// The CP-060 prepare package lives in the private parent (SAMS_TEST_PRIVATE_PARENT).
+const TEST_PRIVATE_PARENT = privateParent();
+const TEST_STATE_MODEL_ROOT = TEST_PRIVATE_PARENT.root ?? resolve(TEST_NESTED_ROOT, '..');
 const TEST_CLI_ENTRYPOINT = resolve(TEST_NESTED_ROOT, 'src', 'cli', 'agent-identity-migration.ts');
 const TEST_PREPARE_PACKAGE_ROOT = resolve(
   TEST_STATE_MODEL_ROOT,
@@ -2043,7 +2046,7 @@ describe('CP-060 Phase 2C/3 CLI and semantic contracts', () => {
     ], canonical))).toThrow('exact canonical parsed CP-060');
   });
 
-  test('exact pinned Bun prepare vector is stopped by the retired public CLI before run-path or target access', () => {
+  test.skipIf(skipWithout(TEST_PRIVATE_PARENT, import.meta.path, 'the prepare-package vector test'))('exact pinned Bun prepare vector is stopped by the retired public CLI before run-path or target access', () => {
     const packageManifest = resolve(TEST_PREPARE_PACKAGE_ROOT, 'package-manifest.json');
     const runtimeManifest = resolve(TEST_PREPARE_PACKAGE_ROOT, 'runtime-manifest.json');
     const runDir = resolve(TEST_PARENT, 'argv-authority-prepare-run-must-remain-absent');

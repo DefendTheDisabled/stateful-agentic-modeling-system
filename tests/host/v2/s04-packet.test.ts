@@ -3,6 +3,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
 import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';
+import { powerShell7, rootOf, skipWithout } from '../../fixtures/external-material.js';
+
+const PWSH = powerShell7();
 import { BROKER_CONTRACT_PATHS, compareContracts, gitBlob, readGitContract, type ReviewedDelta } from '../../../scripts/v2/broker-contract.js';
 import { checkSharedRealm, type SharedRealmManifest } from '../../../scripts/v2/check-shared-realm.js';
 import { copyPacketOperatorResources, PACKET_OPERATOR_RESOURCES } from '../../../scripts/v2/materialize-packet.js';
@@ -95,9 +98,9 @@ test('S04c operator resources copy byte-exact at the paths named by status, with
   expect(existsSync(join(source, 'scripts/v2/embedding-launch-plan.ts'))).toBe(false);
 });
 
-test.skipIf(process.platform !== 'win32')('S04c release: real fixture processes, confusable prefixes, old-service identity and deletion-access controls', () => {
+test.skipIf(process.platform !== 'win32' || skipWithout(PWSH, import.meta.path, 'the PowerShell 7 release-check test'))('S04c release: real fixture processes, confusable prefixes, old-service identity and deletion-access controls', () => {
   const root = createIsolatedTestDir('s04-release');
-  const run = Bun.spawnSync(['pwsh', '-NoProfile', '-NonInteractive', '-File', resolve(import.meta.dir, 's04-release.tests.ps1'), '-Root', root,
+  const run = Bun.spawnSync([rootOf(PWSH), '-NoProfile', '-NonInteractive', '-File', resolve(import.meta.dir, 's04-release.tests.ps1'), '-Root', root,
     '-Checker', resolve(import.meta.dir, '../../../scripts/v2/packet-release-check.ps1'), '-Image', process.execPath],
     { env: buildCurrentIsolatedChildEnvironment(), stdout: 'pipe', stderr: 'pipe', timeout: 45000 });
   expect(run.exitCode, run.stderr.toString()).toBe(0);

@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test';
+import { expect, test as bunTest } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -8,8 +8,11 @@ import { samsNotice } from '../../../src/host/v2/normalize.js';
 import { v2Database, seedMessage, seedSession, listScope } from './fixtures/v2-db.js';
 import { startWorld, text } from './p3-start-fixtures.js';
 import { HOST_BUILTIN_IDS } from '../../../src/host/v2/roster.js';
+import { opencodeCore, skipWithout } from '../../fixtures/external-material.js';
 
-const core=process.env.CP107_P3A_HOST_ROOT ?? 'C:/ai-work/DTD/_agent-worktrees/opencode-pr/opencode_main/cp107-bn/worktree';
+const CORE=opencodeCore();
+const test=bunTest.skipIf(skipWithout(CORE,import.meta.path,'real-Core tests'));
+const core=CORE.root ?? '';
 const load=(name:string)=>import(pathToFileURL(Bun.resolveSync(name,join(core,'packages/core/test/plugin'))).href);
 const id=(n:number)=>`msg_${(0x0198a1000000+n).toString(16).padStart(12,'0')}KqZpLm3VxN2tRb`;
 const model={providerID:'fixture',id:'fake'};

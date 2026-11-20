@@ -3,6 +3,8 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { SystemInstructionHandler } from '../../../src/plugin/system-instructions.js';
+import { CONFIG_DEFAULTS } from '../../../src/plugin/config.js';
+import { samsControl, skipWithout } from '../../fixtures/external-material.js';
 import { loadBaseInstructions, loadSamsCheckInstructions, loadSetupInstructions } from '../../../src/prompts/loader.js';
 import {
   instructionCases, instructionFixture, PENDING_ID, SESSION_ID, setPending, setStartFit,
@@ -10,13 +12,20 @@ import {
 } from './p2-instructions-fixtures.js';
 
 // Never derive the oracle from the candidate: execute the clean field build's unsplit getter.
-const buildN = 'C:/ai-work/DTD/_agent-worktrees/state-model/sams/cp107-n2/control';
-const pin = Bun.spawnSync(['git', '-C', buildN, 'rev-parse', 'HEAD'], { stdout: 'pipe', stderr: 'pipe' });
-if (pin.exitCode !== 0 || pin.stdout.toString().trim() !== '47085defa304d9b8f5637343e95e0b2be3f41728'
-  || Bun.spawnSync(['git', '-C', buildN, 'diff', '--quiet', 'HEAD', '--'], { stdout: 'pipe', stderr: 'pipe' }).exitCode !== 0)
-  throw new Error('N2 instruction oracle requires the exact clean N+2.1 control');
-const { SystemInstructionHandler: BuildNInstructions } = await import(`file:///${buildN}/src/plugin/system-instructions.ts`);
-const { CONFIG_DEFAULTS: BUILD_N_DEFAULTS } = await import(`file:///${buildN}/src/plugin/config.ts`);
+// That build is SAMS_TEST_SAMS_CONTROL. Without it the oracle comparisons are
+// skipped (and reported) and the candidate's own defaults are used; the rest runs.
+const CONTROL = samsControl();
+const noOracle = skipWithout(CONTROL, import.meta.path, 'comparisons with the N+2.1 field build');
+const buildN = CONTROL.root?.replaceAll('\\', '/') ?? '';
+if (!noOracle) {
+  const pin = Bun.spawnSync(['git', '-C', buildN, 'rev-parse', 'HEAD'], { stdout: 'pipe', stderr: 'pipe' });
+  if (pin.exitCode !== 0 || pin.stdout.toString().trim() !== '47085defa304d9b8f5637343e95e0b2be3f41728'
+    || Bun.spawnSync(['git', '-C', buildN, 'diff', '--quiet', 'HEAD', '--'], { stdout: 'pipe', stderr: 'pipe' }).exitCode !== 0)
+    throw new Error('N2 instruction oracle requires the exact clean N+2.1 control');
+}
+const BuildNInstructions = noOracle ? null
+  : (await import(`file:///${buildN}/src/plugin/system-instructions.ts`)).SystemInstructionHandler;
+const BUILD_N_DEFAULTS = noOracle ? CONFIG_DEFAULTS : (await import(`file:///${buildN}/src/plugin/config.ts`)).CONFIG_DEFAULTS;
 
 // Independent literals protect the fact wording, delimiters, and block order.
 const PENDING = '\n\n## Pending compact_summary Generation\n\n'
@@ -45,8 +54,11 @@ test('N2 CP119 Maintenance is the field-exact fact suffix, not stable rules; its
     db.query(`INSERT INTO state_entries(entry_id,type,section,title,content,actor_type,injection_priority)
       VALUES ('p2-instructions:maintenance','constraint','standing-decisions','Untagged limit','Standing limit.','agent','ALWAYS_LOADED')`).run();
     const config = { ...BUILD_N_DEFAULTS, state_update_agents: ['primary'], maintenance_notice: enabled };
-    const candidate = new SystemInstructionHandler(db, config), control = new BuildNInstructions(db, config);
-    expect(candidate.getInstructions('state-manager', true, SESSION_ID)).toBe(control.getInstructions('state-manager', true, SESSION_ID));
+    const candidate = new SystemInstructionHandler(db, config);
+    if (BuildNInstructions) {
+      const control = new BuildNInstructions(db, config);
+      expect(candidate.getInstructions('state-manager', true, SESSION_ID)).toBe(control.getInstructions('state-manager', true, SESSION_ID));
+    }
     const stable = candidate.getStableInstructions('state-manager', true, SESSION_ID)!;
     const facts = candidate.getSessionStartFacts('state-manager', SESSION_ID)!;
     expect(stable).not.toContain('Upkeep in this project that no request is likely to reach:');
@@ -80,7 +92,7 @@ describe('P2-T9 instruction composition and retained N+2.1 oracle', () => {
         expect(combined).toBe([
           loadBaseInstructions(), loadSamsCheckInstructions(), loadSetupInstructions(), `Your session ID: ${SESSION_ID}`,
         ].join('\n\n'));
-      } else {
+      } else if (BuildNInstructions) {
         let expected = new BuildNInstructions(db, { ...BUILD_N_DEFAULTS, state_update_agents: [...fixture.agents] })
           .getInstructions(fixture.agent, fixture.subagent, SESSION_ID);
         // Release item M (K-11): the not_started lifecycle guidance now names sams_adopt's one-step route for a

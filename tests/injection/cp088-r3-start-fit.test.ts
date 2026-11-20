@@ -120,12 +120,16 @@ describe('CP-stm-088 r3 A1 - the fit record and when a start writes it', () => {
   test('the delivery transaction begins IMMEDIATE when it samples, and not otherwise', async () => {
     backbone();
     const ran: string[] = [];
-    const prepare = db.prepare.bind(db);
-    (db as unknown as { prepare: unknown }).prepare = (sql: string, ...rest: unknown[]) => {
-      const statement = (prepare as (...a: unknown[]) => { run: (...a: unknown[]) => unknown })(sql, ...rest);
-      const run = statement.run.bind(statement);
-      statement.run = (...a: unknown[]) => { ran.push(sql); return run(...a); };
-      return statement;
+    // Record the transaction mode SAMS asks for. A `prepare` spy saw the driver's BEGIN only on
+    // Bun 1.3.14: Bun 1.4's transaction() issues its BEGIN without any public Database method.
+    const transaction = db.transaction.bind(db);
+    (db as unknown as { transaction: unknown }).transaction = (fn: (...a: unknown[]) => unknown) => {
+      const tx = transaction(fn) as unknown as Record<string, (...a: unknown[]) => unknown> & ((...a: unknown[]) => unknown);
+      const wrapped = Object.assign((...a: unknown[]) => { ran.push('BEGIN'); return tx(...a); }, Object.fromEntries(
+        (['deferred', 'immediate', 'exclusive'] as const).map(mode => [mode, (...a: unknown[]) => {
+          ran.push(`BEGIN ${mode.toUpperCase()}`); return tx[mode]!(...a);
+        }])));
+      return wrapped;
     };
     await start(1500);
     expect(ran).toContain('BEGIN IMMEDIATE');

@@ -1,7 +1,8 @@
 /** Author: Partner-GPT 2026-11-05T04:32:11-06:00 — real Core handover; no history change, server, provider or production home. */
 /** Edited by: Partner-GPT 2026-11-09T15:43:00-06:00 — retain S1 and cover Core011c's non-model note using the S14 membership-only facade, on S9/S14 and refuse. */
-import { expect, test } from 'bun:test';
-import { realCore, served, CORE_PIN } from './p3-replica-core-fixtures.js';
+import { expect, test as bunTest } from 'bun:test';
+import { realCore, served, CORE_PIN, skipWithoutCore } from './p3-replica-core-fixtures.js';
+const test = bunTest.skipIf(skipWithoutCore(import.meta.path));
 import { createTestDb, seedProjectMeta } from '../../fixtures/test-helpers.js';
 import { Activation } from '../../../src/host/v2/activation.js';
 import { registerWork } from '../../../src/host/v2/work.js';

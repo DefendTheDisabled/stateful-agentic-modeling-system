@@ -20,6 +20,7 @@ import { rateRetrieval } from '../../../src/read/feedback.js';
 import { parseStateUpdateAgents, SystemInstructionHandler } from '../../../src/plugin/system-instructions.js';
 import { loadSetupInstructions } from '../../../src/prompts/loader.js';
 import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
+import { rootOf, samsControl, skipWithout } from '../../fixtures/external-material.js';
 import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';
 import { fixture } from './p1-fixtures.js';
 import { fakeHost } from './fake-host.js';
@@ -325,8 +326,10 @@ test('packet b federation shape admits 3.x and refuses unknown columns, indexes,
   }
 });
 
-test('N2 federation guard admits genuine N+2.1 federation from the owned control, byte-identical at admission', async () => {
-  const buildN = 'C:/ai-work/DTD/_agent-worktrees/state-model/sams/cp107-n2/control';
+// The genuine N+2.1 federation is made by the clean 47085def field build (SAMS_TEST_SAMS_CONTROL).
+const CONTROL = samsControl();
+test.skipIf(skipWithout(CONTROL, import.meta.path, 'the N+2.1 field-build federation test'))('N2 federation guard admits genuine N+2.1 federation from the owned control, byte-identical at admission', async () => {
+  const buildN = rootOf(CONTROL).replaceAll('\\', '/');
   const head = Bun.spawnSync(['git', '-C', buildN, 'rev-parse', 'HEAD'], { stdout: 'pipe', stderr: 'pipe' });
   expect(head.exitCode).toBe(0); expect(head.stdout.toString().trim()).toBe('47085defa304d9b8f5637343e95e0b2be3f41728');
   expect(Bun.spawnSync(['git', '-C', buildN, 'diff', '--quiet', 'HEAD', '--'], { stdout: 'pipe', stderr: 'pipe' }).exitCode).toBe(0);

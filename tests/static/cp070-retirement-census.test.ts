@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { extname, join, relative, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
+import { PACKAGE_ROOT, privateParent, skipWithout } from '../fixtures/external-material.js';
 
 /**
  * CP-070 B-11 executable retirement census.
@@ -12,8 +13,12 @@ import { describe, expect, test } from 'bun:test';
  * checked against a closed map so an unclassified addition fails.
  */
 
-const SAMS_ROOT = resolve(import.meta.dir, '../..');
-const STATE_MODEL_ROOT = resolve(import.meta.dir, '../../..');
+// The census also scans the private parent (SPEC, staging) and the retired deployed tier,
+// so it is internal-only (SAMS_TEST_PRIVATE_PARENT); without the parent nothing is scanned.
+const PARENT = privateParent();
+const noParent = skipWithout(PARENT, import.meta.path);
+const SAMS_ROOT = PACKAGE_ROOT;
+const STATE_MODEL_ROOT = PARENT.root ?? resolve(PACKAGE_ROOT, '..');
 const STAGING_ROOT = join(STATE_MODEL_ROOT, 'sams-opencode-config');
 const DEPLOYED_ROOT = resolve(STATE_MODEL_ROOT, '..', 'test-home', 'config', 'opencode');
 
@@ -159,7 +164,7 @@ const DEPLOYED_CURRENT_FILES = [
   'skills/state-migration/SKILL.md',
 ] as const;
 
-const CURRENT_SHIPPING_FILES = uniqueByRef([
+const CURRENT_SHIPPING_FILES = noParent ? [] : uniqueByRef([
   ...scanTree('nested', SAMS_ROOT, 'src'),
   ...scanTree('nested', SAMS_ROOT, 'tests'),
   ...scanTree('nested', SAMS_ROOT, 'docs'),
@@ -1192,7 +1197,7 @@ const RESERVED_UNSCANNED_SURFACES = [
   },
 ] as const;
 
-describe('CP-070 B-11 executable retirement census', () => {
+describe.skipIf(noParent)('CP-070 B-11 executable retirement census', () => {
   test('derives nested, parent/staging, and isolated deployed roots and proves every scan root', () => {
     expect(SAMS_ROOT).toBe(resolve(STATE_MODEL_ROOT, 'sams'));
     expect(STAGING_ROOT).toBe(resolve(STATE_MODEL_ROOT, 'sams-opencode-config'));

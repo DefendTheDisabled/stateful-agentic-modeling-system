@@ -1,10 +1,13 @@
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
+import { privateParent, skipWithout } from '../fixtures/external-material.js';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const SKILL = resolve(ROOT, 'src/templates/skills/sams-backup-restore/SKILL.md');
 const INSTALLER = resolve(ROOT, 'src/plugin/installer.ts');
+const PARENT = privateParent();
+const noParent = skipWithout(PARENT, import.meta.path, 'staging-mirror check');
 
 describe('CP-061 canonical backup and restore guidance', () => {
   test('states truthful RPO and separates startup schema migration from custom retry authority', () => {
@@ -40,7 +43,10 @@ describe('CP-061 canonical backup and restore guidance', () => {
     expect(content).toContain('- Embedding backfill regenerates vec0 vectors for current entries of active types. After normal vector-table cleanup, invalidated entries retain state/keyword data but do not regain vectors automatically.');
     expect(content).not.toContain('auto-regenerated on startup');
     expect(content).not.toContain('(typically minutes)');
-    expect(readFileSync(resolve(ROOT, '../sams-opencode-config/skills/sams-backup-restore/SKILL.md'))).toEqual(readFileSync(SKILL));
+  });
+
+  test.skipIf(noParent)('CP-stm-082 T5: the staging mirror of the backup and restore skill is byte-identical', () => {
+    expect(readFileSync(join(PARENT.root!, 'sams-opencode-config/skills/sams-backup-restore/SKILL.md'))).toEqual(readFileSync(SKILL));
   });
 
   test('CP-stm-082 T5/T11: restore caption is qualified and the operator script parses without execution', () => {

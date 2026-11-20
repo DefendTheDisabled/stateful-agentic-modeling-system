@@ -1,7 +1,8 @@
 /** Private, model-free broker process: real Supervisor/pipe/proofs/queue; fake vectors.
  * The shortened fixture retirement is NOT qualification of production idle windows. */
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
+import { assertPathInsideIsolationRoot } from '../../isolation/harness.js';
 import { profile } from './s04d-profile.js';
 import { createWindowsChannelAdapter } from '../../../src/embedding/broker/adapter-win32.js';
 import { freshEndpointName } from '../../../src/embedding/broker/election.js';
@@ -10,7 +11,9 @@ import { generateToken } from '../../../src/embedding/broker/protocol.js';
 import { Supervisor, type WorkerHost } from '../../../src/embedding/broker/supervisor.js';
 
 const [root, parent, idle = '3000', mode = 'ready'] = process.argv.slice(2);
-if (!root || !resolve(root).startsWith('C:\\ai-work\\testing\\_test-runs\\cp107-s04d-')) throw new Error('Private S04d root required');
+// The S04d test passes a fresh directory inside its own supervised isolation root.
+if (!root || !/^cp107-s04d-/u.test(basename(resolve(root, '..')))) throw new Error('Private S04d root required');
+assertPathInsideIsolationRoot(resolve(root));
 mkdirSync(root, { recursive: true });
 const endpoint = freshEndpointName(root);
 writeToken(root, generateToken()); writeEndpoint(root, endpoint);

@@ -1,12 +1,16 @@
 /** P3-T13 S9 unit lane: Core's real upgrade/decode/Promise encode, not a SAMS legacy decoder.
  * The real persisted-old-store walk remains P3-c. This unit needs the commissioned read-only host pin. */
-import { expect, test } from 'bun:test';
+import { expect, test as bunTest } from 'bun:test';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { materializeHistory, normalizeMessages, served } from './p3-fixtures.js';
+import { opencodeCore, rootOf, skipWithout } from '../../fixtures/external-material.js';
+
+const CORE = opencodeCore();
+const test = bunTest.skipIf(skipWithout(CORE, import.meta.path, 'real-Core tests'));
 
 test('P3-T13 Core-upgraded old/current encodings give identical read and view facts; confusable negative differs', async () => {
-  const host = process.env.CP107_P3A_HOST_ROOT ?? 'C:/ai-work/DTD/_agent-worktrees/opencode-pr/opencode_main/cp107-bn/worktree';
+  const host = rootOf(CORE);
   const from = join(host, 'packages/core/test/plugin');
   const load = (name: string) => import(pathToFileURL(Bun.resolveSync(name, from)).href);
   const [{ Schema }, { SessionHistory }, { SessionMessage }] = await Promise.all([

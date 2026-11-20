@@ -1,5 +1,5 @@
 /** Author: Partner-GPT 2026-10-31T23:54:11-05:00 — actual ff09 DB/parts/media, using Core's own fixture patterns. */
-import { expect, test } from 'bun:test';
+import { expect, test as bunTest } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -11,7 +11,8 @@ import { BULK_COLUMNS, sessionDatabase } from '../../../src/host/v2/session-db.j
 import { listSessions, sessionOperations } from '../../../src/host/v2/session-tools.js';
 import { ancestry, observationHost } from '../../../src/host/v2/observations.js';
 import { getCurrentIsolationRoot } from '../../isolation/harness.js';
-import { realCore, served, tokens, CORE_PIN } from './p3-replica-core-fixtures.js';
+import { realCore, served, tokens, CORE_PIN, skipWithoutCore } from './p3-replica-core-fixtures.js';
+const test = bunTest.skipIf(skipWithoutCore(import.meta.path));
 
 test('packet-e ff09: part-backed media hydrates through real Promise S9/S14 baseline, delta and reset', () => realCore((m, host, ctx) => {
   const E = m.effect.Effect;

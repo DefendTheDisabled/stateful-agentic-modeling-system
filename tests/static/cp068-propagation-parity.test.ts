@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
+import { PACKAGE_ROOT, privateParent, skipWithout } from '../fixtures/external-material.js';
 
 /**
  * CP-068 T-11 — propagation-manifest parity and the three-rule acceptance assertions.
@@ -15,7 +16,12 @@ import { describe, expect, test } from 'bun:test';
  * spelling, so acceptance is three precedence-ordered rules (CP-068 SS3).
  */
 
-const STATE_MODEL_ROOT = resolve(import.meta.dir, '../../..');
+// Source is this package. Staging is the private parent's mirror (SAMS_TEST_PRIVATE_PARENT):
+// without it, staging comparisons are skipped (and reported) and source checks still run.
+const PARENT = privateParent();
+const noParent = skipWithout(PARENT, import.meta.path, 'staging-mirror comparisons');
+const PARENT_ROOT = PARENT.root ?? resolve(PACKAGE_ROOT, '..');
+const STAGING_ROOT = join(PARENT_ROOT, 'sams-opencode-config');
 
 function read(path: string): string {
   return readFileSync(path, 'utf8').replace(/\r\n/gu, '\n');
@@ -51,34 +57,34 @@ interface Asset {
 const ASSETS: Asset[] = [
   {
     name: 'base.md',
-    source: join(STATE_MODEL_ROOT, 'sams', 'src', 'prompts', 'system-instructions', 'base.md'),
-    staging: join(STATE_MODEL_ROOT, 'sams-opencode-config', 'system-instructions', 'base.md'),
+    source: join(PACKAGE_ROOT, 'src', 'prompts', 'system-instructions', 'base.md'),
+    staging: join(STAGING_ROOT, 'system-instructions', 'base.md'),
   },
   {
     name: 'state-update.md',
-    source: join(STATE_MODEL_ROOT, 'sams', 'src', 'prompts', 'system-instructions', 'state-update.md'),
-    staging: join(STATE_MODEL_ROOT, 'sams-opencode-config', 'system-instructions', 'state-update.md'),
+    source: join(PACKAGE_ROOT, 'src', 'prompts', 'system-instructions', 'state-update.md'),
+    staging: join(STAGING_ROOT, 'system-instructions', 'state-update.md'),
   },
   {
     name: 'state-manager.md',
-    source: join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'agent', 'state-manager.md'),
+    source: join(PACKAGE_ROOT, 'src', 'templates', 'agent', 'state-manager.md'),
     // NOTE the plural `agents/`. There is no `sams-opencode-config/agent/` (singular);
     // writing to the singular path silently creates a file nothing loads.
-    staging: join(STATE_MODEL_ROOT, 'sams-opencode-config', 'agents', 'state-manager.md'),
+    staging: join(STAGING_ROOT, 'agents', 'state-manager.md'),
   },
   ...SKILLS.map(skill => ({
     name: `/${skill}`,
-    source: join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', skill, 'SKILL.md'),
-    staging: join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', skill, 'SKILL.md'),
+    source: join(PACKAGE_ROOT, 'src', 'templates', 'skills', skill, 'SKILL.md'),
+    staging: join(STAGING_ROOT, 'skills', skill, 'SKILL.md'),
   })),
   {
     name: 'sams-state-update/references/working-model-curation.md',
     source: join(
-      STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills',
+      PACKAGE_ROOT, 'src', 'templates', 'skills',
       'sams-state-update', 'references', 'working-model-curation.md',
     ),
     staging: join(
-      STATE_MODEL_ROOT, 'sams-opencode-config', 'skills',
+      STAGING_ROOT, 'skills',
       'sams-state-update', 'references', 'working-model-curation.md',
     ),
   },
@@ -90,6 +96,7 @@ describe('CP-068 T-11 propagation manifest parity', () => {
   test('CP-stm-079 T-B6: both source/staging runtime layers omit the runtime-addressed sentences', () => {
     for (const asset of ASSETS.slice(0, 2)) {
       expect(read(asset.source!)).not.toContain('Emit this normal');
+      if (noParent) continue;
       expect(read(asset.staging!)).not.toContain('Emit this normal');
       expect(readFileSync(asset.source!).equals(readFileSync(asset.staging!))).toBe(true);
     }
@@ -98,18 +105,19 @@ describe('CP-068 T-11 propagation manifest parity', () => {
   test('each C-18 asset exists in source and staging', () => {
     for (const asset of ASSETS) {
       expect(existsSync(asset.source!)).toBe(true);
-      expect(existsSync(asset.staging!)).toBe(true);
+      if (!noParent) expect(existsSync(asset.staging!)).toBe(true);
     }
 
     // Harness-owned Partner prompts are not SAMS-managed assets.
-    expect(existsSync(join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'agent', 'partner-opus.md'))).toBe(false);
-    expect(existsSync(join(STATE_MODEL_ROOT, 'sams-opencode-config', 'agents', 'partner-opus.md'))).toBe(false);
+    expect(existsSync(join(PACKAGE_ROOT, 'src', 'templates', 'agent', 'partner-opus.md'))).toBe(false);
+    if (noParent) return;
+    expect(existsSync(join(STAGING_ROOT, 'agents', 'partner-opus.md'))).toBe(false);
 
     // The singular staging path must not exist -- a file written there loads nowhere.
-    expect(existsSync(join(STATE_MODEL_ROOT, 'sams-opencode-config', 'agent'))).toBe(false);
+    expect(existsSync(join(STAGING_ROOT, 'agent'))).toBe(false);
   });
 
-  test('managed bodies below frontmatter are identical in source and staging', () => {
+  test.skipIf(noParent)('managed bodies below frontmatter are identical in source and staging', () => {
     for (const asset of ASSETS) {
       const sourceBody = body(read(asset.source!));
       expect({ asset: asset.name, match: body(read(asset.staging!)) === sourceBody }).toEqual({
@@ -130,6 +138,7 @@ describe('CP-068 T-11 propagation manifest parity', () => {
       + "within the request's scope unless the caller narrows that work. Reports reasoning, "
       + 'uncertainty, and results.',
     );
+    if (noParent) return;
     expect({ path: manager.staging!, description: frontmatterDescription(manager.staging!) }).toEqual({
       path: manager.staging!,
       description: sourceDescription,
@@ -163,7 +172,7 @@ describe('CP-068 T-11 three-rule acceptance', () => {
     }
   });
 
-  test('rule 1 extends to every staging copy, not just source', () => {
+  test.skipIf(noParent)('rule 1 extends to every staging copy, not just source', () => {
     for (const asset of ASSETS) {
       const path = asset.staging!;
       expect({ path, occurrences: read(path).split('principal-partner').length - 1 }).toEqual({
@@ -274,9 +283,9 @@ describe('CP-068 T-11 single-home presence guards', () => {
 });
 
 describe('CP-068 SS16 internal exact-text corpus', () => {
-  test('the CP carries its own bytes: 23 changes, 24 operation pairs, 26 CURRENT fences', () => {
+  test.skipIf(noParent)('the CP carries its own bytes: 23 changes, 24 operation pairs, 26 CURRENT fences', () => {
     const cp = read(join(
-      STATE_MODEL_ROOT,
+      PARENT_ROOT,
       'Artifacts_Agents',
       'proposal',
       'archived',

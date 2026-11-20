@@ -17,10 +17,15 @@ import { describe, expect, test } from 'bun:test';
 import matter from 'gray-matter';
 import { parseCp060SkillForOpenCodeDiscovery } from '../../src/migration/agent-identity.js';
 import { EPISTEMIC_STATUSES, SUBJECT_TYPES } from '../../src/types.js';
+import { PACKAGE_ROOT, privateParent, skipWithout } from '../fixtures/external-material.js';
 
-const STATE_MODEL_ROOT = resolve(import.meta.dir, '../../..');
-const SAMS_ROOT = join(STATE_MODEL_ROOT, 'sams');
-const STAGING_ROOT = join(STATE_MODEL_ROOT, 'sams-opencode-config');
+// Source is this package; staging is the private parent's mirror (SAMS_TEST_PRIVATE_PARENT).
+// Without it, staging checks are skipped (and reported) and source checks still run.
+const PARENT = privateParent();
+const noParent = skipWithout(PARENT, import.meta.path, 'staging-mirror checks');
+const SAMS_ROOT = PACKAGE_ROOT;
+const STAGING_ROOT = join(PARENT.root ?? resolve(PACKAGE_ROOT, '..'), 'sams-opencode-config');
+const TIERS = noParent ? (['source'] as const) : (['source', 'staging'] as const);
 
 const text = (path: string): string => readFileSync(path, 'utf8').replace(/\r\n/gu, '\n');
 
@@ -58,7 +63,7 @@ function layerPath(tier: 'source' | 'staging', layer: (typeof SYSTEM_LAYERS)[num
 describe('CP-stm-075 skill descriptions', () => {
   test('six descriptions parse to their approved values through the OpenCode discovery mirror', () => {
     for (const skill of SKILLS) {
-      for (const tier of ['source', 'staging'] as const) {
+      for (const tier of TIERS) {
         const path = skillPath(tier, skill);
         const content = readFileSync(path, 'utf8');
         // The first YAML pass must succeed on its own; the discovery path's sanitize retry
@@ -212,7 +217,7 @@ describe('CP-stm-075 C14 provenance form', () => {
 });
 
 describe('CP-stm-075 propagation parity (real bytes, frontmatter included)', () => {
-  test('eight edited assets are byte-identical between source and staging', () => {
+  test.skipIf(noParent)('eight edited assets are byte-identical between source and staging', () => {
     const pairs = [
       ...SYSTEM_LAYERS.map(layer => [layerPath('source', layer), layerPath('staging', layer)] as const),
       ...SKILLS.map(skill => [skillPath('source', skill), skillPath('staging', skill)] as const),
@@ -287,7 +292,7 @@ describe('CP-stm-085 Stage 2: one session-start model curation method, called by
     expect(prose(manager)).not.toMatch(/\bB(?:7|16)\b|Stage[- ]?[12]\b|stage boundary|CP-084/u);
     expect(prose(skill)).not.toMatch(/\bB(?:7|16)\b/u);
     expect(prose(schema)).not.toMatch(/Stage[- ]?[12]\b|CP-084/u);
-    expect(prose(text(join(STAGING_ROOT, 'installation.md')))).not.toMatch(/Stage[- ]?[12]\b/u);
+    if (!noParent) expect(prose(text(join(STAGING_ROOT, 'installation.md')))).not.toMatch(/Stage[- ]?[12]\b/u);
     // CP-stm-109 C1: convention selection ships in every build carrying this text, so item 5 states the deployed case only.
     expect(manager).toContain('Session-start selection finds profiles by convention, so a profile needs no pin.');
     expect(manager).toContain('Unpin obsolete profiles or apply warranted ordinary retirement;');
@@ -320,7 +325,7 @@ describe('CP-stm-085 Stage 2: one session-start model curation method, called by
     }
   });
 
-  test('staging operator documents and unmirrored-elsewhere assets carry the same changes', () => {
+  test.skipIf(noParent)('staging operator documents and unmirrored-elsewhere assets carry the same changes', () => {
     const installation = text(join(STAGING_ROOT, 'installation.md'));
     expect(installation).toContain(
       '| `injection_max_tokens` | number | `25000` | Advisory held-model/recent-changes allotment; overage disclosed |',

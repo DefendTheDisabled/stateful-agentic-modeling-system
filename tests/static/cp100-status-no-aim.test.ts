@@ -3,11 +3,14 @@
  * the SPEC (Sean, October 24: a project's status size is its own agents' call; state-model:1491 v3).
  */
 import { describe, expect, test } from 'bun:test';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { privateParent, skipWithout } from '../fixtures/external-material.js';
 
 const SAMS_ROOT = resolve(import.meta.dir, '../..');
-const PARENT = resolve(SAMS_ROOT, '..');
+const PRIVATE_PARENT = privateParent();
+const noParent = skipWithout(PRIVATE_PARENT, import.meta.path, 'staging-mirror and SPEC checks');
+const PARENT = PRIVATE_PARENT.root ?? resolve(SAMS_ROOT, '..');
 const STATUS_AIM = /Aim at no more than 3,000|status3K|status\s*(?:aim|≤|<=)\s*3,?000|Aim ≤\s*3,?000/iu;
 const read = (path: string) => readFileSync(path, 'utf8');
 const template = join(SAMS_ROOT, 'src/templates/agent/state-manager.md');
@@ -25,11 +28,11 @@ describe('CP-stm-100: the status has no fixed size aim', () => {
     expect(text).toContain('Aim at no more than 6,000 tokens collectively;');
   });
 
-  test.skipIf(!existsSync(staging))('the staging mirror is byte-identical to the canonical template', () => {
+  test.skipIf(noParent)('the staging mirror is byte-identical to the canonical template', () => {
     expect(readFileSync(staging)).toEqual(readFileSync(template));
   });
 
-  test.skipIf(!existsSync(spec))('the SPEC names no fixed status aim; identity and backbone aims stay', () => {
+  test.skipIf(noParent)('the SPEC names no fixed status aim; identity and backbone aims stay', () => {
     const text = read(spec);
     expect(text).not.toMatch(STATUS_AIM);
     expect(text).toContain('the size aims for identity (1K) and backbone (6K) guide curation');

@@ -3,9 +3,13 @@ import { createHash } from 'node:crypto';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import matter from 'gray-matter';
+import { privateParent, skipWithout } from '../fixtures/external-material.js';
 
 const ROOT = resolve(import.meta.dir, '../..');
-const PARENT_ROOT = resolve(ROOT, '..');
+// Tests that read the private parent (its Git history, evidence or staging mirror) are internal-only.
+const PARENT = privateParent();
+const noParent = skipWithout(PARENT, import.meta.path);
+const PARENT_ROOT = PARENT.root ?? resolve(ROOT, '..');
 const FIXTURE_PATH = resolve(ROOT, 'tests/fixtures/cp061-traceability.json');
 
 type Status = 'implemented' | 'inherited-reverified' | 'split-live-gate' | 'deferred-pre-sync';
@@ -1274,7 +1278,7 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     expect(fixture.currentExpectedPreSyncGapIds).not.toContain('C-12');
   });
 
-  test('preserves CP-064 Rev 2 in Git while allowing the live proposal to evolve outside CP-061 scope', () => {
+  test.skipIf(noParent)('preserves CP-064 Rev 2 in Git while allowing the live proposal to evolve outside CP-061 scope', () => {
     expect(fixture.adjacentFollowOns).toHaveLength(1);
     const followOn = fixture.adjacentFollowOns[0]!;
     expect(followOn.logicalId).toBe('CP-064');
@@ -1899,7 +1903,7 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     expect(validateFinalizationEvidence(concrete, fixture.rows, malformedArtifact)).toContain('invalid-artifact-json:artifact-t14-closeout-rehearsal');
   });
 
-  test('binds immutable PreSync sources through an RFC8785 projection digest and rejects continuity mutation', () => {
+  test.skipIf(noParent)('binds immutable PreSync sources through an RFC8785 projection digest and rejects continuity mutation', () => {
     expect(buildPreSyncProjection(fixture)).toEqual(fixture.preSyncProjection);
     expect(fixture.preSyncProjectionContract).toMatchObject({
       projectionField: 'preSyncProjection',
@@ -2064,7 +2068,7 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
   });
 });
 
-describe('CP-061 canonical-to-staging synchronization contract', () => {
+describe.skipIf(noParent)('CP-061 canonical-to-staging synchronization contract', () => {
   const profiles = [
     { alias: 'gpt-6.1-sol', model: 'openai/gpt-6.1-sol', variant: 'xhigh' },
     { alias: 'opus-5-5', model: 'anthropic/opus-5-5', variant: 'high' },

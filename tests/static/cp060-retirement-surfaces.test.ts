@@ -2,8 +2,12 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
+import { PACKAGE_ROOT, privateParent, skipWithout } from '../fixtures/external-material.js';
 
-const STATE_MODEL_ROOT = resolve(import.meta.dir, '../../..');
+// CP-060 acceptance reads the private parent (SPEC, staging, evidence): internal-only.
+const PARENT = privateParent();
+const noParent = skipWithout(PARENT, import.meta.path);
+const STATE_MODEL_ROOT = PARENT.root ?? resolve(PACKAGE_ROOT, '..');
 interface Surface {
   name: string;
   content: string;
@@ -14,6 +18,8 @@ function readText(path: string): string {
 }
 
 function parentPath(...parts: string[]): string {
+  // A leading 'sams' names this package (canonically the parent's sams/ folder).
+  if (parts[0] === 'sams') return join(PACKAGE_ROOT, ...parts.slice(1));
   return join(STATE_MODEL_ROOT, ...parts);
 }
 
@@ -130,7 +136,7 @@ function currentDocumentSurfaces(): Surface[] {
   ];
 }
 
-describe('CP-060 active-surface retirement inventory', () => {
+describe.skipIf(noParent)('CP-060 active-surface retirement inventory', () => {
   test('every active instruction and current documentary surface rejects stale authority language', () => {
     const surfaces: Surface[] = [
       ...INSTRUCTION_PATHS.map(([name, path]) => ({ name, content: readText(path) })),

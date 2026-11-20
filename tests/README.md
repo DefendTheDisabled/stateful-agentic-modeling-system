@@ -1,0 +1,48 @@
+# Running the SAMS tests
+Author: Partner-Opus 2026-11-20T16:44-06:00
+
+You need Git and Bun. The suite is qualified on Windows with Bun 1.4.4 and 1.4.2.
+
+```
+bun install --frozen-lockfile
+bun run test
+```
+
+`bun run test` runs every test file through the isolation supervisor (`tests/isolation/supervisor.ts`). The supervisor gives the run its own temporary folder for HOME, USERPROFILE, APPDATA, LOCALAPPDATA, TEMP and the XDG folders, and removes it afterwards, so no test reads or writes your real OpenCode configuration, data or SAMS state. A plain `bun test` is refused for that reason.
+
+## One file, or one test
+
+Pass test files after `--`, and optionally a test-name pattern:
+
+```
+bun run test -- tests/core/federation-registry.test.ts
+bun run test -- tests/core/federation-registry.test.ts -t "CHECK constraints"
+```
+
+The first runs one file (about 50 tests); the second only that file's tests whose full name (`describe` and `test` names joined) matches the pattern.
+
+Selectors must be paths inside this repository. The supervisor accepts only test-selection options (`-t`, `--test-name-pattern`, `--timeout`, `--bail`, `--rerun-each` and a few others); anything that would change the isolation is refused. Each test has a 30-second limit unless the test sets its own.
+
+## Tests that skip, and why
+
+Some tests need something that does not come with this repository. Without it they skip and print one line per file saying what is missing, for example:
+
+```
+[SAMS internal-only] tests/static/cp068-propagation-parity.test.ts: staging-mirror comparisons skipped: needs the private SAMS parent repository (set SAMS_TEST_PRIVATE_PARENT); it does not ship with SAMS
+```
+
+A skip is never a pass. The variables below are passed through the supervisor; each names an absolute path. A variable that is set but names the wrong kind of folder is an error, not a skip.
+
+| Variable or tool | What it is | Used by |
+|---|---|---|
+| `SAMS_TEST_PRIVATE_PARENT` | The SAMS authors' private parent repository (the specification and the staging copy of the shipped prompts and skills). Not public. When unset, the folder containing this repository is used if it is that repository. | Parity and documentation checks in `tests/static/` and a few in `tests/integration/` |
+| `SAMS_TEST_OPENCODE_CORE` | An OpenCode checkout with its dependencies installed (it contains `packages/core`). Some tests also require a particular commit and say so when it differs. | Real-Core tests in `tests/host/v2/` |
+| `SAMS_TEST_SAMS_CONTROL` | A clean checkout of an earlier SAMS build (commit `47085def`, from this repository's history) with its dependencies installed, used as an oracle. | Comparisons in three `tests/host/v2/` files; the rest of those tests run without it |
+| `pwsh` (PowerShell 7) on PATH | Windows PowerShell 5.1 is not a substitute. | Process and packet checks in `tests/host/v2/` |
+| `SAMS_TEST_PUBLIC_MODELS_ROOT` | A marked copy of the public embedding model. Without it model tests are reported as not run. | Embedding model tests |
+
+GPU tests are opt-in (`CP063_GPU=1`) and are not part of an ordinary run.
+
+## Known failures
+
+Tests that fail for a known reason not yet fixed are listed, with the cause, in [KNOWN-FAILURES.md](KNOWN-FAILURES.md). Any other failure is new: please report it with the test's file and name and the full output of that file.
