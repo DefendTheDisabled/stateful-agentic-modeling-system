@@ -14,7 +14,7 @@ import { watchStatements } from './slow-statement.js';
 import { existsSync, mkdirSync, opendirSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { applyFederationPragmas, applyConnectionPragmas, loadExtensions, FinalizingDatabase } from './database.js';
-import { runMigrations } from './migrations.js';
+import { pendingMigrationStep, runMigrations } from './migrations.js';
 import { admitDatabaseFrom, admitRemoteDatabase } from './remote-admission.js';
 import { referenceTableDefinition, storedTableDefinition } from './table-definition.js';
 import {
@@ -1420,9 +1420,20 @@ export function openTargetDb(dbPath: string, source?: Database | null): Database
     // migrations, as the plugin's own connections are. loadExtensions never throws: on failure
     // the target stays usable and a vector write ends 'pending' for the target's backfill.
     loadExtensions(db);
-    // CP-053 C-07: bring the target DB to the current schema BEFORE any cross-project
-    // write, so a migrated local project can never write against a not-yet-migrated
-    // remote schema (closes the staged-rollout window). Migrations are idempotent/guarded.
+    // CP-053 C-07: never write against a not-yet-migrated remote schema. Release item D: nor migrate one here. A
+    // target below this build's schema is refused, not upgraded: an upgrade is preceded by a backup that runs in a
+    // Worker and can take minutes, which this synchronous open on OpenCode's thread cannot wait for. The target
+    // backs itself up and upgrades the next time SAMS starts in its project (lifecycle/premigration-backup.ts).
+    const pending = pendingMigrationStep(db);
+    if (pending) {
+      throw new SAMSError(
+        'TARGET_UPGRADE_PENDING',
+        `Nothing was written. The target project's SAMS database (${dbPath}) is at schema ${pending.fromVersion}; `
+        + `this SAMS uses schema ${pending.toVersion}. SAMS upgrades a database only after backing it up, which `
+        + 'happens the next time SAMS starts in that project. Open that project in OpenCode once, then retry this write.',
+      );
+    }
+    // Still run the runner: with nothing pending it applies no migration and keeps its stamp/slot guards.
     const migrationResult = runMigrations(db);
     if (!migrationResult.success) {
       throw new SAMSError(

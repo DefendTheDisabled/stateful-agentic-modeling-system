@@ -1024,6 +1024,23 @@ export function getMigrationManifest(): readonly Readonly<{ version: number; nam
 }
 
 /**
+ * The step `runMigrations` would take on this connection: from MAX(version) to this build's last migration (it
+ * applies every manifest migration above MAX). Null for an unstamped database, which holds nothing a migration could
+ * damage, and for one already at the last migration. Read-only; finalizes its statements, so it is safe on a
+ * short-lived connection.
+ */
+export function pendingMigrationStep(db: Database): { fromVersion: number; toVersion: number } | null {
+  const read = <T>(sql: string): T | null => {
+    const statement = db.prepare(sql);
+    try { return statement.get() as T | null; } finally { statement.finalize(); }
+  };
+  if (!read("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'")) return null;
+  const from = read<{ version: number | null }>('SELECT MAX(version) AS version FROM schema_migrations')?.version ?? 0;
+  const to = MIGRATIONS.at(-1)!.version;
+  return from > 0 && from < to ? { fromVersion: from, toVersion: to } : null;
+}
+
+/**
  * Ensure the schema_migrations table exists.
  */
 function ensureMigrationsTable(db: Database): void {

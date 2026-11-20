@@ -27,6 +27,9 @@ import type { PluginOptionName } from './rpc.js';
 import { sessionDatabase } from './session-db.js';
 import { createSessionIndexer, indexStatus } from './session-index.js';
 import type { SessionIndexRunner } from '../../session/session-index-run.js';
+import { join } from 'node:path';
+import { backupBeforeMigration, migrationStepFrom, premigrationBackupConfig, premigrationBackupDir,
+  PremigrationBackupError, prunePremigrationBackups } from '../../lifecycle/premigration-backup.js';
 
 export interface SetupOptions {
   environment?: NodeJS.ProcessEnv;
@@ -73,7 +76,8 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     host.resolvedConfig = resolveConfig(paths.project, paths.environment, { persist: false, sources,
       homeOnlyPaths: roots.contained, ignoredKeys });
     if (roots.contained) host.resolvedConfig.federation_root = federationRoot;
-    try { admitStoredSchemas(paths.project, host.resolvedConfig, paths.environment, roots.contained ? roots.admit : undefined); }
+    let projectVersion: number | undefined;
+    try { projectVersion = admitStoredSchemas(paths.project, host.resolvedConfig, paths.environment, roots.contained ? roots.admit : undefined); }
     catch (error) {
       if (!(error instanceof SAMSError)) throw error;
       if (error.code === 'NEWER_SAMS_DATABASE') outage.refuseNewerDatabase();
@@ -101,12 +105,28 @@ export async function setup(context: Context, options: SetupOptions = {}) {
           ignored: `Ignored in this OpenCode home: ${ignoredKeys.join(', ')} (set only by the home's SAMS configuration).` } : {}),
         observation: 'SAMS reads sams.json on OpenCode v2 without writing it. Missing keys take defaults or higher-priority layers; invalid present values are not diagnosed here.' },
     };
+    // Release item D: before initializePlugin migrates an existing database, back it up in the backup Worker and
+    // wait; the copy never runs on this thread. Admission above already read the stamps: an ordinary start, with
+    // nothing to migrate, does no further work here.
+    const projectDb = join(paths.project, '.state', 'sams.db');
+    const migration = migrationStepFrom(projectVersion);
+    const backupConfig = premigrationBackupConfig(host.resolvedConfig.backup_path);
+    const backupDir = premigrationBackupDir(backupConfig, paths.project);
+    if (migration) {
+      const backup = await backupBeforeMigration({ dbPath: projectDb, projectRoot: paths.project, step: migration,
+        config: backupConfig, owner: activation.owner, signal: activation.abort.signal, lifetime: host.backupLifetime });
+      if (!backup.ok) throw new PremigrationBackupError(projectDb, migration, backupDir, backup.reason);
+      sink('premigration-backup', { path: backup.path, sizeBytes: backup.sizeBytes, ...migration });
+    }
     const state = initializePlugin({ projectPath: paths.project, environment: paths.environment,
       embeddingProvider, host,
       onLocalBrokerNotice: kind => outage.local(FROZEN_TOAST_PAYLOADS[kind === 'unavailable'
         ? 'entered:broker_may_recover' : 'cleared:broker_may_recover']),
       acquireConfiguredRoster: () => acquireConfiguredRoster(context, 2000, activation.abort.signal) });
     activation.own(`runtime:${state.dbPath}`, () => shutdownPlugin(state));
+    // initializePlugin throws when a migration fails, so this runs only once the upgrade has completed. Asynchronous
+    // file operations, not awaited: setup does not wait for old copies to go.
+    if (migration) void prunePremigrationBackups(backupDir);
     const indexer=createSessionIndexer(state,activation,()=>bulk.get()); Object.assign(nativeRunner!,indexer);
     if (roots.contained) for (const db of [state.db, state.readDb, state.internalDb, state.federationDb, state.federationReadDb]) {
       if (db) bindDatabaseAdmission(db, roots.admit);

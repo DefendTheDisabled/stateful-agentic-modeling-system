@@ -43,10 +43,13 @@ function admitFederationShape(db: Database): void {
   }
 }
 
-/** Read WAL too: immutable=1 would silently miss another window's migration stamps. */
-export function admitDatabase(path: string, federation = false): void {
+/**
+ * Read WAL too: immutable=1 would silently miss another window's migration stamps. Returns the highest admitted stamp
+ * (0 when there are none), or undefined when the file or its `schema_migrations` table is absent.
+ */
+export function admitDatabase(path: string, federation = false): number | undefined {
   try { statSync(path); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
   }
   const db = new Database(path, { readonly: true });
@@ -56,19 +59,26 @@ export function admitDatabase(path: string, federation = false): void {
     const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'");
     let exists: unknown;
     try { exists = table.get(); } finally { table.finalize(); }
-    if (!exists) return;
+    if (!exists) return undefined;
     const statement = db.prepare('SELECT version, name FROM schema_migrations');
+    let highest = 0;
     try {
       for (const row of statement.all() as Array<{ version: number; name: string }>) {
         if (federation || known.get(row.version) !== row.name) {
           refuse();
         }
+        highest = Math.max(highest, row.version);
       }
     } finally { statement.finalize(); }
+    return highest;
   } finally { db.close(); }
 }
 
-export function admitStoredSchemas(project: string, config: SamsConfig, environment: NodeJS.ProcessEnv, admitPath?: (path: string) => void): void {
+/**
+ * Admit the project's database, its federation and their related stores. Returns the project database's highest
+ * stamp (undefined when it has no stamp table yet), which the host uses to see whether a migration is due.
+ */
+export function admitStoredSchemas(project: string, config: SamsConfig, environment: NodeJS.ProcessEnv, admitPath?: (path: string) => void): number | undefined {
   const projectDb = join(project, '.state', 'sams.db');
   const root = discoverWorkspaceRoot(config.federation_root, project, environment);
   admitPath?.(projectDb);
@@ -81,8 +91,9 @@ export function admitStoredSchemas(project: string, config: SamsConfig, environm
     const registry = join(root, '_dev-registry');
     if (existsSync(registry)) admitPath?.(join(registry, '.state', 'sams.db'));
   }
-  admitDatabase(projectDb);
+  const projectVersion = admitDatabase(projectDb);
   if (root) admitDatabase(join(root, '.sams', 'federation.db'), true);
   // Packet policy, not activation state: peer activations retain it after this one disposes.
   setRemoteDatabaseAdmission(admitDatabase);
+  return projectVersion;
 }

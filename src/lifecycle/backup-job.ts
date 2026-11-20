@@ -23,6 +23,7 @@ import {
   runFederationBackup,
   type BackupConfig,
   type BackupStep,
+  type PremigrationStep,
 } from './backup.js';
 
 export interface BackupJobProjectInput {
@@ -31,6 +32,8 @@ export interface BackupJobProjectInput {
   force: boolean;
   projectRoot: string;
   vecAvailable: boolean;
+  /** Set for the backup taken before migrations (premigration-backup.ts); see BackupJobOptions.premigration. */
+  premigration?: PremigrationStep | null;
 }
 
 export interface BackupJobFederationInput {
@@ -105,6 +108,7 @@ export async function runBackupJob(input: BackupJobInput, hooks: BackupJobHooks 
         jobId: input.jobId,
         protectedJobIds: input.protectedJobIds,
         onStep: hooks.onStep,
+        ...(p.premigration ? { premigration: p.premigration } : {}),
       });
       result.project = created
         ? { status: 'created', path: created.path, sizeBytes: created.sizeBytes }

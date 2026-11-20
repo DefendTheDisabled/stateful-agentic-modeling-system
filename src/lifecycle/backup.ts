@@ -24,7 +24,7 @@
  */
 
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, readdirSync, unlinkSync, statSync, renameSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, unlinkSync, statSync, statfsSync, renameSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import * as zlib from 'node:zlib';
 import { samsDebug } from '../core/debug.js';
@@ -75,6 +75,53 @@ export interface BackupJobOptions {
   now?: () => number;
   /** CP-stm-106 fault seam: runs inside the copy's per-table drop savepoint. */
   onVectorTableDropped?: (table: string) => void;
+  /**
+   * The backup taken immediately before migrations change an existing database (premigration-backup.ts). It has its
+   * own file name, so the periodic rotation never removes it; it skips the change gate and duplicate guard, records
+   * itself in `last_premigration_backup` rather than the periodic metadata, and its published file is read back.
+   */
+  premigration?: PremigrationStep;
+}
+
+/** The schema versions a pre-migration backup protects: the stamped version and this build's last migration. */
+export interface PremigrationStep {
+  fromVersion: number;
+  toVersion: number;
+}
+
+/** File-name prefixes: periodic backups, and the backups taken before a migration. */
+export const BACKUP_FILE_PREFIX = 'sams-backup-';
+export const PREMIGRATION_BACKUP_PREFIX = 'sams-premigration-';
+
+/**
+ * `sams-premigration-<UTC time>-v<from>-v<to>.db`: the time first, so names sort in the order they were taken, and
+ * the versions so a user can see which upgrade the file precedes.
+ */
+export function premigrationBackupFileName(step: PremigrationStep, at: number): string {
+  const time = new Date(at).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+  return `${PREMIGRATION_BACKUP_PREFIX}${time}-v${step.fromVersion}-v${step.toVersion}.db`;
+}
+
+/** Bytes as a reader would say them. */
+export function describeSize(bytes: number): string {
+  return bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.max(1, Math.ceil(bytes / 1024 ** 2))} MB`;
+}
+
+/**
+ * Free space a pre-migration backup needs in its folder while it is made: the database and its write-ahead log (the
+ * VACUUM INTO copy holds at most their live pages), plus a margin for the cleaned copy's own rebuild. The finished
+ * file is smaller.
+ */
+export function premigrationSpaceNeeded(dbPath: string): number {
+  let bytes = 0;
+  for (const path of [dbPath, `${dbPath}-wal`]) { try { bytes += statSync(path).size; } catch { /* absent */ } }
+  return bytes + Math.max(64 * 1024 ** 2, Math.ceil(bytes / 10));
+}
+
+/** Test seam: the free bytes a folder reports. */
+let freeBytes = (dir: string): number => { const s = statfsSync(dir); return Number(s.bavail) * Number(s.bsize); };
+export function setFreeSpaceProbeForTests(probe: ((dir: string) => number) | null): void {
+  freeBytes = probe ?? ((dir: string) => { const s = statfsSync(dir); return Number(s.bavail) * Number(s.bsize); });
 }
 
 // ─── Configuration ──────────────────────────────────────────
@@ -482,18 +529,20 @@ export async function performBackup(
   force: boolean = false,
   options: BackupJobOptions = {},
 ): Promise<BackupResult | null> {
-  // CP-027 audit F9: Defensive config.enabled check
-  if (!config.enabled) return null;
+  const premigration = options.premigration;
+  // CP-027 audit F9: Defensive config.enabled check. A pre-migration backup is not part of the periodic schedule
+  // that setting turns off: it is what protects the upgrade, so it runs regardless.
+  if (!config.enabled && !premigration) return null;
 
   // Duplicate guard: skip if already backed up this session (uses global session_index)
-  if (alreadyBackedUpThisSession(db, sessionIndex)) {
+  if (!premigration && alreadyBackedUpThisSession(db, sessionIndex)) {
     samsDebug.debug('backup', 'Skipping backup — already backed up this session', { sessionIndex });
     releaseMarkerOnSkip(db, options);
     return null;
   }
 
   // Change detection: skip if no state changes since last backup (unless force for bootstrap)
-  if (!force && !hasChangesSinceLastBackup(db)) {
+  if (!force && !premigration && !hasChangesSinceLastBackup(db)) {
     samsDebug.debug('backup', 'Skipping backup — no changes since last backup', { sessionIndex });
     releaseMarkerOnSkip(db, options);
     return null;
@@ -510,12 +559,15 @@ export async function performBackup(
   const now = options.now?.() ?? Date.now();
   const step = (name: BackupStep): void => { options.onStep?.(name); };
 
-  // CP-stm-086 D8 step 1: temps older than 24 h, except those of a known-active job.
-  removeAgedBackupTemps(backupDir, 'sams-backup-', protectedJobIdsFor(db, jobId, options, now), now);
+  // CP-stm-086 D8 step 1: temps older than 24 h, except those of a known-active job. Both kinds: a pre-migration
+  // job interrupted mid-copy leaves a temp as large as the database, and the periodic job runs far more often.
+  const protectedIds = protectedJobIdsFor(db, jobId, options, now);
+  removeAgedBackupTemps(backupDir, BACKUP_FILE_PREFIX, protectedIds, now);
+  removeAgedBackupTemps(backupDir, PREMIGRATION_BACKUP_PREFIX, protectedIds, now);
 
-  const paddedIndex = String(sessionIndex).padStart(6, '0');
-  const dateStr = formatDateCompact();
-  const filename = `sams-backup-${paddedIndex}-${dateStr}.db`;
+  const filename = premigration
+    ? premigrationBackupFileName(premigration, now)
+    : `${BACKUP_FILE_PREFIX}${String(sessionIndex).padStart(6, '0')}-${formatDateCompact()}.db`;
   const backupPath = join(backupDir, filename);
 
   // Job id in the temp name prevents concurrent-backup races
@@ -527,6 +579,15 @@ export async function performBackup(
   unlinkQuiet(brTmpPath);
 
   try {
+    if (premigration) {
+      // Refuse in plain words rather than fill the disk: the copy is about as large as the database.
+      const needed = premigrationSpaceNeeded(db.filename);
+      const free = freeBytes(backupDir);
+      if (free < needed) {
+        throw new Error(`not enough free space in ${backupDir}: about ${describeSize(needed)} needed, ${describeSize(free)} free`);
+      }
+    }
+
     // CP-027 audit F4: Capture change counter BEFORE snapshot to prevent drift
     const snapshotChangeCounter = getMetaValue(db, 'backup_change_counter') ?? '0';
 
@@ -640,6 +701,11 @@ export async function performBackup(
         params: { [zlib.constants.BROTLI_PARAM_QUALITY]: BACKUP_BROTLI_QUALITY },
       });
       writeFileSync(brTmpPath, compressed);
+      // A pre-migration backup is the one copy an upgrade relies on: before it is published, prove that the file on
+      // disk decompresses to the checked bytes (a write or codec fault would otherwise surface only at restore).
+      if (premigration && !zlib.brotliDecompressSync(readFileSync(brTmpPath)).equals(rawData)) {
+        throw new Error('Pre-migration backup read-back failed: the compressed file does not reproduce the checked copy');
+      }
       unlinkWithRetry(tmpPath); // Delete raw only after compressed is fully written
       step('after_compress');
       renameWithRetry(brTmpPath, backupPath + '.br');
@@ -657,6 +723,25 @@ export async function performBackup(
     // 4. Get backup file size
     const stat = statSync(finalPath);
     const sizeBytes = stat.size;
+
+    if (premigration) {
+      // The file is the protection; this record only lets sams_sql and an agent find it. The periodic metadata, its
+      // change counter and rotation are left as they were: this copy is not part of that schedule.
+      try {
+        setMetaValue(db, 'last_premigration_backup', JSON.stringify({
+          path: finalPath, from_version: premigration.fromVersion, to_version: premigration.toVersion,
+          created_at: new Date(now).toISOString(), size_bytes: sizeBytes,
+        }));
+      } catch (err) {
+        samsDebug.warn('backup', 'Pre-migration backup created; its project_meta record could not be written', {
+          path: finalPath, error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      samsDebug.info('backup', 'Pre-migration backup created', {
+        path: finalPath, fromVersion: premigration.fromVersion, toVersion: premigration.toVersion, sizeBytes,
+      });
+      return { path: finalPath, sessionIndex, sizeBytes };
+    }
 
     // 5. Update metadata in source DB (transactional — CP-027 audit F4). CP-stm-086 D8: the
     // same transaction releases this job's in-flight marker (success releases it at once).

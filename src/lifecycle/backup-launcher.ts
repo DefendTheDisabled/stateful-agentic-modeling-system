@@ -41,8 +41,12 @@ export const defaultBackupWorkerFactory: BackupWorkerFactory = () =>
   new Worker(new URL('./backup-worker.ts', import.meta.url).href) as unknown as BackupWorkerLike;
 
 export interface BackupLaunchRequest {
-  /** Main connection: used only for the project part's marker claim (one short write). */
-  db: Database;
+  /**
+   * Main connection: used only for the periodic project part's marker claim (one short write). A pre-migration
+   * part claims no marker (the database is about to be migrated and the periodic schedule is not involved) and
+   * needs no connection.
+   */
+  db?: Database | null;
   /** Owner token of the launching plugin instance (D14). */
   owner: string;
   /** The instance's disposal signal; abort terminates the Worker. */
@@ -130,7 +134,9 @@ export function launchBackupJob(request: BackupLaunchRequest): BackupLaunch {
       } else {
         let admission: string;
         try {
-          admission = claimBackupMarker(request.db, jobId, now);
+          if (request.project.premigration) admission = 'admitted';
+          else if (!request.db) throw new Error('no connection for the periodic backup marker');
+          else admission = claimBackupMarker(request.db, jobId, now);
         } catch (err) {
           samsDebug.warn('backup', 'Backup marker write failed — project backup not started', { error: errorText(err) });
           admission = 'marker_write_failed';
@@ -171,6 +177,7 @@ export function launchBackupJob(request: BackupLaunchRequest): BackupLaunch {
       force: request.project.force,
       projectRoot: request.project.projectRoot,
       vecAvailable: request.project.vecAvailable,
+      ...(request.project.premigration ? { premigration: request.project.premigration } : {}),
     } : null,
     federation: federationLease ? request.federation ?? null : null,
     testExitAfterStep: request.testExitAfterStep ?? null,
