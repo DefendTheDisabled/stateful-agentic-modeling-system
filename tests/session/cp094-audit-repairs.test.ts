@@ -55,7 +55,8 @@ import {
   retagSessionSource,
   SessionOwnership,
 } from '../../src/session/session-directory.js';
-import { ensureIndexTables, SESSION_INDEX_DIRECTORIES_DDL, SESSION_INDEX_DIRECTORIES_MIGRATION_NAME, SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION } from '../../src/core/schema.js';
+import { ensureIndexTables, SESSION_INDEX_DIRECTORIES_MIGRATION_NAME, SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION } from '../../src/core/schema.js';
+import { SESSION_INDEX_DIRECTORIES_DDL } from '../../src/session/session-directory.js';
 import * as schemaModule from '../../src/core/schema.js';
 import { initializeProjectDatabase, runMigrations } from '../../src/core/migrations.js';
 import { loadExtensions } from '../../src/core/database.js';

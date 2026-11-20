@@ -295,9 +295,9 @@ export const EMBEDDING_STALL_UNAVAILABLE_MS = 120_000;
 /**
  * CP-062 §7.4 — narrow operational-event log retention, frozen.
  *
- * The log sits at `join(SAMS_LOG_ROOT, EMBEDDING_OPLOG_FILENAME)` — at the log
+ * The log sits at `join(samsLogRoot(), EMBEDDING_OPLOG_FILENAME)` — at the log
  * ROOT, one level above the debug logger's `daily/` subdirectory. XDG
- * resolution is never duplicated; `SAMS_LOG_ROOT` comes from `core/debug.ts`
+ * resolution is never duplicated; `samsLogRoot()` comes from `core/debug.ts`
  * (C-14). Never a project or database directory.
  */
 export const EMBEDDING_OPLOG_FILENAME = 'embedding-operational.log';

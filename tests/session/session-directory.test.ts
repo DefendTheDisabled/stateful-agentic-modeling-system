@@ -30,7 +30,7 @@ import {
 } from '../../src/session/session-directory.js';
 // Namespace access for symbols added by the audit repairs, so this file still loads on older code.
 import * as sessionDirectory from '../../src/session/session-directory.js';
-import { SESSION_INDEX_DIRECTORIES_DDL } from '../../src/core/schema.js';
+import { SESSION_INDEX_DIRECTORIES_DDL } from '../../src/session/session-directory.js';
 
 // ─── Keys ─────────────────────────────────────────────────────
 

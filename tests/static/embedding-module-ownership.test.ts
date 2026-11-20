@@ -797,7 +797,7 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // And the one persisted artefact is a bounded file under the SAMS log root.
     const oplog = codeOnly(readFileSync(
       join(SRC_ROOT, 'core', 'embedding-operational-log.ts'), 'utf8'));
-    expect(oplog.includes('SAMS_LOG_ROOT')).toBe(true);
+    expect(oplog.includes('samsLogRoot()')).toBe(true);
     expect(/Database|db\.(prepare|run|exec)/u.test(oplog)).toBe(false);
   });
 });

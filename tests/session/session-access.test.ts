@@ -25,7 +25,7 @@ import {
   testOwnership,
   certifyTestSessions,
 } from './session-test-helpers.js';
-import { SESSION_INDEX_DIRECTORIES_DDL } from '../../src/core/schema.js';
+import { SESSION_INDEX_DIRECTORIES_DDL } from '../../src/session/session-directory.js';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 

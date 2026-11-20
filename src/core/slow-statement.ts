@@ -2,7 +2,7 @@
 import type { Database } from 'bun:sqlite';
 import { appendFileSync, mkdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { SAMS_LOG_ROOT } from './debug.js';
+import { samsLogRoot } from './debug.js';
 
 const watched = new WeakSet<object>();
 const MAX_LOG_BYTES = 1_048_576;
@@ -30,8 +30,9 @@ export interface StatementWatchOptions {
 }
 
 function appendTiming(record: StatementTiming): void {
-  const path = join(SAMS_LOG_ROOT, 'sams-slow-statements.log');
-  mkdirSync(SAMS_LOG_ROOT, { recursive: true });
+  const root = samsLogRoot();
+  const path = join(root, 'sams-slow-statements.log');
+  mkdirSync(root, { recursive: true });
   const line = `${JSON.stringify(record)}\n`;
   let bytes = 0;
   try { bytes = statSync(path).size; } catch { /* first warning */ }

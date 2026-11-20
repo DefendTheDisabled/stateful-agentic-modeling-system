@@ -28,7 +28,7 @@ import {
   SessionOwnership,
 } from '../../src/session/session-directory.js';
 import { createBusyBackoff, createSliceController } from '../../src/session/background-slice.js';
-import { SESSION_INDEX_DIRECTORIES_DDL } from '../../src/core/schema.js';
+import { SESSION_INDEX_DIRECTORIES_DDL } from '../../src/session/session-directory.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID } from '../../src/constants.js';
 import { gpuAttributedBatch, unitTestVector } from '../fixtures/cp106-vectors.js';

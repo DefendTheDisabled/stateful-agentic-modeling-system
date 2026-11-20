@@ -13,7 +13,7 @@
  * earlier proposal made `samsDebug`'s ERROR/WARN levels bypass the debug gate
  * at `core/debug.ts:106`; that was WITHDRAWN (DD-19). This module neither
  * reuses nor changes that gate or its write behaviour. It consumes only the
- * exported `SAMS_LOG_ROOT` (C-14) so XDG resolution is never duplicated.
+ * exported `samsLogRoot()` (C-14) so XDG resolution is never duplicated.
  *
  * Not a Group-B incident record (§11.3 item 38): no table, no migration, no
  * delivery protocol, no attempt ledger, no reconciliation, no quarantine.
@@ -54,7 +54,7 @@ import {
   EMBEDDING_OPLOG_MAX_BYTES,
   EMBEDDING_OPLOG_MAX_RECORD_BYTES,
 } from '../constants.js';
-import { SAMS_LOG_ROOT } from './debug.js';
+import { samsLogRoot } from './debug.js';
 import type {
   EmbeddingBrokerReason,
   EmbeddingClassifierSignalId,
@@ -221,7 +221,7 @@ export function flushQueryEmbeddingMisses(kind?: QueryEmbeddingKind): void {
       const bytes = Buffer.byteLength(json, 'utf8');
       if (bytes > EMBEDDING_OPLOG_MAX_RECORD_BYTES) continue;
       const path = getEmbeddingOperationalLogPath();
-      seams.ensureDir(SAMS_LOG_ROOT);
+      seams.ensureDir(samsLogRoot());
       if (seams.fileBytes(path) + bytes + 1 > EMBEDDING_OPLOG_MAX_BYTES) {
         try { seams.discard(rotatedPath()); } catch { /* best effort */ }
         seams.rotate(path, rotatedPath());
@@ -252,7 +252,7 @@ export function recordQueryEmbeddingMiss(kind: QueryEmbeddingKind, detail: Query
 }
 
 export function getEmbeddingOperationalLogPath(): string {
-  return join(SAMS_LOG_ROOT, EMBEDDING_OPLOG_FILENAME);
+  return join(samsLogRoot(), EMBEDDING_OPLOG_FILENAME);
 }
 
 function rotatedPath(): string {
@@ -318,7 +318,7 @@ export function recordAvailabilityTransition(
     if (encodedRecordBytes > EMBEDDING_OPLOG_MAX_RECORD_BYTES) return null;
 
     const path = getEmbeddingOperationalLogPath();
-    seams.ensureDir(SAMS_LOG_ROOT);
+    seams.ensureDir(samsLogRoot());
 
     // Rotation arithmetic is frozen and computed in BYTES, never JavaScript
     // string length, and is evaluated BEFORE the append. Testing
@@ -417,7 +417,7 @@ export function recordVectorSpaceChange(change: VectorSpaceChange): void {
     const bytes = Buffer.byteLength(json, 'utf8');
     if (bytes > EMBEDDING_OPLOG_MAX_RECORD_BYTES) return;
     const path = getEmbeddingOperationalLogPath();
-    seams.ensureDir(SAMS_LOG_ROOT);
+    seams.ensureDir(samsLogRoot());
     if (seams.fileBytes(path) + bytes + 1 > EMBEDDING_OPLOG_MAX_BYTES) {
       try { seams.discard(rotatedPath()); } catch { /* best effort */ }
       seams.rotate(path, rotatedPath());

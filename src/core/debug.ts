@@ -24,46 +24,38 @@ import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 
-// ─── Environment Detection ──────────────────────────────────
-
-const SAMS_DEBUG_ENV = process.env.SAMS_DEBUG ?? '';
-const initialDebug = SAMS_DEBUG_ENV === 'true' || SAMS_DEBUG_ENV === 'verbose';
-const initialVerbose = SAMS_DEBUG_ENV === 'verbose';
-
-// Use globalThis to ensure a true singleton even if Bun resolves multiple instances
-// of this module due to file:/// URL vs absolute path resolution quirks.
-const globalState = (globalThis as any).__samsDebugState ?? {
-  debugEnabled: initialDebug,
-  verboseEnabled: initialVerbose,
-  logDirCreated: false
+// One singleton per JS realm, even if Bun resolves multiple copies of the module.
+// The search-reader closure may create this Worker-local slot at import, but
+// reading the environment belongs to configuration or use, not module evaluation.
+const globalState = (globalThis as typeof globalThis & { __samsDebugState?: {
+  debugEnabled: boolean; verboseEnabled: boolean; logDirCreated: boolean; environmentRead?: boolean;
+} }).__samsDebugState ??= {
+  debugEnabled: false, verboseEnabled: false, logDirCreated: false, environmentRead: false,
 };
-(globalThis as any).__samsDebugState = globalState;
-
-// ─── Log Directory ──────────────────────────────────────────
-
-const configHome = process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
+function readDebugEnvironment(): void {
+  if (globalState.environmentRead !== false) return;
+  const mode = process.env.SAMS_DEBUG;
+  globalState.debugEnabled ||= mode === 'true' || mode === 'verbose';
+  globalState.verboseEnabled ||= mode === 'verbose';
+  globalState.environmentRead = true;
+}
 
 /**
  * Root of the SAMS log tree (CP-062 C-14).
  *
- * Exported because `core/embedding-operational-log.ts` must write at this ROOT,
- * one level above the debug logger's `daily/` subdirectory, and must not
- * duplicate XDG resolution — two sources of truth for one path drift the first
- * time either changes.
- *
- * This is an ADDITIVE export only. It is emphatically not the withdrawn
- * `samsDebug` gate bypass (DD-19): no level, predicate, or write path is
- * touched, and `LOG_DIR` below resolves to the identical path it did before.
+ * Memoized on first use. Operational and slow-statement logs share the same
+ * XDG resolution and sit one level above the debug logger's `daily/` directory.
  */
-export const SAMS_LOG_ROOT = join(configHome, 'opencode', 'logs', 'sams');
-
-const LOG_DIR = join(SAMS_LOG_ROOT, 'daily');
+export function samsLogRoot(): string {
+  return logRoot ??= join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'opencode', 'logs', 'sams');
+}
+let logRoot: string | undefined;
 
 /** Ensure the daily log directory exists (created once per process) */
-function ensureLogDir(): void {
+function ensureLogDir(directory: string): void {
   if (globalState.logDirCreated) return;
-  if (!existsSync(LOG_DIR)) {
-    mkdirSync(LOG_DIR, { recursive: true });
+  if (!existsSync(directory)) {
+    mkdirSync(directory, { recursive: true });
   }
   globalState.logDirCreated = true;
 }
@@ -118,20 +110,22 @@ function writeLog(
   message: string,
   data?: Record<string, unknown>,
 ): void {
+  readDebugEnvironment();
   if (!globalState.debugEnabled) return;
 
   // Skip DEBUG-level entries unless verbose mode
   if (level === 'DEBUG' && !globalState.verboseEnabled) return;
 
   try {
-    ensureLogDir();
+    const directory = join(samsLogRoot(), 'daily');
+    ensureLogDir(directory);
 
     const timestamp = new Date().toISOString();
     const dataStr = formatData(data);
     const logLine = `${timestamp} ${level.padEnd(5)} ${component}: ${message}${dataStr ? ' | ' + dataStr : ''}\n`;
 
     const dateStr = timestamp.split('T')[0]; // YYYY-MM-DD
-    const logFile = join(LOG_DIR, `${dateStr}.log`);
+    const logFile = join(directory, `${dateStr}.log`);
 
     appendFileSync(logFile, logLine);
   } catch {
@@ -156,11 +150,13 @@ function writeLog(
 export const samsDebug = {
   /** Whether debug logging is enabled (env var OR sams.json config) */
   get enabled(): boolean {
+    readDebugEnvironment();
     return globalState.debugEnabled;
   },
 
   /** Whether verbose (DEBUG-level) logging is enabled */
   get verbose(): boolean {
+    readDebugEnvironment();
     return globalState.verboseEnabled;
   },
 
@@ -170,6 +166,7 @@ export const samsDebug = {
    * OR's with env var — either source enables logging.
    */
   configure(opts: { debug?: boolean; debug_verbose?: boolean }): void {
+    readDebugEnvironment();
     if (opts.debug) globalState.debugEnabled = true;
     if (opts.debug_verbose) {
       globalState.debugEnabled = true;

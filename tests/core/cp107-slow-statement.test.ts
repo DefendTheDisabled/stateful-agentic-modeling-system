@@ -3,7 +3,7 @@ import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { SAMS_LOG_ROOT, samsDebug } from '../../src/core/debug.js';
+import { samsLogRoot, samsDebug } from '../../src/core/debug.js';
 import { watchStatements, type StatementTiming } from '../../src/core/slow-statement.js';
 import { openDatabase, openReadonly, openInternal, openExistingDatabase, FinalizingDatabase } from '../../src/core/database.js';
 import { openFederation, openFederationReadonly } from '../../src/core/federation.js';
@@ -201,7 +201,7 @@ test('unwrappable statements/iterators remain usable, as does an unwrappable con
 });
 
 test('default writer is always-on, one JSON line, size-capped and ignores filesystem failure', () => {
-  const path = join(SAMS_LOG_ROOT, 'sams-slow-statements.log');
+  const path = join(samsLogRoot(), 'sams-slow-statements.log');
   samsDebug.configure({ debug: false, debug_verbose: false });
   let time = 0;
   const db = watchStatements(new Database(':memory:'), 'disk-log', { now: () => time += 1_001 });
@@ -252,7 +252,7 @@ test('real project/federation/v2 openers send slow executions to the default alw
     performance.now = originalNow;
     for (const db of handles.reverse()) db.close();
   }
-  const records: StatementTiming[] = readFileSync(join(SAMS_LOG_ROOT, 'sams-slow-statements.log'), 'utf8')
+  const records: StatementTiming[] = readFileSync(join(samsLogRoot(), 'sams-slow-statements.log'), 'utf8')
     .trim().split('\n').map(line => JSON.parse(line));
   const labels = records.filter(row => row.sql === 'SELECT 107 n').map(row => row.label.split(':')[0]);
   expect(labels.sort()).toEqual(['project-write', 'project-read', 'project-internal', 'project-existing',

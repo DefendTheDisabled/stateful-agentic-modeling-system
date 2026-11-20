@@ -45,7 +45,7 @@ import {
   EMBEDDING_OPLOG_MAX_BYTES,
   EMBEDDING_OPLOG_MAX_RECORD_BYTES,
 } from '../../src/constants.js';
-import { SAMS_LOG_ROOT, samsDebug } from '../../src/core/debug.js';
+import { samsLogRoot, samsDebug } from '../../src/core/debug.js';
 import { embeddingRecoveryClass } from '../../src/types.js';
 import {
   AvailabilitySeam,
@@ -726,7 +726,7 @@ describe('CP-062 §7.4 — operational log mapping, multiplicity and retention (
   });
 
   test('rotation keeps exactly one `.1` generation and discards the prior one', () => {
-    mkdirSync(SAMS_LOG_ROOT, { recursive: true });
+    mkdirSync(samsLogRoot(), { recursive: true });
     writeFileSync(`${logPath()}.1`, 'PRIOR-GENERATION\n', 'utf8');
     writeFileSync(logPath(), 'x'.repeat(EMBEDDING_OPLOG_MAX_BYTES - 5), 'utf8');
 
@@ -811,7 +811,7 @@ describe('CP-062 §7.4 — operational log mapping, multiplicity and retention (
   });
 
   test('V-20 double rotation: two rotations keep exactly one `.1` and never a `.2`', () => {
-    mkdirSync(SAMS_LOG_ROOT, { recursive: true });
+    mkdirSync(samsLogRoot(), { recursive: true });
     writeFileSync(logPath(), `${'x'.repeat(EMBEDDING_OPLOG_MAX_BYTES - 5)}\n`, 'utf8');
     enterUnavailable('ownership_stall', 1, 1);
     expect(readFileSync(`${logPath()}.1`, 'utf8').startsWith('x')).toBe(true);
@@ -899,7 +899,7 @@ describe('CP-062 §12.10 V-11 — transient self-recovery leaves no actionable r
     // The log root holds the transition trace and the debug logger's daily
     // directory — nothing else. A chronology or incident store would show up
     // here as an additional artifact.
-    const artifacts = existsSync(SAMS_LOG_ROOT)
+    const artifacts = existsSync(samsLogRoot())
       ? readFileSync(logPath(), 'utf8')
       : '';
     expect(artifacts.includes('incident')).toBe(false);
@@ -916,16 +916,16 @@ describe('CP-062 §12.10 V-11 — transient self-recovery leaves no actionable r
 
 // ─── C-14 / DD-19: the debug gate is unchanged ──────────────────────────────
 
-describe('CP-062 C-14 — SAMS_LOG_ROOT export leaves the debug gate unchanged', () => {
+describe('CP-062 C-14 — shared log root leaves the debug gate unchanged', () => {
   test('LOG_DIR still resolves to the daily subdirectory of the exported root', () => {
     const expected = join(
       process.env.XDG_CONFIG_HOME ?? '',
       'opencode', 'logs', 'sams',
     );
-    expect(SAMS_LOG_ROOT).toBe(expected);
+    expect(samsLogRoot()).toBe(expected);
     // The operational log sits AT the root, one level above `daily/`.
-    expect(logPath()).toBe(join(SAMS_LOG_ROOT, 'embedding-operational.log'));
-    expect(logPath().includes(join(SAMS_LOG_ROOT, 'daily'))).toBe(false);
+    expect(logPath()).toBe(join(samsLogRoot(), 'embedding-operational.log'));
+    expect(logPath().includes(join(samsLogRoot(), 'daily'))).toBe(false);
   });
 
   test('the debug gate governs every level identically (DD-19)', () => {
@@ -947,7 +947,7 @@ describe('CP-062 C-14 — SAMS_LOG_ROOT export leaves the debug gate unchanged',
     const marker = `dd19-gate-probe-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
     const markedDailyLines = (): number => {
-      const dir = join(SAMS_LOG_ROOT, 'daily');
+      const dir = join(samsLogRoot(), 'daily');
       if (!existsSync(dir)) return 0;
       return readdirSync(dir)
         .filter(name => name.endsWith('.log'))

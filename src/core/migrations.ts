@@ -7,6 +7,7 @@
 
 import { Database } from 'bun:sqlite';
 import type { MigrationResult } from '../types.js';
+import { SESSION_INDEX_DIRECTORIES_DDL } from '../session/session-directory.js';
 import {
   applySchema,
   applyVecSchema,
@@ -15,7 +16,6 @@ import {
   SESSION_AGENTS_INDEX_DDL,
   SESSION_AGENTS_ROLE_CONSTRAINT_NAME,
   VECTOR_ATTRIBUTION_DDL,
-  SESSION_INDEX_DIRECTORIES_DDL,
   SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION,
   SESSION_INDEX_DIRECTORIES_MIGRATION_NAME,
   SESSION_INDEX_PROGRESS_KEYS,

@@ -58,7 +58,7 @@ import {
   type SAMSPluginState,
 } from '../../src/plugin/index.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
-import { SAMS_LOG_ROOT } from '../../src/core/debug.js';
+import { samsLogRoot } from '../../src/core/debug.js';
 import { initializeTestPlugin } from '../fixtures/plugin-test-helpers.js';
 
 const PACKAGE_ROOT = join(import.meta.dir, '..', '..');
@@ -1125,7 +1125,7 @@ describe('CP-062 §12.10 V-25 — carrier disclosure at real plugin initializati
 
   /** `Init complete` lines belonging to ONE arm, located by its unique marker. */
   function initCompleteLines(marker: string): string[] {
-    const dir = join(SAMS_LOG_ROOT, 'daily');
+    const dir = join(samsLogRoot(), 'daily');
     if (!existsSync(dir)) return [];
     return readdirSync(dir)
       .filter(name => name.endsWith('.log'))

@@ -21,8 +21,14 @@
 
 import type { Database } from 'bun:sqlite';
 import { resolve } from 'node:path';
-import { SESSION_INDEX_DIRECTORIES_DDL } from '../core/schema.js';
 import { referenceTableDefinition, storedTableDefinition } from '../core/table-definition.js';
+
+export const SESSION_INDEX_DIRECTORIES_DDL = `CREATE TABLE IF NOT EXISTS session_index_directories (
+    session_id TEXT PRIMARY KEY,
+    directory_key TEXT,
+    source_key TEXT,
+    CHECK (directory_key IS NULL OR source_key IS NOT NULL)
+) STRICT;`;
 
 // ─── Directory keys (E1) ───────────────────────────────────────
 

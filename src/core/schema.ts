@@ -6,6 +6,7 @@
  */
 
 import { Database } from 'bun:sqlite';
+import { SESSION_INDEX_DIRECTORIES_DDL } from '../session/session-directory.js';
 import { applyFileSearchObservationSchema, fileObservationSlotConflict } from './file-search-observation-schema.js';
 import {
   ENTRY_TYPES,
@@ -576,13 +577,6 @@ export function migrationSlotConflictMessage(version: number, definedName: strin
     + `rows: the stamp records changes the other build made, and editing it hides them. If neither way out is `
     + `available, stop and ask the project's lead.`;
 }
-
-export const SESSION_INDEX_DIRECTORIES_DDL = `CREATE TABLE IF NOT EXISTS session_index_directories (
-    session_id TEXT PRIMARY KEY,
-    directory_key TEXT,
-    source_key TEXT,
-    CHECK (directory_key IS NULL OR source_key IS NOT NULL)
-) STRICT;`;
 
 const SESSION_CONTENT_FTS_DDL = `CREATE VIRTUAL TABLE IF NOT EXISTS session_content_fts USING fts5(
     session_id UNINDEXED,

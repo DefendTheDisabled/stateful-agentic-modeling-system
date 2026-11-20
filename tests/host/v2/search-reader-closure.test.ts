@@ -1,0 +1,80 @@
+import { expect, test } from 'bun:test';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { SEARCH_READER_IDENTITY, SEARCH_READER_ROOTS, searchReaderClosure, verifySearchReaderClosure } from '../../../scripts/v2/search-reader-closure.js';
+import { copyTree } from '../../../scripts/v2/materialize-packet.js';
+import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
+import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';
+
+const source = resolve(import.meta.dir, '../../..');
+const actor = resolve(import.meta.dir, '../../fixtures/search-reader-import-actor.ts');
+const ASSETS = ['llama-sentinels-data.json', 'llama-sentinels-4b-data.json', 'llama-sentinels-06b-data.json']
+  .map(name => `src/embedding/broker/${name}`);
+
+test('T10/T11: verify the committed closure, all sentinel bytes and a relocated broker-edge control', () => {
+  const initial = verifySearchReaderClosure(source);
+  const relocated = createIsolatedTestDir('cp107-reader-closure');
+  const client = 'src/embedding/broker/client.ts';
+  for (const path of [...initial.paths, SEARCH_READER_IDENTITY, client]) copyTree(join(source, path), join(relocated, path));
+  expect(verifySearchReaderClosure(relocated)).toEqual(initial);
+  for (const asset of ASSETS) {
+    expect(initial.paths).toContain(asset);
+    const path = join(relocated, asset), original = readFileSync(path);
+    appendFileSync(path, '\n');
+    expect(searchReaderClosure(relocated).digest).not.toBe(initial.digest);
+    expect(() => verifySearchReaderClosure(relocated)).toThrow('closure digest drift');
+    writeFileSync(path, original);
+  }
+  const root = join(relocated, SEARCH_READER_ROOTS[0]), original = readFileSync(root, 'utf8');
+  const edge = "'../embedding/broker/client.js'";
+  for (const load of [`import ${edge}`, `export * from ${edge}`, `void import(${edge})`, `void require(${edge})`]) {
+    writeFileSync(root, `${original}\n${load};\n`);
+    expect(() => verifySearchReaderClosure(relocated)).toThrow(`Forbidden search reader dependency: ${client}`);
+  }
+  for (const access of ['Bun.env', 'import.meta.env', 'Bun.plugin']) {
+    writeFileSync(root, `${original}\nvoid ${access};\n`);
+    expect(() => verifySearchReaderClosure(relocated)).toThrow(`uninstrumentable search reader API ${access}`);
+  }
+});
+
+function probe(root: string, roots: readonly string[]) {
+  const child = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', actor, root, ...roots], {
+    cwd: root, env: buildCurrentIsolatedChildEnvironment(), stdout: 'pipe', stderr: 'pipe', timeout: 10000,
+  });
+  const output = child.stdout.toString().trim();
+  if (!output) throw new Error(`T10 actor did not report: ${child.stderr.toString()}`);
+  return { exit: child.exitCode, receipt: JSON.parse(output) };
+}
+
+test('T10: the fresh snapshot import is effect-free; the only global is Worker-local debug state', () => {
+  const { exit, receipt } = probe(source, SEARCH_READER_ROOTS);
+  expect({ exit, error: receipt.importError, effects: receipt.effects }).toEqual({ exit: 0, error: null, effects: [] });
+  expect(receipt).toMatchObject({ ok: true, bun: Bun.version, roots: SEARCH_READER_ROOTS });
+  expect(receipt.globals.accepted).toEqual(['__samsDebugState']);
+  expect(receipt.globals.warm).toEqual({ added: [], removed: [], changed: [] });
+  expect(receipt.coldMs).toBeLessThanOrEqual(1000);
+  expect(receipt.heapUsed).toBeGreaterThan(0);
+  expect(receipt.warmMs).toBeGreaterThanOrEqual(0);
+}, 15000);
+
+test('T10: the actor detects real effect calls, including importer-caught exceptions', () => {
+  const root = createIsolatedTestDir('cp107-reader-effects');
+  writeFileSync(join(root, 'effect.ts'), `
+import { readFileSync } from 'node:fs';
+import { Database } from 'bun:sqlite';
+const observe = (f: () => unknown) => { try { f(); } catch {} };
+observe(() => readFileSync(import.meta.path));
+observe(() => process.env.SAMS_EFFECT_CONTROL);
+observe(() => process.cwd());
+observe(() => process.chdir('.'));
+observe(() => fetch('http://127.0.0.1:1/'));
+observe(() => new Database(':memory:'));
+setTimeout(() => {}, 0);
+process.on('exit', () => {});
+Object.assign(globalThis, { [Symbol.for('sams.test-host')]: 1 });
+`);
+  const { exit, receipt } = probe(root, ['effect.ts']);
+  expect(exit).toBe(1);
+  expect(receipt.importError).toBeNull();
+  expect(Object.keys(receipt.categories).sort()).toEqual(['env', 'fact', 'fs', 'host', 'listener', 'network', 'process', 'sql', 'timer']);
+}, 15000);
