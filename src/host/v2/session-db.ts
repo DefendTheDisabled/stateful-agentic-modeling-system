@@ -6,7 +6,7 @@ import { watchStatements } from '../../core/slow-statement.js';
 /** Bulk-only dependency register. Per-session reads MUST use S9, not this handle. */
 export const BULK_COLUMNS = {
   project: ['id', 'worktree'],
-  session_v2: ['id', 'project_id', 'parent_id', 'directory', 'title', 'agent', 'time_created'],
+  session_v2: ['id', 'project_id', 'parent_id', 'directory', 'title', 'agent', 'time_created', 'time_updated'],
   session_message: ['id', 'session_id', 'seq', 'type', 'time_created', 'data'],
 } as const;
 

@@ -1667,11 +1667,19 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   // ─── Session Tools (all non-excluded agents) ──────────────
 
   tools.session_list = {
-    description: 'List OpenCode sessions with metadata (message count, date range, agents used). Times are UTC.',
+    description: deps.sessionOperations
+      ? "List sessions, most recently updated first. Date bounds select sessions whose creation-to-last-update span overlaps the window. "
+        + "message_count counts stored user, assistant, synthetic and compaction rows, including copied messages and non-public compactions, so it can exceed session_info's count. "
+        + "first_date and last_date span all stored rows. agents lists the current agent, agents recorded in switches and compaction when present. Times are UTC."
+      : 'List OpenCode sessions with metadata (message count, date range, agents used). Times are UTC.',
     args: {
-      limit: z.number().optional().describe('Maximum sessions to return'),
-      from_date: z.string().optional().describe('Filter sessions from this date (ISO 8601; no offset means UTC)'),
-      to_date: z.string().optional().describe('Filter sessions until this date (ISO 8601; no offset means UTC)'),
+      limit: z.number().optional().describe(deps.sessionOperations ? 'Maximum sessions to return (integer 0–200; default 50)' : 'Maximum sessions to return'),
+      from_date: z.string().optional().describe(deps.sessionOperations
+        ? 'Session last updated on or after this bound (ISO 8601; no offset means UTC)'
+        : 'Filter sessions from this date (ISO 8601; no offset means UTC)'),
+      to_date: z.string().optional().describe(deps.sessionOperations
+        ? 'Session created on or before this bound (ISO 8601; no offset means UTC; date-only includes the whole day)'
+        : 'Filter sessions until this date (ISO 8601; no offset means UTC)'),
       project: z.string().optional().describe("Project filter: name, path, UUID, or 'all'. Defaults to current project."),
       origin: z.enum(['all', 'direct', 'delegated']).optional().describe("Filter by session origin: 'direct' (no parent session), 'delegated' (created via Task tool), 'all' or omit for no filter"),
     },

@@ -2,8 +2,8 @@ import type { Context, EncodedSessionMessage, SessionInfo } from '@sams/opencode
 import type { Database } from 'bun:sqlite';
 import type { SessionOperations } from '../../plugin/tools.js';
 import type { SAMSPluginState } from '../../plugin/index.js';
-import type { SessionReadParams, SessionMessage, SessionListParams } from '../../types.js';
-import { resolveProjectFilter, buildProjectNameMap, buildSessionListScope, sessionSearchWithProject, type SessionListScope } from '../../session/session-access.js';
+import type { SessionReadParams, SessionMessage, SessionListParams, SessionListResult } from '../../types.js';
+import { resolveProjectFilter, buildSessionListScope, type SessionListScope } from '../../session/session-access.js';
 import { ProjectLabeler, directoryCandidateSql } from '../../session/session-directory.js';
 import { federationTenureExpected } from '../../plugin/federation-selection.js';
 import { toSqliteUtcBound } from '../../utils/date-bounds.js';
@@ -76,58 +76,85 @@ export function todoStatus(rows: readonly EncodedSessionMessage[], session: Sess
   return { has_todos: null, todos_reason: 'No completed todowrite in retained S9 history; legacy-table-only todo state is unavailable' };
 }
 
-/** SQL list's public-message eligibility mirrors publicProjection without loading payloads. */
-const originalRowSql = `json_type(m.data, '$.metadata.acf.copyOf') IS NOT 'text'`;
-const publicRows = `${originalRowSql} AND m.type IN ('user', 'assistant', 'synthetic', 'compaction')
-  AND (m.type != 'compaction' OR (json_extract(m.data, '$.status') = 'completed'
-    AND (CASE WHEN json_type(m.data, '$.providerContext') = 'object'
-      THEN json_type(m.data, '$.providerContext.messages') ELSE json_type(m.data, '$.native.messages') END) IS NULL))`;
+// Preserve the tool's UTC and whole-second bounds while comparing the host's integer ms.
+function listBound(value: string, side: 'lower' | 'upper', param: string): number {
+  return Date.parse(toSqliteUtcBound(value, side, param).replace(' ', 'T') + 'Z') + (side === 'upper' ? 999 : 0);
+}
+
+const LIST_LIMIT_ERROR = 'session_list limit must be an integer from 0 to 200 (default 50)';
+function validListLimit(limit: number): boolean {
+  return Number.isInteger(limit) && limit >= 0 && limit <= 200;
+}
 
 export function listSessions(db: Database, params: SessionListParams, scope: SessionListScope | null, names: Map<string, string>,
-  options: { projectName?: string; labeler?: ProjectLabeler | null } = {}) {
+  options: { projectName?: string; labeler?: ProjectLabeler | null } = {}): SessionListResult[] {
+  const limit = params.limit ?? 50;
+  if (!validListLimit(limit)) throw new Error(LIST_LIMIT_ERROR);
   const conditions: string[] = [], values: (string | number)[] = [];
-  if (scope) values.push(JSON.stringify(scope.ownIds), JSON.stringify(scope.ownership.candidateDirectoryValues()));
-  if (params.from_date) { conditions.push("datetime(a.first_ts / 1000, 'unixepoch') >= ?"); values.push(toSqliteUtcBound(params.from_date, 'lower', 'from_date')); }
-  if (params.to_date) { conditions.push("datetime(a.last_ts / 1000, 'unixepoch') <= ?"); values.push(toSqliteUtcBound(params.to_date, 'upper', 'to_date')); }
+  if (scope) {
+    conditions.push(`(s.id IN (SELECT value FROM json_each(?))
+      OR ${directoryCandidateSql('s.directory', scope.ownership.platform)} IN (SELECT value FROM json_each(?)))`);
+    values.push(JSON.stringify(scope.ownIds), JSON.stringify(scope.ownership.candidateDirectoryValues()));
+  }
+  // Inclusive overlap with the session's activity span, not with its public transcript.
+  if (params.from_date) { conditions.push('s.time_updated >= ?'); values.push(listBound(params.from_date, 'lower', 'from_date')); }
+  if (params.to_date) { conditions.push('s.time_created <= ?'); values.push(listBound(params.to_date, 'upper', 'to_date')); }
   if (params.origin === 'direct') conditions.push('s.parent_id IS NULL');
   if (params.origin === 'delegated') conditions.push('s.parent_id IS NOT NULL');
-  const limit = params.limit ?? 50;
-  if (!Number.isInteger(limit) || limit < 0) throw new Error('limit must be a nonnegative integer');
   if (limit === 0) return [];
   if (!scope) values.push(limit);
-  // One aggregate statement: no per-session S9 or N+1 agent query. Finalize before
-  // any async caller can yield, including an early scoped break; no iterator escapes.
   type ListRow = { session_id: string; title: string; parent_id: string | null; project_id: string; agent: string | null;
-    directory: string; session_created: number; message_count: number; first_date: string; last_date: string; agents_json: string };
-  const statement = db.prepare<ListRow, (string | number)[]>(`
-    WITH selected AS (SELECT * FROM session_v2 s ${scope ? `WHERE s.id IN (SELECT value FROM json_each(?))
-      OR ${directoryCandidateSql('s.directory', scope.ownership.platform)} IN (SELECT value FROM json_each(?))` : ''}),
-    a AS (SELECT m.session_id, COUNT(*) FILTER (WHERE ${publicRows}) AS message_count,
-      MIN(CASE WHEN ${publicRows} THEN m.time_created END) first_ts, MAX(CASE WHEN ${publicRows} THEN m.time_created END) last_ts,
-      json_group_array(DISTINCT CASE WHEN m.type = 'compaction' THEN 'compaction' ELSE json_extract(m.data, '$.agent') END)
-        FILTER (WHERE ${originalRowSql} AND (m.type = 'compaction' AND ${publicRows}
-          OR m.type IN ('assistant','agent-switched') AND json_extract(m.data, '$.agent') IS NOT NULL)) agents_json
-      FROM session_message m JOIN selected ON selected.id = m.session_id GROUP BY m.session_id)
-    SELECT s.id session_id, COALESCE(s.title, '') title, s.parent_id, s.project_id, s.agent, s.directory, s.time_created session_created,
-      COALESCE(a.message_count, 0) message_count, COALESCE(datetime(a.first_ts / 1000, 'unixepoch'), '') first_date,
-      COALESCE(datetime(a.last_ts / 1000, 'unixepoch'), '') last_date, COALESCE(a.agents_json, '[]') agents_json
-    FROM selected s LEFT JOIN a ON a.session_id = s.id
-    ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
-    ORDER BY a.last_ts DESC, s.id DESC ${scope ? '' : 'LIMIT ?'}`);
-  let rows: ListRow[] = [];
-  try {
-    if (!scope) rows = statement.all(...values);
-    else {
-      const own = new Set(scope.ownIds);
-      for (const row of statement.iterate(...values)) {
-        if (!own.has(row.session_id) && scope.ownership.attribute(row.directory, row.session_created).kind !== 'own') continue;
-        rows.push(row);
-        if (rows.length >= limit) break;
+    directory: string; session_created: number };
+  type Stats = { message_count: number; first_date: string; last_date: string; has_compaction: number };
+  // Keep the page and its details in one read snapshot. No await or cursor escapes it.
+  const page = db.transaction(() => {
+    const candidates = db.prepare<ListRow, (string | number)[]>(`
+      SELECT s.id session_id, COALESCE(s.title, '') title, s.parent_id, s.project_id, s.agent,
+        s.directory, s.time_created session_created
+      FROM session_v2 s ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
+      ORDER BY s.time_updated DESC, s.id DESC ${scope ? '' : 'LIMIT ?'}`);
+    let rows: ListRow[] = [];
+    try {
+      if (!scope) rows = candidates.all(...values);
+      else {
+        const own = new Set(scope.ownIds);
+        for (const row of candidates.iterate(...values)) {
+          if (!own.has(row.session_id) && scope.ownership.attribute(row.directory, row.session_created).kind !== 'own') continue;
+          rows.push(row);
+          if (rows.length === limit) break;
+        }
       }
-    }
-  } finally { statement.finalize(); }
-  return rows.map(({ parent_id, project_id, agents_json, agent, directory, session_created, ...row }) => ({ ...row,
-    agents: [...new Set([...(JSON.parse(agents_json) as string[]), ...(agent ? [agent] : [])])],
+    } finally { candidates.finalize(); }
+    if (!rows.length) return [];
+
+    // The date index has no type column; use two covering endpoint seeks over all rows.
+    // Force the covering count plan and the narrow switch lookup, never a body scan.
+    const stats = db.query<Stats, [string]>(`
+      SELECT (SELECT COUNT(*) FROM session_message INDEXED BY session_message_session_type_seq_idx
+                WHERE session_id = ?1 AND type IN ('user', 'assistant', 'synthetic', 'compaction')) AS message_count,
+             COALESCE((SELECT datetime(MIN(time_created) / 1000, 'unixepoch')
+                FROM session_message INDEXED BY session_message_session_time_created_id_idx WHERE session_id = ?1), '') AS first_date,
+             COALESCE((SELECT datetime(MAX(time_created) / 1000, 'unixepoch')
+                FROM session_message INDEXED BY session_message_session_time_created_id_idx WHERE session_id = ?1), '') AS last_date,
+             EXISTS(SELECT 1 FROM session_message INDEXED BY session_message_session_type_seq_idx
+                WHERE session_id = ?1 AND type = 'compaction') AS has_compaction`);
+    const switches = db.query<{ agent: unknown; previous: unknown }, [string]>(`
+      SELECT DISTINCT json_extract(data, '$.agent') AS agent, json_extract(data, '$.previous') AS previous
+      FROM session_message INDEXED BY session_message_session_type_seq_idx
+      WHERE session_id = ? AND type = 'agent-switched'`);
+    return rows.map(({ agent, ...row }) => {
+      const { has_compaction, ...counts } = stats.get(row.session_id)!;
+      const agents = new Set(agent ? [agent] : []);
+      for (const { agent: next, previous } of switches.all(row.session_id)) {
+        if (typeof previous === 'string' && previous) agents.add(previous);
+        if (typeof next === 'string' && next) agents.add(next);
+      }
+      if (has_compaction) agents.add('compaction');
+      return { ...row, ...counts, agents: [...agents] };
+    });
+  })();
+  return page.map(({ parent_id, project_id, directory, session_created, ...row }) => ({ ...row,
+    message_count_basis: 'Includes handover copies and all compactions',
     project_name: options.projectName ?? (options.labeler ? options.labeler.label(directory, session_created)?.name ?? '' : names.get(project_id) ?? ''),
     origin: parent_id === null ? 'direct' : 'delegated', ...(parent_id === null ? {} : { parent_id }) }));
 }
@@ -141,12 +168,13 @@ export function sessionOperations(context: Context, state: SAMSPluginState, getD
   };
   const guarded = async (work: () => object | Promise<object>) => { try { return await work(); } catch (error) { return unavailable(error); } };
   return {
-    list: params => guarded(() => {
+    list: params => !validListLimit(params.limit ?? 50) ? { error: LIST_LIMIT_ERROR } : guarded(() => {
       const db = getDatabase(), current = { ...meta(), projectPath: context.location.directory };
       const federation = state.federationReadDb ?? state.federationDb;
       const resolved = resolveProjectFilter(params.project, current, federation, null);
       if ('error' in resolved) throw new Error(resolved.error);
-      if (resolved.scope === 'all') return listSessions(db, params, null, buildProjectNameMap(federation, db),
+      // With federation the labeler owns project attribution; without it there is no name map.
+      if (resolved.scope === 'all') return listSessions(db, params, null, new Map(),
         { labeler: federation ? new ProjectLabeler(federation) : null });
       const scope = buildSessionListScope(resolved, db, state.readDb!, federation, {
         current: state.sessionOwnership,

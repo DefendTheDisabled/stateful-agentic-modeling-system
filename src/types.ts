@@ -2008,6 +2008,8 @@ export interface SessionListResult {
   session_id: string;
   title: string;
   message_count: number;
+  /** Native listing counts stored row types, not the public transcript. */
+  message_count_basis?: string;
   first_date: string;
   last_date: string;
   agents: string[];
