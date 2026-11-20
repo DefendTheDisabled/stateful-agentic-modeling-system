@@ -32,7 +32,7 @@ import {
   certifyTestSessions,
 } from './session-test-helpers.js';
 import { SESSION_INDEX_DIRECTORIES_DDL } from '../../src/core/schema.js';
-import { SESSION_SCOPE_ALL_OWN_VARIANT, SESSION_SCOPE_OVERFETCH } from '../../src/session/session-access.js';
+import { SESSION_SCOPE_ALL_OWN_VARIANT, SESSION_SCOPE_OVERFETCH } from '../../src/session/session-search-snapshot.js';
 
 // ─── Test DB with manually controlled index data ───────────────
 

@@ -16,6 +16,11 @@ import { bindingSpaceRefusal, composeSpaceBroker, markSpaceRefused, setupRefusal
   llamaProducingBinding, type SpaceBrokerOptions } from './broker/space-broker.js';
 import { loadGpuRecoverySnapshot, machineBootEpochMs } from './broker/failure-record.js';
 import { resolveRuntimeDirectoryWithBranch } from './broker/discovery.js';
+import type { ReaderSpaceResolver } from './space-readers.js';
+
+export function defaultReaderSpaceResolver(base: EmbeddingProvider): ReaderSpaceResolver {
+  return spaceId => providerForSpace(base, spaceId);
+}
 
 export type SpaceProviderResult =
   | { readonly provider: EmbeddingProvider; readonly attempt?: 'recovery' }

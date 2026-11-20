@@ -30,43 +30,16 @@ import {
   certifySession,
   deleteCatalogRow,
   getOnce,
+  readScopeProgress,
   recordWithheldSession,
+  SESSION_SCOPE_PROGRESS_KEY,
+  type SessionScopeProgress,
   type SessionOwnership,
 } from './session-directory.js';
 import { deleteSessionIndexRow } from './session-embeddings.js';
 
-export const SESSION_SCOPE_PROGRESS_KEY = 'session_scope_classification';
-
 /** Sessions classified per write transaction. */
 export const CLASSIFICATION_PAGE_SESSIONS = 64;
-
-export interface SessionScopeProgress {
-  as_of: string;
-  /**
-   * `pending`: unclassified indexed sessions remain while the store is readable (the transient
-   * search wrapper applies). `complete`: none remain. `source_unreadable` / `source_unknown`: the
-   * pass could not read / identify this store; `evidence_unavailable`: the expected tenure
-   * evidence could not be read, so nothing was classified (audit M-E1). In those three states
-   * the remaining stock is status-only, no wrapper.
-   */
-  state: 'pending' | 'complete' | 'source_unreadable' | 'source_unknown' | 'evidence_unavailable';
-  pending_sessions: number;
-  /** This pass's outcomes. */
-  admitted: number;
-  withheld: number;
-  source_absent: number;
-  reexamined: number;
-  /**
-   * The evidence digest whose pass FINISHED, re-examination of this store's withheld rows
-   * included; null before any pass finished. Published only when that work is done, so an
-   * interrupted pass is resumed, never mistaken for done (audit M-E2).
-   */
-  evidence_digest: string | null;
-  /** The digest of a pass started and not yet finished (absent once it finishes). */
-  attempt_digest?: string;
-  federation: string;
-  error?: string;
-}
 
 export interface ClassificationResult {
   examined: number;
@@ -97,12 +70,6 @@ export function evidenceDigest(ownership: SessionOwnership): string {
     uuid: evidence.projectUuid, current: evidence.currentKey, own: [...evidence.ownKeys].sort(), occupancy,
     source: ownership.sourceKey,
   })).digest('hex').slice(0, 16);
-}
-
-export function readScopeProgress(samsDb: Database): SessionScopeProgress | null {
-  const row = getOnce<{ value: string }>(samsDb, 'SELECT value FROM project_meta WHERE key = ?', SESSION_SCOPE_PROGRESS_KEY);
-  if (!row) return null;
-  return JSON.parse(row.value) as SessionScopeProgress;
 }
 
 function writeScopeProgress(samsDb: Database, progress: SessionScopeProgress): void {

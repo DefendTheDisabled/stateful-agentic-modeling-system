@@ -24,7 +24,8 @@ import { startEmbeddingNotice, semanticUnavailableFor } from '../embedding/visib
 import { recordQueryEmbeddingMiss } from '../core/embedding-operational-log.js';
 import type { VectorSpace } from '../embedding/vector-space.js';
 import { requestSpaceId } from '../embedding/space-readers.js';
-import { activeReadSpace, defaultReaderSpaceResolver, type ReaderSpaceResolver } from '../embedding/space-readers.js';
+import { defaultReaderSpaceResolver } from '../embedding/space-query.js';
+import { activeReadSpace, type ReaderSpaceResolver } from '../embedding/space-readers.js';
 import { selectCollaborators } from './collaborators.js';
 import { keyOf } from '../core/agent-key.js';
 import { displayEntryId } from './formatting.js';

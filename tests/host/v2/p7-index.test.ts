@@ -8,7 +8,8 @@ import { migratedDb, arrange, fakeVector, Q, fake8b, resolverFor, longText } fro
 import { ensureSessionFTS } from '../../session/session-test-helpers.js';
 import { v2Database, seedSession, seedMessage } from './fixtures/v2-db.js';
 import { IndexSource } from '../../../src/host/v2/session-index-source.js';
-import { createSessionIndexer, indexProgress, indexStatus, P7_KEY } from '../../../src/host/v2/session-index.js';
+import { createSessionIndexer, indexProgress, indexStatus } from '../../../src/host/v2/session-index.js';
+import { P7_KEY } from '../../../src/session/session-index-progress.js';
 import { searchIndexedSessions } from '../../../src/host/v2/session-index-search.js';
 import { sessionSearchDetailed } from '../../../src/session/session-access.js';
 import { Activation } from '../../../src/host/v2/activation.js';

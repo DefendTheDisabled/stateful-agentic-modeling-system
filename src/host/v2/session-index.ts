@@ -22,36 +22,12 @@ import { nudgeDrains } from '../../write/embedding-route.js';
 import { canStoreInto } from '../../embedding/vector-space.js';
 import { samsDebug } from '../../core/debug.js';
 
-export const P7_KEY = 'session_v2_index';
-
-export interface IndexProgress {
-  version: 1;
-  state: 'reconciling' | 'reconciled' | 'unavailable';
-  source: string;
-  epoch: string;
-  retired_chunks: number;
-  no_readable_text_match: number;
-  absent_session_chunks: number;
-  error?: string;
-  generation?: string;
-  excluded?: Record<string, string>;
-}
+import { P7_KEY, readIndexProgress, type IndexProgress } from '../../session/session-index-progress.js';
 
 export function indexProgress(db: Database): IndexProgress | null {
   try {
-    const p = JSON.parse(
-      db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key=?').get(P7_KEY)?.value ?? 'null',
-    );
-    if (
-      !(
-        p?.version === 1
-        && ['reconciling', 'reconciled', 'unavailable'].includes(p.state)
-        && typeof p.source === 'string'
-        && typeof p.epoch === 'string'
-      )
-    )
-      return null;
-    p.excluded = { ...p.excluded };
+    const p = readIndexProgress(db);
+    if (!p) return null;
     // An address is not a generation. This witnesses other-store writers only;
     // same-path fallback needs the runbook reset.
     if (p.state === 'reconciled')

@@ -2,7 +2,8 @@
 import { Database as SqliteDatabase, type Database } from 'bun:sqlite';
 import type { EmbeddingProvider, StatusInput, ProjectStatusReport, StatusHostView, SessionIndexRunHealth, SessionScopeStatus } from '../types.js';
 import { catalogShape, getOnce } from '../session/session-directory.js';
-import { countUnclassifiedSessions, readScopeProgress } from '../session/session-classification.js';
+import { countUnclassifiedSessions } from '../session/session-classification.js';
+import { readScopeProgress } from '../session/session-directory.js';
 import { ENTRY_TYPES } from '../types.js';
 import { MAINTENANCE_INTERVAL } from '../constants.js';
 import { startFitStatus } from '../injection/start-fit.js';

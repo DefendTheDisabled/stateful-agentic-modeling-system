@@ -12,7 +12,6 @@ import type { Database } from 'bun:sqlite';
 import type { EmbeddingProvider } from '../types.js';
 import { LEGACY_CONSUMER_TABLES, type VectorConsumer } from '../core/vector-switch-schema.js';
 import { consumerFamilies, readVectorConsumer } from './space-families.js';
-import { providerForSpace } from './space-query.js';
 import { calibrationForSpace, type SpaceCalibration } from './space-calibration.js';
 import { LLAMA_SPACES, QWEN3_8B_SPACE, type MeaningSkipReason } from './vector-space.js';
 import { mixedScopeSpace, type ScopeSpaceRecord } from '../core/scope-space.js';
@@ -20,10 +19,6 @@ import { mixedScopeSpace, type ScopeSpaceRecord } from '../core/scope-space.js';
 /** Same shape as the drains' resolver (lifecycle/space-migration.ts); injectable for tests. */
 export type ReaderSpaceResolver = (spaceId: string) =>
   { readonly provider: EmbeddingProvider } | { readonly provider: null; readonly reason: MeaningSkipReason };
-export function defaultReaderSpaceResolver(base: EmbeddingProvider): ReaderSpaceResolver {
-  return spaceId => providerForSpace(base, spaceId);
-}
-
 export type RequestSpace = 'qwen3-8b' | 'nomic' | `Qwen3-Embedding-${string}/q8_0/tq1@${string}`;
 /** Keep the incumbent request tag for compatibility; every other model carries its FULL ID. */
 function requestForId(id: string | null | undefined): RequestSpace {

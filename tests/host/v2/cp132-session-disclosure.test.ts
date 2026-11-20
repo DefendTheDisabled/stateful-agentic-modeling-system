@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import type { SAMSPluginState } from '../../../src/plugin/index.js';
 import { openFederation, registerProject } from '../../../src/core/federation.js';
 import { searchIndexedSessions, IndexNotReady } from '../../../src/host/v2/session-index-search.js';
-import { P7_KEY } from '../../../src/host/v2/session-index.js';
+import { P7_KEY } from '../../../src/session/session-index-progress.js';
 import { bindSessionSource, certifySession, directoryKey } from '../../../src/session/session-directory.js';
 import { indexNormalizedSessionMessage } from '../../../src/session/session-embeddings.js';
 import { bindDatabaseAdmission } from '../../../src/core/remote-admission.js';

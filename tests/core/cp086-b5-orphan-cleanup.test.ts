@@ -17,7 +17,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { applySchema, applyVecSchema } from '../../src/core/schema.js';
 import { applyConnectionPragmas, loadExtensions } from '../../src/core/database.js';
-import { sessionSearch, SESSION_SCOPE_OVERFETCH } from '../../src/session/session-access.js';
+import { sessionSearch } from '../../src/session/session-access.js';
+import { SESSION_SCOPE_OVERFETCH } from '../../src/session/session-search-snapshot.js';
 import { certifyTestSessions } from '../session/session-test-helpers.js';
 import {
   cleanupSessionIndexOrphans,

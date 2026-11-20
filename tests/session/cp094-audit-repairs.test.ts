@@ -42,12 +42,8 @@ import {
   SESSION_EMBEDDING_CURSOR_KEY,
 } from '../../src/session/session-embeddings.js';
 import { createSessionIndexRunner, SESSION_INDEX_LAST_RUN_KEY, type SessionIndexRunSummary } from '../../src/session/session-index-run.js';
-import {
-  classifyIndexedSessionsSliced,
-  evidenceDigest,
-  readScopeProgress,
-  SESSION_SCOPE_PROGRESS_KEY,
-} from '../../src/session/session-classification.js';
+import { classifyIndexedSessionsSliced, evidenceDigest } from '../../src/session/session-classification.js';
+import { readScopeProgress, SESSION_SCOPE_PROGRESS_KEY } from '../../src/session/session-directory.js';
 import * as sessionDirectory from '../../src/session/session-directory.js';
 import {
   bindSessionSource,

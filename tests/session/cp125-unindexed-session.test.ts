@@ -7,7 +7,7 @@ import { sessionSearchDetailed } from '../../src/session/session-access.js';
 import * as scope from '../../src/core/search-scope.js';
 import * as vec0Nearest from '../../src/embedding/vec0-nearest.js';
 import * as directory from '../../src/session/session-directory.js';
-import { SESSION_SCOPE_PROGRESS_KEY } from '../../src/session/session-classification.js';
+import { SESSION_SCOPE_PROGRESS_KEY } from '../../src/session/session-directory.js';
 import { prepareDocumentForSpace } from '../../src/embedding/text-preparation.js';
 import { QWEN3_8B_ATTRIBUTION } from '../../src/embedding/vector-space.js';
 import { drainSpaceFamilies } from '../../src/lifecycle/space-migration.js';

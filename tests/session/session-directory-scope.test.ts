@@ -16,19 +16,10 @@ import {
   SESSION_EMBEDDING_CURSOR_KEY,
   SESSION_EMBEDDING_CURSOR_ID_KEY,
 } from '../../src/session/session-embeddings.js';
-import {
-  sessionList,
-  sessionInfo,
-  sessionSearchDetailed,
-  readOwnSessionIds,
-  readIndexScope,
-  type SessionScopeVariant,
-} from '../../src/session/session-access.js';
-import {
-  classifyIndexedSessionsSliced,
-  readScopeProgress,
-  SESSION_SCOPE_PROGRESS_KEY,
-} from '../../src/session/session-classification.js';
+import { sessionList, sessionInfo, sessionSearchDetailed, readOwnSessionIds } from '../../src/session/session-access.js';
+import { readIndexScope, type SessionScopeVariant } from '../../src/session/session-search-snapshot.js';
+import { classifyIndexedSessionsSliced } from '../../src/session/session-classification.js';
+import { readScopeProgress, SESSION_SCOPE_PROGRESS_KEY } from '../../src/session/session-directory.js';
 import {
   bindSessionSource,
   directoryKey,
