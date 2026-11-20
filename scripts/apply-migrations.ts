@@ -43,7 +43,7 @@
 
 import { Database } from 'bun:sqlite';
 import { statSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import {
   openExistingDatabase,
   applyConnectionPragmas,
@@ -303,15 +303,17 @@ try {
   // Step 5 — only now may anything mutate.
   applyConnectionPragmas(db);
 
-  // Step 6 — release item D: when a migration is due, back the database up first, beside it in backups/, in the
-  // shared format (lifecycle/premigration-backup.ts; its only write to the database is the record of that file).
+  // Step 6 — release item D: when a migration is due, back the database up first, in the shared format
+  // (lifecycle/premigration-backup.ts; its only write to the database is the record of that file).
   // This process is the operator's, so the copy runs here. A failed backup migrates nothing.
   const pending = pendingMigrationStep(db);
   if (pending) {
-    const backupDir = join(dirname(target), 'backups');
+    // A project database (<project>/.state/sams.db) uses its project's own backup folder, as SAMS does; any other
+    // file uses a backups/ folder beside it (with the per-project subfolder resolveBackupDir adds there).
+    const inProject = basename(dirname(target)) === '.state';
+    const config = premigrationBackupConfig(inProject ? null : join(dirname(target), 'backups'));
     try {
-      const backup = await performBackup(db, 0, premigrationBackupConfig(backupDir), dirname(dirname(target)), vecLoaded,
-        true, { premigration: pending });
+      const backup = await performBackup(db, 0, config, dirname(dirname(target)), vecLoaded, true, { premigration: pending });
       if (!backup) throw new Error('the backup step returned no file');
       console.log(`pre-migration backup: ${backup.path}`);
     } catch (err) {

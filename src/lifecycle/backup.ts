@@ -25,8 +25,9 @@
 
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, readdirSync, unlinkSync, statSync, statfsSync, renameSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import * as zlib from 'node:zlib';
+import { createHash } from 'node:crypto';
 import { samsDebug } from '../core/debug.js';
 import {
   BACKUP_SESSION_INTERVAL,
@@ -108,14 +109,16 @@ export function describeSize(bytes: number): string {
 }
 
 /**
- * Free space a pre-migration backup needs in its folder while it is made: the database and its write-ahead log (the
- * VACUUM INTO copy holds at most their live pages), plus a margin for the cleaned copy's own rebuild. The finished
- * file is smaller.
+ * Free space a backup needs in its folder while it is made (design review K-05): the whole database and its
+ * write-ahead log, which the VACUUM INTO copy holds at most the live pages of, plus a margin for the cleaned copy's
+ * own VACUUM journal and compressed file. The finished file is smaller. Not counted: the VACUUM's temporary store,
+ * which SQLite keeps in the system temporary folder, and the live write-ahead log's growth while the copy holds its
+ * read snapshot, when that log is on another drive.
  */
-export function premigrationSpaceNeeded(dbPath: string): number {
+export function backupSpaceNeeded(dbPath: string): number {
   let bytes = 0;
   for (const path of [dbPath, `${dbPath}-wal`]) { try { bytes += statSync(path).size; } catch { /* absent */ } }
-  return bytes + Math.max(64 * 1024 ** 2, Math.ceil(bytes / 10));
+  return bytes + Math.max(128 * 1024 ** 2, Math.ceil(bytes * 0.15));
 }
 
 /** Test seam: the free bytes a folder reports. */
@@ -162,9 +165,62 @@ function formatDateCompact(): string {
   return new Date().toISOString().slice(0, 10).replace(/-/g, '');
 }
 
-/** Resolve backup directory from config and project root */
-function resolveBackupDir(config: BackupConfig, projectRoot: string): string {
-  return config.backupPath ?? join(projectRoot, '.state', 'backups');
+/**
+ * The folder a project's backups go to (release item D, design review K-12). By default the project's own
+ * `.state/backups`. A configured `backup_path` may be shared by several projects, so each project gets its own
+ * folder under it, named by its project UUID (or, lacking one, a digest of its root path): one project's backups can
+ * never replace or rotate away another's. `scripts/restore-backup.ts` resolves the same folder.
+ */
+export function resolveBackupDir(config: BackupConfig, projectRoot: string, projectUuid?: string | null): string {
+  if (!config.backupPath) return join(projectRoot, '.state', 'backups');
+  return join(config.backupPath, backupNamespace(projectRoot, projectUuid));
+}
+
+/** The per-project folder name under a configured `backup_path`. */
+export function backupNamespace(projectRoot: string, projectUuid?: string | null): string {
+  if (projectUuid && /^[A-Za-z0-9-]{8,64}$/.test(projectUuid)) return projectUuid;
+  const key = resolve(projectRoot).replace(/[\\/]+/g, '/');
+  return `project-${createHash('sha256').update(process.platform === 'win32' ? key.toLowerCase() : key).digest('hex').slice(0, 16)}`;
+}
+
+/** UTC time for a file name: `YYYYMMDDTHHMMSSmmmZ` (milliseconds kept, so names taken the same second differ). */
+function fileTime(at: number): string {
+  return new Date(at).toISOString().replace(/[-:.]/g, '');
+}
+
+/**
+ * `sams-backup-<UTC time>-s<session index>-<random>.db` (design review K-01). The publication time leads, so the
+ * name orders backups by when they were made; the earlier `sams-backup-<session index>-<date>` form ordered them by a
+ * session index that a resumed session keeps low. The random part keeps two jobs of the same millisecond apart.
+ */
+export function periodicBackupFileName(sessionIndex: number, at: number): string {
+  return `${BACKUP_FILE_PREFIX}${fileTime(at)}-s${sessionIndex}-${Math.random().toString(36).slice(2, 8)}.db`;
+}
+
+/**
+ * Sort key of a backup file name by when it was made, or null for a name this build cannot date (never rotated).
+ * Current names carry their UTC time. The earlier periodic form carries only a day, ordered here by that day and then
+ * by session index, before any current name of the same day: imperfect for same-day files of a resumed session,
+ * and the best those names allow.
+ */
+export function backupOrderKey(name: string): string | null {
+  const stem = name.replace(/\.db(\.br)?$/, '');
+  let match = /^sams-backup-(\d{8})T(\d{9})Z-s\d+-[a-z0-9]+$/.exec(stem);
+  if (match) return `${match[1]}T${match[2]}`;
+  match = /^sams-premigration-(\d{8})T(\d{6})Z-v\d+-v\d+$/.exec(stem);
+  if (match) return `${match[1]}T${match[2]}000`;
+  match = /^sams-backup-(\d{6})-(\d{8})$/.exec(stem);
+  if (match) return `${match[2]}L${match[1]}`;
+  return null;
+}
+
+/** Backup file names in the order they were made, oldest first; names this build cannot date are left out. */
+export function sortBackupNames(names: readonly string[]): string[] {
+  return names
+    .map(name => ({ name, key: backupOrderKey(name) }))
+    .filter((item): item is { name: string; key: string } => item.key !== null)
+    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : a.name < b.name ? -1 : 1))
+    .map(item => item.name);
 }
 
 /** Federation backups live under `<federationRoot>/.sams/backups`. */
@@ -548,7 +604,10 @@ export async function performBackup(
     return null;
   }
 
-  const backupDir = resolveBackupDir(config, projectRoot);
+  // K-12: under a configured backup_path, this project's own folder.
+  let projectUuid: string | null = null;
+  try { projectUuid = getMetaValue(db, 'project_uuid'); } catch { /* no project_meta: the root-path digest names it */ }
+  const backupDir = resolveBackupDir(config, projectRoot, projectUuid);
 
   // Ensure backup directory exists
   if (!existsSync(backupDir)) {
@@ -565,9 +624,7 @@ export async function performBackup(
   removeAgedBackupTemps(backupDir, BACKUP_FILE_PREFIX, protectedIds, now);
   removeAgedBackupTemps(backupDir, PREMIGRATION_BACKUP_PREFIX, protectedIds, now);
 
-  const filename = premigration
-    ? premigrationBackupFileName(premigration, now)
-    : `${BACKUP_FILE_PREFIX}${String(sessionIndex).padStart(6, '0')}-${formatDateCompact()}.db`;
+  const filename = premigration ? premigrationBackupFileName(premigration, now) : periodicBackupFileName(sessionIndex, now);
   const backupPath = join(backupDir, filename);
 
   // Job id in the temp name prevents concurrent-backup races
@@ -579,13 +636,17 @@ export async function performBackup(
   unlinkQuiet(brTmpPath);
 
   try {
-    if (premigration) {
-      // Refuse in plain words rather than fill the disk: the copy is about as large as the database.
-      const needed = premigrationSpaceNeeded(db.filename);
-      const free = freeBytes(backupDir);
-      if (free < needed) {
-        throw new Error(`not enough free space in ${backupDir}: about ${describeSize(needed)} needed, ${describeSize(free)} free`);
-      }
+    // Refuse in plain words rather than fill the disk (K-05): every backup first copies the whole database. A
+    // folder whose free space cannot be read is not refused: the copy then fails on its own if space runs out, and
+    // its temp is removed (a pre-migration backup's read-back still has to pass).
+    const needed = backupSpaceNeeded(db.filename);
+    let free = Number.POSITIVE_INFINITY;
+    try { free = freeBytes(backupDir); } catch (err) {
+      samsDebug.warn('backup', 'Free space could not be read; backing up without the space check', {
+        dir: backupDir, error: err instanceof Error ? err.message : String(err) });
+    }
+    if (free < needed) {
+      throw new Error(`not enough free space in ${backupDir}: about ${describeSize(needed)} needed, ${describeSize(free)} free`);
     }
 
     // CP-027 audit F4: Capture change counter BEFORE snapshot to prevent drift
@@ -761,7 +822,7 @@ export async function performBackup(
     step('after_metadata');
 
     // 6. Enforce rotation
-    const deleted = await enforceRotation(backupDir, config.maxCount);
+    const deleted = await enforceRotation(backupDir, config.maxCount, basename(finalPath));
     if (deleted.length > 0) {
       samsDebug.info('backup', 'Rotation enforcement — old backups deleted', { count: deleted.length, files: deleted });
     }
@@ -842,22 +903,21 @@ export async function checkCalendarCeiling(
 // ─── Rotation ───────────────────────────────────────────────
 
 /**
- * Enforce rotation limit: delete oldest backup files exceeding maxCount.
- * Returns list of deleted filenames.
+ * Enforce rotation limit: delete the oldest periodic backups beyond maxCount, oldest by when each was made
+ * (sortBackupNames; design review K-01), never `justWritten`, and never a file whose name this build cannot date.
+ * Pre-migration backups are not counted (prunePremigrationBackups keeps those). Returns list of deleted filenames.
  */
-export async function enforceRotation(backupDir: string, maxCount: number): Promise<string[]> {
+export async function enforceRotation(backupDir: string, maxCount: number, justWritten?: string): Promise<string[]> {
   // CP-027 audit F10: Clamp invalid maxCount
   if (maxCount <= 0) return [];
   if (!existsSync(backupDir)) return [];
 
-  const files = readdirSync(backupDir);
-  const backupFiles = files
-    .filter(f => f.startsWith('sams-backup-') && (f.endsWith('.db.br') || f.endsWith('.db')))
-    .sort(); // Lexicographic = chronological (6-digit zero-padded session index)
+  const backupFiles = sortBackupNames(readdirSync(backupDir)
+    .filter(f => f.startsWith(BACKUP_FILE_PREFIX) && (f.endsWith('.db.br') || f.endsWith('.db'))));
 
   if (backupFiles.length <= maxCount) return [];
 
-  const toDelete = backupFiles.slice(0, backupFiles.length - maxCount);
+  const toDelete = backupFiles.slice(0, backupFiles.length - maxCount).filter(f => f !== justWritten);
   const deleted: string[] = [];
 
   for (const f of toDelete) {

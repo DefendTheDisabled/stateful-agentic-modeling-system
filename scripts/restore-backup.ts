@@ -37,6 +37,8 @@ import * as zlib from 'node:zlib';
 import { prepareRestore, publishRestore } from './restore-steps.js';
 import { getMigrationManifest } from '../src/core/migrations.js';
 import { stampManifestProblem } from '../src/core/stamp-check.js';
+import { getDefaultBackupConfig, resolveBackupDir as sharedBackupDir, sortBackupNames } from '../src/lifecycle/backup.js';
+import { hostXdgDir } from '../src/plugin/config.js';
 
 // ─── Argument Parsing ───────────────────────────────────────
 
@@ -52,6 +54,8 @@ interface Args {
   verifyFilename: string | null;
   noSafetyCopy: boolean;
   confirmClosed: boolean;
+  /** Release item D (K-12): the folder holding this project's backups, when it is not where SAMS would look. */
+  backupDir: string | null;
   help: boolean;
 }
 
@@ -67,6 +71,7 @@ function parseArgs(): Args {
     verifyFilename: null,
     noSafetyCopy: false,
     confirmClosed: false,
+    backupDir: null,
     help: false,
   };
 
@@ -97,6 +102,9 @@ function parseArgs(): Args {
       case '--confirm-closed':
         result.confirmClosed = true;
         break;
+      case '--backup-dir':
+        result.backupDir = args[++i] ?? '';
+        break;
       case '--help':
       case '-h':
         result.help = true;
@@ -124,7 +132,10 @@ Options:
                        workspace whose .sams/federation.db is the target and whose
                        .sams/backups holds the backups. No walk; no fallback to --project,
                        the current directory, installation config or another marker.
-  --backup <filename>  Backup file to restore (in .state/backups/ or .sams/backups/)
+  --backup <filename>  Backup file to restore (in the project's backup folder, or .sams/backups/)
+  --backup-dir <folder>
+                       The folder holding this project's backups, when it is not the one SAMS uses
+                       (.state/backups, or this project's folder under a configured backup_path)
   --list               List available backups with metadata
   --verify <filename>  Verify backup integrity without restoring
   --no-safety-copy     Skip creating pre-restore safety copy (not recommended)
@@ -139,8 +150,8 @@ of the workspace.
 
 Examples:
   bun run sams/scripts/restore-backup.ts --list
-  bun run sams/scripts/restore-backup.ts --backup sams-backup-000142-20260418.db.br
-  bun run sams/scripts/restore-backup.ts --verify sams-backup-000142-20260418.db.br
+  bun run sams/scripts/restore-backup.ts --backup sams-backup-20260418T153012345Z-s142-k3x9qa.db.br
+  bun run sams/scripts/restore-backup.ts --verify sams-backup-20260418T153012345Z-s142-k3x9qa.db.br
   bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --backup federation-backup-20260418.db.br
   bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --list
   bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --verify federation-backup-20260418.db.br
@@ -189,8 +200,48 @@ function assertBackupFileName(name: string, backupDir: string): void {
   }
 }
 
-function resolveBackupDir(projectPath: string): string {
-  return join(projectPath, '.state', 'backups');
+/**
+ * The last `backup_path` the sams.json layers set, read the way SAMS layers them (installation, OPENCODE_CONFIG_DIR,
+ * project), without the rest of configuration resolution (which probes the GPU). Null when none sets it.
+ */
+function configuredBackupPath(projectPath: string): { path: string; source: string } | null {
+  const layers = [join(hostXdgDir('config', process.env), 'opencode', 'sams.json'),
+    process.env.OPENCODE_CONFIG_DIR ? join(process.env.OPENCODE_CONFIG_DIR, 'sams.json') : null, join(projectPath, 'sams.json')];
+  let found: { path: string; source: string } | null = null;
+  for (const file of layers) {
+    if (!file || !existsSync(file)) continue;
+    try {
+      const value = (JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>).backup_path;
+      if (typeof value === 'string' && value.length > 0) found = { path: value, source: file };
+      else if (value === null) found = null;
+    } catch { /* an unreadable layer is skipped, as SAMS skips it */ }
+  }
+  return found;
+}
+
+/** The project's UUID from its live database, read-only; null when the database or the key cannot be read. */
+function liveProjectUuid(projectPath: string): string | null {
+  const path = resolveDbPath(projectPath);
+  if (!existsSync(path)) return null;
+  try {
+    const db = new Database(path, { readonly: true });
+    try {
+      const statement = db.prepare("SELECT value FROM project_meta WHERE key = 'project_uuid'");
+      try { return (statement.get() as { value: string } | null)?.value ?? null; } finally { statement.finalize(); }
+    } finally { db.close(); }
+  } catch { return null; }
+}
+
+/**
+ * The folder SAMS writes this project's backups to (release item D, design review K-12): `--backup-dir` when given;
+ * else, when a `backup_path` is configured, this project's own subfolder under it; else `<project>/.state/backups`.
+ */
+function resolveBackupDir(projectPath: string, explicit: string | null): { dir: string; note: string } {
+  if (explicit) return { dir: resolve(explicit), note: 'from --backup-dir' };
+  const configured = configuredBackupPath(projectPath);
+  if (!configured) return { dir: join(projectPath, '.state', 'backups'), note: "the project's own backup folder" };
+  const dir = sharedBackupDir({ ...getDefaultBackupConfig(), backupPath: configured.path }, projectPath, liveProjectUuid(projectPath));
+  return { dir, note: `this project's folder under backup_path (set in ${configured.source}); if your backups are elsewhere, pass --backup-dir` };
 }
 
 function resolveDbPath(projectPath: string): string {
@@ -229,9 +280,12 @@ function listBackups(backupDir: string, federation: boolean): void {
 
   // Project backups: the periodic ones and those taken before a migration (sams-premigration-<time>-v<from>-v<to>).
   const prefixes = federation ? ['federation-backup-'] : ['sams-backup-', 'sams-premigration-'];
-  const files = readdirSync(backupDir)
-    .filter(f => prefixes.some(prefix => f.startsWith(prefix)) && (f.endsWith('.db.br') || f.endsWith('.db')))
-    .sort();
+  const names = readdirSync(backupDir)
+    .filter(f => prefixes.some(prefix => f.startsWith(prefix)) && (f.endsWith('.db.br') || f.endsWith('.db')));
+  // Oldest first, by when each was made (K-01): a project's names do not sort that way as text. Names this build
+  // cannot date follow, by name.
+  const dated = federation ? [] : sortBackupNames(names);
+  const files = [...dated, ...names.filter(name => !dated.includes(name)).sort()];
 
   if (files.length === 0) {
     console.log('No backup files found.');
@@ -468,6 +522,9 @@ if (args.help) {
 if (args.federationRoot !== null && !args.federation) {
   fail('--federation-root is only valid with --federation.');
 }
+if (args.backupDir !== null && (args.federation || args.backupDir.length === 0)) {
+  fail(args.federation ? '--backup-dir is not valid with --federation.' : '--backup-dir needs a folder.');
+}
 
 // CP-stm-094 C: one resolution, before any target access. A federation operation uses only the
 // explicit endpoint; project operations keep their existing routing.
@@ -483,7 +540,9 @@ if (args.federation) {
     if (name !== null) assertBackupFileName(name, backupDir);
   }
 } else {
-  backupDir = resolveBackupDir(args.projectPath);
+  const resolved = resolveBackupDir(args.projectPath, args.backupDir);
+  backupDir = resolved.dir;
+  console.log(`Backup folder: ${backupDir} (${resolved.note})`);
   dbPath = resolveDbPath(args.projectPath);
 }
 

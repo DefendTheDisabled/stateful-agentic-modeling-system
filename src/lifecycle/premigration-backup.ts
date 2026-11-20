@@ -26,7 +26,7 @@ import { join, resolve } from 'node:path';
 import { getMigrationManifest } from '../core/migrations.js';
 import { samsDebug } from '../core/debug.js';
 import { SAMSError } from '../errors.js';
-import { describeSize, getDefaultBackupConfig, PREMIGRATION_BACKUP_PREFIX, premigrationSpaceNeeded, type BackupConfig,
+import { backupSpaceNeeded, describeSize, getDefaultBackupConfig, PREMIGRATION_BACKUP_PREFIX, type BackupConfig,
   type PremigrationStep } from './backup.js';
 import { launchBackupJob, type BackupLaunchRequest } from './backup-launcher.js';
 
@@ -48,7 +48,10 @@ export function premigrationBackupConfig(backupPath?: string | null): BackupConf
   return { ...getDefaultBackupConfig(), enabled: true, backupPath: backupPath ?? null };
 }
 
-/** The folder a database's pre-migration backups go to: the periodic backups' folder. */
+/**
+ * The folder to name in a message: the project's own backup folder, or a configured `backup_path` (under which the
+ * backup job uses this project's own subfolder; resolveBackupDir). The job reports the exact path it wrote.
+ */
 export function premigrationBackupDir(config: BackupConfig, projectRoot: string): string {
   return config.backupPath ?? join(projectRoot, '.state', 'backups');
 }
@@ -173,7 +176,7 @@ export class PremigrationBackupError extends SAMSError {
   constructor(readonly dbPath: string, readonly step: PremigrationStep, readonly backupDir: string, readonly reason: string) {
     super('MIGRATION_BACKUP_FAILED', `SAMS did not upgrade ${dbPath} from schema ${step.fromVersion} to ${step.toVersion}. `
       + `SAMS backs a database up before it upgrades it, and that backup failed: ${reason}. Nothing was changed. While `
-      + `it is made, the backup needs about ${describeSize(premigrationSpaceNeeded(dbPath))} free in ${backupDir} `
+      + `it is made, the backup needs about ${describeSize(backupSpaceNeeded(dbPath))} free in ${backupDir} `
       + '(the finished file is smaller). Free that space, or set "backup_path" in sams.json to a folder on another '
       + 'drive, then start SAMS again.');
     this.name = 'PremigrationBackupError';

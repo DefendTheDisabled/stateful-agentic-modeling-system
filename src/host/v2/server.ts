@@ -27,7 +27,7 @@ import type { PluginOptionName } from './rpc.js';
 import { sessionDatabase } from './session-db.js';
 import { createSessionIndexer, indexStatus } from './session-index.js';
 import type { SessionIndexRunner } from '../../session/session-index-run.js';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { backupBeforeMigration, migrationStepFrom, premigrationBackupConfig, premigrationBackupDir,
   PremigrationBackupError, prunePremigrationBackups } from '../../lifecycle/premigration-backup.js';
 
@@ -112,10 +112,12 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     const migration = migrationStepFrom(projectVersion);
     const backupConfig = premigrationBackupConfig(host.resolvedConfig.backup_path);
     const backupDir = premigrationBackupDir(backupConfig, paths.project);
+    let backupFolder: string | undefined;
     if (migration) {
       const backup = await backupBeforeMigration({ dbPath: projectDb, projectRoot: paths.project, step: migration,
         config: backupConfig, owner: activation.owner, signal: activation.abort.signal, lifetime: host.backupLifetime });
       if (!backup.ok) throw new PremigrationBackupError(projectDb, migration, backupDir, backup.reason);
+      backupFolder = dirname(backup.path);
       sink('premigration-backup', { path: backup.path, sizeBytes: backup.sizeBytes, ...migration });
     }
     const state = initializePlugin({ projectPath: paths.project, environment: paths.environment,
@@ -126,7 +128,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     activation.own(`runtime:${state.dbPath}`, () => shutdownPlugin(state));
     // initializePlugin throws when a migration fails, so this runs only once the upgrade has completed. Asynchronous
     // file operations, not awaited: setup does not wait for old copies to go.
-    if (migration) void prunePremigrationBackups(backupDir);
+    if (backupFolder) void prunePremigrationBackups(backupFolder);
     const indexer=createSessionIndexer(state,activation,()=>bulk.get()); Object.assign(nativeRunner!,indexer);
     if (roots.contained) for (const db of [state.db, state.readDb, state.internalDb, state.federationDb, state.federationReadDb]) {
       if (db) bindDatabaseAdmission(db, roots.admit);
