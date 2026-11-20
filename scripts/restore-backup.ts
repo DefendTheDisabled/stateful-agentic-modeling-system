@@ -35,6 +35,8 @@ import { basename, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as zlib from 'node:zlib';
 import { prepareRestore, publishRestore } from './restore-steps.js';
+import { getMigrationManifest } from '../src/core/migrations.js';
+import { stampManifestProblem } from '../src/core/stamp-check.js';
 
 // ─── Argument Parsing ───────────────────────────────────────
 
@@ -225,9 +227,10 @@ function listBackups(backupDir: string, federation: boolean): void {
     return;
   }
 
-  const prefix = federation ? 'federation-backup-' : 'sams-backup-';
+  // Project backups: the periodic ones and those taken before a migration (sams-premigration-<time>-v<from>-v<to>).
+  const prefixes = federation ? ['federation-backup-'] : ['sams-backup-', 'sams-premigration-'];
   const files = readdirSync(backupDir)
-    .filter(f => f.startsWith(prefix) && (f.endsWith('.db.br') || f.endsWith('.db')))
+    .filter(f => prefixes.some(prefix => f.startsWith(prefix)) && (f.endsWith('.db.br') || f.endsWith('.db')))
     .sort();
 
   if (files.length === 0) {
@@ -236,9 +239,9 @@ function listBackups(backupDir: string, federation: boolean): void {
   }
 
   console.log(`\nAvailable backups (${files.length} files):`);
-  console.log('─'.repeat(80));
-  console.log(`${'Filename'.padEnd(48)} ${'Format'.padStart(8)} ${'Size'.padStart(10)} ${'Modified'.padStart(12)}`);
-  console.log('─'.repeat(80));
+  console.log('─'.repeat(88));
+  console.log(`${'Filename'.padEnd(56)} ${'Format'.padStart(8)} ${'Size'.padStart(10)} ${'Modified'.padStart(12)}`);
+  console.log('─'.repeat(88));
 
   for (const file of files) {
     const fullPath = join(backupDir, file);
@@ -247,18 +250,47 @@ function listBackups(backupDir: string, federation: boolean): void {
       const sizeKB = (stat.size / 1024).toFixed(1) + ' KB';
       const modified = stat.mtime.toISOString().slice(0, 10);
       const format = file.endsWith('.db.br') ? '[brotli]' : '[raw]';
-      console.log(`${file.padEnd(48)} ${format.padStart(8)} ${sizeKB.padStart(10)} ${modified.padStart(12)}`);
+      console.log(`${file.padEnd(56)} ${format.padStart(8)} ${sizeKB.padStart(10)} ${modified.padStart(12)}`);
     } catch {
-      console.log(`${file.padEnd(48)} ${'[error]'.padStart(8)} ${'N/A'.padStart(10)} ${'N/A'.padStart(12)}`);
+      console.log(`${file.padEnd(56)} ${'[error]'.padStart(8)} ${'N/A'.padStart(10)} ${'N/A'.padStart(12)}`);
     }
   }
 
-  console.log('─'.repeat(80));
+  console.log('─'.repeat(88));
+}
+
+// ─── Schema Check ───────────────────────────────────────────
+
+/**
+ * Whether this SAMS build can open the backup once restored (release item D): a project backup's migration stamps
+ * must be an unbroken run of this build's manifest from version 1, names included. An older run is fine (SAMS backs
+ * it up and migrates it at its next start); a newer, foreign or skipped stamp would leave SAMS refusing the restored
+ * database, after the live one was already replaced. A federation database carries no stamps, as SAMS admits it.
+ * Returns null when the backup fits, or the problem.
+ */
+function schemaProblem(db: Database, federation: boolean): { problem: string | null; version: string } {
+  // Finalized statements: an unfinalized one keeps the file open after the connection closes.
+  const all = <T>(sql: string): T[] => {
+    const statement = db.prepare(sql);
+    try { return statement.all() as T[]; } finally { statement.finalize(); }
+  };
+  // No stamp table, or no stamp: nothing to check, as before (SAMS treats such a file as not yet migrated).
+  if (all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").length === 0) {
+    return { problem: null, version: 'none (no schema_migrations table)' };
+  }
+  const stamps = all<{ version: number; name: string }>('SELECT version, name FROM schema_migrations ORDER BY version');
+  if (federation) {
+    return stamps.length === 0 ? { problem: null, version: 'none (federation)' }
+      : { problem: `a federation database carries no migration stamps, and this one has ${stamps.length}`, version: 'N/A' };
+  }
+  const top = stamps.at(-1);
+  const version = top ? `${top.version} (${top.name}); this SAMS build: ${getMigrationManifest().at(-1)!.version}` : 'none';
+  return { problem: stamps.length === 0 ? null : stampManifestProblem(stamps), version };
 }
 
 // ─── Verify Backup ──────────────────────────────────────────
 
-function verifyBackup(backupDir: string, filename: string): boolean {
+function verifyBackup(backupDir: string, filename: string, federation: boolean): boolean {
   const fullPath = join(backupDir, filename);
   if (!existsSync(fullPath)) {
     console.error(`Backup file not found: ${fullPath}`);
@@ -301,12 +333,13 @@ function verifyBackup(backupDir: string, filename: string): boolean {
         console.log(`  Active state entries: ${entries?.c ?? 'N/A'}`);
       } catch { /* table may not exist */ }
 
-      try {
-        const schemaRow = db.query<{ value: string }, []>(
-          "SELECT value FROM project_meta WHERE key = 'schema_version'"
-        ).get();
-        console.log(`  Schema version: ${schemaRow?.value ?? 'N/A'}`);
-      } catch { /* table may not exist */ }
+      const schema = schemaProblem(db, federation);
+      console.log(`  Schema version: ${schema.version}`);
+      if (schema.problem) {
+        console.error(`  ✗ This SAMS build could not open this backup once restored: ${schema.problem}`);
+        return false;
+      }
+      console.log('  ✓ Schema fits this SAMS build');
 
       const stat = statSync(fullPath);
       const format = filename.endsWith('.db.br') ? 'Brotli compressed' : 'uncompressed';
@@ -380,6 +413,15 @@ function restoreBackup(
           return false;
         }
         console.log('  ✓ Backup integrity verified');
+        // Before anything touches the live database: a backup this build cannot open is refused here, not after
+        // the live database has been replaced.
+        const schema = schemaProblem(db, options.federation);
+        if (schema.problem) {
+          console.error(`  ✗ Refused: this SAMS build could not open this backup once restored: ${schema.problem}. `
+            + 'Nothing was changed. Restore it with the SAMS build that made it, or choose another backup.');
+          return false;
+        }
+        console.log(`  ✓ Schema fits this SAMS build (version ${schema.version})`);
       } finally {
         db.close();
       }
@@ -451,7 +493,7 @@ if (args.list) {
 }
 
 if (args.verifyFilename) {
-  const ok = verifyBackup(backupDir, args.verifyFilename);
+  const ok = verifyBackup(backupDir, args.verifyFilename, args.federation);
   process.exit(ok ? 0 : 1);
 }
 
