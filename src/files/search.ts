@@ -23,12 +23,12 @@ import { fileSourceReadContext, fileReadFlags, type FileReadManifest } from './s
 import { turnBetweenTargets, yieldToLoop } from '../core/loop-yield.js';
 export type { SearchHomeContext } from '../core/search-scope.js';
 
-interface FTS5Row {
-  id: number; file_id: number; chunk_content: string; section_heading: string | null;
-  line_start: number | null; line_end: number | null; rank: number;
+interface FTS5Row { id: number; section_heading: string | null; rank: number }
+interface ChunkBody {
+  chunk_content: string; line_start: number | null; line_end: number | null;
   source_start_utf16?: number | null; source_end_utf16?: number | null;
 }
-interface VecRow extends Omit<FTS5Row, 'rank'> { distance: number }
+interface VecRow extends ChunkBody { id: number; file_id: number; section_heading: string | null; distance: number }
 interface ManifestJoinRow extends FileReadManifest { file_category: FileCategory; write_authority: WriteAuthority }
 interface ManifestFilterSql { sql: string; params: string[] }
 type FileList = 'keyword' | 'meaning';
@@ -143,8 +143,7 @@ function searchFileProjectSnapshot(
   try {
     // Prepare and execution are inside the same per-list catch. A keyword failure cannot skip meaning.
     const fts5SQL = `
-      SELECT pf.id, pf.file_id, pf.chunk_content, pf.section_heading,
-              pf.line_start, pf.line_end, ${offsets},
+      SELECT pf.id, pf.section_heading,
              bm25(project_files_fts, ${FILE_FTS5_WEIGHTS.chunk_content}, ${FILE_FTS5_WEIGHTS.section_heading}) AS rank
       FROM project_files_fts
       JOIN project_files pf ON pf.id = project_files_fts.rowid
@@ -220,21 +219,30 @@ function searchFileProjectSnapshot(
   if (params.section_heading) sorted = sorted.filter(([id]) => chunks.get(id)?.section_heading?.toLowerCase().includes(params.section_heading!.toLowerCase()));
   const totalMatches = sorted.length;
   const results: FileSearchResult[] = [];
+  const manifestSelect = `SELECT pfm.file_path, pfm.file_category, pfm.write_authority,pfm.file_mtime,pfm.file_size,pfm.index_status
+    ${source.columns ? ',pfm.layout_version,pfm.scope_generation,pfm.decode_lossy' : ''}`;
+  const manifestJoin = 'FROM project_file_manifest pfm JOIN project_files pf ON pf.file_id = pfm.id WHERE pf.id = ?';
   for (const [id, scoreData] of sorted.slice(0, maxResults)) {
     const chunk = chunks.get(id);
     if (!chunk) continue;
-    const manifest = db.query(`
-      SELECT pfm.file_path, pfm.file_category, pfm.write_authority,pfm.file_mtime,pfm.file_size,pfm.index_status
-        ${source.columns ? ',pfm.layout_version,pfm.scope_generation,pfm.decode_lossy' : ''}
-      FROM project_file_manifest pfm JOIN project_files pf ON pf.file_id = pfm.id WHERE pf.id = ?
-    `).get(id) as ManifestJoinRow | null;
-    if (!manifest) continue;
+    // Hydrate just the surviving keyword candidates, inside the same snapshot. The meaning arm already has its bodies.
+    let manifest: ManifestJoinRow, body: ChunkBody;
+    if ('chunk_content' in chunk) {
+      const row = db.query<ManifestJoinRow, [number]>(`${manifestSelect} ${manifestJoin}`).get(id);
+      if (!row) continue;
+      manifest = row; body = chunk;
+    } else {
+      const row = db.query<ManifestJoinRow & ChunkBody, [number]>(
+        `${manifestSelect},pf.chunk_content,pf.line_start,pf.line_end,${offsets} ${manifestJoin}`).get(id);
+      if (!row) continue;
+      manifest = row; body = row;
+    }
     results.push(Object.assign({ project_id: projectId, file_path: manifest.file_path, section_heading: chunk.section_heading,
-      line_start: chunk.line_start, line_end: chunk.line_end, chunk_content: chunk.chunk_content,
+      line_start: body.line_start, line_end: body.line_end, chunk_content: body.chunk_content,
       file_category: manifest.file_category, write_authority: manifest.write_authority, score: scoreData.score,
       match_type: scoreData.ftsRank && scoreData.vecRank ? 'hybrid' as const : scoreData.vecRank ? 'semantic' as const : 'keyword' as const },
-      { source_start_utf16: source.current(manifest) ? chunk.source_start_utf16 ?? null : null,
-        source_end_utf16: source.current(manifest) ? chunk.source_end_utf16 ?? null : null,
+      { source_start_utf16: source.current(manifest) ? body.source_start_utf16 ?? null : null,
+        source_end_utf16: source.current(manifest) ? body.source_end_utf16 ?? null : null,
         ...(!source.current(manifest) ? { legacy_layout: true as const } : {}), ...fileReadFlags(manifest, options?.sourceRoot) }));
   }
   return Object.assign({ results, total_matches: totalMatches, truncated: totalMatches > maxResults,

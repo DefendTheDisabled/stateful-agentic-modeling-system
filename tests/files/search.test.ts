@@ -9,7 +9,7 @@ import { mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { applySchema } from '../../src/core/schema.js';
 import { processFile } from '../../src/files/indexer.js';
-import { executeFileSearch, executeFileSearchAsync } from '../../src/files/search.js';
+import { executeFileSearch, executeFileSearchAsync, searchFileProject } from '../../src/files/search.js';
 import type { FileSearchParams, FileSearchOutput } from '../../src/types.js';
 import { AttributedMockEmbeddingProvider as MockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
 import { samsDebug } from '../../src/core/debug.js';
@@ -102,6 +102,40 @@ describe('CP-050: file_search_max_results from config', () => {
       { ...CONFIG_DEFAULTS, file_search_max_results: 5 },
     );
     expect(r.results.length).toBeLessThanOrEqual(1);
+  });
+});
+
+describe('CP-107 skinny keyword projection', () => {
+  test('CP-107 S1 ranks tied keyword candidates without bodies and hydrates only the final heading-qualified winner', () => {
+    indexFile('docs/a.md', '# Skip\n\nTie needle other.');
+    indexFile('docs/b.md', '# Keep\n\nTie needle other.');
+    indexFile('docs/c.md', '# Keep\n\nTie needle other.');
+    const original = db.query.bind(db);
+    const sqlRead: string[] = [];
+    let hydrated = 0;
+    const spy = spyOn(db, 'query').mockImplementation(((sql: string) => {
+      const statement = original(sql);
+      if (sql.includes('bm25(project_files_fts,')) {
+        expect(sql).not.toMatch(/\bchunk_content\b/i);
+        sqlRead.push('rank');
+      } else if (sql.includes('pf.chunk_content')) {
+        expect(db.inTransaction).toBe(true);
+        expect(sql).toContain('WHERE pf.id = ?');
+        const get = statement.get.bind(statement);
+        statement.get = (...bindings: any[]) => { hydrated++; sqlRead.push('body'); return get(...bindings); };
+      }
+      return statement;
+    }) as typeof db.query);
+    try {
+      const out = searchFileProject(db, { query: 'needle', section_heading: 'keep', max_results: 1 }, 'fixture');
+      expect(out.total_matches).toBe(2);
+      expect(out.results).toHaveLength(1);
+      expect(out.results[0]).toMatchObject({ file_path: 'docs/b.md', match_type: 'keyword', section_heading: '# Keep' });
+      expect(out.results[0]!.chunk_content).toContain('Tie needle other.');
+      expect(sqlRead).toEqual(['rank', 'body']);
+      expect(hydrated).toBe(1);
+      expect(db.inTransaction).toBe(false);
+    } finally { spy.mockRestore(); }
   });
 });
 
