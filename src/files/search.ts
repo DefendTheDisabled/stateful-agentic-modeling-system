@@ -15,6 +15,7 @@ import { withSearchReadSnapshot } from '../read/search-experiment.js';
 import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
 import { requestSpaceId } from '../embedding/space-readers.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
+import { scopedNearest } from '../embedding/vec0-nearest.js';
 import { anyNomicFamily, consumerReadTable, defaultReaderSpaceResolver, requestSpaceWithScope,
   type ReaderSpaceResolver, type RequestSpace } from '../embedding/space-readers.js';
 import type { ScopeSpaceRecord } from '../core/scope-space.js';
@@ -182,17 +183,33 @@ function searchFileProjectSnapshot(
         `SELECT pf.id FROM project_files pf WHERE pf.file_id IN (${source.manifestSql}) AND ${source.spanSql}${manifestFilter ? ` AND pf.file_id IN (${manifestFilter.sql})` : ''}`,
         [...source.params, ...(manifestFilter?.params ?? [])]);
       if (manifestFilter) {
-        // Filtered physical k = min(3N,4096), always a rowid subquery (CP-stm-080 C10/DD17).
-        vecResults = db.query(`
-          WITH nearest AS MATERIALIZED (
-            SELECT rowid AS id, distance FROM ${vecTable}
-            WHERE ${vecColumn} MATCH ?
-              AND rowid IN (${eligible.sql})
-              AND k = ?
-          )
-          SELECT n.id, n.distance, pf.file_id, pf.chunk_content, pf.section_heading, pf.line_start, pf.line_end, ${offsets}
-          FROM nearest n JOIN project_files pf ON pf.id = n.id ORDER BY n.distance
-        `).all(queryEmbedding, ...eligible.params as any[], k) as VecRow[];
+        // Filtered k = min(3N,4096). Both arms start from the same rowid subquery (CP-stm-080 C10/DD17).
+        // S2: scattered 8B file vectors near the 1/32 ceiling cost a scan's worth of reads. Keep only tiny scopes on points.
+        const nearest = scopedNearest(db, vecTable, vecColumn, eligible, queryEmbedding, k, 64);
+        if (nearest !== null) {
+          // The helper supplies vec0's distance and tie order. Join only those IDs back to chunks,
+          // then walk the helper's list: neither SQL delivery order nor JSON float parsing decides ranks.
+          const rows = nearest.length ? db.query<Omit<VecRow, 'distance'>, [string]>(`
+            SELECT pf.id, pf.file_id, pf.chunk_content, pf.section_heading, pf.line_start, pf.line_end, ${offsets}
+            FROM project_files pf WHERE pf.id IN (SELECT value FROM json_each(?))
+          `).all(JSON.stringify(nearest.map(n => n.rowid))) : [];
+          const byId = new Map(rows.map(row => [row.id, row]));
+          for (const n of nearest) {
+            const row = byId.get(n.rowid);
+            if (row) vecResults.push({ ...row, distance: n.distance });
+          }
+        } else {
+          vecResults = db.query(`
+            WITH nearest AS MATERIALIZED (
+              SELECT rowid AS id, distance FROM ${vecTable}
+              WHERE ${vecColumn} MATCH ?
+                AND rowid IN (${eligible.sql})
+                AND k = ?
+            )
+            SELECT n.id, n.distance, pf.file_id, pf.chunk_content, pf.section_heading, pf.line_start, pf.line_end, ${offsets}
+            FROM nearest n JOIN project_files pf ON pf.id = n.id ORDER BY n.distance
+          `).all(queryEmbedding, ...eligible.params as any[], k) as VecRow[];
+        }
       } else {
         // Unfiltered physical k = min(6N,4096), joined then sliced to 3N, exactly as before.
         const rawVec = db.query(`

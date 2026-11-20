@@ -31,9 +31,9 @@ const IDENT = /^[a-z_][a-z0-9_]*$/;
 
 export interface NearestRow { rowid: number; distance: number }
 
-/** `admitted` is the KNN's own `rowid IN (...)` subquery and its parameters; its first column is the rowid. */
+/** `admitted` is the KNN's own `rowid IN (...)` subquery; a caller may only tighten the row cap. */
 export function scopedNearest(db: Database, table: string, column: string, admitted: { sql: string; params: readonly unknown[] },
-  query: Float32Array, k: number): NearestRow[] | null {
+  query: Float32Array, k: number, maxRows = SCOPED_NEAREST_MAX_ROWS): NearestRow[] | null {
   if (!IDENT.test(table) || !IDENT.test(column) || !(k > 0)) return null;
   try {
     if (db.query<{ v: string }, []>('SELECT vec_version() AS v').get()?.v !== VEC0_LAYOUT_VERSION) return null;
@@ -47,7 +47,7 @@ export function scopedNearest(db: Database, table: string, column: string, admit
     // The cap comes first and bounds the admitted read (LIMIT cap + 1): a whole-index scope is declined after reading at
     // most cap + 1 of its rows, not all of them (~130-225 ms on a 100,000-chunk index before this bound).
     const physical = db.query<{ n: number }, []>(`SELECT count(*) AS n FROM "${table}_rowids"`).get()!.n;
-    const cap = Math.min(SCOPED_NEAREST_MAX_ROWS, Math.floor(physical / SCOPED_NEAREST_MIN_RATIO));
+    const cap = Math.min(SCOPED_NEAREST_MAX_ROWS, maxRows, Math.floor(physical / SCOPED_NEAREST_MIN_RATIO));
     if (cap < 1) return null;
     const admittedRows = db.query<unknown, SQLQueryBindings[]>(`SELECT * FROM (${admitted.sql}) LIMIT ${cap + 1}`)
       .values(...admitted.params as SQLQueryBindings[]) as [unknown][];
