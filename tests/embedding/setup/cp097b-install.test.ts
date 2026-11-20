@@ -187,16 +187,35 @@ describe('T-REC: the receipt binds the verified bytes', () => {
 
 describe('T-DET: detection outcomes after the engine install', () => {
   const BUILD = `${LLAMA_CPP_BUILD.tag}-${LLAMA_CPP_BUILD.commit}`;
-  const currentBoot = (R: string, build = BUILD, backend = 'CUDA') => writeFileSync(join(R, 'gpu-detection.json'), JSON.stringify({ schema: GPU_DETECTION_SCHEMA,
-    machineId: windowsMachineId(), devices: [{ backend, index: 0, name: 'card', vendor: 'NVIDIA', deviceType: 'discrete', totalMiB: 16310 }],
-    measuredAtMs: 1, measuredBootId: windowsBootId(), measuredBuild: build }));
-  test('null without a qualifying current-boot record stops with detection_retry; with one it continues', async () => {
+  const currentBoot = (R: string, build = BUILD, backend = 'CUDA', measuredAtMs = 1, index = 0) => writeFileSync(join(R, 'gpu-detection.json'), JSON.stringify({ schema: GPU_DETECTION_SCHEMA,
+    machineId: windowsMachineId(), devices: [{ backend, index, name: 'card', vendor: 'NVIDIA', deviceType: 'discrete', totalMiB: 16310 }],
+    measuredAtMs, measuredBootId: windowsBootId(), measuredBuild: build }));
+  test('a skipped forced check stands in only for a record published after it began (R2-04)', async () => {
     const none = harness();
     expect(await run(none, { detect: { cuda: async () => null } })).toMatchObject({ state: 'failed', cause: 'detection_retry' });
-    const otherBuild = harness(); currentBoot(otherBuild.R, 'b11810-0000000');
+    const otherBuild = harness(); currentBoot(otherBuild.R, 'b11810-0000000', 'CUDA', Date.now() + 1000);
     expect(await run(otherBuild, { detect: { cuda: async () => null } })).toMatchObject({ state: 'failed', cause: 'detection_retry' });
-    const ok = harness(); currentBoot(ok.R);
-    expect((await run(ok, { detect: { cuda: async () => null } })).state).toBe('installed');
+    // An older success of this boot and build, kept by design, does not authorize the model transfer.
+    const old = harness(); currentBoot(old.R);
+    expect(await run(old, { detect: { cuda: async () => null } })).toMatchObject({ state: 'failed', cause: 'detection_retry' });
+    expect(old.fetched.some(u => u.endsWith('model.gguf'))).toBe(false);
+    // A competing check that finishes during this one publishes a fresh record: it stands in.
+    const fresh = harness();
+    expect((await run(fresh, { detect: { cuda: async () => { currentBoot(fresh.R, BUILD, 'CUDA', Date.now()); return null; } } })).state).toBe('installed');
+    // A fresh record whose only CUDA device is not CUDA0 does not.
+    const nonzero = harness();
+    expect(await run(nonzero, { detect: { cuda: async () => { currentBoot(nonzero.R, BUILD, 'CUDA', Date.now(), 1); return null; } } }))
+      .toMatchObject({ state: 'failed', cause: 'detection_retry' });
+  });
+  test('an option already complete runs detection only when this boot has no record (§5.3; R2-04)', async () => {
+    const h = harness();
+    expect((await run(h)).state).toBe('installed');
+    const forced: boolean[] = [];
+    expect((await run(h, { detect: { cuda: async options => { forced.push(!!options?.force); return null; } } })).state).toBe('failed'); // no record: retry
+    currentBoot(h.R);
+    expect((await run(h, { detect: { cuda: async options => { forced.push(!!options?.force); return null; } } })).state).toBe('installed');
+    expect(forced).toEqual([false, false]);
+    expect(h.fetched.filter(u => u.endsWith('model.gguf')).length).toBe(1);
   });
   test('an installed engine is measured again: an older success never vouches for a runtime that now fails (M10)', async () => {
     const h = harness();
@@ -359,5 +378,75 @@ describe('T-JOB: one writer per model folder', () => {
     await expect(startInstall(h.request({ environment: { SAMS_BROKER_JOIN_ONLY: '1' } }))).rejects.toMatchObject({ code: 'join_only' });
     await expect(startInstall(h.request({ environment: { SAMS_BROKER_JOIN_ONLY: 'yes' } }))).rejects.toMatchObject({ code: 'join_only' });
     expect(existsSync(join(h.M, '.sams-setup'))).toBe(false);
+  });
+});
+
+describe('Audit round 2 fixes: terminal records, cancel, decisions, admission', () => {
+  test('a final record that cannot be written is a typed non-success, shown by this process (R2-01)', async () => {
+    const { currentJobView } = await import('../../../src/embedding/setup/install.js');
+    let jobFile = '';
+    const h = harness({ onFetch: url => {
+      // Mid-job, a directory takes the record's name: every later write of this job's record fails.
+      if (!url.endsWith('model.gguf') || jobFile) return;
+      const dir = join(h.M, '.sams-setup');
+      jobFile = join(dir, readdirSync(dir).find(name => /^job-.*\.json$/.test(name))!);
+      rmSync(jobFile); mkdirSync(jobFile);
+    } });
+    const record = await run(h);
+    expect(record.recordUnwritten).toBe(true);
+    expect(record.outcome).toMatch(/record_unwritten/);
+    expect(record.state).not.toBe('running');
+    const view = await currentJobView(h.M);
+    expect(view?.display).toMatch(/record_unwritten/);
+    rmSync(jobFile, { recursive: true });
+  });
+  test('a job that died before its first record write is reported interrupted (R2-01)', async () => {
+    const h = harness(), owner = await currentOwner();
+    const child = Bun.spawn([process.execPath, '-e', '0'], { stdout: 'ignore' }); await child.exited;
+    const id = crypto.randomUUID();
+    await createClaim(h.M, { schema: 'sams.model-setup.claim/1', n: 0, jobId: id, planDigest: 'd', option: OPTION.id, owner: { ...owner, pid: child.pid }, startedAtMs: 1 });
+    expect(await latestJobView(h.M, () => false)).toMatchObject({ display: 'interrupted', job: { id } });
+  });
+  test('a cancel during placement stops before the next file and reports what stayed (R2-05)', async () => {
+    const { placementOps } = await import('../../../src/embedding/setup/place.js');
+    const h = harness(), real = placementOps.link;
+    let gate!: () => void, entered!: () => void;
+    const opened = new Promise<void>(resolve => { gate = resolve; }), reached = new Promise<void>(resolve => { entered = resolve; });
+    let models = 0;
+    placementOps.link = async (from, to) => {
+      if (/model\.gguf$|config\.json$/.test(to) && models++ === 0) { entered(); await opened; }
+      return real(from, to);
+    };
+    try {
+      const started = await startInstall(h.request());
+      if (started.kind !== 'started') throw new Error(started.kind);
+      await reached;
+      expect(cancelJob(h.M, started.job.id)).not.toBeNull();
+      gate();
+      const record = await started.job.done;
+      expect(record).toMatchObject({ state: 'cancelled' });
+      expect(record.outcome).toMatch(/1 of this job's model files were placed/);
+      const placed = modelData.filter(([path]) => existsSync(join(h.M, path)));
+      expect(placed.length).toBe(1);
+    } finally { placementOps.link = real; }
+  });
+  test('needs_decision keeps the partial download adopted from an earlier job of the same plan (R2-08)', async () => {
+    const h = harness(), owner = await currentOwner();
+    const request = h.request(), digest = planDigest(request), id = crypto.randomUUID();
+    await createClaim(h.M, { schema: 'sams.model-setup.claim/1', n: 0, jobId: id, planDigest: digest, option: OPTION.id, owner, startedAtMs: 1 });
+    await writeJob(h.M, { schema: 'sams.model-setup.job/1', id, claim: 0, option: OPTION.id, planDigest: digest, source: 'network',
+      state: 'cancelled', phase: 'model_download', bytesDone: 0, bytesTotal: 0, startedAtMs: 1, updatedAtMs: 2, owner });
+    const downloads = join(jobStaging(h.M, id), 'downloads'); mkdirSync(downloads, { recursive: true });
+    writeFileSync(join(downloads, 'model.gguf.part'), modelData[0]![2].subarray(0, 1000));
+    const decision = await run(h, { replan: async () => ({ ...PLANNED, outcome: 'runs_after_edits' }) as PlannedOption });
+    expect(decision.state).toBe('needs_decision');
+    expect(existsSync(join(jobStaging(h.M, decision.id), 'downloads', 'model.gguf.part'))).toBe(true);
+    expect(existsSync(join(jobStaging(h.M, decision.id), 'root'))).toBe(false);
+    expect((await run(h)).state).toBe('installed'); // the same plan, now chosen, resumes from it
+  });
+  test('a cancelled call creates nothing in a cold model folder, not even .sams-setup (R2-11)', async () => {
+    const h = harness(), cold = join(h.M, 'not-yet'), controller = new AbortController(); controller.abort();
+    await expect(startInstall(h.request({ modelsRoot: cold }), controller.signal)).rejects.toThrow();
+    expect(existsSync(cold)).toBe(false);
   });
 });

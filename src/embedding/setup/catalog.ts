@@ -1,7 +1,7 @@
 /** CP-stm-097 B: the setup options as pinned file sets, and metadata-only reads of what is installed.
  * Pure catalogue plus stat/readdir/receipt reads; no hashing, download or write. */
 import { lstat, readFile, readlink } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   LLAMA_CPP_ARCHIVES, LLAMA_CPP_ARCHIVE_VULKAN, LLAMA_CPP_ARCHIVES_LINUX, LLAMA_CPP_FILES, LLAMA_CPP_FILES_LINUX,
   LLAMA_CPP_FILES_VULKAN, LINUX_ARCHIVE_MEMBERS, NOMIC_ARTIFACTS, QWEN3_06B_GGUF, QWEN3_4B_GGUF, QWEN3_8B_GGUF,
@@ -10,7 +10,7 @@ import {
 } from '../../core/model-artifact-data.js';
 import { bindingAdmitted } from '../broker/binding-admissions.js';
 import { modelClosureFor } from '../broker/execution-profile.js';
-import { TOKENIZER_CLOSURE } from '../broker/production.js';
+import { TOKENIZER_CLOSURE_FILES } from '../broker/production.js';
 import { llamaBindingFor } from '../broker/llama-selection.js';
 import { llamaModel } from '../llama-models.js';
 
@@ -50,7 +50,7 @@ export interface SetupOption {
  * lists (production.ts expectedModelArtifacts), so the two cannot drift (audit S05). */
 export function nomicSet(binding: 'cpu/q8' | 'webgpu/fp16'): readonly ModelArtifact[] {
   const [executionProvider, dtype] = binding.split('/') as ['cpu' | 'webgpu', 'q8' | 'fp16'];
-  return [...modelClosureFor({ executionProvider, dtype }), ...TOKENIZER_CLOSURE].map(file => {
+  return [...modelClosureFor({ executionProvider, dtype }), ...TOKENIZER_CLOSURE_FILES].map(file => {
     const pin = NOMIC_ARTIFACTS.find(artifact => artifact.path.endsWith(`/${file}`));
     if (!pin) throw new Error(`CP097_UNPINNED_NOMIC_FILE ${file}`);
     return pin;
@@ -111,6 +111,17 @@ export function sumBytes(artifacts: readonly { readonly bytes: number }[]): numb
 /** Linux engine members that are relative links, keyed by pinned name. */
 export const LINUX_LINK_TARGETS: ReadonlyMap<string, string> = new Map(LINUX_ARCHIVE_MEMBERS
   .filter(member => member.link).map(member => [member.name, member.link!]));
+/** The unpacked engine as staging holds it during reassembly: every regular member once; a Linux link adds nothing. */
+export function engineRegularBytes(engine: SetupEngine): number {
+  return sumBytes(engine.files.filter(file => !LINUX_LINK_TARGETS.has(file.path.split('/').at(-1)!)));
+}
+/** Bytes of a pinned source already staged that its job will not obtain again: a network job resumes a partial; a
+ * from job reuses only a complete copy and copies an incomplete one from zero. Shared by the plan and the job, so
+ * approval and execution price the same transfer (audit R2-02). */
+export function stagedCredit(pinned: number, complete: number | null, partial: number | null, from: boolean): number {
+  if (complete !== null) return Math.min(complete, pinned);
+  return from || partial === null ? 0 : Math.min(partial, pinned);
+}
 
 /** Metadata-only file states (§5.10). */
 export type FileState = 'verified' | 'present' | 'missing' | 'mismatch' | 'unreadable';
@@ -122,6 +133,16 @@ async function readReceipt(path: string): Promise<readonly ReceiptStamp[] | null
     return parsed?.version === 1 && Array.isArray(parsed.files) ? parsed.files : null;
   } catch { return null; }
 }
+/** Windows reports ENOENT for a path under a file. As activation does (model-availability.ts), the first existing
+ * ancestor decides: a directory means missing; anything else stands where a pinned directory goes (audit R2-12). */
+async function absence(modelsRoot: string, path: string): Promise<FileState> {
+  for (let at = dirname(path); ; at = dirname(at)) {
+    const info = await lstat(at).catch(error => (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : undefined);
+    if (info === undefined) return 'unreadable';
+    if (info) return info.isDirectory() && !info.isSymbolicLink() ? 'missing' : 'mismatch';
+    if (dirname(at) === at || resolve(at) === resolve(modelsRoot)) return 'missing';
+  }
+}
 /** Size, type and receipt stamps only; contents are never read. A Linux pinned link must carry its pinned link text. */
 export async function inspectFiles(modelsRoot: string, artifacts: readonly ModelArtifact[],
   receiptPaths: readonly string[] = []): Promise<readonly FileReport[]> {
@@ -132,7 +153,7 @@ export async function inspectFiles(modelsRoot: string, artifacts: readonly Model
     let info;
     try { info = await lstat(path, { bigint: true }); }
     catch (error) {
-      reports.push({ path: artifact.path, state: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable' });
+      reports.push({ path: artifact.path, state: (error as NodeJS.ErrnoException).code === 'ENOENT' ? await absence(modelsRoot, path) : 'unreadable' });
       continue;
     }
     const link = LINUX_LINK_TARGETS.get(basename(artifact.path));

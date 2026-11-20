@@ -57,6 +57,30 @@ describe('T-PLAN-1 floors and capacities', () => {
     for (const tier of ['8b', '4b', '0.6b']) expect(option(plan, `qwen3-${tier}-cuda` as SetupOptionId).unavailable).toMatch(/needs/);
     expect(plan.recommendation).toBe('nomic-gpu');
   });
+  test('with a CUDA0 record the floors apply only to the uniquely matching nvidia-smi card (R2-03)', () => {
+    const rtx4070 = (name: string): DetectedGpuDevice => ({ backend: 'CUDA', index: 0, name, vendor: 'NVIDIA', deviceType: 'discrete', totalMiB: 12282 });
+    const two = (name4070: string): NvidiaCard[] => [
+      { index: 0, name: 'NVIDIA GeForce GTX 1080', totalMiB: 8192, driver: '610.88', driverMajor: 610, computeCapability: 6.1 },
+      { index: 1, name: name4070, totalMiB: 12282, driver: '610.88', driverMajor: 610, computeCapability: 8.9 }];
+    const outcome = (cuda0Name: string, smiName: string) =>
+      option(buildPlan(machine({ nvidia: two(smiName), facts: facts('win32', [rtx4070(cuda0Name)]) }), layers()), 'qwen3-8b-cuda');
+    expect(outcome('NVIDIA GeForce RTX 4070', 'NVIDIA GeForce RTX 4070').outcome).toBe('runs_by_default'); // exact match
+    expect(outcome('NVIDIA GeForce RTX 4070', 'GeForce RTX 4070').outcome).toBe('runs_by_default');        // normalized match
+    expect(outcome('NVIDIA GeForce RTX 4070 Laptop GPU', 'NVIDIA GeForce RTX 4070').unavailable).toBeUndefined(); // unmatched: detection decides
+    // A genuinely matched card below the floor stays unavailable.
+    expect(option(buildPlan(machine({ nvidia: two('NVIDIA GeForce RTX 4070'), facts: facts('win32', [{ ...rtx4070('NVIDIA GeForce GTX 1080'), totalMiB: 8192 }]) }), layers()),
+      'qwen3-0.6b-cuda').unavailable).toMatch(/^cuda_architecture/);
+  });
+  test('a partial engine is priced as the job reassembles it: all archives plus every regular member once (R2-02)', async () => {
+    const { setupOption, engineRegularBytes, sumBytes } = await import('../../../src/embedding/setup/catalog.js');
+    const linux = setupOption('qwen3-8b-cuda', 'linux', 'x64')!;
+    const files = [...linux.engine!.files, ...linux.models.map(s => s.artifact)].map(f => ({ path: f.path, state: f.path.endsWith('/libcudart.so.13.4.2') || f.path.endsWith('/libcudart.so.13') ? 'missing' as const : 'present' as const }));
+    const missing = linux.engine!.files.find(f => f.path.endsWith('/libcudart.so.13.4.2')) ?? linux.engine!.files.find(f => f.path.includes('libcudart'))!;
+    const planned = option(buildPlan(machine({ platform: 'linux', nvidia: card(16311), facts: facts('linux', [cudaDevice(16311)]),
+      installed: new Map([['qwen3-8b-cuda', { state: 'incomplete', files, missingBytes: missing.bytes }]]) as PlanMachine['installed'] }), layers({ platform: 'linux' })), 'qwen3-8b-cuda');
+    expect(planned.requiredFreeBytes).toBe(sumBytes(linux.engine!.archives.map(s => s.artifact)) + engineRegularBytes(linux.engine!) + 1024 ** 3);
+    expect(planned.diskBytes).toBeLessThan(engineRegularBytes(linux.engine!)); // final growth is only the missing member
+  });
   test('compute capability 6.1 and driver 575 make CUDA unavailable', () => {
     expect(option(buildPlan(machine({ nvidia: card(16311, 6.1) }), layers()), 'qwen3-8b-cuda').unavailable).toMatch(/^cuda_architecture/);
     expect(option(buildPlan(machine({ nvidia: card(16311, 12.0, '575.10') }), layers()), 'qwen3-8b-cuda').unavailable).toMatch(/^driver_too_old/);

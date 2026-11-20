@@ -70,8 +70,8 @@ describe.skipIf(!linux)('T-PLACE-7 Linux placement order and resume', () => {
     const { root } = await assemble(archives());
     const check = await verifyModelArtifactSubset(root, ENGINE.files, { receiptPaths: [] });
     if (!check.ok) throw new Error('fixture');
-    return { root, stamps: new Map(check.receipt.files.filter(f => !LINUX_ARCHIVE_MEMBERS.find(m => m.name === f.path.split('/').at(-1))!.link)
-      .map(f => [f.path.split('/').at(-1)!, f])) };
+    // Production-shaped: install.ts keys every verified stamp by name, alias names included (audit R2-07).
+    return { root, stamps: new Map(check.receipt.files.map(f => [f.path.split('/').at(-1)!, f])) };
   }
   test('a fresh placement creates every link after its target, and the result verifies', async () => {
     const M = join(base, `M-${n++}`); mkdirSync(M);
@@ -88,6 +88,14 @@ describe.skipIf(!linux)('T-PLACE-7 Linux placement order and resume', () => {
     await placeEngine(M, ENGINE, root, stamps);
     expect(lstatSync(join(M, DIR, 'libggml.so')).isSymbolicLink()).toBe(true);
     expect(readdirSync(join(M, DIR)).length).toBe(36);
+  });
+  test('a link whose missing target is a staged regular file is completed (the R2-07 positive control)', async () => {
+    const M = join(base, `M-${n++}`); mkdirSync(join(M, DIR), { recursive: true });
+    symlinkSync('libggml.so.0.27.0', join(M, DIR, 'libggml.so.0'));
+    const { root, stamps } = await staged();
+    await placeEngine(M, ENGINE, root, stamps);
+    expect(readdirSync(join(M, DIR)).length).toBe(36);
+    expect((await verifyModelArtifactSubset(M, ENGINE.files, { receiptPaths: [] })).ok).toBe(true);
   });
   test('an alias created before its target by another writer, and an extra library, stop with existing_differs', async () => {
     const early = join(base, `M-${n++}`); mkdirSync(join(early, DIR), { recursive: true });

@@ -5,10 +5,10 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { readDefaultSelectionFacts } from '../default-selection.js';
 import { brokerJoinOnly, EmbeddingRootInvalidError, embeddingRootOverride, resolveRuntimeDirectoryWithBranch } from '../broker/runtime-root.js';
 import { resolveModelsRoot } from '../broker/constants.js';
-import { inspectOption, isSetupOptionId, LINUX_LINK_TARGETS, optionFiles, setupOption, setupOptions, type SetupOption, type SetupOptionId } from './catalog.js';
+import { inspectOption, isSetupOptionId, LINUX_LINK_TARGETS, optionFiles, setupOption, setupOptions, stagedCredit, type SetupOption, type SetupOptionId } from './catalog.js';
 import { freeBytes, readLinuxFacts, readNvidia, type ProbeRunner } from './probe.js';
 import { buildPlan, type EmbeddingConfigLayers, type PlanMachine, type PlannedOption, type SetupPlan } from './plan.js';
-import { cancelJob, inProcess, planDigest, runningJob, startInstall, type InstallRequest, type JobHandle } from './install.js';
+import { cancelJob, currentJobView, inProcess, planDigest, runningJob, startInstall, type InstallRequest, type JobHandle } from './install.js';
 import { latestClaim, latestJobView, readJob, stagingRoot, type JobRecord } from './jobs.js';
 import { SetupStop } from './place.js';
 
@@ -43,28 +43,39 @@ function roots(ctx: SetupContext): Roots {
   else if (joinOnly) refusal = { cause: 'join_only', action: 'This home joins another home\'s embedding service (SAMS_BROKER_JOIN_ONLY=1) and never writes its model folder; install from the home that owns it.' };
   return { modelsRoot, runtimeRoot, ...(refusal ? { refusal } : {}) };
 }
-/** Bytes already downloaded (partials included) in staging that a network install of each option would adopt: a
- * settled job of the identical plan, as install.ts adoptStaging requires (audit M08). Keyed `<option>:<published name>`. */
-async function stagedBytes(ctx: SetupContext, modelsRoot: string, runtimeRoot: string | null): Promise<Map<string, number>> {
+/** The roots check, install and status use, also for the CLI's own lines (audit R2-11). */
+export const setupRoots = (ctx: SetupContext): Roots => roots(ctx);
+/** Bytes already staged that an install of each option from this source would not obtain again. Mirrors install.ts:
+ * the ONE predecessor adoptStaging would take (the newest settled job of the identical plan digest, source and folder
+ * included), credited by stagedCredit's rule (audit M08, R2-02). Keyed `<option>:<published name>`. */
+async function stagedBytes(ctx: SetupContext, modelsRoot: string, runtimeRoot: string | null, from?: string): Promise<Map<string, number>> {
   const staged = new Map<string, number>();
   if (!runtimeRoot) return staged;
-  const byDigest = new Map(setupOptions(ctx.platform, ctx.arch).map(option =>
-    [planDigest({ option, platform: ctx.platform as 'win32' | 'linux', modelsRoot, runtimeRoot }), option.id] as const));
+  const options = setupOptions(ctx.platform, ctx.arch);
+  const byDigest = new Map(options.map(option =>
+    [planDigest({ option, platform: ctx.platform as 'win32' | 'linux', modelsRoot, runtimeRoot, ...(from ? { from } : {}) }), option] as const));
   const held = await latestClaim(modelsRoot, inProcess).then(view => view.kind === 'held' ? view.claim?.jobId : undefined, () => undefined);
+  const newest = new Map<string, JobRecord>();
   for (const id of await readdir(stagingRoot(modelsRoot)).catch(() => [] as string[])) {
     const record = await readJob(modelsRoot, id);
     const option = record ? byDigest.get(record.planDigest) : undefined;
-    if (!option || id === held) continue;
-    const downloads = join(stagingRoot(modelsRoot), id, 'downloads');
-    for (const name of await readdir(downloads).catch(() => [] as string[])) {
-      const size = (await stat(join(downloads, name)).catch(() => null))?.size ?? 0;
-      const key = `${option}:${name.replace(/\.part$/, '')}`;
-      staged.set(key, Math.max(staged.get(key) ?? 0, size));
+    if (!option || !record || id === held) continue;
+    const prior = newest.get(option.id);
+    if (!prior || record.updatedAtMs > prior.updatedAtMs) newest.set(option.id, record);
+  }
+  for (const [optionId, record] of newest) {
+    const option = options.find(o => o.id === optionId)!;
+    const downloads = join(stagingRoot(modelsRoot), record.id, 'downloads');
+    for (const source of [...(option.engine?.archives ?? []), ...option.models]) {
+      const size = async (name: string) => { const s = await stat(join(downloads, name)).catch(() => null); return s?.isFile() ? s.size : null; };
+      const complete = await size(source.name), partial = complete === null ? await size(`${source.name}.part`) : null;
+      const credit = stagedCredit(source.artifact.bytes, complete, partial, !!from);
+      if (credit) staged.set(`${optionId}:${source.name}`, credit);
     }
   }
   return staged;
 }
-export async function gatherMachine(ctx: SetupContext): Promise<PlanMachine> {
+export async function gatherMachine(ctx: SetupContext, from?: string): Promise<PlanMachine> {
   const r = roots(ctx);
   const valid = r.modelsRoot !== '(invalid)';
   const installed = new Map<SetupOptionId, Awaited<ReturnType<typeof inspectOption>>>();
@@ -73,17 +84,18 @@ export async function gatherMachine(ctx: SetupContext): Promise<PlanMachine> {
     ctx.platform === 'win32' || ctx.platform === 'linux' ? readNvidia({ platform: ctx.platform, environment: ctx.environment, probe: ctx.probe, which: ctx.which }) : null,
     ctx.platform === 'linux' ? readLinuxFacts({ environment: ctx.environment, probe: ctx.probe }) : undefined,
     valid ? freeBytes(r.modelsRoot) : null,
-    valid ? stagedBytes(ctx, r.modelsRoot, r.runtimeRoot) : new Map<string, number>(),
+    valid ? stagedBytes(ctx, r.modelsRoot, r.runtimeRoot, from) : new Map<string, number>(),
   ]);
   let facts;
   try { embeddingRootOverride('SAMS_MODELS_ROOT', ctx.environment); facts = r.runtimeRoot ? readDefaultSelectionFacts(ctx.platform, { environment: ctx.environment, runtimeRoot: r.runtimeRoot }) : undefined; }
   catch { facts = undefined; }
   return { platform: ctx.platform, arch: ctx.arch, modelsRoot: r.modelsRoot, runtimeRoot: r.runtimeRoot,
     ...(r.refusal ? { installRefusal: r.refusal } : {}), nvidia, ...(linux ? { linux } : {}), facts, installed, staged,
-    freeBytes: free, nowMs: ctx.nowMs?.() ?? Date.now() };
+    ...(from ? { from } : {}), freeBytes: free, nowMs: ctx.nowMs?.() ?? Date.now() };
 }
-export async function planFor(ctx: SetupContext): Promise<SetupPlan> {
-  return buildPlan(await gatherMachine(ctx), ctx.layers?.() ?? null);
+/** The plan for installs from this source: from-folder installs transfer nothing over the network but copy. */
+export async function planFor(ctx: SetupContext, from?: string): Promise<SetupPlan> {
+  return buildPlan(await gatherMachine(ctx, from), ctx.layers?.() ?? null);
 }
 
 const gb = (bytes: number) => `${(bytes / 1e9).toFixed(2)} GB`;
@@ -168,7 +180,7 @@ export function renderPlan(plan: SetupPlan, detail?: SetupOptionId, job?: string
 async function jobLine(modelsRoot: string): Promise<string | undefined> {
   const live = runningJob(modelsRoot);
   if (live) return `Setup job ${live.id} (${live.option}): running, ${live.progress.phase}, ${gb(live.progress.bytesDone)} of ${gb(live.progress.bytesTotal)}.`;
-  const view = await latestJobView(modelsRoot, inProcess).catch(() => null);
+  const view = await currentJobView(modelsRoot);
   if (!view) return undefined;
   return `Latest setup job ${view.job.id} (${view.job.option}): ${view.display}${view.job.cause ? ` (${view.job.cause})` : ''}`
     + `${view.job.outcome && view.display !== 'running' ? ` — ${view.job.outcome}` : view.display === 'running' ? `, ${view.job.phase}` : ''}.`;
@@ -192,7 +204,7 @@ export async function installText(ctx: SetupContext, optionId: string | undefine
 function approvalSnapshot(m: PlanMachine, planned: PlannedOption, fromFolder: string | undefined) {
   return { models_root: m.modelsRoot, runtime_root: m.runtimeRoot ?? '', refusal: m.installRefusal?.cause ?? '',
     source: fromFolder ?? 'network', unavailable: planned.unavailable ?? '', outcome: planned.outcome, edits: editText(planned),
-    download_bytes: fromFolder ? 0 : planned.downloadBytes, free_needed: planned.requiredFreeBytes };
+    download_bytes: planned.downloadBytes, disk_bytes: planned.diskBytes, free_needed: planned.requiredFreeBytes };
 }
 /** install's admission: the text the tool returns and, when a job was started or joined, its handle (the CLI awaits it). */
 export async function installJob(ctx: SetupContext, optionId: string | undefined, from: string | undefined, ask: InstallAsk | null,
@@ -201,7 +213,7 @@ export async function installJob(ctx: SetupContext, optionId: string | undefined
   if (from !== undefined && !isAbsolute(from)) return { text: 'from must be an absolute folder path on the computer running OpenCode.' };
   const fromFolder = from ? resolve(from) : undefined;
   const prepare = async () => {
-    const plan = await planFor(ctx), planned = plan.options.find(o => o.id === optionId);
+    const plan = await planFor(ctx, fromFolder), planned = plan.options.find(o => o.id === optionId);
     return { plan, planned };
   };
   const refusal = (m: PlanMachine, planned: PlannedOption | undefined): string | null => {
@@ -215,7 +227,8 @@ export async function installJob(ctx: SetupContext, optionId: string | undefined
     }
     return null;
   };
-  const { plan, planned } = await prepare();
+  const first = await prepare();
+  let { plan, planned } = first;
   const m = plan.machine;
   const refused = refusal(m, planned);
   if (refused || !planned) return { text: refused! };
@@ -234,9 +247,13 @@ export async function installJob(ctx: SetupContext, optionId: string | undefined
     const now = again.planned && approvalSnapshot(again.plan.machine, again.planned, fromFolder);
     const same = !!now && !refusal(again.plan.machine, again.planned) && now.models_root === approved.models_root
       && now.runtime_root === approved.runtime_root && now.refusal === approved.refusal && now.outcome === approved.outcome
-      && now.edits === approved.edits && now.download_bytes <= approved.download_bytes && now.free_needed <= approved.free_needed;
+      && now.edits === approved.edits && now.download_bytes <= approved.download_bytes && now.disk_bytes <= approved.disk_bytes
+      && now.free_needed <= approved.free_needed;
     if (!same) return { text: `The plan for ${optionId} changed while the permission check waited; run check again.` };
+    // The job runs the rechecked plan, which can only be equal or smaller than the approved one (audit R2-02).
+    ({ plan, planned } = again);
   }
+  if (!planned) return { text: `${optionId} is not an option on this platform.` };
   const request: InstallRequest = { option, platform: m.platform as 'win32' | 'linux', modelsRoot: m.modelsRoot, runtimeRoot: m.runtimeRoot!,
     environment: ctx.environment, ...(fromFolder ? { from: fromFolder } : {}), planned,
     replan: async () => (await prepare()).planned!, ...ctx.install };
@@ -256,8 +273,10 @@ export async function installJob(ctx: SetupContext, optionId: string | undefined
 export function cancelText(ctx: SetupContext, job: string | undefined): string {
   const r = roots(ctx);
   if (!job) return 'cancel needs job: the job id that install or check reported.';
+  const running = r.modelsRoot === '(invalid)' ? undefined : runningJob(r.modelsRoot);
+  if (running?.id === job && running.late) return `Too late to cancel job ${job}: every file is already placed in the model folder; it is finishing and will report installed.`;
   const cancelled = r.modelsRoot === '(invalid)' ? null : cancelJob(r.modelsRoot, job);
-  return cancelled ? `Cancelling job ${job}; its partial downloads are kept for resuming. check shows it as cancelled once its writes and child processes stop.`
+  return cancelled ? `Cancelling job ${job}; its partial downloads are kept for resuming, and files already placed stay. check shows it as cancelled once its writes and child processes stop.`
     : 'no matching job: no running setup job in this service has that id.';
 }
 /** CLI and tests wait for the job the tool would leave running. */

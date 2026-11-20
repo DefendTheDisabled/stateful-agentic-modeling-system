@@ -1,5 +1,6 @@
 # SAMS model setup
-<!-- Author: Partner-Opus 2026-11-20T15:18-06:00 — CP-stm-097 Part B operator guide. -->
+<!-- Author: Partner-Opus 2026-11-20T15:18-06:00 - CP-stm-097 Part B operator guide. -->
+<!-- Edited by: Partner-Opus 2026-11-20T17:58-06:00 - audit round 2: cancel during placement, needs_decision partials, record_unwritten. -->
 
 SAMS's semantic search needs an embedding model on the computer; keyword search works without one. Model setup reads
 the computer, lists the options it can use, and installs the one the user chooses. It never runs by itself: an agent
@@ -143,8 +144,9 @@ update SAMS.
 | `existing_differs` | A different file, directory or dangling link is at a pinned path. The user decides whether to move it aside. |
 | `no_safe_placement` | M's file system cannot make hard links. See above. |
 | `detection_failed:<cause>` | Device detection failed after the engine install; the engine is kept. |
-| `needs_decision` | The measured computer will not run the choice. Run check and install the option chosen. |
-| `interrupted` / `cancelled` | A restart or `cancel` stopped the job. Run install again to resume. |
+| `needs_decision` | The measured computer will not run the choice. Run check and install the option chosen; partial downloads stay for the same install. |
+| `interrupted` / `cancelled` | A restart or `cancel` stopped the job. Run install again to resume. A cancel during placement stops before the next file; files already placed are verified and stay. Once every file is placed, a cancel is too late and the job reports installed. |
 | `receipt_unwritten` | Files are placed but the receipt was not written; the first start hashes once. |
+| `record_unwritten` | The job's final record could not be written, after retries. The CLI exits non-zero; this service reports the result, while other processes see the model folder as busy until this one exits. Run check afterwards. |
 
 Licences and notices for the downloaded components: `THIRD-PARTY-NOTICES.md`.

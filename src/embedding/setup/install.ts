@@ -10,16 +10,17 @@ import { linuxGpuSetupAction, MODEL_SETUP_CAUSES } from '../visibility.js';
 import { verifyModelArtifactSubset, writeModelArtifactReceipt, type ArtifactStamp, type ModelArtifact } from '../../core/model-artifacts.js';
 import { measureCudaGpu, measureVulkanGpu } from '../gpu-detection.js';
 import { readDefaultSelectionFacts } from '../default-selection.js';
-import { optionFiles, sumBytes, type SetupOption, type SetupSource } from './catalog.js';
+import { engineRegularBytes, optionFiles, stagedCredit, sumBytes, type SetupOption, type SetupSource } from './catalog.js';
 import { downloadVerified, SetupFetchError, type FetchFailureCause } from './fetch.js';
 import { SetupArchiveError } from './zip.js';
 import { freeBytes } from './probe.js';
 import {
-  createClaim, currentOwner, isFinal, jobStaging, latestClaim, readJob, setupDirectory, stagingRoot, writeJob,
+  createClaim, currentOwner, isFinal, jobStaging, latestClaim, latestJobView, readJob, setupDirectory, stagingRoot, writeJob,
   type ClaimRecord, type FinalState, type JobPhase, type JobRecord, type SetupOwner,
 } from './jobs.js';
-import { assembleLinuxEngine, assembleWindowsEngine, checkEngineDirectory, placeEngine, placeFile, providerReceiptPaths,
+import { assembleLinuxEngine, assembleWindowsEngine, checkEngineDirectory, noHardLinks, placeEngine, placeFile, providerReceiptPaths,
   realDirectories, requireHardLinks, SetupStop } from './place.js';
+import { cuda0Device } from '../default-selection.js';
 import type { PlannedOption } from './plan.js';
 
 const GIB = 1024 ** 3;
@@ -52,6 +53,8 @@ export interface JobHandle {
   readonly id: string; readonly digest: string; readonly modelsRoot: string; readonly option: string;
   readonly abort: AbortController; readonly done: Promise<JobRecord>;
   progress: { phase: JobPhase; bytesDone: number; bytesTotal: number };
+  /** Every file is placed: a cancel is too late (audit R2-05). */
+  late?: boolean;
 }
 /** One running job per model folder per process, held outside any project activation: unloading a project does
  * not stop it; the service's exit does, and it never resumes without a new install (D5). */
@@ -109,6 +112,7 @@ export async function startInstall(request: InstallRequest, signal?: AbortSignal
 }
 
 async function admit(request: InstallRequest, digest: string, key: string, signal?: AbortSignal): Promise<StartResult> {
+  signal?.throwIfAborted(); // nothing, not even .sams-setup, is created for a call already cancelled (audit R2-11)
   if (request.from) {
     // Files from elsewhere are copied in, never moved; a folder inside setup's own tree is refused (audit M03).
     const inside = relative(slotKey(setupDirectory(request.modelsRoot)), slotKey(request.from));
@@ -122,12 +126,16 @@ async function admit(request: InstallRequest, digest: string, key: string, signa
     await mkdir(request.modelsRoot, { recursive: true });
     await realDirectories(request.modelsRoot, '.sams-setup');
   });
+  // Claims are published by hard link: a file system without them gets the typed refusal and the manual procedure
+  // before any claim exists (audit R2-06).
+  await requireHardLinks(setupDirectory(request.modelsRoot));
   const owner = await currentOwner(); // this process, which liveness checks compare against
   const id = crypto.randomUUID();
   let claim: ClaimRecord | null = null;
   for (let attempt = 0; attempt < 8 && !claim; attempt++) {
     signal?.throwIfAborted(); // a caller cancelled before admission starts nothing
-    const view = await latestClaim(request.modelsRoot, inProcess);
+    const view = await latestClaim(request.modelsRoot, inProcess).catch(() => null);
+    if (!view) return { kind: 'busy', detail: 'the model folder\'s setup claims cannot be listed, so another setup may hold it' };
     if (view.kind === 'held') {
       if (view.claim?.planDigest === digest && view.job) return { kind: 'claimed_elsewhere', holder: view.job,
         detail: `the same install is already running elsewhere (job ${view.job.id}); its progress is shown below` };
@@ -138,7 +146,11 @@ async function admit(request: InstallRequest, digest: string, key: string, signa
     const n = view.kind === 'none' ? 0 : view.n + 1;
     const candidate: ClaimRecord = { schema: 'sams.model-setup.claim/1', n, jobId: id, planDigest: digest, option: request.option.id, owner, startedAtMs: Date.now() };
     signal?.throwIfAborted();
-    if (await createClaim(request.modelsRoot, candidate)) claim = candidate;
+    const created = await createClaim(request.modelsRoot, candidate).catch(error => {
+      if (noHardLinks(error)) throw new SetupStop('no_safe_placement', 'the model folder\'s file system cannot make hard links; docs/model-setup.md ("No safe placement") gives the manual procedure');
+      throw error;
+    });
+    if (created) claim = candidate;
   }
   if (!claim) return { kind: 'busy', detail: 'other setups keep taking the claim; try again' };
   // Published claim: from here the job owns it, so a late cancellation of the caller cancels the job itself.
@@ -147,6 +159,7 @@ async function admit(request: InstallRequest, digest: string, key: string, signa
   const handle: JobHandle = { id, digest, modelsRoot: request.modelsRoot, option: request.option.id, abort,
     progress: { phase: 'starting', bytesDone: 0, bytesTotal: 0 }, done: undefined as unknown as Promise<JobRecord> };
   jobs().set(key, handle);
+  unwritten().delete(key);
   (handle as { done: Promise<JobRecord> }).done = runJob(request, claim, owner, handle).finally(() => {
     if (jobs().get(key) === handle) jobs().delete(key);
   });
@@ -168,6 +181,10 @@ interface JobContext {
   writes: Promise<void>;
   /** Set once model files start moving into M: a cancel after this leaves verified files in place. */
   placing?: boolean;
+  /** Model files placed by this job, for the cancelled outcome. */
+  placed?: number;
+  /** Every file is in M: a cancel no longer stops the job (audit R2-05). */
+  tooLate?: boolean;
 }
 function update(ctx: JobContext, change: Partial<Pick<JobRecord, 'phase' | 'bytesDone' | 'bytesTotal' | 'state' | 'cause' | 'outcome'>>): Promise<void> {
   ctx.record = { ...ctx.record, ...change, updatedAtMs: Date.now() };
@@ -188,8 +205,8 @@ async function runJob(request: InstallRequest, claim: ClaimRecord, owner: SetupO
     await update(ctx, {});
     final = await install(ctx);
   } catch (error) {
-    if (ctx.signal.aborted) final = { state: 'cancelled', outcome: ctx.placing
-      ? 'Cancelled during placement: the files placed so far are verified and stay in M; run install again to finish.'
+    if (ctx.signal.aborted && !ctx.tooLate) final = { state: 'cancelled', outcome: ctx.placing
+      ? `Cancelled during placement: ${ctx.placed ?? 0} of this job's model files were placed, are verified and stay in M; the rest were not placed. Run install again to finish.`
       : 'Cancelled. Partial downloads are kept; run install again to resume.' };
     else if (error instanceof SetupStop) final = { state: 'failed', cause: error.code, outcome: error.message };
     else if (error instanceof SetupFetchError) final = { state: 'failed', cause: error.cause, outcome: `${error.cause}: ${FETCH_CAUSE_TEXT[error.cause]}` };
@@ -205,13 +222,35 @@ async function runJob(request: InstallRequest, claim: ClaimRecord, owner: SetupO
   // The final state is written last, after every write, extraction and child process of this job has settled. The
   // phase stays where the job stopped. If this record cannot be written, other processes keep seeing the claim held
   // until this process exits (then its owner is dead and the claim settles); say so rather than report success.
-  const written = await update(ctx, { state: final.state, ...(final.cause ? { cause: final.cause } : {}), outcome: final.outcome })
-    .then(() => true, () => false);
+  // A failed terminal write is retried a bounded number of times (a transient share or permission error); if it still
+  // fails the result is a typed non-success for the CLI and this process's status (audit R2-01).
+  let written = false;
+  for (const delay of [0, 250, 1000]) {
+    if (delay) await Bun.sleep(delay);
+    written = await update(ctx, { state: final.state, ...(final.cause ? { cause: final.cause } : {}), outcome: final.outcome })
+      .then(() => true, () => false);
+    if (written) break;
+  }
   if (!written) {
-    ctx.record = { ...ctx.record, outcome: `${final.outcome} The job record could not be written (record_unwritten): another `
-      + 'service or the CLI sees this model folder as busy until this process exits.' };
+    ctx.record = { ...ctx.record, recordUnwritten: true, outcome: `${final.outcome} The job record could not be written (record_unwritten): `
+      + 'other services and the CLI see this model folder as busy until this process exits; run check again afterwards.' };
+    unwritten().set(slotKey(M), ctx.record);
   }
   return ctx.record;
+}
+/** Final results this process could not write, per model folder, shown by this process's check and status. */
+const UNWRITTEN = Symbol.for('sams.cp097b.model-setup.unwritten');
+function unwritten(): Map<string, JobRecord> {
+  const holder = globalThis as unknown as Record<symbol, Map<string, JobRecord> | undefined>;
+  return holder[UNWRITTEN] ??= new Map();
+}
+export const unwrittenFinal = (modelsRoot: string): JobRecord | undefined => unwritten().get(slotKey(modelsRoot));
+/** The newest job for check, status and the CLI: this process's unwritten final result where it is that job. */
+export async function currentJobView(modelsRoot: string): Promise<{ readonly job: JobRecord; readonly display: string } | null> {
+  const view = await latestJobView(modelsRoot, inProcess).catch(() => null);
+  const lost = unwrittenFinal(modelsRoot);
+  if (lost && (!view || view.job.id === lost.id)) return { job: lost, display: `${lost.state}, record_unwritten` };
+  return view;
 }
 
 /** Adopt a settled predecessor's staging for the identical plan; this is how partial downloads resume. */
@@ -296,8 +335,9 @@ async function install(ctx: JobContext): Promise<{ state: FinalState; outcome: s
     if (info && (!info.isFile() || info.size !== source.artifact.bytes)) throw new SetupStop('existing_differs', source.artifact.path);
   }
 
+  let engineMissing = false;
   if (engine) {
-    const missing = (await Promise.all(engine.files.map(present))).some(p => !p);
+    const missing = engineMissing = (await Promise.all(engine.files.map(present))).some(p => !p);
     // A complete-looking engine folder is checked for exactly the pinned names, types and links before detection
     // runs from it: ggml loads any backend library it finds there (audit M06). Content is verified by detection.
     if (!missing) await checkEngineDirectory(M, engine);
@@ -305,7 +345,11 @@ async function install(ctx: JobContext): Promise<{ state: FinalState; outcome: s
       await update(ctx, { phase: 'engine_download' });
       const archives = engine.archives;
       const total = sumBytes(archives.map(s => s.artifact));
-      await requireSpace(ctx, await remainingBytes(ctx, archives) + sumBytes(engine.files));
+      // An adopted predecessor's extraction output is disposable: cleared before budgeting its replacement, while
+      // resumable downloads stay (audit R2-02). The whole engine is reassembled in staging, each regular file once.
+      await rm(join(ctx.root, ...engine.directory.split('/')), { recursive: true, force: true });
+      await rm(join(ctx.staging, 'extract'), { recursive: true, force: true });
+      await requireSpace(ctx, await remainingBytes(ctx, archives) + engineRegularBytes(engine));
       const paths = new Map<string, string>();
       let done = 0;
       for (const source of archives) { paths.set(source.name, await obtain(ctx, source, done, total)); done += source.artifact.bytes; }
@@ -327,16 +371,22 @@ async function install(ctx: JobContext): Promise<{ state: FinalState; outcome: s
 
   let edits = request.planned.edits;
   if (engine) {
-    // Detection runs every time from the engine this job installed or found, so a broken runtime is never
-    // vouched for by an older success (audit M10). It takes seconds; the model download waits on its result.
+    // Detection runs from the engine this job installed or found before any model transfer, so a broken runtime is
+    // never vouched for by an older success (audit M10). An option already complete transfers nothing: there, as
+    // §5.3 says, detection runs only if this boot has no record (audit R2-04). The model download waits on it.
+    const nothingToTransfer = !engineMissing && !(await Promise.all(option.models.map(s => present(s.artifact)))).includes(false);
     await update(ctx, { phase: 'detection' });
     const measure = engine.provider === 'llamacpp-vulkan' ? request.detect?.vulkan ?? measureVulkanGpu : request.detect?.cuda ?? measureCudaGpu;
+    const since = Date.now();
     const check = await measure({ platform: request.platform, runtimeRoot: request.runtimeRoot, modelsRoot: M,
-      environment: request.environment, signal: ctx.signal, force: true });
+      environment: request.environment, signal: ctx.signal, force: !nothingToTransfer });
     ctx.signal.throwIfAborted();
     if (check === null) {
-      // Another detection holds this boot right now; only a current-boot record of this build and backend stands in.
-      if (!currentBootRecord(request, engine.provider)) throw new SetupStop('detection_retry', 'detection did not run (another check holds this boot); run install again');
+      // Skipped: for a forced check only a record published by a check that finished after this one began stands in
+      // (another check of this boot was running); an older success does not (audit R2-04).
+      if (!currentBootRecord(request, engine.provider, nothingToTransfer ? 0 : since)) {
+        throw new SetupStop('detection_retry', 'detection did not run (another check holds this boot); run install again');
+      }
     } else if (check.outcome !== 'measured') {
       const cause = check.cause ?? check.outcome;
       throw new SetupStop(`detection_failed:${cause}`, `detection_failed: ${detectionFailureText(request.platform, cause)} The engine is installed and kept; no model was downloaded.`);
@@ -347,8 +397,14 @@ async function install(ctx: JobContext): Promise<{ state: FinalState; outcome: s
     }
     const after = await request.replan();
     if (decisionNeeded(request.planned, after)) {
-      await rm(ctx.staging, { recursive: true, force: true });
-      return { state: 'needs_decision', outcome: `The measured computer changes this choice: ${after.unavailable ?? after.blocked ?? after.outcome}. Run check and install the option chosen.` };
+      // The claim settles, but resumable downloads adopted from an earlier job of this plan stay for the next
+      // identical install; only disposable extraction output goes (audit R2-08).
+      await rm(ctx.root, { recursive: true, force: true });
+      await rm(join(ctx.staging, 'extract'), { recursive: true, force: true });
+      const kept = await readdir(ctx.downloads).catch(() => [] as string[]);
+      if (!kept.length) await rm(ctx.staging, { recursive: true, force: true });
+      return { state: 'needs_decision', outcome: `The measured computer changes this choice: ${after.unavailable ?? after.blocked ?? after.outcome}. Run check and install the option chosen.`
+        + (kept.length ? ' Partial downloads are kept for the same install.' : '') };
     }
     edits = after.edits; // the measured computer's own key edits, which decisionNeeded found unchanged
   }
@@ -371,16 +427,22 @@ async function install(ctx: JobContext): Promise<{ state: FinalState; outcome: s
     let done = 0;
     const obtained: [SetupSource, string][] = [];
     for (const source of models) { obtained.push([source, await obtain(ctx, source, done, total)]); done += source.artifact.bytes; }
-    ctx.signal.throwIfAborted(); // last point at which a cancel leaves M without this option's model files
+    ctx.signal.throwIfAborted(); // a cancel up to here leaves M without this option's model files
     ctx.placing = true;
     await update(ctx, { phase: 'model_placement' });
+    // A cancel during placement stops before the next file; files already placed are verified and stay. Once the
+    // last file is placed the cancel is too late and the job reports what it installed (audit R2-05).
     for (const [source, path] of obtained) {
+      ctx.signal.throwIfAborted();
       const stagedStat = await stat(path, { bigint: true });
       const placed = await placeFile(M, source.artifact, path, { ...source.artifact, mtimeNs: stagedStat.mtimeNs.toString() },
         modelReceipts, ctx.signal);
       modelStamps.set(source.artifact.path, placed.stamp);
+      ctx.placed = (ctx.placed ?? 0) + 1;
     }
   }
+  // From here a cancel is too late: every file is in M, and the receipt and cleanup finish without the signal.
+  ctx.tooLate = ctx.handle.late = true;
 
   let receiptNote = '';
   if (option.receipt) {
@@ -395,7 +457,7 @@ async function install(ctx: JobContext): Promise<{ state: FinalState; outcome: s
       // A placed file whose identity was not confirmed: no receipt rather than a hash of up to 8 GB here.
       if (known === null) { complete = false; break; }
       // A reused file's stamp comes from its own in-place verification (existing receipts spare unchanged files a hash).
-      const check = await verifyModelArtifactSubset(M, [artifact], { receiptPaths: receipts, signal: ctx.signal });
+      const check = await verifyModelArtifactSubset(M, [artifact], { receiptPaths: receipts });
       if (!check.ok) throw new SetupStop('existing_differs', artifact.path);
       stamps.push(check.receipt.files[0]!);
     }
@@ -415,15 +477,20 @@ async function install(ctx: JobContext): Promise<{ state: FinalState; outcome: s
     : '';
   return { state: 'installed', outcome: `Installed ${option.id} (${files.length} files).${after} A coordinated OpenCode service restart applies it.${receiptNote}` };
 }
-/** Bytes still to obtain for these sources, counting complete or partial files already in this job's downloads/. */
+/** Bytes still to obtain for these sources, counting files already in this job's downloads/ once: a network job
+ * resumes partials; a from job reuses only complete copies and copies an incomplete one from zero (audit R2-02).
+ * The same rule prices the plan (stagedCredit). */
 async function remainingBytes(ctx: JobContext, sources: readonly SetupSource[]): Promise<number> {
   let total = 0;
   for (const source of sources) {
-    const done = await stat(join(ctx.downloads, source.name)).catch(() => stat(join(ctx.downloads, `${source.name}.part`))).catch(() => null);
-    total += Math.max(0, source.artifact.bytes - (done?.isFile() ? Math.min(done.size, source.artifact.bytes) : 0));
+    const complete = await stat(join(ctx.downloads, source.name)).catch(() => null);
+    const partial = complete ? null : await stat(join(ctx.downloads, `${source.name}.part`)).catch(() => null);
+    total += Math.max(0, source.artifact.bytes - stagedCredit(source.artifact.bytes, complete?.isFile() ? complete.size : null,
+      partial?.isFile() ? partial.size : null, !!ctx.request.from));
   }
   return total;
 }
+
 
 async function receiptMatches(path: string, stamps: readonly ArtifactStamp[]): Promise<boolean> {
   const key = (s: ArtifactStamp) => `${s.path}\u0000${s.bytes}\u0000${s.sha256}\u0000${s.mtimeNs}`;
@@ -434,14 +501,15 @@ async function receiptMatches(path: string, stamps: readonly ArtifactStamp[]): P
     return existing.files.every(file => want.has(key(file)));
   } catch { return false; }
 }
-/** Stands in for a detection another process is running now: this boot, this pinned build, a device of this backend. */
-function currentBootRecord(request: InstallRequest, provider: string): boolean {
+/** Stands in for a skipped detection: this boot, this pinned build, measured at or after `sinceMs` (0 when this
+ * option transfers nothing), and CUDA0 for CUDA or a Vulkan device for Vulkan (audit R2-04). */
+function currentBootRecord(request: InstallRequest, provider: string, sinceMs: number): boolean {
   const facts = readDefaultSelectionFacts(request.platform, { environment: request.environment, runtimeRoot: request.runtimeRoot });
   const record = provider === 'llamacpp-vulkan' ? facts?.vulkanRecord : facts?.record;
-  const backend = provider === 'llamacpp-vulkan' ? 'Vulkan' : 'CUDA', build = llamaBuildFor(request.platform, provider as LlamaProvider);
+  const build = llamaBuildFor(request.platform, provider as LlamaProvider);
   return record?.state === 'ok' && !!facts?.bootId && record.value.measuredBootId === facts.bootId
-    && record.value.measuredBuild === `${build.tag}-${build.commit}`
-    && record.value.devices.some(device => device.backend === backend);
+    && record.value.measuredBuild === `${build.tag}-${build.commit}` && record.value.measuredAtMs >= sinceMs
+    && (provider === 'llamacpp-vulkan' ? record.value.devices.some(device => device.backend === 'Vulkan') : !!cuda0Device(record.value));
 }
 /** Fixed action text for a detection failure: the existing setup-refusal wording where SAMS has one (audit S01). */
 const LINUX_DETECTION_ACTIONS = new Set(['system_config', 'runtime_library', 'device', 'artifact', 'identity_unavailable', 'record_unwritable']);

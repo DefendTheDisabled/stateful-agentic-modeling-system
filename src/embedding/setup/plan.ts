@@ -13,7 +13,7 @@ import { bindingAdmitted } from '../broker/binding-admissions.js';
 import { llamaBindingFor } from '../broker/llama-selection.js';
 import { linuxGpuSetupAction } from '../visibility.js';
 import { basename } from 'node:path';
-import { LINUX_LINK_TARGETS, optionFiles, setupOptions, sumBytes, type OptionInstall, type SetupOption, type SetupOptionId } from './catalog.js';
+import { engineRegularBytes, LINUX_LINK_TARGETS, optionFiles, setupOptions, sumBytes, type OptionInstall, type SetupOption, type SetupOptionId } from './catalog.js';
 import { GLIBC_FLOOR, type LinuxFacts, type NvidiaRead } from './probe.js';
 
 /** The layers config.ts resolves the embedding selection from (resolveConfigDetailed's modeLayers), with their files. */
@@ -38,6 +38,8 @@ export interface PlanMachine {
   readonly installed: ReadonlyMap<SetupOptionId, OptionInstall>;
   /** Partial or complete downloads in staging that this option's install would adopt, keyed `<option id>:<published name>`. */
   readonly staged: ReadonlyMap<string, number>;
+  /** The install source's folder for a from install: no network transfer, the same copy into staging. */
+  readonly from?: string;
   readonly freeBytes: number | null;
   readonly nowMs: number;
 }
@@ -149,6 +151,8 @@ function editsFor(target: SetupOption, after: SelectionView, layers: EmbeddingCo
   return { edits };
 }
 
+/** Case, spacing and a leading "NVIDIA" differ between CUDA's device names and nvidia-smi's; nothing else is assumed. */
+export const normalizeGpuName = (name: string) => name.trim().toLowerCase().replace(/\s+/g, ' ').replace(/^nvidia /, '');
 function analyse(option: SetupOption, machine: PlanMachine, layers: EmbeddingConfigLayers | null): PlannedOption {
   const { platform } = machine, notes: string[] = [];
   const install = machine.installed.get(option.id) ?? { state: 'absent' as const, files: [], missingBytes: sumBytes(optionFiles(option)) };
@@ -157,8 +161,12 @@ function analyse(option: SetupOption, machine: PlanMachine, layers: EmbeddingCon
   const unavailable = (reason: string): PlannedOption => ({ ...base, unavailable: reason, outcome: 'blocked', notes });
   const cuda0 = realCuda0(machine.facts), vulkan = vulkanRecord(machine.facts);
   // A real CUDA0 record governs which card the floors apply to; nvidia-smi's index 0 is only a preview (audit M09).
+  // With a CUDA0 record the floors apply to the nvidia-smi card that uniquely matches its name (normalized
+  // conservatively); when none or several match, the card's floors are unknown and detection decides (audit R2-03).
   const smi0 = machine.nvidia?.find(card => card.index === 0);
-  const card0 = cuda0 ? machine.nvidia?.find(card => card.name === cuda0.name) ?? smi0 : smi0;
+  const same = (a: string, b: string) => normalizeGpuName(a) === normalizeGpuName(b);
+  const matches = cuda0?.name ? (machine.nvidia ?? []).filter(card => same(card.name, cuda0.name!)) : [];
+  const card0 = cuda0 ? (matches.length === 1 ? matches[0] : undefined) : smi0;
   let factsAfter: DefaultSelectionFacts | undefined = machine.facts, pending: string | null = null;
   // The shared v2 service embeds only through the broker: nothing is offered under embedding_broker_enabled false.
   if (layers && !layers.brokerEnabled) {
@@ -253,12 +261,14 @@ function sizing(option: SetupOption, machine: PlanMachine, install: OptionInstal
   // Disk added: the engine members still missing, each regular file once (a Linux link adds no bytes).
   const engineAdded = engineFiles.filter(f => !LINUX_LINK_TARGETS.has(basename(f.path)) && (!install.files.length || missing.has(f.path)));
   const engineBytes = engineNeeded ? sumBytes(engineAdded) : 0, modelBytes = sumBytes(models.map(s => s.artifact));
-  const downloadBytes = archives.reduce((n, s) => n + remaining(s), 0) + models.reduce((n, s) => n + remaining(s), 0);
-  // Engine phase: remaining archives plus the unpacked engine. The archives are deleted before the model phase,
-  // which then needs the remaining model bytes beside the placed engine. Each phase leaves 1 GiB free.
-  const enginePhase = archives.reduce((n, s) => n + remaining(s), 0) + engineBytes;
+  const transfer = archives.reduce((n, s) => n + remaining(s), 0) + models.reduce((n, s) => n + remaining(s), 0);
+  // Engine phase, as the job guards it: the remaining archives (downloaded or copied) plus the WHOLE engine
+  // reassembled in staging, each regular file once, whatever part of it M already holds (audit R2-02). The archives
+  // are deleted before the model phase, which needs the remaining model bytes beside the engine members placed.
+  // Each phase leaves 1 GiB free. diskBytes is the final growth, a separate figure.
+  const enginePhase = engineNeeded ? archives.reduce((n, s) => n + remaining(s), 0) + engineRegularBytes(option.engine!) : 0;
   const modelPhase = engineBytes + models.reduce((n, s) => n + remaining(s), 0);
-  return { downloadBytes, diskBytes: engineBytes + modelBytes,
+  return { downloadBytes: machine.from ? 0 : transfer, diskBytes: engineBytes + modelBytes,
     requiredFreeBytes: engineBytes + modelBytes ? Math.max(enginePhase, modelPhase) + GIB : 0 };
 }
 

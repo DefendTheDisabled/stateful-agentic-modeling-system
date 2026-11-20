@@ -29,6 +29,8 @@ export interface JobRecord {
   readonly bytesDone: number; readonly bytesTotal: number;
   readonly cause?: string; readonly outcome?: string;
   readonly startedAtMs: number; readonly updatedAtMs: number; readonly owner: SetupOwner;
+  /** In memory only: the final record could not be written (audit R2-01); never a success for the CLI. */
+  readonly recordUnwritten?: boolean;
 }
 
 export const setupDirectory = (modelsRoot: string) => join(modelsRoot, SETUP_DIRECTORY);
@@ -126,7 +128,15 @@ export async function writeJob(modelsRoot: string, job: JobRecord): Promise<void
 export async function latestJobView(modelsRoot: string, inProcess: (jobId: string) => boolean):
   Promise<{ readonly job: JobRecord; readonly display: string } | null> {
   const view = await latestClaim(modelsRoot, inProcess);
-  if (view.kind === 'none' || !view.job) return null;
+  if (view.kind === 'none') return null;
+  if (!view.job) {
+    // A job that died after publishing its claim and before its first record write (audit R2-01).
+    if (view.kind !== 'settled' || view.by !== 'dead' || !view.claim) return null;
+    const c = view.claim;
+    return { display: 'interrupted', job: { schema: JOB_SCHEMA, id: c.jobId, claim: c.n, option: c.option, planDigest: c.planDigest,
+      source: 'network', state: 'running', phase: 'starting', bytesDone: 0, bytesTotal: 0, startedAtMs: c.startedAtMs,
+      updatedAtMs: c.startedAtMs, owner: c.owner, outcome: 'its process ended before it wrote a job record; nothing was placed by it' } };
+  }
   const display = view.job.state === 'running' && view.kind === 'settled' ? 'interrupted' : view.job.state;
   return { job: view.job, display };
 }

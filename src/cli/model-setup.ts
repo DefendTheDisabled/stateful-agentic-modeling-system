@@ -4,11 +4,9 @@
  * It runs the same module, claims and job records as the sams_model_setup tool. It cannot see the service's
  * configuration, so outcomes are provision-only; sams_status reports the service's model folder and broker root to match. */
 import { isAbsolute } from 'node:path';
-import { checkText, installJob, jobResultText, type SetupContext } from '../embedding/setup/tool.js';
+import { checkText, installJob, jobResultText, setupRoots, type SetupContext } from '../embedding/setup/tool.js';
 import { inspectOption, setupOptions } from '../embedding/setup/catalog.js';
-import { latestJobView } from '../embedding/setup/jobs.js';
-import { inProcess, type JobHandle } from '../embedding/setup/install.js';
-import { resolveModelsRoot } from '../embedding/broker/constants.js';
+import { currentJobView, type JobHandle } from '../embedding/setup/install.js';
 
 const USAGE = 'usage: model-setup.ts check [<option>] | install <option> [--from <folder>] | status [--models-root <path>] [--runtime-root <path>]';
 function parse(argv: readonly string[]) {
@@ -32,11 +30,12 @@ export async function main(argv: readonly string[], print: (text: string) => voi
     ...(flags['models-root'] ? { modelsRoot: flags['models-root'] } : {}), ...(flags['runtime-root'] ? { runtimeRoot: flags['runtime-root'] } : {}) };
   if (command === 'check') { print(await checkText(ctx, option)); return 0; }
   if (command === 'status') {
-    const root = ctx.modelsRoot ?? resolveModelsRoot();
+    const r = setupRoots(ctx), root = r.modelsRoot;
     print(`Model folder (M): ${root}`);
-    print(`Broker runtime (R): ${ctx.runtimeRoot ?? 'as the service resolves it'}`);
+    print(`Broker runtime (R): ${r.runtimeRoot ?? `invalid (${r.refusal?.action ?? 'unresolved'})`}`);
+    if (root === '(invalid)') { print(r.refusal?.action ?? 'The model folder setting is invalid.'); return 1; }
     for (const candidate of setupOptions(ctx.platform, ctx.arch)) print(`- ${candidate.id}: ${(await inspectOption(root, candidate)).state}`);
-    const view = await latestJobView(root, inProcess);
+    const view = await currentJobView(root);
     print(view ? `Latest setup job ${view.job.id} (${view.job.option}): ${view.display}${view.job.cause ? ` (${view.job.cause})` : ''}${view.job.outcome ? ` — ${view.job.outcome}` : ''}`
       : 'No setup job recorded.');
     return 0;
@@ -48,7 +47,9 @@ export async function main(argv: readonly string[], print: (text: string) => voi
   const onInterrupt = () => { if (job) job.abort.abort(new DOMException('cancelled', 'AbortError')); else abort.abort(new DOMException('cancelled', 'AbortError')); };
   process.on('SIGINT', onInterrupt);
   try {
-    print(`Model folder (M): ${ctx.modelsRoot ?? resolveModelsRoot()}; broker runtime (R): ${ctx.runtimeRoot ?? 'as the service resolves it'}`);
+    // The roots this process resolves, which a service started with the same environment resolves too (audit R2-11).
+    const r = setupRoots(ctx);
+    print(`Model folder (M): ${r.modelsRoot}; broker runtime (R): ${r.runtimeRoot ?? `invalid (${r.refusal?.action ?? 'unresolved'})`}`);
     const admitted: { readonly text: string; readonly job?: JobHandle } = await installJob(ctx, option, flags.from, null, abort.signal)
       .catch(error => {
         if (abort.signal.aborted) return { text: 'Cancelled before the install started; nothing was changed.' };
@@ -59,7 +60,8 @@ export async function main(argv: readonly string[], print: (text: string) => voi
     if (!job) return 1; // refused, busy, claimed elsewhere or cancelled: nothing was installed
     const record = await job.done;
     print(jobResultText(record));
-    return record.state === 'installed' || record.state === 'measured' ? 0 : 1;
+    // A result whose record could not be written is not a success, whatever was installed (audit R2-01).
+    return !record.recordUnwritten && (record.state === 'installed' || record.state === 'measured') ? 0 : 1;
   } finally { process.off('SIGINT', onInterrupt); }
 }
 if (import.meta.main) process.exit(await main(process.argv.slice(2)));

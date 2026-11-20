@@ -651,7 +651,10 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
         const { modelSetupStatus } = await import('../embedding/setup/status.js');
         report.embedding_service.model_setup = await modelSetupStatus({ platform: process.platform, arch: process.arch,
           environment: deps.modelSetup.environment, mode: deps.resolvedConfig?.embedding_mode, gpuSpace: deps.resolvedConfig?.embedding_gpu_space,
-          provider: deps.embeddingProvider.embeddingDefaultSelection?.selection.launchSelection?.provider,
+          // This activation's captured selection, never one refreshed at read time (audit R2-12).
+          ...(() => { const captured = deps.embeddingProvider.embeddingDefaultSelection
+              ?? (deps.resolvedConfig as { embedding_default_selection?: { selection: { launchSelection?: { provider?: 'llamacpp-cuda' | 'llamacpp-vulkan' } } } } | undefined)?.embedding_default_selection;
+            return { provider: captured?.selection.launchSelection?.provider, selectionCaptured: !!captured }; })(),
           brokerEnabled: deps.resolvedConfig?.embedding_broker_enabled });
       }
     }

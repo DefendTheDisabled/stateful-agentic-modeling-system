@@ -17,6 +17,9 @@ export class SetupStop extends Error {
   constructor(readonly code: SetupCause, readonly detail?: string) { super(detail ? `${code}: ${detail}` : code); }
 }
 const NO_HARD_LINKS = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'ENOSYS', 'EINVAL']);
+/** The error codes a file system without hard links returns (FAT32, exFAT and some network shares). */
+export const noHardLinks = (error: unknown): boolean => NO_HARD_LINKS.has((error as NodeJS.ErrnoException)?.code ?? '');
+const NO_LINKS_DETAIL = 'the model folder\'s file system cannot make hard links; docs/model-setup.md ("No safe placement") gives the manual procedure';
 /** Test seam for file systems this computer lacks (no hard links) and for identity races; production uses fs link. */
 export const placementOps: { link: (existing: string, created: string) => Promise<void> } = { link };
 
@@ -29,7 +32,7 @@ export async function requireHardLinks(stagingDir: string): Promise<void> {
   try { await placementOps.link(probe, copy); }
   catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code && NO_HARD_LINKS.has(code)) throw new SetupStop('no_safe_placement', 'the model folder\'s file system cannot make hard links');
+    if (code && NO_HARD_LINKS.has(code)) throw new SetupStop('no_safe_placement', NO_LINKS_DETAIL);
     throw error;
   } finally { await rm(probe, { force: true }); await rm(copy, { force: true }); }
 }
@@ -184,9 +187,11 @@ export async function placeEngine(modelsRoot: string, engine: SetupEngine, stagi
       if (entry.isSymbolicLink()) {
         const target = LINUX_LINK_TARGETS.get(name);
         if (!target || await readlink(path) !== target) throw new SetupStop('existing_differs', `${engine.directory}/${name}`);
-        // A link whose target is not present yet is accepted only when that target is a pinned file held verified in staging.
+        // A link whose target is not present yet is accepted only when that target is a pinned REGULAR file held
+        // verified in staging. Staging also stamps alias names (the verifier follows them), so a missing alias target
+        // is refused explicitly: SAMS creates targets before aliases, so only another writer leaves one (audit R2-07).
         const targetPresent = await lstat(join(directory, target)).then(() => true, () => false);
-        if (!targetPresent && !staged.has(target)) throw new SetupStop('existing_differs', `${engine.directory}/${name}`);
+        if (!targetPresent && (links.has(target) || !staged.has(target))) throw new SetupStop('existing_differs', `${engine.directory}/${name}`);
         continue;
       }
       if (!entry.isFile() || links.has(name)) throw new SetupStop('existing_differs', `${engine.directory}/${name}`);

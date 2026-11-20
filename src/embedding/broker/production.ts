@@ -144,8 +144,10 @@ import { installEmbeddingBrokerSlot, lookupEmbeddingBrokerSlot, readEmbeddingClo
  * The model closure is deliberately NOT restated — it is per binding (B1), so both sides call
  * {@link modelClosureFor} rather than each holding a copy that would need to change together.
  */
-/** Exported for CP-stm-097 B's setup catalogue, so setup installs exactly the files this check expects. */
-export const TOKENIZER_CLOSURE: readonly string[] = ['tokenizer.json', 'tokenizer_config.json'];
+const TOKENIZER_CLOSURE = ['tokenizer.json', 'tokenizer_config.json'];
+/** A read-only view for CP-stm-097 B's setup catalogue, so setup installs exactly the files this check expects.
+ * The declaration above keeps its literal form: CP-063's tests compare it with the worker's (audit R2-09). */
+export const TOKENIZER_CLOSURE_FILES: readonly string[] = Object.freeze([...TOKENIZER_CLOSURE]);
 
 /** Fresh closure view for a host's stat-only provisioning check; no model bytes are read. */
 export function expectedModelArtifacts(provider: ExecutionProvider): { base: string; files: string[] } | null {

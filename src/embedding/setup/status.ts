@@ -7,8 +7,7 @@ import { defaultEmbeddingSelection, readDefaultSelectionFacts } from '../default
 import type { LlamaProvider } from '../../core/model-artifact-data.js';
 import { inspectFiles, optionFiles, setupOption, type FileState } from './catalog.js';
 import { optionForSelection } from './plan.js';
-import { inProcess, runningJob } from './install.js';
-import { latestJobView } from './jobs.js';
+import { currentJobView, runningJob } from './install.js';
 
 export interface ModelSetupStatus {
   readonly models_root: string; readonly runtime_root: string;
@@ -21,6 +20,9 @@ export interface ModelSetupStatus {
 const LISTED: readonly FileState[] = ['missing', 'mismatch', 'unreadable'];
 export async function modelSetupStatus(input: { readonly platform: string; readonly arch: string; readonly environment: NodeJS.ProcessEnv;
   readonly mode?: string; readonly gpuSpace?: string; readonly provider?: LlamaProvider; readonly brokerEnabled?: boolean;
+  /** The activation captured its selection (provider absent means it selected none): status reports that activation
+   * and never pairs its space with a backend read later (audit R2-12). */
+  readonly selectionCaptured?: boolean;
   /** Test seams; the service resolves both as the broker does. */
   readonly modelsRoot?: string; readonly runtimeRoot?: string }): Promise<ModelSetupStatus | { readonly error: string }> {
   let modelsRoot: string, runtimeRoot: string;
@@ -30,7 +32,7 @@ export async function modelSetupStatus(input: { readonly platform: string; reado
   // The backend is detection's: the running selection's own snapshot when the provider carries one, otherwise the
   // records as activation reads them (a cold Windows route has only a placeholder provider; audit M14).
   let provider = input.provider;
-  if (!provider && input.mode !== 'cpu_only' && (input.platform === 'win32' || input.platform === 'linux')) {
+  if (!provider && !input.selectionCaptured && input.mode !== 'cpu_only' && (input.platform === 'win32' || input.platform === 'linux')) {
     try { provider = defaultEmbeddingSelection(input.platform, readDefaultSelectionFacts(input.platform, { environment: input.environment, runtimeRoot })).launchSelection?.provider; }
     catch { provider = undefined; }
   }
@@ -60,7 +62,7 @@ export async function modelSetupStatus(input: { readonly platform: string; reado
   if (live) block.job = { id: live.id, option: live.option, state: 'running', phase: live.progress.phase,
     bytes_done: live.progress.bytesDone, bytes_total: live.progress.bytesTotal };
   else {
-    const view = await latestJobView(modelsRoot, inProcess).catch(() => null);
+    const view = await currentJobView(modelsRoot);
     if (view) block.job = { id: view.job.id, option: view.job.option, state: view.display, ...(view.job.cause ? { cause: view.job.cause } : {}) };
   }
   return block;

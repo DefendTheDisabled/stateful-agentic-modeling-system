@@ -84,8 +84,11 @@ describe('T-STAT: embedding_service.model_setup', () => {
     rmSync(join(dir, 'onnx'), { recursive: true }); writeFileSync(join(dir, 'onnx'), 'a file where a directory belongs');
     block = await status() as typeof block;
     // A read error other than absence is unreadable, never missing (M14). POSIX reports ENOTDIR here; Windows reports
-    // the path as absent (ENOENT), which is missing there.
-    if (process.platform === 'win32') expect(block.files.counts).toEqual({ present: 3, missing: 1 });
+    // ENOENT, and the first existing ancestor, a file, makes it a mismatch, not a missing file to install (R2-12).
+    if (process.platform === 'win32') {
+      expect(block.files.counts).toEqual({ present: 3, mismatch: 1 });
+      expect(block.setup_action).not.toMatch(/Run sams_model_setup/);
+    }
     else {
       expect(block.files.counts.unreadable).toBe(1);
       expect(block.files.counts.missing).toBeUndefined();
@@ -115,6 +118,10 @@ describe('T-STAT: embedding_service.model_setup', () => {
     const cold = await modelSetupStatus({ platform: 'win32', arch: 'x64', environment: {}, mode: 'gpu', gpuSpace: 'Qwen3-Embedding-8B/q8_0/tq1',
       modelsRoot: join(base, 'stat-vulkan-M'), runtimeRoot: join(base, 'stat-empty-R') }) as { needed_option: string };
     expect(cold.needed_option).toBe('qwen3-8b-cuda'); // control: no record, the CUDA default
+    // An activation that captured its selection before the Vulkan record existed is reported as it runs (R2-12).
+    const captured = await modelSetupStatus({ platform: 'win32', arch: 'x64', environment: {}, mode: 'gpu', gpuSpace: 'Qwen3-Embedding-8B/q8_0/tq1',
+      selectionCaptured: true, modelsRoot: join(base, 'stat-vulkan-M'), runtimeRoot: R }) as { needed_option: string };
+    expect(captured.needed_option).toBe('qwen3-8b-cuda');
   });
   test('Linux needs the 36-name engine and the GGUF, with no nomic GPU set; a Qwen receipt makes files verified', async () => {
     const block = await modelSetupStatus({ platform: 'linux', arch: 'x64', environment: {}, mode: 'gpu', gpuSpace: 'Qwen3-Embedding-8B/q8_0/tq1',
@@ -196,6 +203,53 @@ describe('placement seams', () => {
     try { await expect(requireHardLinks(dir)).rejects.toMatchObject({ code: 'no_safe_placement' }); }
     finally { placementOps.link = real; }
     expect(readdirSync(dir)).toEqual([]);
+  });
+  test('without hard links the install itself refuses before any claim, naming the manual procedure (R2-06)', async () => {
+    const ctx = context(), real = placementOps.link;
+    placementOps.link = async () => { throw Object.assign(new Error('nope'), { code: 'ENOTSUP' }); };
+    let text: string;
+    try { text = await installText(ctx, 'nomic-gpu', undefined, null); }
+    finally { placementOps.link = real; }
+    expect(text).toMatch(/^Install refused \(no_safe_placement\): .*docs\/model-setup\.md/);
+    const setup = join(ctx.M, '.sams-setup');
+    expect(existsSync(setup) ? readdirSync(setup).filter(name => /^claim-|^job-/.test(name)) : []).toEqual([]);
+    expect(readdirSync(ctx.M).filter(name => name !== '.sams-setup')).toEqual([]);
+  });
+  test('approval prices the transfer its job will run: network partials credit a network install, never a from install (R2-02)', async () => {
+    const { planDigest } = await import('../../../src/embedding/setup/install.js');
+    const { setupOption } = await import('../../../src/embedding/setup/catalog.js');
+    const { writeJob } = await import('../../../src/embedding/setup/jobs.js');
+    const { planFor } = await import('../../../src/embedding/setup/tool.js');
+    const ctx = context(), option = setupOption('nomic-cpu', 'win32', 'x64')!, id = crypto.randomUUID();
+    const onnx = option.models.find(s => s.name === 'model_quantized.onnx')!;
+    const downloads = join(ctx.M, '.sams-setup', 'staging', id, 'downloads'); mkdirSync(downloads, { recursive: true });
+    writeFileSync(join(downloads, 'model_quantized.onnx.part'), Buffer.alloc(1_000_000));
+    await writeJob(ctx.M, { schema: 'sams.model-setup.job/1', id, claim: 0, option: 'nomic-cpu', source: 'network', state: 'cancelled', phase: 'model_download',
+      planDigest: planDigest({ option, platform: 'win32', modelsRoot: ctx.M, runtimeRoot: ctx.runtimeRoot! }), bytesDone: 0, bytesTotal: 0, startedAtMs: 1, updatedAtMs: 2,
+      owner: { platform: 'win32', host: 'h', pid: 1 } });
+    const total = option.models.reduce((s, m) => s + m.artifact.bytes, 0);
+    const network = (await planFor(ctx)).options.find(o => o.id === 'nomic-cpu')!;
+    expect(network.downloadBytes).toBe(total - 1_000_000);
+    const folder = join(base, 'from-folder'); mkdirSync(folder, { recursive: true });
+    const offline = (await planFor(ctx, folder)).options.find(o => o.id === 'nomic-cpu')!;
+    expect(offline.downloadBytes).toBe(0);
+    // The from job copies the whole ONNX: its budget gets no credit from the network partial.
+    expect(offline.requiredFreeBytes - network.requiredFreeBytes).toBe(1_000_000);
+    expect(onnx.artifact.bytes).toBeGreaterThan(1_000_000);
+    // An interrupted copy of the same from install is copied again from zero, so it earns no credit either.
+    const fromId = crypto.randomUUID(), fromDownloads = join(ctx.M, '.sams-setup', 'staging', fromId, 'downloads');
+    mkdirSync(fromDownloads, { recursive: true }); writeFileSync(join(fromDownloads, 'model_quantized.onnx.part'), Buffer.alloc(2_000_000));
+    await writeJob(ctx.M, { schema: 'sams.model-setup.job/1', id: fromId, claim: 1, option: 'nomic-cpu', source: 'from', state: 'cancelled', phase: 'model_download',
+      planDigest: planDigest({ option, platform: 'win32', modelsRoot: ctx.M, runtimeRoot: ctx.runtimeRoot!, from: folder }), bytesDone: 0, bytesTotal: 0,
+      startedAtMs: 1, updatedAtMs: 3, owner: { platform: 'win32', host: 'h', pid: 1 } });
+    expect((await planFor(ctx, folder)).options.find(o => o.id === 'nomic-cpu')!.requiredFreeBytes).toBe(offline.requiredFreeBytes);
+  });
+  test('the CLI prints the broker root it resolves, also without --runtime-root (R2-11)', async () => {
+    const { main } = await import('../../../src/cli/model-setup.js');
+    const ctx = context(), out: string[] = [];
+    await main(['status', '--models-root', ctx.M], line => out.push(line));
+    expect(out.join('\n')).not.toMatch(/as the service resolves it/);
+    expect(out.find(line => line.startsWith('Broker runtime (R): '))).toMatch(/^Broker runtime \(R\): (?!invalid)\S/);
   });
   test('a final name that is not the verified file gets no stamp (no receipt), even with equal size and mtime', async () => {
     const { stat, utimes } = await import('node:fs/promises');
