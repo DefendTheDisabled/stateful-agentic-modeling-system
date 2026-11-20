@@ -1,0 +1,242 @@
+/**
+ * Release item D: upgrade tests (README.md in this folder). A fresh install at the tip; every saved fixture upgraded
+ * to the tip through the v2 host's own setup, with its state, the tip schema and a verified pre-migration backup;
+ * the refusals; and negative controls showing the checks fail when they should.
+ *
+ * Author: Partner-Opus 2026-11-20 (ses_e051e197dffe), SAMS release item D.
+ */
+import { afterEach, describe, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { brotliDecompressSync } from 'node:zlib';
+import { setup } from '../../src/host/v2/server.js';
+import { initializePlugin, shutdownPlugin, type SAMSPluginState } from '../../src/plugin/index.js';
+import { getMigrationManifest } from '../../src/core/migrations.js';
+import { loadExtensions } from '../../src/core/database.js';
+import { fakeHost } from '../host/v2/fake-host.js';
+import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
+import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+import { AttributedMockEmbeddingProvider } from '../fixtures/cp106-vectors.js';
+import { seedUpgradeFixture } from './seed.js';
+import { preservationProblems, preservedState, privacyFindings, schemaOf, stampsOf, type PreservedState } from './fixture-tools.js';
+
+const FIXTURES = join(import.meta.dir, 'fixtures');
+const manifest = getMigrationManifest().map(m => ({ version: m.version, name: m.name }));
+const tip = manifest.at(-1)!.version;
+
+interface FixtureMeta { label: string; schema: number; stamps: Array<{ version: number; name: string }>; file: string; sha256: string; database_sha256: string }
+const fixtures: FixtureMeta[] = readdirSync(FIXTURES).filter(name => name.endsWith('.json')).sort()
+  .map(name => JSON.parse(readFileSync(join(FIXTURES, name), 'utf8')) as FixtureMeta);
+
+const cleanups: Array<() => unknown> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch { /* keep the test's own failure */ } } });
+
+function open(path: string, readonly = true): Database {
+  const db = new Database(path, readonly ? { readonly: true } : undefined);
+  cleanups.push(() => db.close());
+  return db;
+}
+
+/** A project folder and an environment that keep SAMS away from any real home. */
+function world(label: string, samsJson: Record<string, unknown> = {}) {
+  const root = createIsolatedTestDir(label);
+  const project = join(root, 'project');
+  const config = join(root, 'selected-home');
+  mkdirSync(join(project, '.state'), { recursive: true });
+  mkdirSync(config, { recursive: true });
+  writeFileSync(join(project, 'sams.json'), JSON.stringify({ federation_root: false, file_include_patterns: [], debug: false, ...samsJson }));
+  const environment = { ...buildCurrentIsolatedChildEnvironment(), HOME: root, OPENCODE_CONFIG_DIR: config };
+  return { root, project, environment, dbPath: join(project, '.state', 'sams.db'), backups: join(project, '.state', 'backups') };
+}
+type World = ReturnType<typeof world>;
+
+/** OpenCode v2's own path: the host mounts SAMS's setup in this project, then evicts it. */
+async function startAndStop(w: World): Promise<{ state: SAMSPluginState | undefined; error?: unknown }> {
+  let state: SAMSPluginState | undefined;
+  try {
+    const cleanup = await setup(fakeHost(w.project), { environment: w.environment, embeddingProvider: new AttributedMockEmbeddingProvider(),
+      observe: (_activation, s) => { state = s; } });
+    await cleanup();
+    return { state };
+  } catch (error) {
+    return { state, error };
+  }
+}
+
+function placeFixture(w: World, meta: FixtureMeta): void {
+  const compressed = readFileSync(join(FIXTURES, meta.file));
+  const database = brotliDecompressSync(compressed);
+  // A saved fixture never changes (README.md): both digests recorded when it was made must still hold.
+  expect(createHash('sha256').update(compressed).digest('hex')).toBe(meta.sha256);
+  expect(createHash('sha256').update(database).digest('hex')).toBe(meta.database_sha256);
+  writeFileSync(w.dbPath, database);
+}
+
+const premigrationFiles = (w: World) => existsSync(w.backups)
+  ? readdirSync(w.backups).filter(name => name.startsWith('sams-premigration-')) : [];
+
+/**
+ * The pre-migration backup check, as a list of problems (empty when it holds): exactly one backup for this step, a
+ * sound database, the fixture's own stamps, and the fixture's state unchanged.
+ */
+function premigrationBackupProblems(w: World, meta: FixtureMeta, before: PreservedState): string[] {
+  const files = premigrationFiles(w);
+  const expected = new RegExp(`^sams-premigration-\\d{8}T\\d{6}Z-v${meta.schema}-v${tip}\\.db(\\.br)?$`);
+  if (files.length !== 1 || !expected.test(files[0]!)) return [`expected one pre-migration backup for ${meta.schema} -> ${tip}, found [${files.join(', ')}]`];
+  const file = join(w.backups, files[0]!);
+  const plain = join(w.root, 'premigration-inspect.db');
+  writeFileSync(plain, file.endsWith('.br') ? brotliDecompressSync(readFileSync(file)) : readFileSync(file));
+  const copy = open(plain);
+  const problems: string[] = [];
+  const check = copy.query<{ integrity_check: string }, []>('PRAGMA integrity_check').get();
+  if (check?.integrity_check !== 'ok') problems.push(`backup integrity_check: ${check?.integrity_check}`);
+  if (JSON.stringify(stampsOf(copy)) !== JSON.stringify(meta.stamps)) problems.push('backup stamps differ from the fixture');
+  problems.push(...preservationProblems(before, preservedState(copy, before)).map(p => `backup ${p}`));
+  return problems;
+}
+
+let reference: ReturnType<typeof schemaOf> | undefined;
+/** The tip schema, as a fresh install leaves it. */
+async function freshSchema(): Promise<ReturnType<typeof schemaOf>> {
+  if (reference) return reference;
+  const w = world('upgrade-reference');
+  const { error } = await startAndStop(w);
+  expect(error).toBeUndefined();
+  reference = schemaOf(open(w.dbPath));
+  return reference;
+}
+
+describe('fresh install at the tip', () => {
+  test('stamps match the manifest, no pre-migration backup, and a fixture made now would pass the privacy screen', async () => {
+    const w = world('upgrade-fresh');
+    const { state, error } = await startAndStop(w);
+    expect(error).toBeUndefined();
+    expect(state).toBeDefined();
+    const db = open(w.dbPath);
+    expect(stampsOf(db)).toEqual(manifest);
+    expect(premigrationFiles(w)).toEqual([]);
+    expect(schemaOf(db)).toEqual(await freshSchema());
+
+    // The seed a release fixture uses still runs at the tip, links included, and leaves nothing private.
+    const writer = new Database(w.dbPath);
+    cleanups.push(() => writer.close());
+    loadExtensions(writer);
+    const projectId = (writer.query("SELECT value FROM project_meta WHERE key = 'project_id'").get() as { value: string }).value;
+    const seed = await seedUpgradeFixture(writer, projectId, w.project, new AttributedMockEmbeddingProvider());
+    expect(seed.links).toBe(true);
+    expect(writer.query('SELECT count(*) AS n FROM state_entries WHERE links IS NOT NULL').get()).toEqual({ n: 1 });
+    expect(privacyFindings(writer).filter(f => f.table !== 'effective_config_snapshot')).toEqual([]);
+  });
+});
+
+describe('every saved fixture upgrades to the tip', () => {
+  test('at least one saved fixture is older than this build, so a real migration step runs', () => {
+    expect(fixtures.length).toBeGreaterThan(0);
+    expect(fixtures.some(meta => meta.schema < tip)).toBe(true);
+  });
+
+  for (const meta of fixtures) {
+    test(`${meta.label} (schema ${meta.schema}): tip schema, state preserved, verified pre-migration backup`, async () => {
+      const w = world(`upgrade-${meta.label}`);
+      placeFixture(w, meta);
+      const fixtureDb = open(w.dbPath);
+      expect(privacyFindings(fixtureDb)).toEqual([]);
+      expect(stampsOf(fixtureDb)).toEqual(meta.stamps);
+      const before = preservedState(fixtureDb);
+      fixtureDb.close();
+      expect(before.state_entries!.rows.length).toBeGreaterThan(0);
+      expect(before.state_history!.rows.length).toBeGreaterThan(0);
+      expect(before.retrieval_feedback!.rows.length).toBeGreaterThan(0);
+
+      const { state, error } = await startAndStop(w);
+      expect(error).toBeUndefined();
+      expect(state).toBeDefined();
+
+      const upgraded = open(w.dbPath);
+      expect(stampsOf(upgraded)).toEqual(manifest);
+      expect(schemaOf(upgraded)).toEqual(await freshSchema());
+      expect(preservationProblems(before, preservedState(upgraded, before))).toEqual([]);
+      if (meta.schema < tip) {
+        expect(premigrationBackupProblems(w, meta, before)).toEqual([]);
+        const record = JSON.parse((upgraded.query("SELECT value FROM project_meta WHERE key = 'last_premigration_backup'")
+          .get() as { value: string }).value);
+        expect(record).toMatchObject({ from_version: meta.schema, to_version: tip });
+        expect(existsSync(record.path)).toBe(true);
+      } else {
+        expect(premigrationFiles(w)).toEqual([]);
+      }
+
+      // A second start has nothing to migrate: no further backup.
+      const again = await startAndStop(w);
+      expect(again.error).toBeUndefined();
+      expect(premigrationFiles(w)).toHaveLength(meta.schema < tip ? 1 : 0);
+    });
+  }
+});
+
+const oldest = fixtures.filter(meta => meta.schema < tip).sort((a, b) => a.schema - b.schema)[0];
+
+describe('refusals', () => {
+  test('a database stamped newer than this build is refused and left byte-for-byte unchanged', async () => {
+    const w = world('upgrade-newer');
+    placeFixture(w, oldest!);
+    const writer = new Database(w.dbPath);
+    for (const m of manifest.filter(m => m.version > oldest!.schema)) writer.query('INSERT INTO schema_migrations (version, name) VALUES (?, ?)').run(m.version, m.name);
+    writer.query('INSERT INTO schema_migrations (version, name) VALUES (?, ?)').run(tip + 1, 'later');
+    writer.close();
+    const bytes = readFileSync(w.dbPath);
+    const { state, error } = await startAndStop(w);
+    expect(error).toBeUndefined(); // setup keeps only its warning carrier
+    expect(state).toBeUndefined();
+    expect(readFileSync(w.dbPath).equals(bytes)).toBe(true);
+    expect(premigrationFiles(w)).toEqual([]);
+  });
+
+  test('when the pre-migration backup cannot be written, the upgrade is refused with its cause and remedy, unmigrated', async () => {
+    // backup_path names a file, so the backup folder cannot be created: as a read-only or missing drive would.
+    const blocker = join(createIsolatedTestDir('upgrade-blocked-path'), 'not-a-folder');
+    writeFileSync(blocker, 'x');
+    const w = world('upgrade-blocked', { backup_path: blocker });
+    placeFixture(w, oldest!);
+    const { state, error } = await startAndStop(w);
+    expect(state).toBeUndefined();
+    expect(String(error)).toContain('MIGRATION_BACKUP_FAILED');
+    expect(String(error)).toContain(`from schema ${oldest!.schema} to ${tip}`);
+    expect(String(error)).toContain('Nothing was changed');
+    expect(String(error)).toMatch(/needs about \d+(\.\d)? (MB|GB) free/);
+    expect(String(error)).toContain('"backup_path"');
+    expect(stampsOf(open(w.dbPath))).toEqual(oldest!.stamps);
+  });
+});
+
+describe('negative controls: the checks fail when they should', () => {
+  test('lost links and a lost history row are reported', async () => {
+    const w = world('upgrade-control-links');
+    expect((await startAndStop(w)).error).toBeUndefined();
+    const db = new Database(w.dbPath);
+    cleanups.push(() => db.close());
+    loadExtensions(db);
+    const projectId = (db.query("SELECT value FROM project_meta WHERE key = 'project_id'").get() as { value: string }).value;
+    await seedUpgradeFixture(db, projectId, w.project, new AttributedMockEmbeddingProvider());
+    const before = preservedState(db);
+    expect(preservationProblems(before, preservedState(db, before))).toEqual([]);
+    db.exec('UPDATE state_entries SET links = NULL');
+    db.exec('DELETE FROM state_history WHERE id = (SELECT max(id) FROM state_history)');
+    const problems = preservationProblems(before, preservedState(db, before));
+    expect(problems.some(p => p.startsWith('state_entries:') && p.includes('column links changed'))).toBe(true);
+    expect(problems.some(p => p.startsWith('state_history:') && p.includes('gone after the upgrade'))).toBe(true);
+  });
+
+  test('an upgrade run without the pre-migration backup (initializePlugin alone) is reported', async () => {
+    const w = world('upgrade-control-nobackup');
+    placeFixture(w, oldest!);
+    const before = preservedState(open(w.dbPath));
+    const state = initializePlugin({ projectPath: w.project, environment: w.environment, embeddingProvider: null });
+    await shutdownPlugin(state);
+    expect(stampsOf(open(w.dbPath))).toEqual(manifest); // migrated...
+    expect(premigrationBackupProblems(w, oldest!, before)).toEqual([ // ...and unprotected, which the check reports
+      `expected one pre-migration backup for ${oldest!.schema} -> ${tip}, found []`]);
+  });
+});
