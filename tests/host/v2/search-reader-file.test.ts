@@ -223,6 +223,43 @@ async function microtasksUntil(condition: () => boolean) {
   expect(condition()).toBe(true);
 }
 
+test('M2a observation projection: keep a Worker error for the caller but never in storage', async () => {
+  const w = await world();
+  const home = JSON.parse(await invoke(w.legacyNull, { query: QUERY }));
+  expect(home.results[0].chunk_content).toBe(LOCAL_TEXT);
+  const worker = new FakeWorker(), reader = new SearchReader(SEARCH_READER_CLOSURE, () => worker as unknown as Worker);
+  const binding = bindSearchReader(w.activation, reader), host = fakeHost(w.directory);
+  await registerTools(host, w.activation, { ...w.state, host: { ...w.state.host!, searchReader: binding } }, w.environment);
+  const before = observationSequence(w.state.db!), priorSlice = LOOP_YIELD.sliceMs;
+  LOOP_YIELD.sliceMs = 1e9;
+  const canary = 'SYNTHETIC_PRIVATE_WORKER_ERROR_CANARY';
+  const controller = new AbortController();
+  const request = host.invoke('file_search', { query: QUERY, cross_project: true }, call('ses_worker_detail', 'state-manager', controller)).then(text);
+  try {
+    await microtasksUntil(() => reader.status().state === 'starting'); worker.ready();
+    await microtasksUntil(() => worker.posts.length === 1);
+    expect(worker.posts[0].db.route).toBe('file-own'); worker.reply(worker.posts[0].id, home, true);
+    await microtasksUntil(() => worker.posts.length === 2);
+    expect(worker.posts[1].db.route).toBe('file-peer');
+    worker.emit({ id: worker.posts[1].id, ok: false, code: 'SEARCH_READER_FAILED', message: canary });
+    const answer = JSON.parse(await request);
+    expect(answer.results.map((r: any) => r.chunk_content)).toEqual([LOCAL_TEXT]);
+    const { detail, ...disclosed } = answer.sources.not_searched[0];
+    expect(disclosed).toMatchObject({ project_id: PEER, reason: 'search_reader' });
+    expect(detail).toBe(`SEARCH_READER_FAILED: ${canary}`);
+    expect(observationSequence(w.state.db!)).toBe(before + 1);
+    const retained = latestObservation(w.state.db!);
+    // The storage-only strip mutation must fail here: the fixture has already proved the text reached the caller.
+    expect(JSON.stringify(retained)).not.toContain(canary);
+    expect(retained.sources.not_searched).toEqual([disclosed]);
+  } finally {
+    LOOP_YIELD.sliceMs = priorSlice; controller.abort();
+    if (reader.status().state === 'starting') worker.ready();
+    if (reader.running) worker.reply(reader.running.id, { results: [], total_matches: 0, truncated: false });
+    await Promise.allSettled([request]);
+  }
+}, 30000);
+
 test('M2a T1m: queued peer registration removal refuses stale peer but preserves searched home (controlled reader)', async () => {
   const w = await world();
   const homeResult = JSON.parse(await invoke(w.native, { query: QUERY }));

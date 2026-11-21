@@ -514,8 +514,13 @@ export function recordFileSearchObservation(site: ObservationSite, input: {
       chunk_sha256: hash(row.chunk_content), chunk_units: row.chunk_content.length, score: row.score, match_type: row.match_type,
       shown: input.presentation?.locations.includes(index) ? 'location' : 'whole',
     })) : [];
+    // Keep the closed source reasons, not free-form error text from the reader.
+    const sources = result?.sources;
+    const observedSources = sources?.not_searched ? { ...sources,
+      not_searched: sources.not_searched.map(({ given, project_id, project, reason }) => ({ given, project_id, project, reason })),
+    } : sources;
     const payload = { surface: site.surface, request: originalRequest(input.args), effective: { max_results: input.effectiveMaxResults },
-      sources: result?.sources ?? { mode: 'local' }, meaning_skipped: result?.meaning_skipped ?? null,
+       sources: observedSources ?? { mode: 'local' }, meaning_skipped: result?.meaning_skipped ?? null,
       semantic_unavailable: result?.semantic_unavailable ?? null, file_index: result?.file_index ?? null, page,
       total_matches: result?.total_matches ?? null, truncated: result?.truncated ?? null,
       presentation: input.errorCode === null ? input.presentation : null, regime: input.regime,

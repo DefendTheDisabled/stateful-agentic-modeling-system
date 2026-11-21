@@ -1,10 +1,12 @@
 import { expect, test } from 'bun:test';
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { SEARCH_READER_IDENTITY, SEARCH_READER_ROOTS, searchReaderClosure, verifySearchReaderClosure } from '../../../scripts/v2/search-reader-closure.js';
+import { SEARCH_READER_ADAPTER, SEARCH_READER_IDENTITY, SEARCH_READER_ROOTS, searchReaderClosure, verifySearchReaderClosure } from '../../../scripts/v2/search-reader-closure.js';
 import { copyTree } from '../../../scripts/v2/materialize-packet.js';
 import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
 import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';
+import { Activation } from '../../../src/host/v2/activation.js';
+import { SearchReader, bindSearchReader } from '../../../src/host/v2/search-reader.js';
 
 const source = resolve(import.meta.dir, '../../..');
 const actor = resolve(import.meta.dir, '../../fixtures/search-reader-import-actor.ts');
@@ -15,8 +17,19 @@ test('T10/T11: verify the committed closure, all sentinel bytes and a relocated 
   const initial = verifySearchReaderClosure(source);
   const relocated = createIsolatedTestDir('cp107-reader-closure');
   const client = 'src/embedding/broker/client.ts';
-  for (const path of [...initial.paths, SEARCH_READER_IDENTITY, client]) copyTree(join(source, path), join(relocated, path));
+  for (const path of [...initial.identityPaths, SEARCH_READER_IDENTITY, client]) copyTree(join(source, path), join(relocated, path));
   expect(verifySearchReaderClosure(relocated)).toEqual(initial);
+  const adapter = join(relocated, SEARCH_READER_ADAPTER), adapterBytes = readFileSync(adapter);
+  expect(initial.paths).not.toContain(SEARCH_READER_ADAPTER);
+  appendFileSync(adapter, '\n');
+  const adapterMutation = searchReaderClosure(relocated);
+  expect(adapterMutation.paths).toEqual(initial.paths);
+  expect(adapterMutation.digest).not.toBe(initial.digest);
+  expect(() => verifySearchReaderClosure(relocated)).toThrow('closure digest drift');
+  const incumbent = new SearchReader(initial.digest), mixed = new Activation('t11-adapter-only-mismatch');
+  expect(() => bindSearchReader(mixed, incumbent, adapterMutation.digest).check()).toThrow('another SAMS build');
+  expect(incumbent.status().state).toBe('absent');
+  writeFileSync(adapter, adapterBytes);
   for (const asset of ASSETS) {
     expect(initial.paths).toContain(asset);
     const path = join(relocated, asset), original = readFileSync(path);
