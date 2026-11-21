@@ -28,14 +28,14 @@
 
 import { Database } from 'bun:sqlite';
 import {
-  existsSync, readdirSync, statSync, unlinkSync,
-  readFileSync, writeFileSync, openSync, writeSync, fsyncSync, closeSync, copyFileSync, fstatSync, constants as fsConstants,
+  existsSync, readdirSync, statSync, lstatSync, realpathSync,
+  readFileSync, writeFileSync, openSync, writeSync, closeSync, fstatSync,
 } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mkdtempSync, rmSync } from 'node:fs';
 import * as zlib from 'node:zlib';
-import { prepareRestore, publishRestore, reserveRestoreStage, type RestoreStage } from './restore-steps.js';
+import { bindFolder, prepareRestore, publishRestore, reserveRestoreStage, type BoundFolder, type RestoreStage } from './restore-steps.js';
 import { projectSchemaProblem, storedKind, storedStamps } from '../src/core/stamp-check.js';
 import { admitDatabase } from '../src/host/v2/admission.js';
 import { canonicalStoragePath } from '../src/host/v2/project-roots.js';
@@ -307,8 +307,9 @@ function isPremigrationBackup(filename: string): boolean {
 /**
  * The project being restored (rounds 8 and 9, reviews R7-01, R8-01, R8-02): decided once, before anything else, by
  * backup.ts recoveryIdentity, the one resolver (a readable live database governs; SAMS's record of this project only
- * when the database is missing or unreadable; a disagreement is refused; no positive identity matches nothing). Set
- * in main, below; federation operations never consult it.
+ * when no database is at the path at all, round 10; a database without an identity, or one that cannot be read, has
+ * none; a disagreement is refused; no positive identity matches nothing). Set in main, below, after a restore has
+ * reserved its target; federation operations never consult it.
  */
 let identity: RecoveryIdentity = { uuid: null, basis: 'not determined', conflict: null, live: { state: 'absent' }, recorded: null };
 
@@ -354,9 +355,17 @@ function unapprovedMessage(filename: string, problem: string): string {
     + `with ${PREMIGRATION_BACKUP_PREFIX} and restore that copy; it is then checked as any other backup file is`;
 }
 
-/** Whether the bytes staged (or read) have the approved image's digest. */
-function stagedMatches(path: string, approval: PremigrationApproval): string | null {
-  const { sha256 } = sha256OfFile(path);
+/** Whether the bytes staged have the approved image's digest (read through the stage's own checked descriptor). */
+function stagedMatches(stage: RestoreStage, approval: PremigrationApproval): string | null {
+  return digestMatches(stage.use('r', sha256OfDescriptor).sha256, approval);
+}
+
+/** Whether the bytes --verify decompressed (into its own temporary folder) have the approved image's digest. */
+function fileMatches(path: string, approval: PremigrationApproval): string | null {
+  return digestMatches(sha256OfFile(path).sha256, approval);
+}
+
+function digestMatches(sha256: string, approval: PremigrationApproval): string | null {
   return sha256 === approval.content_sha256 ? null
     : 'its bytes are not the ones SAMS approved (the file was changed or replaced after SAMS checked it)';
 }
@@ -372,11 +381,25 @@ function decompressIfNeeded(filePath: string): { dbPath: string; tempFile: strin
   if (filePath.endsWith('.db.br')) {
     // A folder this invocation creates and alone uses (release item D, round 5), removed with what SQLite puts there.
     const tempDir = mkdtempSync(join(tmpdir(), 'sams-verify-'));
+    const made = lstatSync(tempDir, { bigint: true });
+    tempFolders.set(tempDir, { dev: made.dev, ino: made.ino });
     const tempPath = join(tempDir, 'backup.db');
     writeFileSync(tempPath, decompressBackup(filePath), { flag: 'wx' });
     return { dbPath: tempPath, tempFile: tempDir };
   }
   return { dbPath: filePath, tempFile: null };
+}
+
+/** The temporary folders this invocation made, by identity (round 11): only those are removed. */
+const tempFolders = new Map<string, { dev: bigint; ino: bigint }>();
+
+function sameTempFolder(dir: string): boolean {
+  const made = tempFolders.get(dir);
+  if (!made) return false;
+  try {
+    const now = lstatSync(dir, { bigint: true });
+    return now.isDirectory() && now.dev === made.dev && now.ino === made.ino;
+  } catch { return false; }
 }
 
 /** A .db.br backup's database bytes; the one decompression in this script, with its guard. */
@@ -526,7 +549,7 @@ function verifyBackup(backupDir: string, filename: string, federation: boolean):
         return false;
       }
       if (approval) {
-        const problem = stagedMatches(dbPath, approval);
+        const problem = fileMatches(dbPath, approval);
         if (problem) { console.error(`  ✗ Refused: ${problem}. A restore refuses it too.`); return false; }
         console.log('  ✓ Bytes are the ones SAMS approved');
       }
@@ -596,19 +619,33 @@ function verifyBackup(backupDir: string, filename: string, federation: boolean):
   } finally {
     if (heldRaw) { try { closeSync(heldRaw.fd); } catch { /* ignore */ } }
     if (decompTempFile) {
-      try { rmSync(decompTempFile, { recursive: true, force: true }); } catch { /* ignore */ }
+      // Round 11: removed only while the name still leads to the folder this invocation created (never through a
+      // link put in its place).
+      if (sameTempFolder(decompTempFile)) {
+        try { rmSync(decompTempFile, { recursive: true, force: true }); } catch { /* ignore */ }
+      } else {
+        console.warn(`  ⚠ ${decompTempFile} is no longer the temporary folder this check made; it was left as it is.`);
+      }
     }
   }
 }
 
 // ─── Restore Backup ─────────────────────────────────────────
 
+interface RestoreOptions {
+  noSafetyCopy: boolean;
+  confirmClosed: boolean;
+  federation: boolean;
+  /** Round 11 (review R10-02): the backup folder as bound when it was chosen; the safety copy is written there. */
+  backupFolder: BoundFolder | string;
+}
+
 function restoreBackup(
   dbPath: string,
   backupDir: string,
   filename: string,
   stage: RestoreStage,
-  options: { noSafetyCopy: boolean; confirmClosed: boolean; federation: boolean },
+  options: RestoreOptions,
 ): boolean {
   try { return restoreReserved(dbPath, backupDir, filename, stage, options); }
   finally {
@@ -622,7 +659,7 @@ function restoreReserved(
   backupDir: string,
   filename: string,
   stage: RestoreStage,
-  options: { noSafetyCopy: boolean; confirmClosed: boolean; federation: boolean },
+  options: RestoreOptions,
 ): boolean {
   const backupPath = join(backupDir, filename);
 
@@ -671,14 +708,15 @@ function restoreReserved(
     console.log(filename.endsWith('.db.br') ? 'Step 0: Decompressing the backup beside the database...'
       : 'Step 0: Copying the backup beside the database...');
     try {
-      stageBackup(backupPath, sourcePath);
+      stageBackup(backupPath, stage);
       console.log(`  ✓ Staged in ${basename(stage.dir)}`);
     } catch (err) {
       console.error(`  ✗ Could not stage the backup: ${(err as Error).message}. Nothing was changed.`);
       return false;
     }
     if (approval) {
-      const problem = stagedMatches(sourcePath, approval);
+      let problem: string | null;
+      try { problem = stagedMatches(stage, approval); } catch (err) { problem = (err as Error).message; }
       if (problem) {
         console.error(`  ✗ Refused: ${filename}: ${problem}. Nothing was changed.`);
         return false;
@@ -689,6 +727,7 @@ function restoreReserved(
     // 2. Verify the staged backup: integrity, then whether this build can open it
     console.log('Step 1: Verifying backup integrity...');
     try {
+      stage.checkStaged('read'); // round 11: the staged file, in the reserved folder
       const db = new Database(sourcePath, { readonly: true });
       try {
         const check = db.query<{ integrity_check: string }, []>('PRAGMA integrity_check').get();
@@ -724,7 +763,7 @@ function restoreReserved(
     // 3-7. Gate, safety copy, fold and sidecar disposal, one rename, sidecar and integrity checks
     // (CP-stm-092 P1; restore-steps.ts).
     const prepared = prepareRestore({
-      dbPath, sourcePath, stage, backupDir, federation: options.federation,
+      dbPath, sourcePath, stage, backupDir, backupFolder: options.backupFolder, federation: options.federation,
       noSafetyCopy: options.noSafetyCopy, confirmClosed: options.confirmClosed,
       // Round 10 (review R9-02): the project database being replaced is the one this restore was decided for.
       ...(options.federation ? {} : { confirmGate: gateProjectProblem }),
@@ -764,20 +803,18 @@ function restoreReserved(
  * Write the backup's exact bytes at `staged` (in this restore's own folder), create-only, and flush them: a raw backup
  * copied, a .db.br decompressed (with the 500 MB decompression guard).
  */
-function stageBackup(backupPath: string, staged: string): void {
+function stageBackup(backupPath: string, stage: RestoreStage): void {
+  // Round 11 (review R10-03): written only through the stage, which checks its reserved folder just before it creates
+  // the file (after the decompression, which can take a while) and keeps that file's identity.
   if (backupPath.endsWith('.db.br')) {
     const bytes = decompressBackup(backupPath);
-    const fd = openSync(staged, 'wx');
-    try {
+    stage.create(fd => {
       let written = 0;
       while (written < bytes.length) written += writeSync(fd, bytes, written, bytes.length - written);
-      fsyncSync(fd);
-    } finally { closeSync(fd); }
+    });
     return;
   }
-  copyFileSync(backupPath, staged, fsConstants.COPYFILE_EXCL);
-  const fd = openSync(staged, 'r+');
-  try { fsyncSync(fd); } finally { closeSync(fd); }
+  stage.copyFrom(backupPath);
 }
 
 // ─── Main ───────────────────────────────────────────────────
@@ -800,6 +837,24 @@ if (args.backupDir !== null && (args.federation || args.backupDir.length === 0))
 // explicit endpoint; project operations keep their existing routing.
 let backupDir: string;
 let dbPath: string;
+let backupFolder: BoundFolder | string = 'not chosen';
+
+/**
+ * The database a link at `path` points to, followed (round 11), or `path` itself when it is not a link. A link whose
+ * target cannot be resolved is refused here, before anything is reserved.
+ */
+function followDatabaseLink(path: string): string {
+  let link = false;
+  try { link = lstatSync(path).isSymbolicLink(); } catch { return path; }
+  if (!link) return path;
+  let target: string;
+  try { target = realpathSync.native(path); } catch (err) {
+    fail(`Refused: ${path} is a link whose target cannot be resolved (${(err as Error).message}). Point it at the `
+      + 'database, or replace it with the database file, then retry. Nothing was changed.');
+  }
+  console.log(`${path} is a link: restoring the database it points to, ${target}`);
+  return target;
+}
 // Round 10 (review R9-02): a restore (--backup) reserves its target before anything about the target is read or
 // decided, so what it decides (which project, which folder, whether the backup is this project's) is about the database
 // it then replaces; restore-steps.ts confirms that again on the live connection before each change. --list and
@@ -821,8 +876,13 @@ if (args.federation) {
     if (name !== null) assertBackupFileName(name, backupDir);
   }
   heldStage = reserveTarget(dbPath);
+  backupFolder = bindFolder(backupDir);
 } else {
   dbPath = resolveDbPath(args.projectPath);
+  // Round 11 (review R10 SHOULD on file links): SAMS treats a link at .state/sams.db as the database it points to (its
+  // startup opens and binds that file); so does a restore: it reserves, checks, copies and replaces that file, and the
+  // link keeps pointing at the restored database.
+  dbPath = followDatabaseLink(dbPath);
   heldStage = reserveTarget(dbPath);
   // Which project this is, decided once (backup.ts recoveryIdentity), before the folder: a disagreement between the
   // live database and SAMS's record stops the default folder too. For a restore, after the reservation, and read from
@@ -833,6 +893,10 @@ if (args.federation) {
   const resolved = resolveBackupDir(args.projectPath, args.backupDir, identity);
   backupDir = resolved.dir;
   console.log(`Backup folder: ${backupDir} (${resolved.note})`);
+  // Round 11 (review R10-02): the folder chosen, bound now (its physical place and identity); a restore's safety copy
+  // goes there, not wherever the folder's name leads later. A recorded folder was checked above to still lead where
+  // SAMS wrote the backups.
+  backupFolder = bindFolder(backupDir);
   console.log(identity.uuid !== null
     ? `Project: ${identity.uuid} (from ${identity.basis}); pre-migration backups of other projects are not offered`
     : `Project not identified: ${identity.basis}; no pre-migration backup is offered`);
@@ -850,7 +914,7 @@ if (args.verifyFilename) {
 
 if (args.backupFilename && heldStage) {
   const ok = restoreBackup(dbPath, backupDir, args.backupFilename, heldStage, {
-    noSafetyCopy: args.noSafetyCopy, confirmClosed: args.confirmClosed, federation: args.federation,
+    noSafetyCopy: args.noSafetyCopy, confirmClosed: args.confirmClosed, federation: args.federation, backupFolder,
   });
   process.exit(ok ? 0 : 1);
 }

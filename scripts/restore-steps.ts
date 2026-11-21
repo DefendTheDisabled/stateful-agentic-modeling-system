@@ -30,6 +30,12 @@
  *   absent database's path is filled create-only. Each check precedes its change; a change made by another process
  *   between a check and the very next call is not covered (an ordinary local tool, not a guard against a hostile
  *   process of the same user).
+ * - Every file it writes is in a folder bound when it was chosen (round 11, review R10-02/R10-03): the stage in its
+ *   reservation's physical place, resolved once just after the reservation was made, created only through the stage and
+ *   used only while that folder and the staged file are still the ones it made; the safety copy in the backup folder's
+ *   physical place as bound when the folder was chosen (`BoundFolder`), only while that is still the folder bound. A
+ *   junction re-pointed afterwards does not lead either write elsewhere. The database's own -shm and inactive -journal
+ *   are removed only just after the reservation is confirmed again.
  * - A sidecar present right after the rename shows that another process used the database during
  *   the restore; the restore then fails loudly. A clean result does not prove that no window opened:
  *   a window that writes only after the check is not seen. Starting no window while the restore
@@ -39,7 +45,7 @@
 import { Database } from 'bun:sqlite';
 import {
   closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync,
-  openSync, readFileSync, readSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync,
+  openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeSync,
 } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -74,6 +80,12 @@ export interface RestorePlan {
   stage?: RestoreStage;
   /** Where the pre-restore safety copy is written. */
   backupDir: string;
+  /**
+   * Round 11 (review R10-02): `backupDir` as the caller bound it when it chose it (the script: once the folder was
+   * selected), or why it could not be bound. Without it, `prepareRestore` binds `backupDir` as it resolves at its start.
+   * The safety copy is written in the bound folder's physical place, and only while that is still the folder bound.
+   */
+  backupFolder?: BoundFolder | string;
   /** Restoring federation.db: every window of every project in the workspace holds it. */
   federation: boolean;
   noSafetyCopy: boolean;
@@ -193,7 +205,7 @@ function openGate(plan: RestorePlan, tail: string, out: RestoreReporter): GateRe
  * Fold the old WAL into the database and remove the old -shm, under the gate (step 5). TRUNCATE
  * checkpoint, then journal_mode=DELETE, which removes the -wal while the lock is held.
  */
-function foldAndDispose(gate: Database, dbPath: string): void {
+function foldAndDispose(gate: Database, dbPath: string, confirm: () => string | null): void {
   const checkpoint = gate.prepare('PRAGMA wal_checkpoint(TRUNCATE)');
   let busy: unknown;
   try {
@@ -210,6 +222,9 @@ function foldAndDispose(gate: Database, dbPath: string): void {
     journal.finalize();
   }
   if (mode !== 'delete') throw new Error(`the journal mode stayed '${mode}'`);
+  // Round 11 (review R10 SHOULD): the -shm removed is the reserved database's, checked just before.
+  const moved = confirm();
+  if (moved) throw new Error(`${moved}; its -shm was left as it is`);
   try {
     unlinkSync(dbPath + '-shm');
   } catch (error) {
@@ -236,7 +251,7 @@ function journalPrefixIsZero(journalPath: string): boolean {
  * (inactive by this rule, which is stricter than SQLite's first-byte test). Reading a few bytes is
  * safe here: this process holds no lock on the database. Exported for the journal-classification tests.
  */
-export function checkBeforePublication(dbPath: string): { ok: true } | { ok: false; message: string } {
+export function checkBeforePublication(dbPath: string, confirm?: () => string | null): { ok: true } | { ok: false; message: string } {
   for (const suffix of ['-wal', '-shm'] as const) {
     if (existsSync(dbPath + suffix)) {
       return {
@@ -259,6 +274,9 @@ export function checkBeforePublication(dbPath: string): { ok: true } | { ok: fal
         message: `✗ ${journalPath} is not confirmed inactive (its first 8 bytes are not zero) after the database was opened; the restore cannot continue safely. Nothing was replaced.`,
       };
     }
+    // Round 11 (review R10 SHOULD): the journal removed is the reserved database's, checked just before.
+    const moved = confirm?.() ?? null;
+    if (moved) return { ok: false, message: `✗ Refused: ${moved}; ${journalPath} was left as it is. Nothing was replaced.` };
     try {
       unlinkSync(journalPath);
     } catch (error) {
@@ -276,10 +294,25 @@ export function checkBeforePublication(dbPath: string): { ok: true } | { ok: fal
  * restore stages the backup it checks and installs. A restore removes only this folder and the files it put there.
  */
 export interface RestoreStage {
-  /** The reserved folder. */
+  /** The reserved folder, as named beside the database. */
   dir: string;
-  /** The staged database inside it: what is checked is this file, and this file is what is installed. */
+  /**
+   * The staged database inside it: what is checked is this file, and this file is what is installed. Round 11 (review
+   * R10-03): it is in the reserved folder's physical place, resolved once just after the folder was created (`real`),
+   * so the stage is written there whatever `.state` later leads to; and it is written only through {@link create} or
+   * {@link copyFrom}, which check that folder first and keep the file's identity.
+   */
   path: string;
+  /** The reserved folder's physical path, resolved once when it was reserved (round 11). */
+  real: string;
+  /** Create the staged file (create-only) in the reserved folder, write it through `write` and flush it. */
+  create(write: (fd: number) => void): void;
+  /** Stage a copy of `sourcePath`'s bytes, as {@link create} does. */
+  copyFrom(sourcePath: string): void;
+  /** Use the staged file through one descriptor, checked to be the file this restore staged; `r+` flushes allowed. */
+  use<T>(flags: 'r' | 'r+', fn: (fd: number) => T): T;
+  /** Throws unless the reserved folder is still this restore's and the staged file is still the one it made. */
+  checkStaged(when: string): void;
   /**
    * Release item D, round 10 (review R9-02): the live database as this reservation found it, just after it was made
    * (absent, or the file at the path then). A restore of one database is decided after its reservation, and it copies,
@@ -344,30 +377,108 @@ export function reserveRestoreStage(dbPath: string): RestoreStage {
       + `working folder ${dir} exists. A restore of one database runs alone. If no restore is running, delete that folder `
       + '(it holds only that restore\'s staged copy, never the live database), then retry. Nothing was changed.');
   }
-  const reserved = entryAt(dir);
-  const ours = (): boolean => { const now = entryAt(dir); return typeof now !== 'string' && typeof reserved !== 'string' && sameEntry(now, reserved); };
+  // Round 11 (review R10-03): the folder just made, at its physical place, resolved once; from here the stage is that
+  // place, not whatever `.state/<db>.restore` later leads to. A folder that is not empty is not the one just made (a
+  // re-pointed .state led the name to another restore's leftover folder): it is refused and left as it is.
+  let real: string;
+  let reserved: TargetEntry | string;
+  try {
+    real = realpathSync.native(dir);
+    reserved = entryAt(real);
+    if (typeof reserved !== 'string' && readdirSync(real).length > 0) {
+      reserved = `${dir} is not the empty folder this restore just made (.state was moved or re-pointed)`;
+    }
+  } catch (error) {
+    throw new Error(`this restore's working folder ${dir} cannot be resolved (${messageOf(error)}); it was left as it is. Nothing was changed.`);
+  }
+  if (typeof reserved === 'string') throw new Error(`${reserved}; it was left as it is. Nothing was changed.`);
+  const folder = reserved;
+  const ours = (): boolean => { const now = entryAt(real); return typeof now !== 'string' && sameEntry(now, folder); };
+  const path = join(real, STAGE_FILE);
+  const ownerPath = join(real, STAGE_OWNER);
+  // The files this restore made in its folder, by identity: only these are removed when it is released.
+  let staged: TargetEntry | null = null;
+  let owner: TargetEntry | null = null;
+  const removeOwn = (file: string, identity: TargetEntry | null): void => {
+    if (identity === null || !ours()) return;
+    const now = entryAt(file);
+    if (typeof now !== 'string' && now.present && sameEntry(now, identity)) removeQuietly(file);
+  };
   let released = false;
   const release = (): void => {
     if (released) return;
     released = true;
-    // Only this reservation's own folder: one that a re-pointed .state now leads to is another's, and is left alone.
+    // Only this reservation's own folder and the files it made there; anything else is left alone.
+    removeOwn(path, staged);
+    // SQLite's own files beside the staged copy (a read of it may create them) are in this restore's folder only.
+    for (const suffix of SIDECAR_SUFFIXES) { if (ours()) removeQuietly(path + suffix); }
+    removeOwn(ownerPath, owner);
     if (!ours()) return;
-    for (const name of [STAGE_FILE, ...SIDECAR_SUFFIXES.map(suffix => STAGE_FILE + suffix), STAGE_OWNER]) removeQuietly(join(dir, name));
-    try { rmdirSync(dir); } catch { /* something else was put there: left in place, never deleted blindly */ }
+    try { rmdirSync(real); } catch { /* something else was put there: left in place, never deleted blindly */ }
   };
-  writeFileSync(join(dir, STAGE_OWNER), JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() }) + '\n', { flag: 'wx' });
-  const path = join(dir, STAGE_FILE);
+  const checkStaged = (when: string): void => {
+    if (!ours()) throw new Error(`this restore's working folder ${dir} is no longer the one it reserved, so nothing was ${when}`);
+    const now = entryAt(path);
+    if (staged === null || typeof now === 'string' || !now.present || !sameEntry(now, staged)) {
+      throw new Error(`${path} is not the file this restore staged, so nothing was ${when}`);
+    }
+  };
+  const create = (write: (fd: number) => void): void => {
+    if (!ours()) throw new Error(`this restore's working folder ${dir} is no longer the one it reserved; nothing was staged`);
+    if (staged !== null) throw new Error(`${path} was staged already`);
+    const fd = openSync(path, 'wx');
+    try {
+      const s = fstatSync(fd, { bigint: true });
+      staged = { present: true, dev: s.dev, ino: s.ino };
+      write(fd);
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+  };
+  try {
+    const fd = openSync(ownerPath, 'wx');
+    try {
+      const s = fstatSync(fd, { bigint: true });
+      owner = { present: true, dev: s.dev, ino: s.ino };
+      writeAll(fd, Buffer.from(JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() }) + '\n'));
+    } finally { closeSync(fd); }
+  } catch (error) {
+    release();
+    throw new Error(`this restore's working folder ${dir} could not be marked as its own (${messageOf(error)}). Nothing was changed.`);
+  }
   // Round 10 (review R9-02): the target as it is now that this restore holds the reservation; everything this restore
   // decides about the target (which project it is) is read after this, and every change is made only to this entry.
   const target = entryAt(dbPath);
-  if (typeof reserved === 'string' || typeof target === 'string') {
+  if (typeof target === 'string') {
     release();
-    throw new Error(`${typeof target === 'string' ? target : reserved}. Nothing was changed.`);
+    throw new Error(`${target}. Nothing was changed.`);
   }
   return {
-    dir, path, target, release,
+    dir, path, real, target, release, create, checkStaged,
+    copyFrom(sourcePath: string): void {
+      create(fd => {
+        const from = openSync(sourcePath, 'r');
+        try { copyDescriptor(from, fd); } finally { closeSync(from); }
+      });
+    },
+    use<T>(flags: 'r' | 'r+', fn: (fd: number) => T): T {
+      checkStaged(flags === 'r' ? 'read' : 'flushed');
+      const fd = openSync(path, flags);
+      try {
+        const s = fstatSync(fd, { bigint: true });
+        if (!sameEntry({ present: true, dev: s.dev, ino: s.ino }, staged!)) {
+          throw new Error(`${path} is not the file this restore staged`);
+        }
+        return fn(fd);
+      } finally { closeSync(fd); }
+    },
     problem(): string | null {
       if (!ours()) return `this restore's working folder ${dir} is no longer the one it reserved (.state was moved or re-pointed)`;
+      // Round 11: the database's folder still leads where it did when the reservation was made beside it.
+      let alias: string | null = null;
+      try { alias = realpathSync.native(dir); } catch { /* reported below */ }
+      if (alias === null || !samePath(alias, real)) {
+        return `${dir} now leads to ${alias ?? 'a place that cannot be resolved'}, not to this restore's working folder ${real} (.state was moved or re-pointed)`;
+      }
       const now = entryAt(dbPath);
       if (typeof now === 'string') return now;
       if (sameEntry(now, target)) return null;
@@ -378,15 +489,65 @@ export function reserveRestoreStage(dbPath: string): RestoreStage {
   };
 }
 
+/** Two resolved paths name the same place (case-folded on Windows). */
+function samePath(a: string, b: string): boolean {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/** Write all of `data` through `fd`. */
+function writeAll(fd: number, data: Uint8Array): void {
+  let written = 0;
+  while (written < data.length) written += writeSync(fd, data, written, data.length - written);
+}
+
+/** Copy everything readable through `from` into `to`, in chunks. */
+function copyDescriptor(from: number, to: number): void {
+  const chunk = Buffer.allocUnsafe(1024 * 1024);
+  let position = 0;
+  for (;;) {
+    const read = readSync(from, chunk, 0, chunk.length, position);
+    if (read === 0) break;
+    writeAll(to, read === chunk.length ? chunk : chunk.subarray(0, read));
+    position += read;
+  }
+}
+
+/**
+ * A folder as it was chosen (release item D, round 11, review R10-02): its physical path, resolved once (junctions
+ * followed then), and that folder's identity. What is written into it is written at `real`, so a junction re-pointed
+ * afterwards does not lead the write elsewhere; and only while `real` is still that folder.
+ */
+export interface BoundFolder { dir: string; real: string; dev: bigint; ino: bigint }
+
+/** Bind `dir` as it resolves now, or say why it cannot be. */
+export function bindFolder(dir: string): BoundFolder | string {
+  try {
+    const real = realpathSync.native(dir);
+    const s = lstatSync(real, { bigint: true });
+    if (!s.isDirectory()) return `${dir} is not a folder`;
+    return { dir, real, dev: s.dev, ino: s.ino };
+  } catch (error) {
+    return `${dir} cannot be resolved (${messageOf(error)})`;
+  }
+}
+
+/** Why a bound folder is no longer the one it was bound to, or null. */
+export function boundFolderProblem(folder: BoundFolder): string | null {
+  const now = entryAt(folder.real);
+  if (typeof now === 'string') return now;
+  if (!now.present || now.dev !== folder.dev || now.ino !== folder.ino) {
+    return `the folder ${folder.dir} was chosen as (${folder.real}) was moved or replaced since`;
+  }
+  return null;
+}
+
 /**
  * The replacement in this restore's own folder, flushed to disk (step 6). A source already staged there (the script's)
- * is installed as it is; any other is copied there first, create-only.
+ * is installed as it is; any other is copied there first, create-only, through the stage (round 11).
  */
-function prepareReplacement(sourcePath: string, tmpPath: string): void {
-  if (resolve(sourcePath) !== resolve(tmpPath)) copyFileSync(sourcePath, tmpPath, fsConstants.COPYFILE_EXCL);
-  else if (!existsSync(tmpPath)) throw new Error(`the staged backup ${tmpPath} is gone`);
-  const fd = openSync(tmpPath, 'r+');
-  try { fsyncSync(fd); } finally { closeSync(fd); }
+function prepareReplacement(sourcePath: string, stage: RestoreStage): void {
+  if (!samePath(resolve(sourcePath), resolve(stage.path))) stage.copyFrom(sourcePath);
+  else stage.use('r+', fsyncSync);
 }
 
 /**
@@ -446,7 +607,7 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
     }
     out.info('Step 5: Restoring database...');
     try {
-      prepareReplacement(plan.sourcePath, tmpPath);
+      prepareReplacement(plan.sourcePath, stage);
     } catch (error) {
       out.error(`  ✗ Restore failed: ${messageOf(error)}`);
       return refuse();
@@ -454,7 +615,11 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
     return { dbPath, tmpPath, safetyCopy, stage, createOnly: true };
   }
 
+  // Round 11 (review R10-02): the safety copy's folder as chosen, bound now unless the caller bound it at its choice.
+  const undoFolder = plan.noSafetyCopy ? null : plan.backupFolder ?? bindFolder(plan.backupDir);
+
   out.info('Step 2: Checking that no window has the database open...');
+  // Round 11: checked just before each gate opens (its first read can roll back a hot journal, a write).
   if (changed('Nothing was changed.')) return refuse();
   let opened = openGate(plan, 'Nothing was changed.', out);
   if (!opened.ok) {
@@ -477,10 +642,24 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
       // restore then owns. VACUUM INTO writes into that empty file; if it fails, only that reservation is removed, and
       // the raw fallback copies create-only too. A safety copy never overwrites anything, the backup being restored
       // included, and a failure never removes another program's file.
+      // Round 11 (review R10-02): written at the chosen folder's physical place (not through a junction that may have
+      // been re-pointed since it was chosen), and only while that is still the folder chosen; checked before each write.
+      if (typeof undoFolder === 'string' || undoFolder === null) {
+        out.error(`  ⚠ Safety copy failed: its folder cannot be used (${undoFolder ?? 'none'}). Nothing was changed.`);
+        out.error('  Use --no-safety-copy to skip (not recommended)');
+        return refuse();
+      }
+      const folder = undoFolder;
+      const folderMoved = (): string | null => boundFolderProblem(folder);
       const safetyFilename = safetyCopyName();
-      const safetyPath = join(plan.backupDir, safetyFilename);
+      const safetyPath = join(folder.real, safetyFilename);
       if (presentSidecars(safetyPath).length > 0) {
         out.error(`  ⚠ Safety copy failed: files named ${safetyPath}-wal/-shm/-journal already exist. Nothing was changed.`);
+        return refuse();
+      }
+      const unbound = folderMoved();
+      if (unbound) {
+        out.error(`  ⚠ Safety copy failed: ${unbound}. Nothing was changed.`);
         return refuse();
       }
       let reservedCopy: TargetEntry;
@@ -493,10 +672,11 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
         return refuse();
       }
       // Round 10: the reservation is removed only while its name still leads to the file this restore created.
-      const ownCopy = (): boolean => { const now = entryAt(safetyPath); return typeof now !== 'string' && sameEntry(now, reservedCopy); };
+      const ownCopy = (): boolean => folderMoved() === null && (() => { const now = entryAt(safetyPath); return typeof now !== 'string' && sameEntry(now, reservedCopy); })();
       try {
         // Through the gate: a second connection would be blocked by the gate's lock, and on POSIX
-        // closing one would drop the gate's own lock.
+        // closing one would drop the gate's own lock. Into this restore's own reserved file, in the bound folder.
+        if (!ownCopy()) throw new Error(`${safetyPath} is no longer the file this restore reserved in ${folder.real}`);
         gate!.exec(`VACUUM INTO '${safetyPath.replace(/'/g, "''")}'`);
         safetyCopy = safetyFilename;
         out.info(`  ✓ Safety copy created: ${safetyFilename}`);
@@ -512,11 +692,18 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
           // it is removed only while it still is (round 10). The raw copy is of the database this restore reserved.
           if (!ownCopy()) throw new Error(`${safetyPath} is no longer the file this restore reserved, so it was left as it is`);
           removeQuietly(safetyPath);
-          const moved = stage.problem();
-          if (moved) throw new Error(moved);
+          // Round 11: the database copied is the reserved one and the folder written is the bound one, checked before
+          // each copy.
+          const before = (): void => {
+            const moved = stage.problem() ?? folderMoved();
+            if (moved) throw new Error(moved);
+          };
+          before();
           copyFileSync(dbPath, safetyPath, fsConstants.COPYFILE_EXCL);
           for (const suffix of SIDECAR_SUFFIXES) {
-            if (existsSync(dbPath + suffix)) copyFileSync(dbPath + suffix, safetyPath + suffix, fsConstants.COPYFILE_EXCL);
+            if (!existsSync(dbPath + suffix)) continue;
+            before();
+            copyFileSync(dbPath + suffix, safetyPath + suffix, fsConstants.COPYFILE_EXCL);
           }
         } catch (copyError) {
           out.error(`  ⚠ Safety copy failed: ${messageOf(copyError)}`);
@@ -525,6 +712,8 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
         }
         safetyCopy = safetyFilename;
         out.info(`  ✓ Safety copy created (raw copy): ${safetyFilename}`);
+        // Round 11: checked again before the gate is taken again (its first read can write).
+        if (changed(`The safety copy ${safetyFilename} was made; nothing else was changed.`)) return refuse();
         opened = openGate(plan, `The safety copy ${safetyFilename} was made; nothing else was changed.`, out);
         if (!opened.ok) {
           out.error(opened.message);
@@ -540,7 +729,7 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
     out.info('Step 4: Folding the WAL and removing the old database files beside it...');
     if (changed(`Nothing was replaced; ${safetyPhrase(safetyCopy)}.`)) return refuse();
     try {
-      foldAndDispose(gate!, dbPath);
+      foldAndDispose(gate!, dbPath, () => stage.problem());
       out.info('  ✓ WAL folded into the database; -wal and -shm removed');
     } catch (error) {
       out.error(`✗ Could not fold the live database's WAL into it: ${messageOf(error)}. The live database is intact (it may be left in DELETE mode, which SAMS's next open sets back to WAL). Nothing was replaced; ${safetyPhrase(safetyCopy)}.`);
@@ -549,7 +738,7 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
 
     out.info('Step 5: Restoring database...');
     try {
-      prepareReplacement(plan.sourcePath, tmpPath);
+      prepareReplacement(plan.sourcePath, stage);
     } catch (error) {
       out.error(`  ✗ Restore failed: ${messageOf(error)}. The live database was not replaced; ${safetyPhrase(safetyCopy)}.`);
       return refuse();
@@ -559,7 +748,7 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
     closeQuietly(gate);
   }
 
-  const checked = checkBeforePublication(dbPath);
+  const checked = checkBeforePublication(dbPath, () => stage.problem());
   if (!checked.ok) {
     out.error(checked.message);
     return refuse();
@@ -595,7 +784,9 @@ export function publishRestore(prepared: PreparedRestore, out: RestoreReporter =
   try {
     // Round 10 (review R9-02): at the publication point, the target is still the database this restore was decided
     // for (or still absent); otherwise nothing is replaced.
-    const problem = stage.problem();
+    let problem = stage.problem();
+    // Round 11 (review R10-03): and the file installed is the one this restore staged and checked.
+    if (!problem) { try { stage.checkStaged('installed'); } catch (error) { problem = messageOf(error); } }
     if (problem) {
       out.error(`  ✗ Refused: ${problem}. The live database was not replaced; ${safetyPhrase(safetyCopy)}.`);
       return false;
