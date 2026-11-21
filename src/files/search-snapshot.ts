@@ -9,7 +9,7 @@ import { withSearchReadSnapshot } from '../read/search-experiment.js';
 import { eligibleCutSql, type VectorSpace } from '../embedding/vector-space.js';
 import { scopedNearest } from '../embedding/vec0-nearest.js';
 import { consumerReadTable, type RequestSpace } from '../embedding/space-readers.js';
-import { fileSourceReadContext, fileReadFlags, type FileReadManifest } from './source-read.js';
+import { fileSourceReadContext, fileReadFlags, filteredEmptyFileSearch, type FileReadManifest } from './source-read.js';
 
 interface FTS5Row { id: number; section_heading: string | null; rank: number }
 interface ChunkBody {
@@ -76,16 +76,16 @@ function searchFileProjectSnapshot(
 ): FileSearchOutput {
   const sanitizedQuery = sanitizeFTS5Query(params.query);
   if (!sanitizedQuery) return { results: [], total_matches: 0, truncated: false };
+  const manifestFilter = manifestFilterSql(params);
+  if (!options?.filterAlreadyChecked && !hasMatchingManifest(db, manifestFilter)) {
+    // An absent matching manifest is searched-empty, even when coverage is qualified.
+    options?.outcomes?.set('keyword', true);
+    return filteredEmptyFileSearch(db);
+  }
   const maxResults = params.max_results ?? config?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS;
   const overfetch = maxResults * OVERFETCH_MULTIPLIER;
   const source = fileSourceReadContext(db, config);
   const offsets = source.columns ? 'pf.source_start_utf16,pf.source_end_utf16' : 'NULL AS source_start_utf16,NULL AS source_end_utf16';
-  const manifestFilter = manifestFilterSql(params);
-  if (!options?.filterAlreadyChecked && !hasMatchingManifest(db, manifestFilter)) {
-    // A healthy excluded manifest is searched-empty, not a failed project.
-    options?.outcomes?.set('keyword', true);
-    return { results: [], total_matches: 0, truncated: false };
-  }
   let fts5Results: FTS5Row[] = [];
   try {
     // Prepare and execution are inside the same per-list catch. A keyword failure cannot skip meaning.

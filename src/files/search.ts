@@ -19,6 +19,7 @@ import { anyNomicFamily, requestSpaceWithScope,
 import type { ScopeSpaceRecord } from '../core/scope-space.js';
 import type { SearchHomeContext, SearchProject, SearchScope, SearchListOutcomes } from '../core/search-scope.js';
 import { fileIndexingOff } from './scope.js';
+import { filteredEmptyFileSearch } from './source-read.js';
 import { searchFileProject, manifestFilterSql, hasMatchingManifest,
   type FileList } from './search-snapshot.js';
 import { turnBetweenTargets, yieldToLoop } from '../core/loop-yield.js';
@@ -164,7 +165,7 @@ function searchFileTarget(merge: FileSearchMerge, target: PreparedProject, posit
   };
   try {
     const outcomes: SearchListOutcomes<FileList> = new Map();
-    if (!target.matches) return accept({ results: [], total_matches: 0, truncated: false }, outcomes);
+    if (!target.matches) return accept(filteredEmptyFileSearch(target.db), outcomes);
     const projectOptions = { filterAlreadyChecked: true, querySpace: queryResult.space, sourceRoot: project.root,
       ...(requestSpace ? { requestSpace } : {}) };
     if (native) return readFileTarget(native, target.db, {
@@ -257,7 +258,8 @@ export async function executeFileSearchAsync(
       projectId: context.project_id, vector: null, vecLoaded: false, collect: false,
       config: config && fileReadConfig(config) })).result
       : searchFileProject(db, params, context.project_id, null, config, options);
-    if (!sanitizeFTS5Query(params.query) || !hasMatchingManifest(db, manifestFilterSql(params))) return { results: [], total_matches: 0, truncated: false };
+    if (!sanitizeFTS5Query(params.query)) return { results: [], total_matches: 0, truncated: false };
+    if (!hasMatchingManifest(db, manifestFilterSql(params))) return filteredEmptyFileSearch(db);
     const { result, ...request } = await embedFileRequest([{ db, projectId: context.project_id }], embeddingProvider, params.query, spaceResolver);
     onRequestSpace?.(request);
     if (call) {

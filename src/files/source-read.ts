@@ -3,15 +3,34 @@ import type { Database } from 'bun:sqlite';
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { FileScope, type FileScopeConfig } from './scope.js';
-import { fileSourceState } from './source-state.js';
+import { fileSourceState, readFileSourceReceipt } from './source-state.js';
 import { fileLayoutColumnsPresent, FILE_VALID_SPAN_SQL } from '../core/file-layout-schema.js';
 import { FILE_INDEX_LAYOUT_VERSION } from '../constants.js';
 import { fileRows } from './db.js';
-import type { FileIndexQualification } from '../types.js';
+import type { FileIndexQualification, FileSearchOutput } from '../types.js';
 export interface FileReadManifest {
   file_path: string; file_category: string; write_authority: string;
   file_mtime: number; file_size: number; index_status: string;
   layout_version?: number; scope_generation?: number; decode_lossy?: number;
+}
+
+const legacyNote = 'Legacy rows have not been rebuilt: scope rules are not yet applied, line ranges are approximate, and meaning may cover only a long chunk\'s first 2,048 UTF-16 units.';
+const watchLossNote = (since: string) => `File watching stopped at ${since}; file changes since then may have been missed until SAMS next starts.`;
+
+/** L-13.3: an already-established filter miss still owes recorded coverage gaps, not a new manifest census. */
+export function filteredEmptyFileSearch(db: Database): FileSearchOutput {
+  const empty = { results: [], total_matches: 0, truncated: false };
+  let receipt;
+  try { receipt = readFileSourceReceipt(db); } catch { return empty; }
+  if (!receipt) return empty; // No usable receipt, not a claim of complete coverage.
+  const watch = receipt.watch?.state === 'lost' ? receipt.watch : null;
+  const legacy = !receipt.first_reconciled;
+  if (!watch && !legacy && receipt.state === 'ready' && receipt.unresolved_scopes === 0) return empty;
+  const notes = [...(legacy ? [legacyNote] : []), ...(watch ? [watchLossNote(watch.since)] : [])];
+  return { ...empty, file_index: { phase: receipt.state, incomplete_source: true, exception_files: null,
+    unresolved_scopes: receipt.unresolved_scopes, ...(legacy ? { legacy_layout: true } : {}),
+    ...(watch ? { watch_lost: { since: watch.since, reason: watch.reason } } : {}),
+    ...(notes.length ? { note: notes.join(' ') } : {}) } };
 }
 
 export function fileSourceReadContext(db: Database, config?: Partial<FileScopeConfig>) {
@@ -38,10 +57,10 @@ export function fileSourceReadContext(db: Database, config?: Partial<FileScopeCo
   // K-13: the receipt records a lost file watch until the next successful start; edits since are unindexed.
   const watchLost = state.watch?.state === 'lost' ? state.watch : null;
   const notes = [
-    ...(!state.first_reconciled ? ['Legacy rows have not been rebuilt: scope rules are not yet applied, line ranges are approximate, and meaning may cover only a long chunk\'s first 2,048 UTF-16 units.'] : []),
+    ...(!state.first_reconciled ? [legacyNote] : []),
     // K-02: an over-limit file is omitted, so a search cannot find anything in it.
     ...(oversize > 0 ? [`${oversize} selected file${oversize === 1 ? ' is' : 's are'} larger than the file index's size limit (file_index_max_bytes) and ${oversize === 1 ? 'is' : 'are'} not searched.`] : []),
-    ...(watchLost ? [`File watching stopped at ${watchLost.since}; file changes since then may have been missed until SAMS next starts.`] : []),
+    ...(watchLost ? [watchLossNote(watchLost.since)] : []),
   ];
   const qualification: FileIndexQualification = { phase: !columns ? 'legacy_layout' : state.state,
     ...(!state.first_reconciled ? { legacy_layout: true as const } : {}),

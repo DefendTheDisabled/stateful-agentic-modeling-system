@@ -13,6 +13,7 @@ import { SEARCH_READER_CLOSURE } from '../../../src/host/v2/search-reader-identi
 import type { Activation } from '../../../src/host/v2/activation.js';
 import type { SAMSPluginState } from '../../../src/plugin/index.js';
 import { createOpenCodeTools } from '../../../src/plugin/tools.js';
+import { markFileWatchLost } from '../../../src/files/source-state.js';
 import { seedReadyFiles, unit } from '../../fixtures/cp106-writer-fixture.js';
 import { attestTestVectors, AttributedMockEmbeddingProvider } from '../../fixtures/cp106-vectors.js';
 import { migratedDb } from '../../fixtures/cp108-families.js';
@@ -182,6 +183,45 @@ test('M2a with release M: indexing off never reads or dispatches the home leg, b
     }
   }
 });
+
+test('L-13.3: a valid filtered miss keeps recorded watch loss on its own target without ranking or inference', async () => {
+  const w = await world();
+  const infer = spyOn(w.provider, 'embedQueryAttributed');
+  const submit = spyOn(w.state.host!.searchReader!, 'read');
+  cleanups.push(() => { infer.mockRestore(); submit.mockRestore(); });
+  const input = { query: QUERY, file_path_pattern: 'new-unseen-note.md' };
+  const since = '2026-11-20T18:00:00.000Z', reason = 'root_watch_error';
+  expect(w.state.db!.query('SELECT 1 FROM project_file_manifest WHERE file_path=?').get(input.file_path_pattern)).toBeNull();
+  const expected = { phase: 'ready', incomplete_source: true, exception_files: null, unresolved_scopes: 0,
+    watch_lost: { since, reason }, note: expect.stringContaining('file changes since then may have been missed') };
+  for (const lost of [false, true]) {
+    if (lost) expect(markFileWatchLost(w.state.db!, reason, since)).toBe(true);
+    for (const [native, control] of [[w.native, w.legacyNull], [w.nativeProvider, w.legacyProvider]] as const) {
+      for (const args of [input, { ...input, cross_project: true }, { ...input, project_ids: [PEER] }]) {
+        submit.mockClear();
+        const actual = await invoke(native, args);
+        if (native === w.native && args === input) expect(submit).toHaveBeenCalledTimes(1); // Word-only local precheck inside the Worker.
+        else expect(submit).not.toHaveBeenCalled();
+        w.watch.start();
+        const baseline = await invoke(control, args);
+        const sql = w.watch.stop();
+        expect(actual).toBe(baseline);
+        expect(sql.filter(r => /\b(?:FROM|JOIN)\s+(?:project_file_manifest|project_files(?:_fts)?|vec_project_files\w*)\b/i.test(r.sql))
+          .every(r => /^SELECT EXISTS\(SELECT m\.id FROM project_file_manifest m WHERE m\.file_path GLOB \?\) AS found$/.test(r.sql))).toBe(true);
+        expect(sql.some(r => /SELECT EXISTS\(SELECT m\.id FROM project_file_manifest/.test(r.sql))).toBe(true);
+        const out = JSON.parse(actual);
+        expect(out.results).toEqual([]);
+        expect(out.total_matches).toBe(0);
+        expect(out.sources?.not_searched).toBeUndefined();
+        const homeCoverage = out.sources ? out.sources.searched.find((p: { project_id: string }) => p.project_id !== PEER)?.file_index : out.file_index;
+        if (lost && !('project_ids' in args)) expect(homeCoverage).toEqual(expected);
+        else expect(homeCoverage).toBeUndefined();
+        if (out.sources) expect(out.sources.searched.find((p: { project_id: string }) => p.project_id === PEER)?.file_index).toBeUndefined();
+      }
+    }
+  }
+  expect(infer).not.toHaveBeenCalled();
+}, 30000);
 
 test('M2a T5: registerTools with state.host absent refuses local, named and all; no synchronous fallback', async () => {
   const w = await world();
