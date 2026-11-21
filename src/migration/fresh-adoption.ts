@@ -15,7 +15,7 @@
  * else changes. A project already adopted is reported, not rewritten.
  */
 import type { Database } from 'bun:sqlite';
-import { statSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { ADOPTED_MIGRATION_STATUS } from '../plugin/lifecycle-authority.js';
 
@@ -43,7 +43,8 @@ const MIGRATION_ROUTE = 'Use the /state-migration path instead; fresh adoption i
 /** Read-only folder guard, outside the transaction: names the earlier state files present, or that could not be checked. */
 export function legacyStateFilesPresent(projectPath: string): string[] {
   return LEGACY_STATE_FILES.filter(name => {
-    try { statSync(join(projectPath, name)); return true; }
+    // lstat: a dangling link of that name is still evidence to stop on.
+    try { lstatSync(join(projectPath, name)); return true; }
     catch (error) { return (error as NodeJS.ErrnoException).code !== 'ENOENT'; }
   });
 }

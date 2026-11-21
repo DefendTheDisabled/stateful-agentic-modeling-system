@@ -272,13 +272,14 @@ function prepareProjects(db: Database, params: FileSearchParams, scope: SearchSc
   const targets: PreparedProject[] = [];
   for (const project of scope.projects) {
     let remote: Database | undefined;
+    // Release item M (K-03 c): with this project's file indexing off, its rows are not read, even before cleanup
+    // empties them, and the sources report it as not searched for that reason.
+    if (project.home && localOff) { scope.not_searched.push(searchProjectFailure(project, 'file_indexing_off')); continue; }
     try {
       const lease = project.home ? { db, vecLoaded: true } : openSearchProject(project, db);
       if (!lease) { scope.not_searched.push(searchProjectFailure(project, 'unavailable')); continue; }
       if (!project.home) remote = lease.db;
-      // Release item M (K-03 c): with this project's file indexing off, its rows are not read, even before cleanup empties them.
-      targets.push({ project, ...lease, remote: !project.home,
-        matches: !(project.home && localOff) && hasMatchingManifest(lease.db, manifestFilterSql(params)) });
+      targets.push({ project, ...lease, remote: !project.home, matches: hasMatchingManifest(lease.db, manifestFilterSql(params)) });
     } catch (error) {
       remote?.close();
       scope.not_searched.push(searchProjectFailure(project, 'error'));

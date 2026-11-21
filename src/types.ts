@@ -1326,7 +1326,8 @@ export interface SearchNotSearched {
   given: string;
   project_id?: string;
   project?: string;
-  reason: 'unresolved' | 'unavailable' | 'error' | 'no_federation';
+  /** file_indexing_off (release item M): file_search only, this project's file_include_patterns is empty. */
+  reason: 'unresolved' | 'unavailable' | 'error' | 'no_federation' | 'file_indexing_off';
 }
 
 /** CP-stm-106: table refusals are not realm outages or failed search lists. No clocks or payloads. */

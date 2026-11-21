@@ -66,7 +66,7 @@ const ITEM_M_NOT_STARTED = 'Adoption has not started. SAMS is not yet this proje
   + 'If the user chooses to start empty with nothing to bring in, task state-manager to run `sams_adopt` with classification `fresh-no-legacy`, giving the user\'s decision as its reason. '
   + 'If there is state to bring in, adoption goes through state-manager and the `/state-migration` skill. Until the user has answered, leave the lifecycle as it is. '
   + 'A subagent not directed to settle this returns the question to its caller; state-manager runs `sams_adopt` itself when its caller relays the user\'s decision. '
-  + 'Once `sams_adopt` reports adoption, SAMS state is authoritative from the next request, although this session keeps these instructions; new sessions start with the normal ones.';
+  + 'Once `sams_adopt` reports adoption, the withholding above and the diagnostic-only rule below no longer apply: SAMS state is authoritative from the next request, although this session keeps these instructions; new sessions start with the normal ones.';
 const RETIRED_ADOPTED_BULLET = '- Do not set adopted until the approved migration checks and exclusive neutral-hold closeout are complete.';
 const ITEM_M_ADOPTED_BULLET = '- A migrated project is set adopted only after the approved migration checks and the exclusive neutral-hold closeout in `/state-migration` are complete; `sams_adopt` is the one-step route only for a project starting empty.';
 

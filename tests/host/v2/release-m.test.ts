@@ -9,7 +9,7 @@
  */
 import { afterEach, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, parse } from 'node:path';
 import type { SessionPrompt } from '@sams/opencode-v2';
 import { setup } from '../../../src/host/v2/server.js';
@@ -201,10 +201,14 @@ test('M K-03 (b): filesystem roots and homes are unsafe locations; their childre
 });
 
 test('M K-03 (b): every home the process can see is protected, not only HOME', async () => {
-  const homes = projectRoots.accountHomes({ HOME: 'C:\\h1', USERPROFILE: 'C:\\h2', HOMEDRIVE: 'C:', HOMEPATH: '\\h3' } as NodeJS.ProcessEnv);
-  for (const expected of ['C:\\h1', 'C:\\h2', 'C:\\h3']) expect(homes).toContain(expected);
-  // A service whose HOME points elsewhere still refuses the profile folder named by USERPROFILE.
   const f = home('m-k03-userprofile');
+  const [h1, h2, h3] = ['h1', 'h2', 'h3'].map(name => join(f.root, name));
+  const drive = parse(h3).root.replace(/[\\/]$/, ''), rest = h3.slice(drive.length);
+  const homes = projectRoots.accountHomes({ HOME: h1, USERPROFILE: h2, HOMEDRIVE: drive, HOMEPATH: rest } as NodeJS.ProcessEnv);
+  expect(homes).toContain(h1); expect(homes).toContain(h2);
+  // HOMEDRIVE + HOMEPATH is a Windows pair (on POSIX the drive part is empty, so the pair is ignored).
+  if (process.platform === 'win32') expect(homes).toContain(drive + rest);
+  // A service whose HOME points elsewhere still refuses the profile folder named by USERPROFILE.
   const g = { ...f, environment: { ...f.environment, HOME: join(f.root, 'other-home'), USERPROFILE: f.root } };
   const refused = await start(g, f.root, { projectRoots: [f.root] });
   expect(refused.state).toBeUndefined();
@@ -222,6 +226,17 @@ test('M K-03 (b): a registered federation peer in a home folder is refused; a pe
   expect(() => resolveRegisteredReadProject(fed, 'home-peer')).toThrow('home folder or at the top of a drive');
   // Control: admitted by root and location, then refused only because no database exists there.
   expect(() => resolveRegisteredReadProject(fed, 'near-peer')).toThrow('Project database not found');
+});
+
+test('M K-03 (b): a project whose .state is a junction into a home folder\'s .state is refused before SAMS writes', async () => {
+  const f = home('m-k03-state-junction'); // the fixture's HOME is f.root
+  const homeState = join(f.root, '.state'); mkdirSync(homeState);
+  writeFileSync(join(homeState, 'keep.txt'), 'home state sentinel');
+  symlinkSync(homeState, join(f.directory, '.state'), 'junction');
+  const { h, state } = await start(f, f.directory, { projectRoots: [f.root] });
+  expect(state).toBeUndefined(); expect(h.tools.size).toBe(0);
+  expect(h.rpcEvents.map(event => event.selector)).toEqual(['disabled:unsafe_project_location']);
+  expect(readdirSync(homeState)).toEqual(['keep.txt']);
 });
 
 test('M K-03 (a): SAMS leaves the project .gitignore alone and writes .state/.gitignore once', async () => {
@@ -281,6 +296,31 @@ test('M K-03 (c): an empty include list selects no file, whatever file_index_cod
   const on = new scope.FileScope({ file_include_patterns: ['**/*.md'], file_index_code_extensions: ['.ts'] });
   expect(on.classify('src/a.ts')).toMatchObject({ selected: true });
   expect(scope.fileIndexingOff(on.config)).toBe(false);
+});
+
+test('M K-03 (c): in a cross-project file search, a project with indexing off is reported off and its peers still answer', async () => {
+  const f = home('m-k03-mixed', { file_include_patterns: ['**/*.md'] }), peerDir = join(f.root, 'peer');
+  mkdirSync(peerDir);
+  writeFileSync(join(f.directory, 'local-notes.md'), '# Local\n\nThe mixed scope marker lives here.\n');
+  writeFileSync(join(peerDir, 'peer-notes.md'), '# Peer\n\nThe mixed scope marker lives here too.\n');
+  const options = { projectRoots: [f.root], federationRoot: f.root };
+  const indexed = (state: SAMSPluginState) => waitFor(() => readFileSourceReceipt(state.db!)?.state === 'ready'
+    && state.db!.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM project_file_manifest').get()!.n === 1);
+  const peer = await start(f, peerDir, options);
+  expect(await indexed(peer.state!)).toBe(true);
+  await peer.cleanup();
+  const local = await start(f, f.directory, options);
+  expect(await indexed(local.state!)).toBe(true);
+  const db = local.state!.db!, meta = (key: string) => db.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get(key)?.value;
+  const search = (include: string[]) => executeFileSearchAsync(db, { query: 'mixed scope marker', cross_project: true } as any, null,
+    { project_id: meta('project_id')!, project_uuid: meta('project_uuid'), root: f.directory }, local.state!.federationDb,
+    { ...local.state!.resolvedConfig, file_include_patterns: include });
+  const on = await search(['**/*.md']);
+  expect(new Set(on.results.map(row => row.file_path))).toEqual(new Set(['local-notes.md', 'peer-notes.md']));
+  const off = await search([]);
+  expect(off.results.map(row => row.file_path)).toEqual(['peer-notes.md']);
+  expect(off.sources!.not_searched).toContainEqual(expect.objectContaining({ project_id: meta('project_uuid') ?? meta('project_id'), reason: 'file_indexing_off' }));
+  expect(off.sources!.searched.map(source => source.project_id)).not.toContain(meta('project_uuid') ?? meta('project_id'));
 });
 
 test('M K-03 (c): a project cannot turn indexing back on with code extensions when the home turns it off', async () => {

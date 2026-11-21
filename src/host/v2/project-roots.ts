@@ -81,20 +81,26 @@ export function isUnsafeProjectLocation(path: string, homes: readonly string[]):
 
 /**
  * Release item M (K-03): the same rule for storage SAMS opens by path, such as a registered
- * federation peer's database. A file directly inside a `.state` folder belongs to the folder
- * above it; it is refused when that project folder is a home or a filesystem root.
+ * federation peer's database. A `.state` folder, or a file directly inside one, belongs to the
+ * folder above it; it is refused when that project folder is a home or a filesystem root. Both
+ * the path as given and the location it resolves to are checked, so a `.state` junction into a
+ * home's `.state` is refused too. SAMS recognises project storage by its `.state` folder, the
+ * layout it registers; a hand-edited federation row naming another layout is not covered.
  */
 export function isUnsafeProjectStorage(path: string, homes: readonly string[]): boolean {
-  const parent = dirname(resolve(path));
-  if (basename(parent).toLowerCase() !== '.state') return false;
-  return isUnsafeProjectLocation(dirname(parent), homes);
+  const owner = (p: string): string | null => basename(p).toLowerCase() === '.state' ? dirname(p)
+    : basename(dirname(p)).toLowerCase() === '.state' ? dirname(dirname(p)) : null;
+  const apparent = resolve(path);
+  let resolved: string;
+  try { resolved = canonical(apparent); } catch { return true; }
+  return [owner(apparent), owner(resolved)].some(project => project !== null && isUnsafeProjectLocation(project, homes));
 }
 
 /** Root containment plus the home/filesystem-root rule, for every database or backup path SAMS opens. */
 export function storageAdmission(roots: { admit(path: string): void }, homes: readonly string[]) {
   return (path: string): void => {
     roots.admit(path);
-    if (isUnsafeProjectStorage(path, homes)) throw new SAMSError('OUTSIDE_PROJECT_ROOTS',
+    if (isUnsafeProjectStorage(path, homes)) throw new SAMSError('UNSAFE_PROJECT_LOCATION',
       "SAMS will not access a project's storage in a home folder or at the top of a drive.");
   };
 }

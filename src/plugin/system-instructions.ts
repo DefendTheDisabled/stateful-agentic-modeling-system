@@ -353,7 +353,7 @@ function buildLifecycleSafeGuidance(migrationStatus: string | null | undefined):
           + 'If the user chooses to start empty with nothing to bring in, task state-manager to run `sams_adopt` with classification `fresh-no-legacy`, giving the user\'s decision as its reason. '
           + 'If there is state to bring in, adoption goes through state-manager and the `/state-migration` skill. Until the user has answered, leave the lifecycle as it is. '
           + 'A subagent not directed to settle this returns the question to its caller; state-manager runs `sams_adopt` itself when its caller relays the user\'s decision. '
-          + 'Once `sams_adopt` reports adoption, SAMS state is authoritative from the next request, although this session keeps these instructions; new sessions start with the normal ones.'
+          + 'Once `sams_adopt` reports adoption, the withholding above and the diagnostic-only rule below no longer apply: SAMS state is authoritative from the next request, although this session keeps these instructions; new sessions start with the normal ones.'
         : migrationStatus === 'verified'
           ? 'The stale verified status is not adoption. Diagnose and complete the current adoption checks before authority changes.'
           : 'Lifecycle status is missing or malformed. Diagnose it; do not guess a backend or repair metadata implicitly.';

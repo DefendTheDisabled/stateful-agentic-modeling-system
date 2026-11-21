@@ -87,6 +87,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
       if (!(error instanceof SAMSError)) throw error;
       if (error.code === 'NEWER_SAMS_DATABASE') outage.refuseNewerDatabase();
       else if (error.code === 'OUTSIDE_PROJECT_ROOTS') outage.disable('disabled:outside_project_roots');
+      else if (error.code === 'UNSAFE_PROJECT_LOCATION') outage.disable('disabled:unsafe_project_location');
       else throw error;
       // Keep only the warning carrier alive for late/reconnecting TUI clients.
       // No initializer, provider, tools, work handlers or project writes run.
