@@ -156,6 +156,11 @@ folder SAMS recorded for this project's backups is not followed once it leads so
 else than where SAMS wrote them; pass --backup-dir then. --list reads names and
 approvals only; --verify reads the bytes.
 
+Without --backup-dir, a restore installs only a backup whose database carries this
+project's own project UUID: one without a UUID (an old backup) or of another project is
+refused. Naming its folder with --backup-dir makes it an explicit import, checked for
+integrity and schema only.
+
 Examples:
   bun run sams/scripts/restore-backup.ts --list
   bun run sams/scripts/restore-backup.ts --backup sams-backup-20260418T153012345Z-s142-k3x9qa.db.br
@@ -332,6 +337,43 @@ function imageProjectProblem(db: Database): string | null {
       + `this one (${identity.uuid ?? 'none identified'})`;
 }
 
+/**
+ * Round 13 (review R12-01): in a default restore (the backup folder chosen by this script, not named with --backup-dir)
+ * every backup, not only a pre-migration one, is installed only if the database inside it, as checked, carries this
+ * project's own positive project UUID. One without a UUID (an old backup), of another project, or for a project whose
+ * identity cannot be read, is refused, with the deliberate way past it: naming its folder with --backup-dir, an explicit
+ * import checked for integrity and schema only. Returns null when it is this project's, else why not.
+ */
+function defaultOwnershipProblem(db: Database): string | null {
+  let uuid: string | null = null;
+  try { uuid = projectIdentityOf(db); } catch { /* no project_meta: no identity */ }
+  if (identity.uuid === null) {
+    // A database at the path that cannot be read, or has no project UUID: moved aside, SAMS's record of this project
+    // (if a backup since this release wrote one) then identifies it.
+    const aside = identity.live.state === 'absent' ? ''
+      : ' (with every window closed, moving that database, with its -wal, -shm and -journal files, out of .state lets SAMS\'s '
+        + 'record of this project identify it, if a backup recorded it)';
+    return `SAMS cannot tell which project this restore is for (${identity.basis}), so it cannot show that this backup is `
+      + `this project's${aside}`;
+  }
+  if (uuid === null) return "the database inside it has no project UUID, so SAMS cannot show that it is this project's backup";
+  if (uuid !== identity.uuid) return `the database inside it is of project ${uuid}, not of this one (${identity.uuid})`;
+  return null;
+}
+
+/** The refusal of a default restore's backup that cannot be shown to be this project's, with the deliberate way past it. */
+function notShownOwnMessage(filename: string, problem: string): string {
+  return `${filename}: ${problem}. A default restore installs only a backup it can show is this project's. If you are `
+    + 'sure this file is the copy you want, name its folder with --backup-dir <folder>: an explicit import, checked for '
+    + 'integrity and schema only';
+}
+
+/** An explicit import's note: whose database the image is, when it is not shown to be this project's. */
+function importNote(db: Database): string | null {
+  const problem = defaultOwnershipProblem(db);
+  return problem === null ? null : `  Note: an explicit import (--backup-dir): ${problem}; restoring it as named`;
+}
+
 /** The refusal for a pre-migration backup without a usable approval, with the deliberate way past it. */
 function unapprovedMessage(filename: string, problem: string): string {
   return `${filename} is not a pre-migration backup SAMS approved for this project: ${problem}. SAMS installs only the exact bytes it `
@@ -498,7 +540,7 @@ function selectImage(folder: BoundDir | null, filename: string): BoundFile | str
   }
 }
 
-function verifyBackup(folder: BoundDir | null, filename: string, federation: boolean): boolean {
+function verifyBackup(folder: BoundDir | null, filename: string, federation: boolean, explicit: boolean): boolean {
   const image = selectImage(folder, filename);
   if (typeof image === 'string') {
     console.error(image);
@@ -587,6 +629,17 @@ function verifyBackup(folder: BoundDir | null, filename: string, federation: boo
         return false;
       }
       console.log('  ✓ Schema fits this SAMS build');
+      if (!approval && !federation) {
+        // Round 13 (review R12-01): the rule a restore applies, said here too.
+        if (explicit) {
+          const note = importNote(db);
+          if (note) console.log(note);
+        } else {
+          const problem = defaultOwnershipProblem(db);
+          if (problem) { console.error(`  ✗ Refused: ${notShownOwnMessage(filename, problem)}. A restore refuses it too.`); return false; }
+          console.log("  ✓ The database inside it is this project's");
+        }
+      }
 
       const entry = archive.entry(filename);
       const format = filename.endsWith('.db.br') ? 'Brotli compressed' : 'uncompressed';
@@ -626,6 +679,8 @@ interface RestoreOptions {
    * 12 (review R11-01): the backup restored is read there too, as the file selected then.
    */
   backupFolder: BoundDir | string;
+  /** Round 13 (review R12-01): the backup folder was named with --backup-dir (an explicit import), not chosen here. */
+  explicit: boolean;
 }
 
 function restoreBackup(
@@ -741,6 +796,22 @@ function restoreReserved(
           return false;
         }
         console.log(`  ✓ Schema fits this SAMS build (version ${schema.version})`);
+        if (!approval && !options.federation) {
+          // Round 13 (review R12-01): read from the staged image, as checked (after its kind and schema, whose refusals
+          // say more): a default restore installs only this project's own backup; an explicit import (--backup-dir)
+          // says whose it is and goes on.
+          if (options.explicit) {
+            const note = importNote(db);
+            if (note) console.log(note);
+          } else {
+            const problem = defaultOwnershipProblem(db);
+            if (problem) {
+              console.error(`  ✗ Refused: ${notShownOwnMessage(filename, problem)}. Nothing was changed.`);
+              return false;
+            }
+            console.log("  ✓ The backup is this project's (its project UUID)");
+          }
+        }
       } finally {
         db.close();
       }
@@ -762,7 +833,8 @@ function restoreReserved(
     // A diagnostic, not the protection (that is the reserved stage above): the installed file is the kind and
     // schema that were checked.
     try {
-      const installedDb = stage.folder.openDatabase(stage.name, { kind: 'sqlite-read' });
+      // Round 13 (review R12-S2): the file this restore installed, by its identity.
+      const installedDb = stage.folder.openDatabase(stage.name, { kind: 'sqlite-read' }, prepared.installed ?? null);
       try {
         const schema = schemaProblem(installedDb, dbPath, options.federation);
         if (schema.problem) {
@@ -920,9 +992,14 @@ if (args.federation) {
         + "follow it. Pass --backup-dir <folder> naming the folder that holds this project's backups.");
     }
   }
+  // Round 13 (review R12-01): a default restore installs only this project's own backups (by the project UUID inside
+  // them); --backup-dir names a folder for an explicit import.
   console.log(identity.uuid !== null
-    ? `Project: ${identity.uuid} (from ${identity.basis}); pre-migration backups of other projects are not offered`
-    : `Project not identified: ${identity.basis}; no pre-migration backup is offered`);
+    ? `Project: ${identity.uuid} (from ${identity.basis}); ${args.backupDir === null
+      ? "only this project's own backups are restored (pass --backup-dir to import another)"
+      : 'pre-migration backups of other projects are not offered'}`
+    : `Project not identified: ${identity.basis}; no pre-migration backup is offered${args.backupDir === null
+      ? ', and a default restore installs no backup (pass --backup-dir to import one)' : ''}`);
 }
 
 for (const name of [args.backupFilename, args.verifyFilename]) {
@@ -935,7 +1012,7 @@ if (args.list) {
 }
 
 if (args.verifyFilename) {
-  const ok = verifyBackup(archive, args.verifyFilename, args.federation);
+  const ok = verifyBackup(archive, args.verifyFilename, args.federation, args.backupDir !== null);
   process.exit(ok ? 0 : 1);
 }
 
@@ -945,6 +1022,7 @@ if (args.backupFilename && heldStage) {
   if (typeof image === 'string') fail(image);
   const ok = restoreBackup(dbPath, args.backupFilename, image, heldStage, {
     noSafetyCopy: args.noSafetyCopy, confirmClosed: args.confirmClosed, federation: args.federation, backupFolder,
+    explicit: args.backupDir !== null,
   });
   process.exit(ok ? 0 : 1);
 }

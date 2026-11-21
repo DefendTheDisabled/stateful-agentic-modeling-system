@@ -75,6 +75,8 @@ export interface BackupPartResult {
   path?: string;
   sizeBytes?: number;
   error?: string;
+  /** Round 13 (review R12-S3): created, but `path` no longer leads to it (its folder moved afterwards): why. */
+  locationProblem?: string;
 }
 
 export interface BackupJobResult {
@@ -168,7 +170,8 @@ export async function runBackupJob(input: BackupJobInput, hooks: BackupJobHooks 
         source: p.source,
       });
       result.project = created
-        ? { status: 'created', path: created.path, sizeBytes: created.sizeBytes }
+        ? { status: 'created', path: created.path, sizeBytes: created.sizeBytes,
+          ...(created.locationProblem ? { locationProblem: created.locationProblem } : {}) }
         : { status: 'skipped' };
     } catch (err) {
       result.project = { status: 'failed', error: message(err) };

@@ -29,7 +29,13 @@
  * 8. set the connection's pragmas and run the migrations (core/project-migration.ts), the same routine activation
  *    runs;
  * 9. re-read the backup through the same descriptor once more, and re-read its approval: if either is not as approved,
- *    withdraw the approval and record and report the upgrade as having no backup (round 7, review S1).
+ *    withdraw the approval and record and report the upgrade as having no backup (round 7, review S1). Round 13
+ *    (review R12-03): each re-read of the backup is bracketed by a check that its name still leads to the held file;
+ *    the approval is read through the binding of the file this sequence wrote, and the backup's size through the
+ *    published file's; and the name is checked once more after those reads, before the backup is reported.
+ *
+ * Round 13 (review R12-04): with no destination from the caller (the CLI), a backup folder inside the database's own
+ * folder is found through that folder's binding (backup.ts backupDestinationWithin), not by resolving its path again.
  *
  * A recovery point is therefore a file this sequence published, whose approved digest is of the bytes it validated,
  * and which it found unchanged, with its approval in place, both before the first migration and after the last; the
@@ -56,7 +62,7 @@
 
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { basename, dirname } from 'node:path';
+import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 import { BUSY_TIMEOUT } from '../constants.js';
 import { BoundDir, BoundFile, type HeldFile } from '../core/bound-fs.js';
 import { applyConnectionPragmas } from '../core/database.js';
@@ -66,8 +72,8 @@ import { ProjectMigrationError, runProjectMigrations } from '../core/project-mig
 import { isSqliteBusy } from '../core/short-busy.js';
 import { SAMSError } from '../errors.js';
 import {
-  openBound, performBackup, premigrationApprovalFor, premigrationApprovalPath, projectIdentityOf,
-  recordProjectBackupLocation, sourceMoved, sourceProblem, withdrawPremigrationApproval, writePremigrationApproval,
+  backupDestinationWithin, openBound, performBackup, premigrationApprovalFor, premigrationApprovalPath, projectIdentityOf,
+  recordProjectBackupLocation, resolveBackupDir, sourceMoved, sourceProblem, withdrawPremigrationApproval, writePremigrationApproval,
   type AdmittedBackupDestination, type BackupConfig, type BackupStep, type FileIdentity, type SourceLocation,
 } from './backup.js';
 import type { FileBinding } from '../core/bound-fs.js';
@@ -171,6 +177,10 @@ function loadVec(db: Database): boolean {
 /** The published file, held open by the sequence from just after publication until it closes. */
 interface HeldBackup {
   held: HeldFile;
+  /** The published file, bound (round 13): the approval's eligibility test reads its size by this identity. */
+  file: BoundFile;
+  /** Throws unless the published name still names the held file in its bound folder (an identity check, no read). */
+  named(when: string): void;
   /**
    * Throws unless the published name still names the held file in its bound folder (a file renamed over it, or put in
    * its place, or the folder moved, fails) and all of that file, re-read through the descriptor, has the digest and
@@ -180,18 +190,29 @@ interface HeldBackup {
   confirm(when: string): void;
 }
 
-/** Round 12: held through the binding of the file performBackup published (core/bound-fs.ts). */
+/**
+ * Round 12: held through the binding of the file performBackup published (core/bound-fs.ts). Round 13 (review R12-03):
+ * the name is checked on both sides of the full re-read, so a long read through the descriptor is never taken as a
+ * fresh look at the name: the bytes read are those of the file the name still leads to when the check ends.
+ */
 function holdPublished(backup: VerifiedBackup, published: FileBinding): HeldBackup {
-  const held = BoundFile.of(published).hold();
+  const file = BoundFile.of(published);
+  const held = file.hold();
+  const named = (when: string): void => {
+    const problem = held.problem();
+    if (problem) throw new Error(`the backup ${backup.path} was moved, removed or replaced ${when} (${problem})`);
+  };
   return {
     held,
+    file,
+    named,
     confirm(when: string): void {
-      const problem = held.problem();
-      if (problem) throw new Error(`the backup ${backup.path} was moved, removed or replaced ${when} (${problem})`);
+      named(when);
       const { sha256, bytes } = held.hash();
       if (sha256 !== backup.sha256 || bytes !== backup.sizeBytes) {
         throw new Error(`the backup ${backup.path} does not hold the bytes that were checked ${when}`);
       }
+      named(when);
     },
   };
 }
@@ -205,7 +226,7 @@ interface Approved { identity: FileIdentity; destination: AdmittedBackupDestinat
  * script's own eligibility test (backup.ts premigrationApprovalFor), for this database's project (round 8), with this
  * backup's digests.
  */
-function approvalProblem(backup: VerifiedBackup, approved: Approved): string | null {
+function approvalProblem(backup: VerifiedBackup, approved: Approved, published: BoundFile): string | null {
   const path = premigrationApprovalPath(backup.path);
   // Round 12: read through the admitted folder's binding, the approval by the identity written.
   let folder: BoundDir;
@@ -213,7 +234,9 @@ function approvalProblem(backup: VerifiedBackup, approved: Approved): string | n
   const written = new BoundFile(folder, basename(path), approved.identity);
   const problem = written.problem();
   if (problem) return `its approval ${path} was removed, moved or replaced (${problem})`;
-  const eligible = premigrationApprovalFor(backup.path, approved.projectUuid, folder);
+  // Round 13 (review R12-03): the same eligibility test, reading the approval through the binding of the file this
+  // sequence wrote and the backup's size through the published file's own binding, not by name.
+  const eligible = premigrationApprovalFor(backup.path, approved.projectUuid, folder, { approval: written, backup: published });
   if ('problem' in eligible) return `its approval no longer makes it a recovery point: ${eligible.problem}`;
   const a = eligible.approval;
   if (a.sha256 !== backup.sha256 || a.content_sha256 !== backup.contentSha256 || a.size_bytes !== backup.sizeBytes) {
@@ -319,8 +342,21 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
     let backup!: VerifiedBackup;
     let approved: Approved | null = null;
     try {
+      // Round 13 (review R12-04): without a destination admitted by the caller (the operator CLI), a backup folder
+      // inside the database's own folder (the project's .state/backups, or the CLI's backups/ beside the file) is found
+      // through that folder's binding, the one the locked file was opened through: never by resolving its full path
+      // again, which a re-pointed .state would lead to another project's archive. A folder outside it, named by a
+      // caller that admitted none, is bound when the backup reaches it.
+      let destination = request.destination ?? null;
+      if (!destination) {
+        const dir = resolve(resolveBackupDir(request.config, request.projectRoot, projectUuid));
+        const inside = relative(resolve(source.folder.path), dir);
+        if (inside !== '' && !inside.startsWith('..') && !isAbsolute(inside)) {
+          destination = backupDestinationWithin(BoundDir.of(source.folder), dir);
+        }
+      }
       const made = await performBackup(db, 0, request.config, request.projectRoot, vecLoaded, true, {
-        premigration: step, destination: request.destination ?? null, jobId: request.jobId,
+        premigration: step, destination, jobId: request.jobId,
         protectedJobIds: request.protectedJobIds, onStep: hooks.onStep,
       });
       if (!made?.sha256 || !made.contentSha256 || !made.identity || !made.destination || !made.published) {
@@ -359,6 +395,8 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
       // only while the folder is the admitted one (round 7, review S2), and only into the locked database's own
       // folder as it was admitted and opened (rounds 8 and 10, reviews R7-02, R9-01).
       recordProjectBackupLocation(source, request.projectRoot, dirname(backup.path), made.destination, projectUuid);
+      // Round 13 (review R12-03): the handoff from approval to migration ends with the name checked once more.
+      held.named('before the upgrade began');
     } catch (err) {
       const left = approved ? withdraw(db, backup, approved) : null;
       return { status: 'backup_failed', step, reason: message(err) + (left ? `; ${left}` : ''), ...assigned };
@@ -385,7 +423,10 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
     let changed: string | null = null;
     try {
       held!.confirm('during the upgrade');
-      changed = approvalProblem(backup, approved!);
+      changed = approvalProblem(backup, approved!, held!.file);
+      // Round 13 (review R12-03): last, the name once more: the file reported is the one whose bytes and approval were
+      // just checked (an identity check on the same published binding; no further read).
+      if (changed === null) held!.named('during the upgrade');
     } catch (err) { changed = message(err); }
     if (changed !== null) {
       const left = withdraw(db, backup, approved!);

@@ -45,6 +45,10 @@
  * bound when the restore reserves its target (held to its name: a `.state` re-pointed or replaced afterwards is
  * refused), the stage when it is made, the backup folder when the caller chose it (its undo copy goes there), and the
  * backup file the caller selected; each is checked by identity immediately before each operation.
+ *
+ * Round 13 (review R12-02): the safety copy's files, as made, are carried to the replacement: it goes ahead only while
+ * each is still there as made (checked before every attempt), so a restore never retires the live database after its
+ * only copy went missing. The file installed is then checked by its identity (review R12-S2).
  */
 
 import type { Database } from 'bun:sqlite';
@@ -109,6 +113,13 @@ export interface PreparedRestore {
   tmpPath: string;
   /** File name of the pre-restore safety copy, or null when none was made. */
   safetyCopy: string | null;
+  /**
+   * Round 13 (review R12-02): the safety copy as made, bound (its main file and, for a raw copy, the sidecars copied
+   * with it). The replacement goes ahead only while every one is still there as made: checked before each attempt.
+   */
+  undo: BoundFile[];
+  /** Round 13 (review R12-S2): set by `publishRestore`: the file installed, bound, for the checks after it. */
+  installed?: BoundFile;
   /** This restore's reservation; `publishRestore` releases it. */
   stage: RestoreStage;
   /**
@@ -144,6 +155,18 @@ function safetyPhrase(safetyCopy: string | null): string {
   return safetyCopy === null
     ? 'no safety copy was made (--no-safety-copy)'
     : `the safety copy is ${safetyCopy}`;
+}
+
+/**
+ * Round 13 (review R12-02): why the safety copy made is no longer there as it was made (a file of it removed, moved or
+ * replaced, or its folder moved), or null. With none made (--no-safety-copy, or no database to copy), null.
+ */
+function undoProblem(undo: readonly BoundFile[]): string | null {
+  for (const file of undo) {
+    const problem = file.problem();
+    if (problem) return `the safety copy ${file.path} is no longer the copy this restore made (${problem})`;
+  }
+  return null;
 }
 
 function busyRefusal(plan: RestorePlan, tail: string): string {
@@ -568,6 +591,13 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
   const refuse = (): null => { if (!plan.stage) stage.release(); return null; };
   const tmpPath = stage.path;
   let safetyCopy: string | null = null;
+  // Round 13 (review R12-02): the safety copy's files as made, carried to the replacement and checked there.
+  let undo: BoundFile[] = [];
+  const undoGone = (): boolean => {
+    const problem = undoProblem(undo);
+    if (problem) out.error(`✗ Refused: ${problem}. The live database was not replaced; run the restore again to make a new safety copy.`);
+    return problem !== null;
+  };
   // Round 10 (review R9-02): every change below is to the database this restore reserved and was decided for. A
   // different one (another restore or program put it there, or .state now leads elsewhere) is refused unchanged.
   const changed = (tail: string): boolean => {
@@ -598,7 +628,7 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
       out.error(`  ✗ Restore failed: ${messageOf(error)}`);
       return refuse();
     }
-    return { dbPath, tmpPath, safetyCopy, stage, createOnly: true };
+    return { dbPath, tmpPath, safetyCopy, undo, stage, createOnly: true };
   }
 
   // Round 11 (review R10-02): the safety copy's folder as chosen, bound now unless the caller bound it at its choice.
@@ -656,6 +686,7 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
         // closing one would drop the gate's own lock. Into this restore's own reserved file, in the bound folder.
         folder.vacuumInto(gate!, reservedCopy);
         safetyCopy = safetyFilename;
+        undo = [reservedCopy];
         out.info(`  ✓ Safety copy created: ${safetyFilename}`);
         out.info(where);
       } catch (vacuumError) {
@@ -675,13 +706,14 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
             if (moved) throw new Error(moved);
           };
           before();
-          folder.copyInto(safetyFilename, stage.targetFile()!);
+          const copied = [folder.copyInto(safetyFilename, stage.targetFile()!)];
           for (const suffix of SIDECAR_SUFFIXES) {
             const side = stage.folder.fileIfPresent(stage.name + suffix);
             if (!side) continue;
             before();
-            folder.copyInto(safetyFilename + suffix, side);
+            copied.push(folder.copyInto(safetyFilename + suffix, side));
           }
+          undo = copied;
         } catch (copyError) {
           out.error(`  ⚠ Safety copy failed: ${messageOf(copyError)}`);
           out.error('  Use --no-safety-copy to skip (not recommended)');
@@ -705,7 +737,7 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
     }
 
     out.info('Step 4: Folding the WAL and removing the old database files beside it...');
-    if (changed(`Nothing was replaced; ${safetyPhrase(safetyCopy)}.`)) return refuse();
+    if (changed(`Nothing was replaced; ${safetyPhrase(safetyCopy)}.`) || undoGone()) return refuse();
     try {
       foldAndDispose(gate!, stage, () => stage.problem());
       out.info('  ✓ WAL folded into the database; -wal and -shm removed');
@@ -731,7 +763,8 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
     out.error(checked.message);
     return refuse();
   }
-  return { dbPath, tmpPath, safetyCopy, stage, createOnly: false };
+  if (undoGone()) return refuse();
+  return { dbPath, tmpPath, safetyCopy, undo, stage, createOnly: false };
 }
 
 /**
@@ -743,6 +776,7 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
  */
 export function publishRestore(prepared: PreparedRestore, out: RestoreReporter = consoleReporter): boolean {
   const { dbPath, safetyCopy, stage, createOnly } = prepared;
+  const undo = prepared.undo ?? [];
   try {
     // Round 10 (review R9-02): at the publication point, the target is still the database this restore was decided
     // for (or still absent); otherwise nothing is replaced.
@@ -753,17 +787,29 @@ export function publishRestore(prepared: PreparedRestore, out: RestoreReporter =
       out.error(`  ✗ Refused: ${problem}. The live database was not replaced; ${safetyPhrase(safetyCopy)}.`);
       return false;
     }
+    // Round 13 (review R12-02): and the safety copy made is still there as made; else the only copy of the outgoing
+    // database would be the one about to be replaced.
+    const gone = undoProblem(undo);
+    if (gone) {
+      out.error(`  ✗ Refused: ${gone}. The live database was not replaced; run the restore again to make a new safety copy.`);
+      return false;
+    }
     const staged = stage.staged()!;
+    let installed: BoundFile;
     try {
       if (createOnly) {
         // Create-only (round 10): a hard link, or where the folder's filesystem has none, an exclusive copy, flushed. A
         // database that appeared at the path is never replaced.
-        try { stage.folder.linkInto(staged, stage.name); } catch (error) {
+        try { installed = stage.folder.linkInto(staged, stage.name); } catch (error) {
           if (errorCode(error) === 'EEXIST') throw new Error(`${dbPath} appeared during the restore, when no database was there before; it was not replaced`);
           throw error;
         }
       } else {
-        stage.folder.moveInto(staged, stage.name, () => { const now = stage.problem(); if (now) throw new Error(now); });
+        // Checked before every attempt, retries included: the target, and the safety copy (round 13).
+        installed = stage.folder.moveInto(staged, stage.name, () => {
+          const now = stage.problem() ?? undoProblem(undo);
+          if (now) throw new Error(now);
+        });
       }
     } catch (error) {
       out.error(`  ✗ Restore failed: ${messageOf(error)}. Another window probably opened the database during the restore. The live database was not replaced; ${safetyPhrase(safetyCopy)}.`);
@@ -777,6 +823,7 @@ export function publishRestore(prepared: PreparedRestore, out: RestoreReporter =
       }
     }
     out.info('  ✓ Database restored');
+    prepared.installed = installed;
 
     out.info('Step 6: Verifying restored database...');
     const present = presentSidecars(dbPath, stage.folder);
@@ -785,7 +832,8 @@ export function publishRestore(prepared: PreparedRestore, out: RestoreReporter =
       return false;
     }
     try {
-      const db = stage.folder.openDatabase(stage.name, { kind: 'sqlite-read' });
+      // Round 13 (review R12-S2): the file installed, by its identity, not whatever is at the name now.
+      const db = stage.folder.openDatabase(stage.name, { kind: 'sqlite-read' }, installed);
       try {
         const check = db.query<{ integrity_check: string }, []>('PRAGMA integrity_check').get();
         if (check?.integrity_check === 'ok') {

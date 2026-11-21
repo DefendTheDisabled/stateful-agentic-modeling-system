@@ -28,11 +28,11 @@ import type { Database } from 'bun:sqlite';
 // through core/bound-fs.ts (tests/static/release-d-bound-fs.test.ts); only metadata reads are made here directly.
 import { existsSync, statSync, statfsSync } from 'node:fs';
 import {
-  BoundDir, BoundFile, flushFolderEntries, samePath, type DirBinding, type FileBinding, type FsIdentity,
+  BoundDir, BoundFile, BoundFsError, flushFolderEntries, samePath, type DirBinding, type FileBinding, type FsIdentity,
 } from '../core/bound-fs.js';
 import { projectSchemaProblem } from '../core/stamp-check.js';
 import { canonicalStoragePath } from '../host/v2/project-roots.js';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import * as zlib from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { samsDebug } from '../core/debug.js';
@@ -76,6 +76,11 @@ export interface BackupResult {
   destination?: AdmittedBackupDestination;
   /** A pre-migration backup's published file, bound (round 12): the sequence holds and re-reads exactly this file. */
   published?: FileBinding;
+  /**
+   * Round 13 (review R12-S3): a periodic backup made and published, whose folder was moved or replaced afterwards (by
+   * the end of the job `path` no longer leads to it): why. The backup is wherever that folder went; not a lost backup.
+   */
+  locationProblem?: string;
 }
 
 /**
@@ -116,6 +121,40 @@ export function admittedBackupDestination(dir: string): AdmittedBackupDestinatio
     if (parent instanceof BoundDir) return { ...base, ancestor: { binding: parent.binding, missing } };
   }
   return base;
+}
+
+/**
+ * Round 13 (review R12-04): the destination for `dir`, a folder inside `within` (a folder already bound, such as the
+ * database's own folder), derived from that binding rather than by resolving `dir`'s full path again: each folder on the
+ * way is found at its bound parent's real path (a junction there, the user's own arrangement inside that folder, is
+ * followed and bound as found), never through the name `within` was bound by; the first missing one and those after it
+ * are made later inside the last one found ({@link destinationFolder}). Throws when `dir` is not inside `within`, or
+ * `within` is no longer the folder bound.
+ */
+export function backupDestinationWithin(within: BoundDir, dir: string): AdmittedBackupDestination {
+  const named = resolve(dir);
+  const rest = relative(within.path, named);
+  if (rest === '' || rest.startsWith('..') || isAbsolute(rest)) {
+    throw new BoundFsError(`${named} is not a folder inside ${within.path}`);
+  }
+  const parts = rest.split(/[\\/]+/).filter(Boolean);
+  within.verify('chosen');
+  // From here by real paths only: `within` itself, bound again at its real path (the same folder object), so nothing
+  // below goes through the name it was bound by.
+  let at = BoundDir.bind(within.real, { pinned: true });
+  if (at.binding.dev !== within.binding.dev || at.binding.ino !== within.binding.ino) {
+    throw new BoundFsError(`${within.real} is no longer the folder SAMS bound as ${within.path}`);
+  }
+  for (let i = 0; i < parts.length; i++) {
+    const place = join(at.real, parts[i]!);
+    at.verify('chosen');
+    const next = BoundDir.tryBind(place, { pinned: true });
+    if (next instanceof BoundDir) { at = next; continue; }
+    if (existsSync(place)) throw new BoundFsError(`${place} is not a folder (${next})`);
+    const missing = parts.slice(i);
+    return { dir: named, resolved: canonicalStoragePath(join(at.real, ...missing)), ancestor: { binding: at.binding, missing } };
+  }
+  return { dir: named, resolved: canonicalStoragePath(at.real), folder: at.binding };
 }
 
 /**
@@ -587,11 +626,12 @@ export function recordProjectBackupLocation(source: SourceLocation | null, proje
   try {
     temp = folder.create(tempName, Buffer.from(JSON.stringify({ folder: resolve(backupDir), resolved: destination.resolved,
       project: resolve(projectRoot), project_uuid: projectUuid, written_at: new Date().toISOString() }, null, 2) + '\n'));
-    // Checked again before every attempt of the rename, retries included: the folder and temp by the binding, and the
-    // database still the one opened.
+    // Checked again before every attempt of the rename, retries included: the folder and temp by the binding, the
+    // database still the one opened, and (round 13, review R12-S3) the backup folder recorded still the one admitted.
     folder.rename(temp, BACKUP_LOCATION_FILE, () => {
       const before = sourceMoved(source);
       if (before) throw new Error(before);
+      assertBackupDestination(destination, backupDir, 'recorded');
     });
   } catch (err) {
     // Its own temp only, removed only while the folder is still the database's; else left and named.
@@ -834,8 +874,14 @@ export function withdrawPremigrationApproval(backupPath: string, identity: FileI
   }
 }
 
+/**
+ * Round 13 (review R12-03): the files the eligibility test reads, as a caller already holds them: the approval it wrote
+ * and the backup it published, each by its identity. Without them, both are found by name in the folder.
+ */
+export interface BoundApprovalPair { approval?: BoundFile; backup?: BoundFile }
+
 /** The approval beside a pre-migration backup, or why there is none a restore accepts. */
-export function readPremigrationApproval(backupPath: string, folder?: BoundDir):
+export function readPremigrationApproval(backupPath: string, folder?: BoundDir, bound?: BoundApprovalPair):
   { approval: PremigrationApproval } | { problem: string } {
   const path = premigrationApprovalPath(backupPath);
   const never = { problem: `SAMS never approved it: it has no ${basename(path)} beside it (its check failed, the upgrade `
@@ -843,8 +889,10 @@ export function readPremigrationApproval(backupPath: string, folder?: BoundDir):
   let value: Partial<PremigrationApproval>;
   try {
     // Round 12: read through the backup's folder as the caller bound it (the restore script: as it chose the folder).
+    // Round 13 (review R12-03): or through the approval file's own binding, when the caller holds one (the upgrade's
+    // final check reads the approval it wrote, by its identity, not whatever the name leads to now).
     const dir = folder ?? BoundDir.bind(dirname(resolve(backupPath)), { pinned: false });
-    const bytes = dir.readIfPresent(basename(path));
+    const bytes = bound?.approval ? bound.approval.read() : dir.readIfPresent(basename(path));
     if (bytes === null) return never;
     value = JSON.parse(bytes.toString('utf8')) as Partial<PremigrationApproval>;
   } catch (err) {
@@ -868,9 +916,9 @@ export function readPremigrationApproval(backupPath: string, folder?: BoundDir):
  * also require the approved digest of the bytes they read and that UUID inside them. A metadata screen: it reads no
  * file content.
  */
-export function premigrationApprovalFor(backupPath: string, projectUuid: string | null, folder?: BoundDir):
-  { approval: PremigrationApproval } | { problem: string } {
-  const found = readPremigrationApproval(backupPath, folder);
+export function premigrationApprovalFor(backupPath: string, projectUuid: string | null, folder?: BoundDir,
+  bound?: BoundApprovalPair): { approval: PremigrationApproval } | { problem: string } {
+  const found = readPremigrationApproval(backupPath, folder, bound);
   if ('problem' in found) return found;
   const project = positiveProjectUuid(projectUuid);
   if (project === null) {
@@ -883,10 +931,15 @@ export function premigrationApprovalFor(backupPath: string, projectUuid: string 
   }
   let size: number;
   try {
-    const dir = folder ?? BoundDir.bind(dirname(resolve(backupPath)), { pinned: false });
-    const now = dir.entry(basename(backupPath));
-    if (now === null || !now.file) throw new Error(now === null ? 'it is gone' : 'it is not a regular file');
-    size = now.size;
+    if (bound?.backup) {
+      // Round 13 (review R12-03): the size of the backup file the caller holds (by its identity), not a fresh name lookup.
+      size = bound.backup.size();
+    } else {
+      const dir = folder ?? BoundDir.bind(dirname(resolve(backupPath)), { pinned: false });
+      const now = dir.entry(basename(backupPath));
+      if (now === null || !now.file) throw new Error(now === null ? 'it is gone' : 'it is not a regular file');
+      size = now.size;
+    }
   } catch (err) {
     return { problem: `it cannot be read (${err instanceof Error ? err.message : String(err)})` };
   }
@@ -1641,6 +1694,14 @@ export async function performBackup(
       samsDebug.info('backup', 'Rotation enforcement — old backups deleted', { count: deleted.length, files: deleted });
     }
 
+    // Round 13 (review R12-S3): said honestly when the published file is no longer at the name reported (its folder was
+    // renamed or replaced after publication): made, and moved with its folder, not lost.
+    const locationProblem = published.problem();
+    if (locationProblem) {
+      samsDebug.warn('backup', 'Backup created, but its folder was moved or replaced afterwards; it is not at the path reported',
+        { path: finalPath, reason: locationProblem });
+    }
+
     samsDebug.info('backup', 'Backup created successfully', {
       path: finalPath,
       sessionIndex,
@@ -1648,7 +1709,7 @@ export async function performBackup(
       backupCount,
     });
 
-    return { path: finalPath, sessionIndex, sizeBytes };
+    return { path: finalPath, sessionIndex, sizeBytes, ...(locationProblem ? { locationProblem } : {}) };
   } catch (err) {
     // Clean up this job's temps on failure (CP-027 Rev 5), only as JobFiles allows (review R5-02): a temp whose folder
     // moved, or whose name now leads elsewhere, is left in place and said, never removed through the new path.

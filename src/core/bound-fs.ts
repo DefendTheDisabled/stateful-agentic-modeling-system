@@ -240,9 +240,13 @@ export class BoundDir {
   get real(): string { return this.binding.real; }
   get pinned(): boolean { return this.binding.pinned; }
 
-  /** The same folder, by identity and real path (and name, for pinned ones). */
+  /**
+   * The same folder, by identity and real path (and name, for pinned ones). Round 13 (review R12-S4): two unpinned
+   * bindings of one folder object at one real path are the same whatever names they were bound by.
+   */
   same(other: BoundDir): boolean {
-    return sameId(this.binding, other.binding) && samePath(this.real, other.real) && samePath(this.path, other.path);
+    if (!sameId(this.binding, other.binding) || !samePath(this.real, other.real)) return false;
+    return (!this.pinned && !other.pinned) || samePath(this.path, other.path);
   }
 
   /** Why this folder is no longer the one bound, or null. */
@@ -402,6 +406,10 @@ export class BoundDir {
    * file is not readable from bun:sqlite, so the two checks around the open bind it.
    */
   openDatabase(name: string, opener: DatabaseOpener, expected?: BoundFile | null): Database {
+    // Round 13 (review R12-S4): `expected` must be the file this open names, in this folder, not some other bound file.
+    if (expected && (expected.name !== plainName(name) || (expected.dir !== this && !expected.dir.same(this)))) {
+      throw new BoundFsError(`${this.at(name)} is not the file expected (${expected.path}); nothing was opened`);
+    }
     this.verify('opened');
     expected?.verify('opened');
     const path = this.at(name);

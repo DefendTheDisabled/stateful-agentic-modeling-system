@@ -35,7 +35,7 @@ import { backupAndUpgrade, premigrationBackupConfig, premigrationBackupDir, prem
   upgradeFailedRefusal, upgradeRefusedRefusal, upgradeSettled } from '../../lifecycle/premigration-backup.js';
 import { isSqliteBusy } from '../../core/short-busy.js';
 import { MIGRATION_GATE_REFUSALS, readStoredPlan, type MigrationPlan } from '../../core/migration-gate.js';
-import { BoundDir } from '../../core/bound-fs.js';
+import { BoundDir, BoundFsError } from '../../core/bound-fs.js';
 import { admittedBackupDestination, positiveProjectUuid, resolveBackupDir, sameSourceLocation, sourceLocation, type AdmittedBackupDestination,
   type SourceLocation } from '../../lifecycle/backup.js';
 
@@ -182,6 +182,13 @@ export async function setup(context: Context, options: SetupOptions = {}) {
       if (isSqliteBusy(error)) {
         // Another process is upgrading it, or holds it exclusively: nothing here changed it.
         outage.refuseUnbackedMigration(databaseBusyMessage(projectDb));
+        return activation.cleanup;
+      }
+      if (error instanceof BoundFsError) {
+        // Round 13 (review R12-S4): a folder bound here that changed before its checked read (the plan's open) is the
+        // same refusal as a database moved while SAMS checked it, not a setup failure.
+        outage.refuseUnbackedMigration(`SAMS did not start in ${paths.project}: ${error.message}. Nothing was written to `
+          + `${projectDb}. Restart OpenCode once .state is where it belongs.`);
         return activation.cleanup;
       }
       if (!(error instanceof SAMSError)) throw error;
