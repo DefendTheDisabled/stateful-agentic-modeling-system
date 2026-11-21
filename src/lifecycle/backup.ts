@@ -489,10 +489,13 @@ export function recordProjectBackupLocation(source: SourceLocation | null, proje
       writeAllDurably(fd, Buffer.from(JSON.stringify({ folder: resolve(backupDir), resolved: destination.resolved,
         project: resolve(projectRoot), project_uuid: projectUuid, written_at: new Date().toISOString() }, null, 2) + '\n'));
     } finally { closeSync(fd); }
-    const before = sourceMoved(source);
-    if (before) throw new Error(before);
-    if (!sameIdentity(identityAt(temp), identity)) throw new Error(`${temp} is no longer the file this backup wrote`);
-    renameWithRetry(temp, target);
+    // Round 11: checked again before every attempt of the rename, retries included.
+    const own = identity!;
+    renameWithRetry(temp, target, () => {
+      const before = sourceMoved(source);
+      if (before) throw new Error(before);
+      if (!sameIdentity(identityAt(temp), own)) throw new Error(`${temp} is no longer the file this backup wrote`);
+    });
   } catch (err) {
     // Its own temp only, removed only while the folder is still the database's; else left and named.
     const removable = identity !== null && sourceMoved(source) === null && sameIdentity(identityAt(temp), identity);
@@ -696,7 +699,7 @@ class JobFiles {
     this.check(from, 'published');
     let published = this.owned.get(from)!;
     if (!createOnly) {
-      renameWithRetry(from, to);
+      renameWithRetry(from, to, () => this.check(from, 'published'));
       this.owned.delete(from);
     } else {
       try {
@@ -716,8 +719,7 @@ class JobFiles {
   }
 
   remove(path: string): void {
-    this.check(path, 'removed');
-    unlinkWithRetry(path);
+    unlinkWithRetry(path, () => this.check(path, 'removed'));
     this.owned.delete(path);
   }
 
@@ -730,7 +732,11 @@ class JobFiles {
         const now = identityAt(path);
         if (now === null) { this.owned.delete(path); continue; }
         if (!sameIdentity(now, identity)) throw new Error('its name now leads to another file');
-        unlinkWithRetry(path);
+        // Round 11: the folder and the file are checked again before every attempt.
+        unlinkWithRetry(path, () => {
+          assertBackupDestination(this.destination, this.dir, 'removed');
+          if (!sameIdentity(identityAt(path), identity)) throw new Error('its name now leads to another file');
+        });
         this.owned.delete(path);
       } catch (err) {
         left.push(`${path} (${err instanceof Error ? err.message : String(err)})`);
@@ -809,7 +815,11 @@ export function withdrawPremigrationApproval(backupPath: string, identity: FileI
     const now = identityAt(path);
     if (now === null) return null;
     if (!sameIdentity(now, identity)) return `${path} now leads to another file, which was left as it is`;
-    unlinkWithRetry(path);
+    // Round 11: checked again before every attempt, retries included.
+    unlinkWithRetry(path, () => {
+      assertBackupDestination(destination, dirname(backupPath), 'removed');
+      if (!sameIdentity(identityAt(path), identity)) throw new Error(`${path} now leads to another file, which was left as it is`);
+    });
     return null;
   } catch (err) {
     return `${path} could not be removed (${err instanceof Error ? err.message : String(err)})`;
@@ -1007,10 +1017,15 @@ function errorCode(err: unknown): string | undefined {
 /**
  * CP-stm-086 D8 step 5: Windows reports a file another process (an indexer, an antivirus
  * scanner) has open as EBUSY/EPERM; retry a few times before giving up.
+ *
+ * Release item D, round 11 (review R10 SHOULD): `confirm`, when given, is the caller's check that the operation is still
+ * on its own file in its admitted folder; it runs before every attempt, the first and each retry, so a wait never ends
+ * in an operation the caller has not just checked. It throws to stop.
  */
-function withFsRetry(action: () => void): void {
+function withFsRetry(action: () => void, confirm?: () => void): void {
   const delays = [25, 50, 100, 200, 400];
   for (let attempt = 0; ; attempt++) {
+    confirm?.();
     try {
       action();
       return;
@@ -1022,12 +1037,12 @@ function withFsRetry(action: () => void): void {
   }
 }
 
-function renameWithRetry(from: string, to: string): void {
-  withFsRetry(() => renameSync(from, to));
+function renameWithRetry(from: string, to: string, confirm?: () => void): void {
+  withFsRetry(() => renameSync(from, to), confirm);
 }
 
-function unlinkWithRetry(path: string): void {
-  withFsRetry(() => unlinkSync(path));
+function unlinkWithRetry(path: string, confirm?: () => void): void {
+  withFsRetry(() => unlinkSync(path), confirm);
 }
 
 function unlinkQuiet(path: string): void {
@@ -1076,10 +1091,15 @@ export function removeAgedBackupTemps(
     if (jobId !== null && protectedJobIds.has(jobId)) continue;
     const path = join(dir, name);
     try {
-      const s = lstatSync(path);
-      if (!s.isFile() || now - s.mtimeMs <= maxAgeMs) continue;
-      if (destination) assertBackupDestination(destination, dir, 'removed');
-      unlinkWithRetry(path);
+      const s = lstatSync(path, { bigint: true });
+      if (!s.isFile() || now - Number(s.mtimeMs) <= maxAgeMs) continue;
+      // Round 11: the file judged dead is the one removed: before every attempt, the folder is still the admitted one
+      // and the name still leads to that file.
+      const judged: FileIdentity = { dev: s.dev, ino: s.ino };
+      unlinkWithRetry(path, () => {
+        if (destination) assertBackupDestination(destination, dir, 'removed');
+        if (!sameIdentity(identityAt(path), judged)) throw new Error(`${path} now leads to another file`);
+      });
       removed.push(name);
     } catch (err) {
       samsDebug.warn('backup', 'Aged backup temp could not be removed', {
@@ -1358,14 +1378,15 @@ export async function performBackup(
   // Release item D (round 5, review R4-04): only into the folder the host admitted under its storage policy, and only
   // while it still resolves where it did then; checked before the folder is created, and again below.
   const destination = options.destination ?? null;
-  if (destination) assertBackupDestination(destination, backupDir, 'created or written');
+  // Round 6 (review R5-02): every job, the host's or not, works only in the folder as it resolves now, and only on
+  // files it made there (JobFiles): a folder moved or redirected while the job runs stops it; nothing is touched there.
+  // Round 11: bound before the folder is created (a caller without an admitted destination: as it resolves now).
+  const files = new JobFiles(backupDir, destination ?? admittedBackupDestination(backupDir));
+  assertBackupDestination(files.destination, backupDir, 'created or written');
 
   // Ensure backup directory exists. The folders a new one was created in are flushed with the backup's own entry.
   const createdIn = existsSync(backupDir) ? [] : makeBackupDir(backupDir);
-  if (destination) assertBackupDestination(destination, backupDir, 'written');
-  // Round 6 (review R5-02): every job, the host's or not, works only in the folder as it resolves now, and only on
-  // files it made there (JobFiles): a folder moved or redirected while the job runs stops it; nothing is touched there.
-  const files = new JobFiles(backupDir, destination ?? admittedBackupDestination(backupDir));
+  assertBackupDestination(files.destination, backupDir, 'written');
 
   const jobId = options.jobId ?? String(process.pid);
   const now = options.now?.() ?? Date.now();
@@ -1406,9 +1427,12 @@ export async function performBackup(
     step('after_vacuum_into');
 
     // 2. Clean backup copy: drop generated tables, reset embedding_status
+    // Round 11: opened only if it exists (never created at a redirected name), and checked on both sides of the open
+    // before the cleaning writes to it.
     files.check(tmpPath, 'opened');
-    const backupDb = new Database(tmpPath);
+    const backupDb = new Database(tmpPath, { create: false, readwrite: true });
     try {
+      files.check(tmpPath, 'cleaned');
       // A pre-migration backup must hold the schema the migration starts from (review D-02): a database another
       // process upgraded, or replaced, since the stamps were read is refused rather than published as its backup.
       if (premigration) assertPremigrationStamps(backupDb, premigration);
@@ -1729,6 +1753,8 @@ export async function enforceRotation(backupDir: string, maxCount: number, justW
   for (const f of toDelete) {
     try {
       if (destination) assertBackupDestination(destination, backupDir, 'removed');
+      // Round 11: a regular file only (never a link or folder put at a backup's name).
+      if (identityAt(join(backupDir, f)) === 'other') throw new Error('it is not a regular file');
       unlinkSync(join(backupDir, f));
       deleted.push(f);
     } catch (err) {
