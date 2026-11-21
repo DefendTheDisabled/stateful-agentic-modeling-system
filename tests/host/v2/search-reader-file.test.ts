@@ -260,10 +260,12 @@ test('M2a observation projection: keep a Worker error for the caller but never i
   }
 }, 30000);
 
-test('M2a T1m: queued peer registration removal refuses stale peer but preserves searched home (controlled reader)', async () => {
+test.each(['queued', 'running'] as const)('M2a T1m: %s peer registration change refuses stale work but preserves searched home (controlled reader)', async phase => {
   const w = await world();
   const homeResult = JSON.parse(await invoke(w.native, { query: QUERY }));
   expect(homeResult.results[0].chunk_content).toBe(LOCAL_TEXT);
+  const peerResult = JSON.parse(await invoke(w.legacyNull, { query: QUERY, project_ids: [PEER] }));
+  expect(peerResult.results[0].chunk_content).toBe(PEER_TEXT);
   const worker = new FakeWorker(), reader = new SearchReader(SEARCH_READER_CLOSURE, () => worker as unknown as Worker);
   const binding = bindSearchReader(w.activation, reader), host = fakeHost(w.directory);
   await registerTools(host, w.activation, { ...w.state, host: { ...w.state.host!, searchReader: binding } }, w.environment);
@@ -277,16 +279,24 @@ test('M2a T1m: queued peer registration removal refuses stale peer but preserves
     await microtasksUntil(() => worker.posts.length === 1);
     expect(worker.posts[0].db.route).toBe('file-own');
     worker.reply(worker.posts[0].id, homeResult, true);
-    // Occupy the single reader before the all-scope continuation can dispatch its peer.
-    blocker = binding.read({ kind: 'test-hold', db: { path: w.state.dbPath, route: 'file-own' },
-      input: { projectId: 'fixture-blocker', ms: 0 } }, blockerController.signal, () => {});
-    await microtasksUntil(() => reader.queue.length === 1 && worker.posts.length === 2);
-    expect(reader.queue[0]!.job.db.route).toBe('file-peer');
-    w.state.federationDb!.query('UPDATE projects SET active=0 WHERE id=?').run(PEER);
-    worker.reply(worker.posts[1].id, { results: [], total_matches: 0, truncated: false });
-    await blocker;
+    if (phase === 'queued') {
+      // Occupy the single reader before the all-scope continuation can dispatch its peer.
+      blocker = binding.read({ kind: 'test-hold', db: { path: w.state.dbPath, route: 'file-own' },
+        input: { projectId: 'fixture-blocker', ms: 0 } }, blockerController.signal, () => {});
+      await microtasksUntil(() => reader.queue.length === 1 && worker.posts.length === 2);
+      expect(reader.queue[0]!.job.db.route).toBe('file-peer');
+      w.state.federationDb!.query('UPDATE projects SET active=0 WHERE id=?').run(PEER);
+      worker.reply(worker.posts[1].id, { results: [], total_matches: 0, truncated: false });
+      await blocker;
+    } else {
+      await microtasksUntil(() => worker.posts.length === 2);
+      expect(worker.posts[1].db.route).toBe('file-peer');
+      // Another registration now points to a different file while the old lease is still held.
+      w.state.federationDb!.query("UPDATE projects SET db_relative='replacement.db' WHERE id=?").run(PEER);
+      worker.reply(worker.posts[1].id, peerResult, true);
+    }
     const result = JSON.parse(await request);
-    expect(worker.posts).toHaveLength(2); // the revoked peer never dispatched
+    expect(worker.posts).toHaveLength(2); // queued: no revoked dispatch; running: no replay
     expect(result.results.map((row: any) => row.chunk_content)).toEqual([LOCAL_TEXT]);
     expect(result.sources.searched).toHaveLength(1);
     expect(result.sources.not_searched).toEqual([expect.objectContaining({ project_id: PEER, reason: 'search_reader',
