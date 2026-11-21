@@ -17,6 +17,7 @@ import {
   createIsolationLayout,
   getCurrentIsolationLayout,
   getCurrentIsolationRoot,
+  type IsolationLayout,
 } from './harness.js';
 import {
   CLEANUP_RETRY_BUDGET_MS,
@@ -941,5 +942,69 @@ describe('CP-064 reduced test supervisor', () => {
       if (existsSync(linkedRun.exactRoot)) rmSync(linkedRun.exactRoot, { recursive: true, force: true });
       rmSync(external, { recursive: true, force: true });
     }
+  });
+
+  test('AT-13 the preload refuses a launch whose spawn environment lacks the supervised roots', async () => {
+    // One XDG root the launcher failed to override: the child inherits it at OS launch, where no later assignment reaches a Worker.
+    const inherited = join(getCurrentIsolationRoot(), `cp107-at13-${randomUUID()}`, 'xdg-state');
+    let output: Promise<string> = Promise.resolve('');
+    const runtime = testRuntime([], {
+      spawnChild(command, environment) {
+        const child = Bun.spawn([...command], {
+          cwd: ROOT, env: { ...environment, XDG_STATE_HOME: inherited }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+        });
+        output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]).then(parts => parts.join('\n'));
+        return {
+          pid: child.pid,
+          exited: child.exited,
+          get exitCode() { return child.exitCode; },
+          get signalCode() { return child.signalCode; },
+          kill: signal => child.kill(signal),
+          dispose: async () => { await output; await child[Symbol.asyncDispose](); },
+        };
+      },
+    });
+    const code = await runSupervisor([SUPERVISED_FIXTURE], runtime);
+    const text = await output;
+    expect(code, text).not.toBe(0);
+    // Only the overridden key is named, so everything else in the real supervisor's environment was confirmed; no test module loaded.
+    expect(text).toContain('differs from the supervised layout for: XDG_STATE_HOME;');
+    expect(text).not.toContain('SAMS_TEST_PROBE');
+    expect(existsSync(inherited)).toBe(false);
+  });
+
+  test('AT-14 a Worker sees the roots passed at launch; a late assignment is the case the preload refuses', () => {
+    const real = exactFixtureLayout('cp107-at14-real');
+    const inherited = exactFixtureLayout('cp107-at14-inherited');
+    const roots = (layout: IsolationLayout) => ({
+      XDG_CONFIG_HOME: layout.xdgConfigHome, XDG_STATE_HOME: layout.xdgStateHome,
+      XDG_CACHE_HOME: layout.xdgCacheHome, XDG_DATA_HOME: layout.xdgDataHome,
+    });
+    // Generated into the case's scratch: the whole-tree guard forbids a test file from assigning process.env, and the late
+    // assignment is the anti-pattern under test. The Worker starts the way the product starts its reader (global, no env option).
+    const view = "Object.fromEntries(['XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME']"
+      + '.map(key => [key, process.env[key] ?? null]))';
+    const main = join(real.temp, 'echo-main.mjs');
+    writeFileSync(join(real.temp, 'echo-worker.mjs'), `globalThis.addEventListener('message', () => {});\npostMessage(${view});\n`);
+    writeFileSync(main, [
+      'if (process.env.SAMS_TEST_LATE_ROOTS) Object.assign(process.env, JSON.parse(process.env.SAMS_TEST_LATE_ROOTS));',
+      "const worker = new Worker(new URL('./echo-worker.mjs', import.meta.url).href);",
+      `worker.addEventListener('message', event => { console.log(JSON.stringify({ main: ${view}, worker: event.data })); process.exit(0); });`,
+    ].join('\n'));
+    const echo = (launch: IsolationLayout, late?: IsolationLayout) => {
+      const run = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', main], {
+        cwd: ROOT, stdout: 'pipe', stderr: 'pipe', timeout: 20_000,
+        env: isolatedEnvironment(launch, late ? { SAMS_TEST_LATE_ROOTS: JSON.stringify(isolatedEnvironment(late)) } : {}),
+      });
+      expect(run.exitCode, run.stderr.toString()).toBe(0);
+      return JSON.parse(run.stdout.toString());
+    };
+    expect(echo(real).worker).toEqual(roots(real)); // roots passed at launch reach the Worker
+    const late = echo(inherited, real); // launched with the inherited roots, then the real ones assigned
+    expect(late.main).toEqual(roots(real)); // the main thread looks isolated
+    expect([real.xdgConfigHome, inherited.xdgConfigHome]).toContain(late.worker.XDG_CONFIG_HOME);
+    // Measured by the owner on Windows: Bun 1.3.14 Workers read the launch roots, 1.4.2 the assignment. Elsewhere only the line above holds.
+    const measured: Record<string, IsolationLayout> = process.platform === 'win32' ? { '1.3.14': inherited, '1.4.2': real } : {};
+    if (Bun.version in measured) expect(late.worker).toEqual(roots(measured[Bun.version]));
   });
 });
