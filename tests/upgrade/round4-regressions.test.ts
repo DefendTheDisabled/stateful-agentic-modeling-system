@@ -24,11 +24,15 @@
  * `audit-release-d-round6.test.ts`, lines 226, 182, 276 and 257): each regression fails on the round-6 member
  * (7acd410b) and passes on round 7, each control on both.
  *
+ * Round 8 adds the round-7 review's witnesses (`2026-11-21T02-30_review_sams-release-d-round7.md`; source
+ * `audit-release-d-round7.test.ts`, lines 220 and 248) and a project-binding case: each regression fails on the
+ * round-7 member (d3bdc8dd) and passes on round 8, each control on both.
+ *
  * Author: Partner-Opus 2026-11-20 (ses_e0390f4a9ffe), SAMS release item D round 5; round 6 2026-11-21.
  */
 import { expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
@@ -38,7 +42,7 @@ import { FinalizingDatabase } from '../../src/core/database.js';
 import { openTargetDb } from '../../src/core/federation.js';
 import { admitDatabase } from '../../src/host/v2/admission.js';
 import { setup } from '../../src/host/v2/server.js';
-import { admittedBackupDestination, backupNamespace, performBackup } from '../../src/lifecycle/backup.js';
+import { admittedBackupDestination, backupNamespace, performBackup, readBackupLocation, resolveBackupDir } from '../../src/lifecycle/backup.js';
 import { premigrationBackupConfig } from '../../src/lifecycle/premigration-backup.js';
 import { upgradeWithBackup } from '../../src/lifecycle/premigration-upgrade.js';
 import { initializePlugin, shutdownPlugin } from '../../src/plugin/index.js';
@@ -767,3 +771,135 @@ test('R6-S1 control: with its approval in place the upgrade reports the backup a
   expect(existsSync(sidecar(outcome.backup.path))).toBe(true);
   expect(JSON.parse(record(p)!.value).path).toBe(outcome.backup.path);
 });
+
+// ─── Round 8: the round-7 review's witnesses ───────────────
+
+/** The restore script for `p` with any arguments. */
+function restoreCli(p: Project, ...args: string[]) {
+  const result = Bun.spawnSync([process.execPath, '--no-env-file', 'run', restoreScript, '--project', p.directory, '--confirm-closed', ...args],
+    { env: p.environment, cwd: checkout, stdout: 'pipe', stderr: 'pipe', timeout: 15_000 });
+  return { exit: result.exitCode, out: result.stdout.toString(), err: result.stderr.toString() };
+}
+
+async function upgraded(p: Project, extra: Record<string, unknown> = {}) {
+  const outcome = await pm(p, undefined, extra);
+  if (outcome.status !== 'upgraded') throw new Error(JSON.stringify(outcome));
+  return outcome.backup;
+}
+
+/** Two upgraded projects; the first's backup folder is a junction to a folder inside it, which SAMS recorded. */
+async function aliasedBackups(label: string) {
+  const p = project(label), q = project(`${label}-other`, 'b');
+  const inside = join(p.directory, 'bound-backups');
+  mkdirSync(inside);
+  rmdirSync(p.backups);
+  symlinkSync(inside, p.backups, 'junction');
+  const own = await upgraded(p), other = await upgraded(q);
+  expect(list(p).offered).toContain(basename(own.path));
+  return { p, q, inside, own, other };
+}
+
+test('R7-01 regression: once the recorded backup folder\'s junction leads to another project, default recovery offers, verifies and installs none of its backups', async () => {
+  const { p, q, own, other } = await aliasedBackups('r8-discovery');
+  try {
+    expect(cli(p, basename(own.path), '--verify').exit).toBe(0);
+    rmdirSync(p.backups);
+    symlinkSync(q.backups, p.backups, 'junction'); // after the upgrade, nothing of SAMS running
+    const before = digest(p.path);
+    const listing = list(p);
+    expect(listing.offered).not.toContain(basename(other.path));
+    expect(cli(p, basename(other.path), '--verify').exit).not.toBe(0);
+    const restored = cli(p, basename(other.path));
+    expect(restored.exit).not.toBe(0);
+    expect(restored.err).toContain('--backup-dir');
+    expect(digest(p.path)).toBe(before);
+    expect(version(p.path)).toBe(tip);
+    expect(entry(p.path)).toBe('value-a');
+  } finally { rmdirSync(p.backups); }
+}, 30_000);
+
+test('R7-01 control: after the same re-point, naming the bound folder with --backup-dir verifies and restores this project\'s own backup on both builds', async () => {
+  const { p, q, inside, own } = await aliasedBackups('r8-discovery-control');
+  try {
+    rmdirSync(p.backups);
+    symlinkSync(q.backups, p.backups, 'junction');
+    expect(restoreCli(p, '--backup-dir', inside, '--verify', basename(own.path)).exit).toBe(0);
+    expect(restoreCli(p, '--backup-dir', inside, '--backup', basename(own.path)).exit).toBe(0);
+    expect(version(p.path)).toBe(22);
+    expect(entry(p.path)).toBe('value-a');
+  } finally { rmdirSync(p.backups); }
+}, 30_000);
+
+test('R7-01 regression (project binding): another project\'s approved pair put in this project\'s own folder is not offered, verified or installed', async () => {
+  const p = project('r8-pair'), q = project('r8-pair-other', 'b');
+  const own = await upgraded(p), other = await upgraded(q);
+  const moved = join(p.backups, basename(other.path));
+  copyFileSync(other.path, moved);
+  copyFileSync(sidecar(other.path), sidecar(moved)); // the pair as INSTALL says to move one: both files, both names
+  const before = digest(p.path);
+  const listing = list(p);
+  expect(listing.offered).toContain(basename(own.path));
+  expect(listing.offered).not.toContain(basename(moved));
+  expect(cli(p, basename(moved), '--verify').exit).not.toBe(0);
+  expect(cli(p, basename(moved)).exit).not.toBe(0);
+  expect(digest(p.path)).toBe(before);
+  expect(entry(p.path)).toBe('value-a');
+}, 30_000);
+
+test('R7-01 control: with the database gone, the project\'s own backup is still found, verified and restored on both builds', async () => {
+  const p = project('r8-lost');
+  const own = await upgraded(p);
+  for (const suffix of ['', '-wal', '-shm']) { try { rmSync(p.path + suffix); } catch { /* absent */ } }
+  expect(list(p).offered).toContain(basename(own.path));
+  expect(cli(p, basename(own.path), '--verify').exit).toBe(0);
+  expect(cli(p, basename(own.path)).exit).toBe(0);
+  expect(version(p.path)).toBe(22);
+  expect(entry(p.path)).toBe('value-a');
+}, 30_000);
+
+/** A project whose `.state` is a junction to a folder inside it, backing up to a configured folder (both admitted). */
+function boundState(label: string) {
+  const p = project(label);
+  const physical = join(p.directory, 'bound-state');
+  renameSync(p.stateDir, physical);
+  symlinkSync(physical, p.stateDir, 'junction');
+  const config = { ...rawConfig(), backupPath: join(p.directory, 'configured') };
+  const destination = admittedBackupDestination(resolveBackupDir(config, p.directory, uuid('a')));
+  return { p, physical, config, destination };
+}
+
+test('R7-02 regression: a backup never rewrites another project\'s backup-folder record through a re-pointed .state junction', async () => {
+  const q = project('r8-locator-other', 'b');
+  const qBackup = await upgraded(q, { config: { ...rawConfig(), backupPath: join(q.directory, 'configured') } });
+  expect(cli(q, basename(qBackup.path), '--verify').exit).toBe(0);
+  const qLocator = join(q.stateDir, 'backup-location.json'), qBefore = digest(qLocator);
+  const { p, config, destination } = boundState('r8-locator');
+  let redirected = false;
+  try {
+    const outcome = await pm(p, s => {
+      if (s !== 'after_backup_verified') return;
+      rmdirSync(p.stateDir);
+      symlinkSync(q.stateDir, p.stateDir, 'junction');
+      redirected = true;
+    }, { config, destination });
+    expect(redirected).toBe(true);
+    expect(outcome.status).toBe('upgraded');
+    expect(digest(qLocator)).toBe(qBefore);
+    expect(readdirSync(q.stateDir).filter(n => n.startsWith('backup-location.json.'))).toEqual([]);
+    expect(cli(q, basename(qBackup.path), '--verify').exit).toBe(0);
+  } finally { rmdirSync(p.stateDir); }
+}, 30_000);
+
+test('R7-02 control: with .state left where it was, the record is written in this project\'s own folder, the other project\'s untouched, on both builds', async () => {
+  const q = project('r8-locator-control-other', 'b');
+  await upgraded(q);
+  const qLocator = join(q.stateDir, 'backup-location.json'), qBefore = digest(qLocator);
+  const { p, physical, config, destination } = boundState('r8-locator-control');
+  try {
+    const own = await upgraded(p, { config, destination });
+    expect(readBackupLocation(p.directory)).toMatchObject({ folder: destination.dir, current: true });
+    expect(existsSync(join(physical, 'backup-location.json'))).toBe(true);
+    expect(digest(qLocator)).toBe(qBefore);
+    expect(cli(p, basename(own.path), '--verify').exit).toBe(0);
+  } finally { rmdirSync(p.stateDir); }
+}, 30_000);
