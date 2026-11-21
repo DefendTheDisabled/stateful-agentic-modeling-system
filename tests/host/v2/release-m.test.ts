@@ -21,6 +21,7 @@ import { outageToast } from '../../../src/host/v2/rpc.js';
 import * as constants from '../../../src/constants.js';
 import { closeCachedTargetDbs, resolveRegisteredReadProject } from '../../../src/core/federation.js';
 import { executeFileSearchAsync } from '../../../src/files/search.js';
+import { resolvePaths } from '../../../src/host/v2/paths.js';
 import { setRemoteDatabaseAdmission } from '../../../src/core/remote-admission.js';
 import { resetEmbeddingHealthForTests } from '../../../src/core/embedding-health.js';
 import { readFileSourceReceipt } from '../../../src/files/source-state.js';
@@ -237,6 +238,38 @@ test('M K-03 (b): a project whose .state is a junction into a home folder\'s .st
   expect(state).toBeUndefined(); expect(h.tools.size).toBe(0);
   expect(h.rpcEvents.map(event => event.selector)).toEqual(['disabled:unsafe_project_location']);
   expect(readdirSync(homeState)).toEqual(['keep.txt']);
+});
+
+test('M K-03: off in a folder, SAMS offers no tool or hook there and logs one service-log line per folder; inside a root it works', async () => {
+  // Dynamic import: the module is new in item M, and this file must still load on the base for the comparison run.
+  const { serviceLogFile, SAMS_OFF_LOG } = await import('../../../src/host/v2/service-log.js');
+  const f = home('m-k03-off-log'), outside = join(f.root, 'outside-project'); mkdirSync(outside);
+  const logFor = (fixture: ReturnType<typeof home>) => serviceLogFile(resolvePaths(fixture.directory, fixture.environment).data, 'test'); // the fake host's channel
+  const read = (file: string) => existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(line => line.includes('run=sams')) : [];
+  const logFile = logFor(f), lines = () => read(logFile);
+  const before = lines().length;
+  for (let round = 0; round < 2; round++) {
+    const off = await start(f, outside, { projectRoots: [f.directory] });
+    // Tools and hooks are registered per Location; a refused Location registers none, so no SAMS tool can be called there.
+    expect(off.state).toBeUndefined(); expect(off.h.tools.size).toBe(0); expect(off.h.hooks.size).toBe(0);
+    await off.cleanup();
+  }
+  const added = lines().slice(before);
+  expect(added).toHaveLength(1);
+  expect(added[0]).toContain(JSON.stringify(SAMS_OFF_LOG.outside(outside)));
+  expect(added[0]).toMatch(/^timestamp=\S+ level=INFO run=sams service=sams message="SAMS is off in /);
+  // Confusable negative: a folder inside the root activates, offers SAMS's tools and logs nothing.
+  const inside = await start(f, f.directory, { projectRoots: [f.directory] });
+  expect(inside.state?.db).toBeDefined(); expect(inside.h.tools.has('sams_search')).toBe(true);
+  expect(lines().slice(before)).toHaveLength(1);
+  // The other reasons are named plainly.
+  const g = home('m-k03-off-log-unset');
+  await start(g, g.directory, {});
+  const h = home('m-k03-off-log-home');
+  await start(h, h.root, { projectRoots: [h.root] });
+  const all = [...new Set([logFile, logFor(g), logFor(h)])].flatMap(read).join('\n');
+  expect(all).toContain(JSON.stringify(SAMS_OFF_LOG.unset(g.directory)));
+  expect(all).toContain(JSON.stringify(SAMS_OFF_LOG.unsafe(h.root)));
 });
 
 test('M K-03 (a): SAMS leaves the project .gitignore alone and writes .state/.gitignore once', async () => {
