@@ -19,7 +19,7 @@ bun run test -- tests/core/federation-registry.test.ts
 bun run test -- tests/core/federation-registry.test.ts -t "CHECK constraints"
 ```
 
-The first runs one file (about 50 tests); the second only that file's tests whose full name (`describe` and `test` names joined) matches the pattern.
+The first runs one file (45 tests, about five seconds); the second runs only the 10 of them whose full name (`describe` and `test` names joined) matches the pattern, and reports the other 35 as filtered out.
 
 Selectors must be paths inside this repository. The supervisor accepts only test-selection options (`-t`, `--test-name-pattern`, `--timeout`, `--bail`, `--rerun-each` and a few others); anything that would change the isolation is refused. Each test has a 30-second limit unless the test sets its own.
 
