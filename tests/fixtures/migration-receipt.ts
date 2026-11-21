@@ -32,7 +32,7 @@ export function stampAsWriteTarget(db: Database): void {
  * a missing file anyway).
  */
 export function admittedSourceForTests(dbPath: string): SourceLocation {
-  return sourceLocation(dbPath) ?? { dbPath: resolve(dbPath), stateDir: dirname(resolve(dbPath)), resolved: '',
+  return sourceLocation(dbPath) ?? { dbPath: resolve(dbPath), stateDir: dirname(resolve(dbPath)), resolved: '', file: '',
     identity: { dev: -1n, ino: -1n } };
 }
 

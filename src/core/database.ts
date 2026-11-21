@@ -96,8 +96,10 @@ export function openDatabase(dbPath: string): Database {
  * busy timeout (release item D, round 5). The caller classifies the file on it first (core/migration-gate.ts) and only
  * then calls `applyConnectionPragmas`, so a refused database is left without a changed journal mode or statistics.
  */
-export function openDatabaseUnconfigured(dbPath: string): Database {
-  const db = watchStatements(new Database(dbPath, { create: true, readwrite: true }), projectLabel('project-write', dbPath));
+export function openDatabaseUnconfigured(dbPath: string, create = true): Database {
+  // Round 11 (review R10-01): `create` false opens an existing file only, for a database already bound by where it was
+  // found: one that disappeared is not re-created at a name that may now lead elsewhere.
+  const db = watchStatements(new Database(dbPath, { create, readwrite: true }), projectLabel('project-write', dbPath));
   try { db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT}`); } catch (err) { db.close(); throw err; }
   return db;
 }
@@ -130,7 +132,18 @@ export function openExistingDatabase(dbPath: string): Database {
  * Also sets PRAGMA query_only = ON for defense-in-depth (Layer 2).
  */
 export function openReadonly(dbPath: string): Database {
-  const db = watchStatements(new Database(dbPath, { readonly: true }), projectLabel('project-read', dbPath));
+  const db = openReadonlyUnconfigured(dbPath);
+  applyReadonlyPragmas(db);
+  return db;
+}
+
+/** `openReadonly`'s connection before its pragmas (round 11: the caller checks which file it is on first). */
+export function openReadonlyUnconfigured(dbPath: string): Database {
+  return watchStatements(new Database(dbPath, { readonly: true }), projectLabel('project-read', dbPath));
+}
+
+/** The read connection's pragmas: read-safe ones only. */
+export function applyReadonlyPragmas(db: Database): void {
   // Readonly connections cannot execute write PRAGMAs (journal_mode, optimize).
   // Apply only read-safe PRAGMAs.
   db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT}`);
@@ -140,7 +153,6 @@ export function openReadonly(dbPath: string): Database {
   db.exec(`PRAGMA mmap_size = ${MMAP_SIZE}`);
   db.exec('PRAGMA trusted_schema = OFF');
   db.exec('PRAGMA query_only = ON');
-  return db;
 }
 
 /**
@@ -152,6 +164,14 @@ export function openInternal(dbPath: string): Database {
   const db = watchStatements(new Database(dbPath, { create: true }), projectLabel('project-internal', dbPath));
   applyConnectionPragmas(db);
   return db;
+}
+
+/**
+ * The internal connection on an existing file only, before its pragmas (release item D, round 11, review R10-01):
+ * activation checks which file it is on before `applyConnectionPragmas` can change it.
+ */
+export function openInternalUnconfigured(dbPath: string): Database {
+  return watchStatements(new Database(dbPath, { create: false, readwrite: true }), projectLabel('project-internal', dbPath));
 }
 
 /**

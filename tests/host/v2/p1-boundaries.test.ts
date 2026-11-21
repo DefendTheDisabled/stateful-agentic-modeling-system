@@ -103,7 +103,9 @@ test('P1-T15 unit: generation imports preserve all realm slots, residuals, live 
   const debugRef = realm.__samsDebugState;
   const before = listeners();
   const timer = spyOn(globalThis, 'setTimeout');
-  const opens = (['openDatabase', 'openDatabaseUnconfigured', 'openReadonly', 'openInternal'] as const).map(name => spyOn(connections, name));
+  // Release item D, round 11: activation opens its read and internal connections unconfigured, then checks and configures them.
+  const opens = (['openDatabase', 'openDatabaseUnconfigured', 'openReadonly', 'openInternal', 'openReadonlyUnconfigured',
+    'openInternalUnconfigured'] as const).map(name => spyOn(connections, name));
   const copies = createIsolatedTestDir('cp107-import-copies');
   try {
     // Bun 1.3.14 canonicalizes query-labelled file imports (the first instrument failed

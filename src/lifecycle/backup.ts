@@ -276,12 +276,29 @@ export const BACKUP_LOCATION_FILE = 'backup-location.json';
  * takes it where it admits the project's storage and reads the database's plan, and carries it with the work: the
  * backup-and-upgrade sequence, the main connections and the periodic backup Worker each compare it with the file they
  * opened ({@link sourceProblem}) before their first write, and refuse a different one.
+ *
+ * Round 11 (review R10 SHOULD on file links): `file` is where the database file itself resolves (a link at the
+ * database's name followed, as SQLite follows it). SAMS treats a link there as the database it points to: the binding
+ * is of that file and its physical place, and the restore script restores that file (scripts/restore-backup.ts).
  */
 export interface SourceLocation {
   dbPath: string;
   stateDir: string;
   resolved: string;
+  /** The database file's own canonical path, links followed (round 11). */
+  file: string;
   identity: FileIdentity;
+}
+
+/** Where `dir` resolves now (junctions followed; a missing tail kept), or null when that cannot be told. */
+export function folderResolution(dir: string): string | null {
+  try { return canonicalStoragePath(dir); } catch { return null; }
+}
+
+/** The canonical path a database file named `name` has when it sits in the canonical folder `resolved` itself. */
+export function canonicalFileIn(resolved: string, name: string): string {
+  const path = join(resolved, name);
+  return process.platform === 'win32' ? path.toLowerCase() : path;
 }
 
 /**
@@ -301,13 +318,13 @@ export function sourceLocation(dbPath: string): SourceLocation | null {
     const identity = databaseIdentityAt(path);
     if (identity === null) return null;
     const stateDir = dirname(path);
-    return { dbPath: path, stateDir, resolved: canonicalStoragePath(stateDir), identity };
+    return { dbPath: path, stateDir, resolved: canonicalStoragePath(stateDir), file: canonicalStoragePath(path), identity };
   } catch { return null; }
 }
 
 /** The same database, in the same place: two readings of {@link sourceLocation} agree. */
 export function sameSourceLocation(a: SourceLocation, b: SourceLocation): boolean {
-  return a.dbPath === b.dbPath && a.resolved === b.resolved && sameIdentity(b.identity, a.identity);
+  return a.dbPath === b.dbPath && a.resolved === b.resolved && a.file === b.file && sameIdentity(b.identity, a.identity);
 }
 
 /**
@@ -320,6 +337,9 @@ export function sourceProblem(expected: SourceLocation, found: SourceLocation | 
   if (found.dbPath !== expected.dbPath) return `${found.dbPath} is not ${expected.dbPath}`;
   if (found.resolved !== expected.resolved) {
     return `${expected.stateDir} now leads to ${found.resolved}, not to ${expected.resolved} where SAMS admitted the database`;
+  }
+  if (found.file !== expected.file) {
+    return `${expected.dbPath} now leads to ${found.file}, not to ${expected.file}, the file SAMS admitted`;
   }
   if (!sameIdentity(found.identity, expected.identity)) {
     return `${expected.dbPath} is now another file than the database SAMS admitted`;
