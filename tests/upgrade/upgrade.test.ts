@@ -40,18 +40,33 @@ function open(path: string, readonly = true): Database {
   return db;
 }
 
-/** A project folder and an environment that keep SAMS away from any real home. */
+/**
+ * A project folder and an environment that keep SAMS away from any real home. The settings go to the project's
+ * sams.json and to this world's own home sams.json (its XDG_CONFIG_HOME): when the test host limits SAMS to project
+ * roots (release item M's fixture default), only the home's file sets path keys such as backup_path.
+ */
 function world(label: string, samsJson: Record<string, unknown> = {}) {
   const root = createIsolatedTestDir(label);
   const project = join(root, 'project');
   const config = join(root, 'selected-home');
+  const xdg = join(root, 'xdg-config');
   mkdirSync(join(project, '.state'), { recursive: true });
   mkdirSync(config, { recursive: true });
-  writeFileSync(join(project, 'sams.json'), JSON.stringify({ federation_root: false, file_include_patterns: [], debug: false, ...samsJson }));
-  const environment = { ...buildCurrentIsolatedChildEnvironment(), HOME: root, OPENCODE_CONFIG_DIR: config };
-  return { root, project, environment, dbPath: join(project, '.state', 'sams.db'), backups: join(project, '.state', 'backups') };
+  mkdirSync(join(xdg, 'opencode'), { recursive: true });
+  const environment = { ...buildCurrentIsolatedChildEnvironment(), HOME: root, OPENCODE_CONFIG_DIR: config, XDG_CONFIG_HOME: xdg };
+  const w = { root, project, environment, dbPath: join(project, '.state', 'sams.db'), backups: join(project, '.state', 'backups'),
+    homeSamsJson: join(xdg, 'opencode', 'sams.json'), projectSamsJson: join(project, 'sams.json') };
+  configure(w, samsJson);
+  return w;
 }
 type World = ReturnType<typeof world>;
+function configure(w: { homeSamsJson: string; projectSamsJson: string }, samsJson: Record<string, unknown>): void {
+  const settings = JSON.stringify({ federation_root: false, file_include_patterns: [], debug: false, ...samsJson });
+  writeFileSync(w.projectSamsJson, settings);
+  writeFileSync(w.homeSamsJson, settings);
+}
+/** Whether the test host limits SAMS to project roots (then the home's sams.json is the one whose path keys count). */
+const containedHost = (w: World) => Object.hasOwn(fakeHost(w.project).options as Record<string, unknown>, 'projectRoots');
 
 /** OpenCode v2's own path: the host mounts SAMS's setup in this project, then evicts it. */
 async function startAndStop(w: World): Promise<{ state: SAMSPluginState | undefined; error?: unknown; warnings: Outage[] }> {
@@ -261,10 +276,12 @@ describe('refusals', () => {
   });
 
   test('when the pre-migration backup cannot be written, the upgrade is refused with its cause and remedy, unmigrated', async () => {
-    // backup_path names a file, so the backup folder cannot be created: as a read-only or missing drive would.
-    const blocker = join(createIsolatedTestDir('upgrade-blocked-path'), 'not-a-folder');
+    // backup_path names a file, so the backup folder cannot be created: as a read-only or missing drive would. Inside
+    // the project, where a host limited to project roots admits it.
+    const w = world('upgrade-blocked');
+    const blocker = join(w.project, 'not-a-folder');
     writeFileSync(blocker, 'x');
-    const w = world('upgrade-blocked', { backup_path: blocker });
+    configure(w, { backup_path: blocker });
     placeFixture(w, oldest!);
     const { state, error, warnings } = await startAndStop(w);
     // SAMS stays off in this project and says why, as for a newer database; other plugins are not disturbed.
@@ -276,8 +293,8 @@ describe('refusals', () => {
     expect(message).toContain('The database was not upgraded');
     expect(message).toMatch(/needs about \d+(\.\d)? (MB|GB) free/);
     expect(message).toContain('"backup_path"');
-    // Review R2-10: the exact file this start reads it from (SAMS here is not limited to project roots).
-    expect(message).toContain(`set "backup_path" in ${join(w.project, 'sams.json')} to a folder with room`);
+    // Review R2-10: the exact file this start reads it from: the home's own when SAMS is limited to project roots.
+    expect(message).toContain(`set "backup_path" in ${containedHost(w) ? w.homeSamsJson : w.projectSamsJson} to a folder with room`);
     expect(stampsOf(open(w.dbPath))).toEqual(oldest!.stamps);
   });
 });
