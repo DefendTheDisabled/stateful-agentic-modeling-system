@@ -25,7 +25,7 @@ import { rootOf, samsControl, skipWithout } from '../../fixtures/external-materi
 import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';
 import { fixture } from './p1-fixtures.js';
 import { fakeHost } from './fake-host.js';
-import { requireModelsAbsent } from '../../fixtures/model-premise.js';
+import { requireModelsAbsent, useEmptyModelsRoot } from '../../fixtures/model-premise.js';
 import { fixture as stateFixture, federationFixture, seed, body, meta, UUID, OTHER } from '../../fixtures/cp084.js';
 
 const cleanups: Array<() => unknown | Promise<unknown>> = [];
@@ -54,8 +54,12 @@ test('packet b absent models: setup status, startup backfill and file drains sta
   resetEmbeddingHealthForTests();
   const f = fixture('packet-b-absence'), h = fakeHost(f.directory), before = tree(f.config);
   writeFileSync(join(f.directory, 'sams.json'), JSON.stringify({ federation_root: false, file_include_patterns: CONFIG_DEFAULTS.file_include_patterns }));
-  // Release item C: an order-dependent failure in full runs; fail here with what the process sees.
-  requireModelsAbsent(resolveConfig(f.directory, f.environment, { persist: false }), 'packet b absent models');
+  // Release item C: the run's shared model cache can hold files earlier tests staged (a supplied public model
+  // copy stages its CPU files there). Give this test an empty model root, restored after its cleanup, and if the
+  // premise still does not hold, fail here with what the process sees.
+  cleanups.push(useEmptyModelsRoot());
+  requireModelsAbsent(resolveConfig(f.directory, f.environment, { persist: false }), 'packet b absent models',
+    ['config.json', 'model_fp16.onnx', 'tokenizer.json', 'tokenizer_config.json']);
   let state!: ReturnType<typeof initializePlugin>;
   const cleanup = await setup(h, { environment: f.environment, observe(_activation, value) { state = value; } });
   cleanups.push(cleanup);
