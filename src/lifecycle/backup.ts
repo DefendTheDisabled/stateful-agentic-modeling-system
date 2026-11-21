@@ -77,8 +77,9 @@ export interface BackupResult {
   /** A pre-migration backup's published file, bound (round 12): the sequence holds and re-reads exactly this file. */
   published?: FileBinding;
   /**
-   * Round 13 (review R12-S3): a periodic backup made and published, whose folder was moved or replaced afterwards (by
-   * the end of the job `path` no longer leads to it): why. The backup is wherever that folder went; not a lost backup.
+   * Round 13 (review R12-S3): a periodic backup made and published, but by the end of the job `path` no longer leads
+   * to it: why. Round 14 (review R13-S2): it names where the backup is only when that was observed (the file still at
+   * its folder's real path); otherwise it says only that the reported path no longer leads to the backup.
    */
   locationProblem?: string;
 }
@@ -1694,11 +1695,20 @@ export async function performBackup(
       samsDebug.info('backup', 'Rotation enforcement — old backups deleted', { count: deleted.length, files: deleted });
     }
 
-    // Round 13 (review R12-S3): said honestly when the published file is no longer at the name reported (its folder was
-    // renamed or replaced after publication): made, and moved with its folder, not lost.
-    const locationProblem = published.problem();
-    if (locationProblem) {
-      samsDebug.warn('backup', 'Backup created, but its folder was moved or replaced afterwards; it is not at the path reported',
+    // Round 13 (review R12-S3): said honestly when the reported path no longer leads to the published file. Round 14
+    // (review R13-S2): a relocation is named only when it is observed, the file still found by its identity at its
+    // folder's real path when bound; otherwise only that the path no longer leads to it.
+    let locationProblem: string | undefined;
+    const lost = published.problem();
+    if (lost) {
+      const physical = BoundDir.tryBind(folder.real, { pinned: false });
+      const found = typeof physical === 'string' ? null : physical.entry(published.name);
+      const observed = found !== null && found.file
+        && found.identity.dev === published.identity.dev && found.identity.ino === published.identity.ino;
+      locationProblem = observed
+        ? `the reported path no longer leads to the backup; it is at ${join(folder.real, published.name)} (${lost})`
+        : `the reported path no longer leads to the backup (${lost})`;
+      samsDebug.warn('backup', 'Backup created, but the reported path no longer leads to the backup',
         { path: finalPath, reason: locationProblem });
     }
 

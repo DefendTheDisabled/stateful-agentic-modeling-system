@@ -158,8 +158,9 @@ approvals only; --verify reads the bytes.
 
 Without --backup-dir, a restore installs only a backup whose database carries this
 project's own project UUID: one without a UUID (an old backup) or of another project is
-refused. Naming its folder with --backup-dir makes it an explicit import, checked for
-integrity and schema only.
+refused. Naming its folder with --backup-dir makes an ordinary backup an explicit
+import, checked for integrity and schema only. A pre-migration backup named that way
+still needs its approval.
 
 Examples:
   bun run sams/scripts/restore-backup.ts --list
@@ -368,10 +369,13 @@ function notShownOwnMessage(filename: string, problem: string): string {
     + 'integrity and schema only';
 }
 
-/** An explicit import's note: whose database the image is, when it is not shown to be this project's. */
-function importNote(db: Database): string | null {
+/**
+ * An explicit import's note: whose database the image is, when it is not shown to be this project's. `doing` is what
+ * the command does with it (round 14, review R13-S2: `--verify` says "verifying").
+ */
+function importNote(db: Database, doing: 'verifying' | 'restoring'): string | null {
   const problem = defaultOwnershipProblem(db);
-  return problem === null ? null : `  Note: an explicit import (--backup-dir): ${problem}; restoring it as named`;
+  return problem === null ? null : `  Note: an explicit import (--backup-dir): ${problem}; ${doing} it as named`;
 }
 
 /** The refusal for a pre-migration backup without a usable approval, with the deliberate way past it. */
@@ -632,7 +636,7 @@ function verifyBackup(folder: BoundDir | null, filename: string, federation: boo
       if (!approval && !federation) {
         // Round 13 (review R12-01): the rule a restore applies, said here too.
         if (explicit) {
-          const note = importNote(db);
+          const note = importNote(db, 'verifying');
           if (note) console.log(note);
         } else {
           const problem = defaultOwnershipProblem(db);
@@ -801,7 +805,7 @@ function restoreReserved(
           // say more): a default restore installs only this project's own backup; an explicit import (--backup-dir)
           // says whose it is and goes on.
           if (options.explicit) {
-            const note = importNote(db);
+            const note = importNote(db, 'restoring');
             if (note) console.log(note);
           } else {
             const problem = defaultOwnershipProblem(db);

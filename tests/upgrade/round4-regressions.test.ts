@@ -53,17 +53,22 @@
  * 13, each control on both. Tests restoring another project's file now name its folder with --backup-dir (an explicit
  * import): a default restore installs only this project's own backups (R12-01).
  *
+ * Round 14 adds the round-13 verification's notes (review relay above, "Round 13 verification"; witness
+ * `audit-release-d-round13-location.test.ts`, lines 11-48): R13-S1 (the backup reported and recorded where it is
+ * after a .state alias is retired) and the R13-S2 wording. Each regression fails on the round-13 member (eada8869) and
+ * passes on round 14, each control on both.
+ *
  * Author: Partner-Opus 2026-11-20 (ses_e0390f4a9ffe), SAMS release item D round 5; round 6 2026-11-21.
  */
 import { expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { brotliDecompressSync } from 'node:zlib';
 import { getMigrationManifest, initializeProjectDatabase } from '../../src/core/migrations.js';
-import { BoundDir, BoundFile, BoundFsError } from '../../src/core/bound-fs.js';
+import { BoundDir, BoundFile, BoundFsError, samePath } from '../../src/core/bound-fs.js';
 import { FinalizingDatabase } from '../../src/core/database.js';
 import { openTargetDb } from '../../src/core/federation.js';
 import { admitDatabase } from '../../src/host/v2/admission.js';
@@ -1737,4 +1742,101 @@ test('R12-S2 regression: the installed database is verified by its identity, not
     original('installed file replaced');`, 'Step 6:');
   expect(r.out).toContain('installed file replaced');
   expect({ exit: r.exit, why: r.err.includes('no longer the file SAMS bound') }).toEqual({ exit: 1, why: true });
+}, 60_000);
+
+// ─── Round 14: the round-13 verification's notes (R13-S1, R13-S2) ────────────────────────────────────────────────────
+
+/** The `last_premigration_backup` record in the database at `dbPath`. */
+const lastRecord = (dbPath: string) =>
+  JSON.parse(row<{ value: string }>(dbPath, "SELECT value FROM project_meta WHERE key='last_premigration_backup'").value) as
+    { path: string; approval: string };
+
+/** The operator CLI's upgrade request for `p` (no destination), with a step hook. */
+const cliUpgradeWith = (p: Project, onStep: (step: string) => void) => upgradeWithBackup({ dbPath: p.path,
+  source: bindSource(p.path), projectRoot: p.directory, config: premigrationBackupConfig(null), vecAvailable: false }, { onStep });
+
+test('R13-S1 regression: an upgrade whose .state alias is retired afterwards reports and records its backup where it is', async () => {
+  // The review's witness (audit-release-d-round13-location.test.ts:11-48): .state is a junction to the project's
+  // physical folder, retired after the migrations. The backup itself stays intact and verifiable where it was made.
+  const { p, physical } = aliasedState('r14-retired');
+  let retired = false;
+  try {
+    const outcome = await cliUpgradeWith(p, step => {
+      if (step !== 'after_migrations' || retired) return;
+      rmdirSync(p.stateDir);
+      retired = true;
+    });
+    expect(retired).toBe(true);
+    if (outcome.status !== 'upgraded') throw new Error(JSON.stringify(outcome));
+    const record = lastRecord(join(physical, 'sams.db'));
+    expect({ reported: existsSync(outcome.backup.path), recorded: existsSync(record.path), approval: existsSync(record.approval),
+      same: samePath(record.path, outcome.backup.path),
+      physical: samePath(dirname(outcome.backup.path), realpathSync.native(join(physical, 'backups'))) })
+      .toEqual({ reported: true, recorded: true, approval: true, same: true, physical: true });
+  } finally { if (existsSync(p.stateDir)) rmdirSync(p.stateDir); }
+}, 30_000);
+
+test('R13-S1 control: with the alias kept, and in a project without links, the reported backup is where it always was on both builds', async () => {
+  const { p } = aliasedState('r14-alias-kept');
+  try {
+    const outcome = await cliUpgradeWith(p, () => {});
+    if (outcome.status !== 'upgraded') throw new Error(JSON.stringify(outcome));
+    expect({ reported: existsSync(outcome.backup.path), recorded: samePath(lastRecord(p.path).path, outcome.backup.path) })
+      .toEqual({ reported: true, recorded: true });
+  } finally { if (existsSync(p.stateDir)) rmdirSync(p.stateDir); }
+  const plain = project('r14-plain');
+  const backup = await upgraded(plain);
+  expect(samePath(backup.path, join(plain.backups, basename(backup.path)))).toBe(true);
+}, 30_000);
+
+test('R13-S2 regression: a periodic backup whose reported path no longer leads to it says that, and names no place it did not see', async () => {
+  const p = project('r14-path-gone');
+  await upgraded(p);
+  const parked = join(p.directory, 'parked-archive');
+  let moved = false;
+  const job = await periodicJob(p, 51, 10, step => {
+    if (step !== 'after_metadata' || moved) return;
+    renameSync(p.backups, parked);
+    moved = true;
+  });
+  expect(moved).toBe(true);
+  const said = (job.project as { locationProblem?: string } | undefined)?.locationProblem ?? '';
+  expect({ status: job.project?.status, said: said.startsWith('the reported path no longer leads to the backup'), located: said.includes('it is at') })
+    .toEqual({ status: 'created', said: true, located: false });
+}, 30_000);
+
+test('R13-S2 regression: a periodic backup seen at its folder\'s real path after its alias is retired is named there', async () => {
+  const p = project('r14-path-seen');
+  await upgraded(p);
+  const original = join(p.directory, 'original-backups');
+  renameSync(p.backups, original);
+  symlinkSync(original, p.backups, 'junction');
+  let retired = false;
+  try {
+    const job = await periodicJob(p, 52, 10, step => {
+      if (step !== 'after_metadata' || retired) return;
+      rmdirSync(p.backups);
+      retired = true;
+    });
+    expect(retired).toBe(true);
+    const said = (job.project as { locationProblem?: string } | undefined)?.locationProblem ?? '';
+    expect({ status: job.project?.status, said: said.startsWith('the reported path no longer leads to the backup; it is at '),
+      there: said.includes('original-backups') })
+      .toEqual({ status: 'created', said: true, there: true });
+  } finally { if (existsSync(p.backups)) rmdirSync(p.backups); }
+}, 30_000);
+
+test('R13-S2 regression: the help text keeps a named pre-migration backup approval-bound, and an explicit --verify says "verifying"', async () => {
+  const p = await uuidLessImage('r14-wording');
+  const help = restoreCli(p, '--help');
+  const verify = restoreCli(p, '--backup-dir', p.backups, '--verify', legacyName);
+  expect({ help: (help.out + help.err).includes('still needs its approval'), exit: verify.exit,
+    verifying: verify.out.includes('verifying it as named'), restoring: verify.out.includes('restoring it as named') })
+    .toEqual({ help: true, exit: 0, verifying: true, restoring: false });
+}, 60_000);
+
+test('R13-S2 control: an explicit restore of the same image still says "restoring" on both builds', async () => {
+  const p = await uuidLessImage('r14-wording-control');
+  const r = restoreCli(p, '--backup-dir', p.backups, '--backup', legacyName);
+  expect({ exit: r.exit, restoring: r.out.includes('restoring it as named') }).toEqual({ exit: 0, restoring: true });
 }, 60_000);

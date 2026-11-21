@@ -62,7 +62,7 @@
 
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { BUSY_TIMEOUT } from '../constants.js';
 import { BoundDir, BoundFile, type HeldFile } from '../core/bound-fs.js';
 import { applyConnectionPragmas } from '../core/database.js';
@@ -114,7 +114,12 @@ export interface UpgradeHooks {
   onStep?: (step: BackupStep) => void;
 }
 
-/** An approved pre-migration backup: published by this sequence, its bytes confirmed, its approval written. */
+/**
+ * An approved pre-migration backup: published by this sequence, its bytes confirmed, its approval written. `path` is
+ * its bound physical address (round 14, review R13-S1): the backup folder's real path when bound, links and junctions
+ * followed, so a link on the way that is later removed or re-pointed (an alias of .state) does not leave it naming
+ * nowhere. The approval file is beside it under the same name.
+ */
 export interface VerifiedBackup { path: string; sizeBytes: number; sha256: string; contentSha256: string }
 
 /**
@@ -217,8 +222,14 @@ function holdPublished(backup: VerifiedBackup, published: FileBinding): HeldBack
   };
 }
 
-/** An approval this sequence wrote, for the locked database's project UUID, and how to take it back. */
-interface Approved { identity: FileIdentity; destination: AdmittedBackupDestination; projectUuid: string | null }
+/**
+ * An approval this sequence wrote, for the locked database's project UUID, and how to take it back. `backupPath` is
+ * the backup's path through the admitted destination's name, the one the approval was written and is withdrawn by
+ * (its folder binding is checked at each step); the backup is reported at its physical address.
+ */
+interface Approved {
+  identity: FileIdentity; destination: AdmittedBackupDestination; projectUuid: string | null; backupPath: string;
+}
 
 /**
  * Round 7 (review S1): why the approval this sequence wrote no longer makes its backup a recovery point, or null. The
@@ -228,15 +239,17 @@ interface Approved { identity: FileIdentity; destination: AdmittedBackupDestinat
  */
 function approvalProblem(backup: VerifiedBackup, approved: Approved, published: BoundFile): string | null {
   const path = premigrationApprovalPath(backup.path);
+  const admitted = premigrationApprovalPath(approved.backupPath);
   // Round 12: read through the admitted folder's binding, the approval by the identity written.
   let folder: BoundDir;
   try { folder = BoundDir.of(approved.destination.folder!); } catch (err) { return `its folder is not bound (${message(err)})`; }
-  const written = new BoundFile(folder, basename(path), approved.identity);
+  const written = new BoundFile(folder, basename(admitted), approved.identity);
   const problem = written.problem();
   if (problem) return `its approval ${path} was removed, moved or replaced (${problem})`;
   // Round 13 (review R12-03): the same eligibility test, reading the approval through the binding of the file this
   // sequence wrote and the backup's size through the published file's own binding, not by name.
-  const eligible = premigrationApprovalFor(backup.path, approved.projectUuid, folder, { approval: written, backup: published });
+  const eligible = premigrationApprovalFor(approved.backupPath, approved.projectUuid, folder,
+    { approval: written, backup: published });
   if ('problem' in eligible) return `its approval no longer makes it a recovery point: ${eligible.problem}`;
   const a = eligible.approval;
   if (a.sha256 !== backup.sha256 || a.content_sha256 !== backup.contentSha256 || a.size_bytes !== backup.sizeBytes) {
@@ -247,7 +260,7 @@ function approvalProblem(backup: VerifiedBackup, approved: Approved, published: 
 
 /** Withdraw this sequence's approval and its record; returns what could not be withdrawn, if anything. */
 function withdraw(db: Database, backup: VerifiedBackup, approved: Approved): string | null {
-  const left = withdrawPremigrationApproval(backup.path, approved.identity, approved.destination);
+  const left = withdrawPremigrationApproval(approved.backupPath, approved.identity, approved.destination);
   let record: string | null = null;
   try {
     const q = db.prepare(`DELETE FROM project_meta WHERE key = ? AND json_extract(value, '$.path') = ?`);
@@ -362,7 +375,13 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
       if (!made?.sha256 || !made.contentSha256 || !made.identity || !made.destination || !made.published) {
         throw new Error('the backup step returned no verified file');
       }
-      backup = { path: made.path, sizeBytes: made.sizeBytes, sha256: made.sha256, contentSha256: made.contentSha256 };
+      // Round 14 (review R13-S1): reported, recorded and printed at its bound physical address, which a link on the way
+      // retired after the upgrade leaves valid; written and withdrawn through the admitted name (`named`).
+      const named = made.path;
+      backup = {
+        path: join(made.published.dir.real, made.published.name),
+        sizeBytes: made.sizeBytes, sha256: made.sha256, contentSha256: made.contentSha256,
+      };
       held = holdPublished(backup, made.published);
       hooks.onStep?.('after_backup_verified');
       // The last point before the first change: the published name still names the held file, and its bytes are the
@@ -371,13 +390,14 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
       held.confirm('before the upgrade began');
       const approvedAt = new Date().toISOString();
       approved = {
-        identity: writePremigrationApproval(backup.path, {
-          kind: 'sams-premigration-approval', format: 1, file: basename(backup.path), size_bytes: backup.sizeBytes,
+        identity: writePremigrationApproval(named, {
+          kind: 'sams-premigration-approval', format: 1, file: basename(named), size_bytes: backup.sizeBytes,
           sha256: backup.sha256, content_sha256: backup.contentSha256, from_version: step.fromVersion,
           to_version: step.toVersion, project_uuid: projectUuid, approved_at: approvedAt,
         }, made.destination),
         destination: made.destination,
         projectUuid,
+        backupPath: named,
       };
       // Inside the database too, so the backup can be found without a debug log. It binds nothing: the sequence
       // backs up and migrates the same open file under one lock. A database that cannot take this write could not
@@ -394,7 +414,7 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
       // Where this project's backups are, inside the project (K-12), said only now the backup is a recovery point,
       // only while the folder is the admitted one (round 7, review S2), and only into the locked database's own
       // folder as it was admitted and opened (rounds 8 and 10, reviews R7-02, R9-01).
-      recordProjectBackupLocation(source, request.projectRoot, dirname(backup.path), made.destination, projectUuid);
+      recordProjectBackupLocation(source, request.projectRoot, dirname(named), made.destination, projectUuid);
       // Round 13 (review R12-03): the handoff from approval to migration ends with the name checked once more.
       held.named('before the upgrade began');
     } catch (err) {
