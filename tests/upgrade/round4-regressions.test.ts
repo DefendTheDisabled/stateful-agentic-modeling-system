@@ -20,9 +20,13 @@
  * (51ceb054) and passes on round 6, each control on both. From round 6 the file also imports the backup-and-upgrade
  * sequence directly, so it runs against round 5 or later, no longer against 13422f36.
  *
+ * Round 7 adds the round-6 review's witnesses (`2026-11-21T01-57_review_sams-release-d-round6.md`; source
+ * `audit-release-d-round6.test.ts`, lines 226, 182, 276 and 257): each regression fails on the round-6 member
+ * (7acd410b) and passes on round 7, each control on both.
+ *
  * Author: Partner-Opus 2026-11-20 (ses_e0390f4a9ffe), SAMS release item D round 5; round 6 2026-11-21.
  */
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -30,6 +34,7 @@ import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { brotliDecompressSync } from 'node:zlib';
 import { getMigrationManifest, initializeProjectDatabase } from '../../src/core/migrations.js';
+import { FinalizingDatabase } from '../../src/core/database.js';
 import { openTargetDb } from '../../src/core/federation.js';
 import { admitDatabase } from '../../src/host/v2/admission.js';
 import { setup } from '../../src/host/v2/server.js';
@@ -591,4 +596,174 @@ test('R5-S1 control: the cross-project opener refuses the same file unchanged on
   const before = readFileSync(p.path);
   expect(() => openTargetDb(p.path)).toThrow('TARGET_MIGRATION_FAILED');
   expect(readFileSync(p.path).equals(before)).toBe(true);
+});
+// ─── Round 7: the round-6 review's witnesses ───────────────
+
+const DAY = 86_400_000;
+const sidecar = (path: string) => path + '.approval.json';
+const pm = (p: Project, onStep?: (s: string) => void, extra: Record<string, unknown> = {}) =>
+  upgradeWithBackup({ dbPath: p.path, projectRoot: p.directory, config: rawConfig(), vecAvailable: false, ...extra },
+    { onStep });
+
+test('R6-01 regression: another project\'s image written into the checked temp is refused, never approved', async () => {
+  const p = project('r7-temp');
+  const wrong = await foreignBackup('r7-temp-b');
+  let temp = '';
+  const outcome = await pm(p, s => {
+    if (s !== 'after_clean') return;
+    temp = join(p.backups, readdirSync(p.backups).find(n => n.endsWith('.tmp'))!);
+    expect(statSync(temp).size).toBe(wrong.sizeBytes);
+    writeFileSync(temp, readFileSync(wrong.path), { flag: 'r+' }); // same file, same size, another image
+  });
+  expect(temp).not.toBe('');
+  expect(outcome.status).toBe('backup_failed');
+  expect(version(p.path)).toBe(22);
+  expect(entry(p.path)).toBe('value-a');
+  expect(readdirSync(p.backups).filter(n => n.endsWith('.approval.json'))).toEqual([]);
+  expect(record(p)).toBeNull();
+});
+
+test('R6-01 regression (round 7 step): bytes changed between the copy\'s check and its second digest are refused', async () => {
+  const p = project('r7-validate');
+  const outcome = await pm(p, s => {
+    // A step round 7 adds; without it (round 6) nothing is changed here and the upgrade approves the copy.
+    if (s !== 'after_validate') return;
+    const temp = join(p.backups, readdirSync(p.backups).find(n => n.endsWith('.tmp'))!);
+    const bytes = readFileSync(temp);
+    bytes[bytes.length - 1] ^= 0xff; // one byte of this same project's copy
+    writeFileSync(temp, bytes, { flag: 'r+' });
+  });
+  expect(outcome.status).toBe('backup_failed');
+  expect(version(p.path)).toBe(22);
+  expect(readdirSync(p.backups).filter(n => n.endsWith('.approval.json'))).toEqual([]);
+});
+
+test('R6-01 control: an untouched copy is approved with the digest of the published image, which verifies', async () => {
+  const p = project('r7-temp-control');
+  const outcome = await pm(p);
+  expect(outcome.status).toBe('upgraded');
+  if (outcome.status !== 'upgraded') return;
+  const approval = JSON.parse(readFileSync(sidecar(outcome.backup.path), 'utf8')) as { content_sha256: string; project_uuid: string };
+  expect(approval.content_sha256).toBe(digest(outcome.backup.path));
+  expect(approval.project_uuid).toBe(uuid('a'));
+  expect(cli(p, basename(outcome.backup.path), '--verify').exit).toBe(0);
+});
+
+/** A genuine earlier recovery point, made five days ago, plus three pairs whose approval write was cut short. */
+async function crowdedFolder(label: string, interrupted: boolean) {
+  const p = project(label);
+  const source = readFileSync(p.path);
+  const today = Date.now();
+  const clock = spyOn(Date, 'now').mockImplementation(() => today - 5 * DAY);
+  let first;
+  try { first = await pm(p); } finally { clock.mockRestore(); }
+  if (first.status !== 'upgraded') throw new Error(JSON.stringify(first));
+  const old = new Date(today - 2 * DAY);
+  utimesSync(first.backup.path, old, old);
+  const pairs: string[] = [];
+  if (interrupted) for (const daysAgo of [4, 3, 2]) {
+    const time = new Date(today - daysAgo * DAY).toISOString().replace(/[-:.]/g, '');
+    const path = join(p.backups, `sams-premigration-${time}-v22-v${tip}-abcdef.db`);
+    copyFileSync(first.backup.path, path);
+    writeFileSync(sidecar(path), '', { flag: 'wx' }); // stopped after the approval was created, before its JSON
+    utimesSync(path, old, old);
+    pairs.push(path);
+  }
+  writeFileSync(p.path, source); // the same project's older database again, closed
+  sql(p.path, "UPDATE state_entries SET content='value-new' WHERE entry_id='audit:1'");
+  return { p, first: first.backup.path, pairs };
+}
+
+test('R6-02 regression: incomplete approvals do not cost a genuine earlier recovery point', async () => {
+  const { p, first, pairs } = await crowdedFolder('r7-prune', true);
+  const second = await pm(p);
+  expect(second.status).toBe('upgraded');
+  expect(existsSync(first)).toBe(true);
+  expect(existsSync(sidecar(first))).toBe(true);
+  for (const path of pairs) expect(existsSync(path)).toBe(true);
+  expect(cli(p, basename(first), '--verify').exit).toBe(0);
+  expect(list(p).out).toContain('Available backups (2 files)');
+});
+
+test('R6-02 control: with no incomplete approvals, an upgrade keeps the earlier recovery point on both builds', async () => {
+  const { p, first } = await crowdedFolder('r7-prune-control', false);
+  expect((await pm(p)).status).toBe('upgraded');
+  expect(existsSync(first)).toBe(true);
+  expect(cli(p, basename(first), '--verify').exit).toBe(0);
+});
+
+/** The operator CLI's call (no destination) into a junction to `inside`; returns the other project's four backups. */
+async function archiveAndAlias(label: string) {
+  const p = project(label), q = project(`${label}-archive`, 'b');
+  const inside = join(p.directory, 'bound-backups');
+  mkdirSync(inside);
+  rmdirSync(p.backups);
+  symlinkSync(inside, p.backups, 'junction');
+  const fixture = readFileSync(q.path);
+  const originals: string[] = [];
+  for (let n = 0; n < 4; n++) {
+    if (n > 0) writeFileSync(q.path, fixture);
+    const saved = await pm(q);
+    if (saved.status !== 'upgraded') throw new Error(JSON.stringify(saved));
+    originals.push(saved.backup.path);
+  }
+  const age = new Date(Date.now() - 2 * DAY);
+  for (const path of originals) utimesSync(path, age, age);
+  return { p, q, inside, originals };
+}
+
+test('R6-03 regression: an alias redirected after the last backup check never leads SAMS to delete another archive\'s backup', async () => {
+  const { p, q, inside, originals } = await archiveAndAlias('r7-alias');
+  let redirected = false, after = false;
+  const original = FinalizingDatabase.prototype.prepare;
+  const spy = spyOn(FinalizingDatabase.prototype, 'prepare').mockImplementation(function (this: FinalizingDatabase, text: string, ...rest: unknown[]) {
+    if (this.filename === p.path && after && text === 'PRAGMA foreign_keys' && !redirected) {
+      rmdirSync(p.backups);
+      symlinkSync(q.backups, p.backups, 'junction');
+      redirected = true;
+    }
+    return (original as (...args: unknown[]) => ReturnType<typeof original>).call(this, text, ...rest);
+  } as typeof original);
+  try {
+    const outcome = await pm(p, s => { if (s === 'after_migrations') after = true; });
+    expect(redirected).toBe(true);
+    expect(outcome.status).toBe('upgraded');
+    for (const path of originals) { expect(existsSync(path)).toBe(true); expect(existsSync(sidecar(path))).toBe(true); }
+    expect(premigrationFiles(inside)).toHaveLength(1);
+  } finally { spy.mockRestore(); rmdirSync(p.backups); }
+}, 20_000);
+
+test('R6-03 control: the same call with the alias left in place upgrades and touches no other archive on both builds', async () => {
+  const { p, inside, originals } = await archiveAndAlias('r7-alias-control');
+  try {
+    expect((await pm(p)).status).toBe('upgraded');
+    for (const path of originals) expect(existsSync(path)).toBe(true);
+    expect(premigrationFiles(inside)).toHaveLength(1);
+  } finally { rmdirSync(p.backups); }
+}, 20_000);
+
+test('R6-S1 regression: an approval gone by the end of the upgrade is reported, and its record withdrawn', async () => {
+  const p = project('r7-approval');
+  let path = '';
+  const parked = join(p.root, 'parked-approval.json');
+  const outcome = await pm(p, s => {
+    if ((s as string) !== 'after_migrations') return;
+    path = join(p.backups, premigrationFiles(p.backups)[0]!);
+    renameSync(sidecar(path), parked);
+  });
+  expect(path).not.toBe('');
+  expect(outcome.status as string).toBe('upgraded_without_backup');
+  expect(version(p.path)).toBe(tip);
+  expect(record(p)).toBeNull();
+  expect(list(p).offered).not.toContain(basename(path));
+  expect(entry(p.path)).toBe('value-a');
+});
+
+test('R6-S1 control: with its approval in place the upgrade reports the backup and keeps its record on both builds', async () => {
+  const p = project('r7-approval-control');
+  const outcome = await pm(p);
+  expect(outcome.status).toBe('upgraded');
+  if (outcome.status !== 'upgraded') return;
+  expect(existsSync(sidecar(outcome.backup.path))).toBe(true);
+  expect(JSON.parse(record(p)!.value).path).toBe(outcome.backup.path);
 });
