@@ -86,6 +86,7 @@ import {
   buildCurrentIsolatedChildEnvironment,
   getCurrentIsolationLayout,
 } from '../isolation/harness.js';
+import { privateParentPath } from '../fixtures/external-material.js';
 
 const IS_WINDOWS = process.platform === 'win32';
 const RUN_ID = `e2e-${Date.now()}`;
@@ -100,7 +101,7 @@ const SUPERVISOR_ENTRY = join(SRC, 'supervisor-main.ts');
 const WORKER_ENTRY = join(SRC, 'worker.ts');
 const CLIENT_ENTRY = join(PACKAGE_ROOT, 'tests', 'fixtures', 'embedding-broker', 'client-process.ts');
 
-const EVIDENCE = join(PACKAGE_ROOT, '..', 'Artifacts_Agents', 'evidence', 'cp063');
+const EVIDENCE = privateParentPath('Artifacts_Agents', 'evidence', 'cp063');
 /** The CPU/q8 oracle A1 is measured against — the profile Stage A actually runs. */
 const REF_A = join(EVIDENCE, 'stage-a', 'refs', 'selfcal-cpu-q8-A.json');
 /**

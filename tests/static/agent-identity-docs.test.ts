@@ -2,8 +2,12 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
+import { PACKAGE_ROOT, privateParent, skipWithout } from '../fixtures/external-material.js';
 
-const STATE_MODEL_ROOT = resolve(import.meta.dir, '../../..');
+// CP-060 acceptance reads the private parent (SPEC, staging, evidence): internal-only.
+const PARENT = privateParent();
+const noParent = skipWithout(PARENT, import.meta.path);
+const STATE_MODEL_ROOT = PARENT.root ?? resolve(PACKAGE_ROOT, '..');
 const PLAN_SHA = '358bfe53ab77c58a9cf057fe351f91947893f54441346919ccafa6b793b80a29';
 const REPORT_SHA = '4ac21ee05bd08c46e01813a20ed7fe5056d15b2f967e94510f36b4b3df81737d';
 const EVIDENCE_DIR = 'cp060-rev12-20260714-215646-8fb42390';
@@ -22,7 +26,7 @@ function consistentSpecVersion(text: string): string | undefined {
   return title[1];
 }
 
-describe('CP-060 post-success documentary and SPEC acceptance', () => {
+describe.skipIf(noParent)('CP-060 post-success documentary and SPEC acceptance', () => {
   test('current SPEC preserves exact structured success and records active-skill cleanup', () => {
     const spec = readParent('Artifacts_Agents', 'SPEC-SAMS.md');
     const changelog = readParent('Artifacts_Agents', 'SPEC-SAMS-changelog.md');
@@ -108,7 +112,7 @@ describe('CP-060 post-success documentary and SPEC acceptance', () => {
     expect(installation).toContain('restart OpenCode and begin a fresh session');
 
     for (const path of [
-      join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', 'sams-agent-identity-migration', 'SKILL.md'),
+      join(PACKAGE_ROOT, 'src', 'templates', 'skills', 'sams-agent-identity-migration', 'SKILL.md'),
       join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', 'sams-agent-identity-migration', 'SKILL.md'),
     ]) expect(existsSync(path)).toBe(false);
 

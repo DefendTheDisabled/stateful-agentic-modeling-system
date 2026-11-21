@@ -340,19 +340,31 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
   /** An empty page that was actually searched: CP-stm-111 adds the file_index qualification, and this block's SQL-written manifests are legacy-layout rows. */
   const searchedEmptyPage = () => ({ results: [], total_matches: 0, truncated: false, file_index: expect.objectContaining({ legacy_layout: true }) });
 
+  /** Wraps vdb's statement constructors so a matched statement's .all is recorded once, whichever
+   *  one SAMS reaches: on Bun 1.3.14 query builds its statement through prepare; on Bun 1.4 it
+   *  does not, so a prepare-only spy sees nothing there. */
+  function recordStatements(match: (sql: string) => boolean, record: (sql: string, args: any[]) => void) {
+    const prepare = vdb.prepare.bind(vdb), query = vdb.query.bind(vdb);
+    let nested = 0;
+    const wrap = (sql: string, statement: any) => !match(sql) ? statement : { all: (...args: any[]) => {
+      record(sql, args);
+      return statement.all(...args);
+    } } as any;
+    const prepareSpy = spyOn(vdb, 'prepare').mockImplementation(((sql: string) =>
+      nested ? prepare(sql) : wrap(sql, prepare(sql))) as any);
+    const querySpy = spyOn(vdb, 'query').mockImplementation(((sql: string) => {
+      nested += 1;
+      try { return wrap(sql, query(sql)); } finally { nested -= 1; }
+    }) as any);
+    return () => { querySpy.mockRestore(); prepareSpy.mockRestore(); };
+  }
+
   /** Records each vector query's SQL and its non-embedding bindings: the hard-name guard, the filter values, then k (last). */
   function spyVectorQueries() {
-    const original = vdb.prepare.bind(vdb);
     const calls: { sql: string; args: unknown[] }[] = [];
-    const spy = spyOn(vdb, 'prepare').mockImplementation(((sql: string) => {
-      const statement = original(sql);
-      if (!sql.includes('chunk_embedding MATCH')) return statement;
-      return { all: (...args: any[]) => {
-        calls.push({ sql, args: args.slice(4) }); // omit vector + CP106 table/space/binding-label bindings (CP-stm-106 G1: 173c650 added the binding guard, §2.4.4)
-        return statement.all(...args);
-      } } as any;
-    }) as any);
-    return { calls, restore: () => spy.mockRestore() };
+    // omit vector + CP106 table/space/binding-label bindings (CP-stm-106 G1: 173c650 added the binding guard, 2.4.4)
+    const restore = recordStatements(sql => sql.includes('chunk_embedding MATCH'), (sql, args) => calls.push({ sql, args: args.slice(4) }));
+    return { calls, restore };
   }
 
   const fileWarnings = (warn: { mock: { calls: unknown[][] } }) =>
@@ -437,15 +449,8 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
     addChunk(outside, 'outside-nearer', unitVector(0.99));
 
     const calls: { sql: string; args: unknown[] }[] = [];
-    const prepare = vdb.prepare.bind(vdb);
-    const spy = spyOn(vdb, 'prepare').mockImplementation(((sql: string) => {
-      const statement = prepare(sql);
-      if (!sql.includes('project_files_fts MATCH') && !sql.includes('chunk_embedding MATCH')) return statement;
-      return { all: (...args: any[]) => {
-        calls.push({ sql, args });
-        return statement.all(...args);
-      } } as any;
-    }) as any);
+    const restore = recordStatements(sql => sql.includes('project_files_fts MATCH') || sql.includes('chunk_embedding MATCH'),
+      (sql, args) => calls.push({ sql, args }));
     try {
       const filters: FileSearchParams = { query: QUERY, file_category: 'spec', file_path_pattern: 'bulk/*', max_results: 2 };
       const keyword = executeFileSearch(vdb, filters, null, 'large-files');
@@ -469,7 +474,7 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
       expect(vector[0].sql).toContain('WITH nearest AS MATERIALIZED (');
       expect(vector[0].sql).toContain('SELECT pf.id FROM project_files pf WHERE pf.file_id IN (SELECT m.id');
       expect(vector[0].sql).toContain('vector_provenance');
-    } finally { spy.mockRestore(); }
+    } finally { restore(); }
   });
 
   test('CP-stm-082 B4: no matching manifest returns before embedding; a matched manifest without chunks still embeds and queries', async () => {

@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -178,7 +179,8 @@ test('all three rollback packets admit the extra indexes, with their unchanged r
   // Their migration/shape guards are byte-identical, and so is admission.ts apart from release item L's registry
   // gate (the probe of <root>/_dev-registry now needs dev_registry). admitDatabase, the guard exercised below, is
   // untouched by that difference. Running these same guards against this fixture therefore exercises each packet,
-  // without a second checkout or Core.
+  // without a second checkout or Core. SHA-256 of each guard file in all three packets (commits 665b2b20, 747d26aa
+  // and 277d165e hold the same bytes), so the test needs no particular history.
   // Exact text, so no other line can hide inside the difference.
   const gated = "    // Release item L (K-06): the registry pseudo-project exists only where the home enables it. Probing an\n"
     + "    // ordinary sibling named _dev-registry would refuse a contained project whose roots do not reach it.\n"
@@ -196,15 +198,17 @@ test('all three rollback packets admit the extra indexes, with their unchanged r
   const smuggled = current.replace(gated, gated.replace(/\n {4}\/\/ ordinary sibling[^\n]*\n/, '\n    setRemoteDatabaseAdmission(() => {});\n'));
   expect(smuggled).not.toBe(current);
   expect(asPacket('src/host/v2/admission.ts', smuggled)).toBeNull();
-  for (const ref of ['665b2b20', '747d26aa', '277d165e']) {
-    for (const path of ['src/host/v2/admission.ts', 'src/core/migrations.ts', 'src/core/schema.ts',
-      'src/core/entry-links-schema.ts', 'src/core/table-definition.ts']) {
-      const source = Bun.spawnSync(['git', 'show', `${ref}:${path}`], { cwd: root });
-      expect(source.exitCode).toBe(0);
-      const normalized = asPacket(path, readFileSync(join(root, path), 'utf8'));
-      expect(normalized).not.toBeNull();
-      expect(source.stdout.toString()).toBe(normalized!);
-    }
+  const PACKET_GUARDS: Record<string, string> = {
+    'src/host/v2/admission.ts': '2467d98a81970601b939f87139e0a70bbd2be19690e3a330e943edfe2ca21566',
+    'src/core/migrations.ts': '28e4697efd4617ae77b2bd59105aa1ca0c3db1aed282983b2084e2592fa05e1f',
+    'src/core/schema.ts': '722603f0797a836c786dc8d8182092a64ef541e99836895da5832768347113e4',
+    'src/core/entry-links-schema.ts': '0dbfd8424cb6eb2dec04feb2848e500a7b508d921f38db6437210abacca9474b',
+    'src/core/table-definition.ts': 'd829b5fb37608a3db21ffc431c8b4fcb59a56d9bfc0ba1d6711f804a447b9968',
+  };
+  for (const [path, sha256] of Object.entries(PACKET_GUARDS)) {
+    const normalized = asPacket(path, readFileSync(join(root, path), 'utf8'));
+    expect(normalized).not.toBeNull();
+    expect(createHash('sha256').update(normalized!).digest('hex')).toBe(sha256);
   }
   const admission = readFileSync(join(root, 'src/host/v2/admission.ts'), 'utf8');
   expect(admission).toContain('if (config.dev_registry && existsSync(registry))'); // the one intended difference

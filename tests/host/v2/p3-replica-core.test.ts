@@ -5,11 +5,12 @@
  * (test/v1-migration.test.ts:1061+) needs its own legacy/next DB setup; this lane does not relabel SQL
  * replacement or a mocked migration phase as that real writer. Parent must retain that residual gate.
  */
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, test as bunTest } from 'bun:test';
 import * as history from '../../../src/host/v2/history.js';
 import type { Context } from '@sams/opencode-v2';
 import type { OpenCodeMessage, HistoryRequestView } from '../../../src/plugin/message.js';
-import { realCore, random, served, other, tokens, failure, CORE_PIN } from './p3-replica-core-fixtures.js';
+import { realCore, random, served, other, tokens, failure, CORE_PIN, skipWithoutCore } from './p3-replica-core-fixtures.js';
+const test = bunTest.skipIf(skipWithoutCore(import.meta.path));
 import { narrowReference } from './p3-fixtures.js';
 
 type Reference = Awaited<ReturnType<ReturnType<typeof history.createHistoryAdapter>['enter']>>;

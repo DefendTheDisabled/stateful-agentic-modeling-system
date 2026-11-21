@@ -1,7 +1,8 @@
 /** Native Core writers, Promise API, hook registry and persistent SAMS records; no model/server. */
-import { expect, test } from 'bun:test';
+import { expect, test as bunTest } from 'bun:test';
 import { join } from 'node:path';
-import { realCore, served, CORE_PIN } from './p3-replica-core-fixtures.js';
+import { realCore, served, CORE_PIN, skipWithoutCore } from './p3-replica-core-fixtures.js';
+const test = bunTest.skipIf(skipWithoutCore(import.meta.path));
 import { createTestDb, seedProjectMeta } from '../../fixtures/test-helpers.js';
 import { Activation } from '../../../src/host/v2/activation.js';
 import { registerWork } from '../../../src/host/v2/work.js';

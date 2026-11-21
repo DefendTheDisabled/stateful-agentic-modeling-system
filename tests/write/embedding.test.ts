@@ -216,8 +216,11 @@ describe('NomicEmbeddingProvider', () => {
     expect([r1, r2, r3, r4].every(r => r === null)).toBe(true);
   }, 30000); // 30s timeout — first 3 calls may each take time trying to load model
 
-  // Test that a working model produces valid embeddings (requires downloaded model)
-  test('produces embeddings when model is available', async () => {
+  // Test that a working model produces valid embeddings. It runs only with the marked public model copy
+  // (SAMS_TEST_PUBLIC_MODELS_ROOT), staged into this run's cache: the in-process provider would otherwise download
+  // the model from the network into the run's shared cache, where later files then find it (release item C).
+  test.skipIf(!MODEL_CACHE_AVAILABLE)('produces embeddings when model is available', async () => {
+    stageModelCache();
     const provider = new NomicEmbeddingProvider('cpu', undefined, 'cpu_only');
     const result = await provider.embedDocument('test embedding text');
     // On machines with AVX2+ and model cached, this should produce a vector.

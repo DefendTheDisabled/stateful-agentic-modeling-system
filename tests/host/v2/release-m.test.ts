@@ -404,7 +404,7 @@ test('M K-03 (c): a project cannot turn indexing back on with code extensions wh
  * production home. Unset, the two checks skip and say so; set to a missing file, they fail.
  */
 const DTD_CONFIG = process.env.SAMS_TEST_DTD_SERVICE_CONFIG;
-if (!DTD_CONFIG) console.warn('release-m.test.ts: skipping the DTD daily-config checks: SAMS_TEST_DTD_SERVICE_CONFIG is not set');
+if (!DTD_CONFIG) console.warn('[SAMS internal-only] tests/host/v2/release-m.test.ts: DTD daily-config checks skipped: SAMS_TEST_DTD_SERVICE_CONFIG is not set');
 
 /** The DTD daily home's SAMS plugin options and its projects (folders holding .state/sams.db), read-only. */
 function dtdShape() {

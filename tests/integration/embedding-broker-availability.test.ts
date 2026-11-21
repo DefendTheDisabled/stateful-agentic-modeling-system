@@ -140,11 +140,15 @@ const GENERATION = 'a'.repeat(32);
 let root: string;
 const openSockets: Socket[] = [];
 const openServers: Server[] = [];
+/** The servers' own ends. server.close() calls back only once every accepted connection has ended; on Bun 1.4.2 and
+ * 1.4.4 the hook below timed out (30 s) while it destroyed the client ends alone, and passes once these are destroyed
+ * too (2026-11-20). Bun 1.3.14 passed either way. */
+const acceptedSockets: Socket[] = [];
 
 beforeAll(() => { root = mkdtempSync(join(tmpdir(), 'cp063-avail-')); });
 afterEach(() => { resetEmbeddingHealthForTests(); });
 afterAll(async () => {
-  for (const s of openSockets) { try { s.destroy(); } catch { /* gone */ } }
+  for (const s of [...openSockets, ...acceptedSockets]) { try { s.destroy(); } catch { /* gone */ } }
   for (const s of openServers) await new Promise<void>((r) => { s.close(() => { r(); }); });
 });
 
@@ -200,6 +204,7 @@ async function startProvingServer(name: string, options: ProvingServerOptions): 
   let healthFrames = 0;
 
   const server = createServer((socket) => {
+    acceptedSockets.push(socket);
     connections += 1;
     if (options.busy === true) {
       socket.end(encodeResponseFrame(encodeSupervisorBusy()));

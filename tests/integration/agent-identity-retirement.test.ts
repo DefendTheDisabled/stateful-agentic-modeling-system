@@ -16,9 +16,13 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import { privateParent, skipWithout } from '../fixtures/external-material.js';
 
 const NESTED_ROOT = resolve(import.meta.dir, '..', '..');
-const PARENT_ROOT = resolve(NESTED_ROOT, '..');
+// The PowerShell launchers live in the private parent (SAMS_TEST_PRIVATE_PARENT): those tests are internal-only.
+const PARENT = privateParent();
+const noParent = skipWithout(PARENT, import.meta.path, 'launcher retirement tests');
+const PARENT_ROOT = PARENT.root ?? resolve(NESTED_ROOT, '..');
 const REV11_CLI = join(NESTED_ROOT, 'src', 'cli', 'agent-identity-migration.ts');
 const REV12_CLI = join(NESTED_ROOT, 'src', 'cli', 'agent-identity-structured-only.ts');
 const PREPARE_LAUNCHER = join(PARENT_ROOT, 'Artifacts_Agents', 'migration', 'cp-060', 'prepare-package', 'run-prepare.ps1');
@@ -125,7 +129,7 @@ describe('CP-060 process entrypoints are permanently retired', () => {
   });
 });
 
-describe('CP-060 PowerShell launchers are permanently retired', () => {
+describe.skipIf(noParent)('CP-060 PowerShell launchers are permanently retired', () => {
   // `??` falls back on ABSENCE, not on unusability: a Microsoft Store PowerShell
   // resolves fine and then fails uv_spawn with EPERM, so the fallback never fires.
   // Probe each candidate instead and take the first that actually runs.

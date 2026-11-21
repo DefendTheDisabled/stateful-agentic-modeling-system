@@ -4,6 +4,12 @@ import { expect } from 'bun:test';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assertPathInsideIsolationRoot, getCurrentIsolationRoot } from '../../isolation/harness.js';
+import { opencodeCore, rootOf, skipWithout } from '../../fixtures/external-material.js';
+
+/** The OpenCode checkout these real-Core tests load (SAMS_TEST_OPENCODE_CORE), or null. */
+export const CORE = opencodeCore();
+/** True when a real-Core test file must skip; prints the reason once for that file. */
+export const skipWithoutCore = (testFile: string) => skipWithout(CORE, testFile, 'real-Core tests');
 
 export const CORE_PIN = process.env.CP107_P3A_CORE_PIN ?? '011c55d8aef8f91995890100bc42dc80c2c445f2';
 export const served = { providerID: 'fixture', id: 'served' };
@@ -19,9 +25,9 @@ async function loadCore() {
     assertPathInsideIsolationRoot(process.env[name]!, root);
   }
   process.env.OPENCODE_TEST_HOME = process.env.HOME;
-  expect(['1.3.14', '1.4.2']).toContain(Bun.version); // The commissioned focused matrix uses both stable runtimes.
+  expect(['1.3.14', '1.4.2', '1.4.4']).toContain(Bun.version); // The qualified runtimes; 1.4.4 is the release gate.
   if (!/^[0-9a-f]{40}$/.test(CORE_PIN)) throw new Error('An explicit full Core qualification pin is required');
-  const host = process.env.CP107_P3A_HOST_ROOT ?? 'C:/ai-work/DTD/_agent-worktrees/opencode-pr/opencode_main/cp107-g/worktree';
+  const host = rootOf(CORE);
   const pin = Bun.spawnSync(['git', '-C', host, 'rev-parse', 'HEAD'], { env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, stdout: 'pipe', stderr: 'pipe' });
   expect(pin.exitCode).toBe(0); expect(pin.stdout.toString().trim()).toBe(CORE_PIN);
   const status = Bun.spawnSync(['git', '-C', host, 'diff', '--name-only', 'HEAD', '--', 'packages/core', 'packages/plugin',

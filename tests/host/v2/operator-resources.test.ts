@@ -1,16 +1,21 @@
 /** Author: Partner-GPT 2026-11-05T07:10:08-06:00 — S2: preserve available v1 instructions; do not advertise absent packet resources. */
 import { expect, spyOn, test } from 'bun:test';
 import * as fs from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { createTestDb, seedProjectMeta } from '../../fixtures/test-helpers.js';
+import { samsControl, skipWithout } from '../../fixtures/external-material.js';
 import { gpuIncidentDiagnosisPath, gpuStatusSetupAction, vectorAuditCommands, vectorStatus } from '../../../src/read/embedding-status.js';
 
-const field = 'C:/ai-work/DTD/_agent-worktrees/state-model/sams/cp107-n2/control';
-if (Bun.spawnSync(['git', '-C', field, 'rev-parse', 'HEAD']).stdout.toString().trim() !== '47085defa304d9b8f5637343e95e0b2be3f41728'
-  || Bun.spawnSync(['git', '-C', field, 'diff', '--quiet', 'HEAD', '--']).exitCode !== 0)
+// The oracle is the clean 47085def field build (SAMS_TEST_SAMS_CONTROL). Without
+// it the comparison with that build is skipped (and reported); the rest runs.
+const CONTROL = samsControl();
+const skip = skipWithout(CONTROL, import.meta.path, 'comparison with the 47085def field build');
+const field = CONTROL.root?.replaceAll('\\', '/') ?? '';
+if (!skip && (Bun.spawnSync(['git', '-C', field, 'rev-parse', 'HEAD']).stdout.toString().trim() !== '47085defa304d9b8f5637343e95e0b2be3f41728'
+  || Bun.spawnSync(['git', '-C', field, 'diff', '--quiet', 'HEAD', '--']).exitCode !== 0))
   throw new Error('S2 preservation requires the independent clean 47085def field control');
-const control = await import(`file:///${field}/src/read/embedding-status.ts`);
+const control = skip ? null : await import(pathToFileURL(join(field, 'src/read/embedding-status.ts')).href);
 
 test('packet-f2 S2: present resources retain output; absent resources emit no audit command or guide path', () => {
   const audit = fileURLToPath(new URL('../../../scripts/vector-audit.ts', import.meta.url));
@@ -23,10 +28,12 @@ test('packet-f2 S2: present resources retain output; absent resources emit no au
   const gpu = { consecutive_failures: 4, since: '2026-11-01T09:00:00-05:00', last_failure_cause: 'device_lost' };
   const present = status(), presentGpu = gpuStatusSetupAction(gpu);
   // Exact field bytes after replacing only the two checkout-specific absolute resource paths.
-  const fieldBytes = (value: unknown) => JSON.stringify(value, (_key, value) => typeof value === 'string'
-    ? value.replaceAll(join(field, 'scripts/vector-audit.ts'), audit).replaceAll(control.gpuIncidentDiagnosisPath(), guide) : value);
-  expect(JSON.stringify(present)).toBe(fieldBytes(control.vectorStatus(db, null, new Map(), databasePath, [])));
-  expect(JSON.stringify(presentGpu)).toBe(fieldBytes(control.gpuStatusSetupAction(gpu)));
+  if (control) {
+    const fieldBytes = (value: unknown) => JSON.stringify(value, (_key, value) => typeof value === 'string'
+      ? value.replaceAll(join(field, 'scripts/vector-audit.ts'), audit).replaceAll(control.gpuIncidentDiagnosisPath(), guide) : value);
+    expect(JSON.stringify(present)).toBe(fieldBytes(control.vectorStatus(db, null, new Map(), databasePath, [])));
+    expect(JSON.stringify(presentGpu)).toBe(fieldBytes(control.gpuStatusSetupAction(gpu)));
+  }
   expect(present.audit).toEqual(vectorAuditCommands(databasePath));
   expect(JSON.stringify(present.audit)).toContain('vector-audit.ts');
   expect(presentGpu).toContain(`, following ${guide}, then tell the user`);

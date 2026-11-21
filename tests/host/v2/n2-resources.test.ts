@@ -1,5 +1,5 @@
 /** CP-stm-107 N2: same-module activation resource custody; no model or native service launch. */
-import { expect, spyOn, test } from 'bun:test';
+import { afterEach, expect, spyOn, test } from 'bun:test';
 import { writeFileSync } from 'node:fs';
 import * as fs from 'node:fs';
 import { join } from 'node:path';
@@ -20,6 +20,13 @@ import * as detection from '../../../src/embedding/gpu-detection.js';
 import { createTestDb, seedProjectMeta } from '../../fixtures/test-helpers.js';
 import { fixture, start, gatedProvider, deferred } from './p1-fixtures.js';
 import { fakeHost } from './fake-host.js';
+import { resolveConfig } from '../../../src/plugin/config.js';
+import { requireModelsAbsent } from '../../fixtures/model-premise.js';
+import { setRemoteDatabaseAdmission } from '../../../src/core/remote-admission.js';
+
+// v2 setup installs the process-wide remote-database admission for the life of the module graph. Remove it
+// after each test here, so later files in the same run do not open legacy targets through v2 admission.
+afterEach(() => { setRemoteDatabaseAdmission(); });
 
 function populate(db: Database, project: string) {
   for (const [suffix, invalid] of [['current', null], ['archived', '2026-01-01']] as const) {
@@ -69,6 +76,9 @@ test('N2 activation Cleanup releases its OWL archived timer/corpus and memo, nev
 
 test('N2 no-model v2 setup creates no recovery runtime, GPU probe, broker or child process', async () => {
   const f = fixture('n2-no-models'), host = fakeHost(f.directory);
+  // Release item C: an order-dependent failure in full runs; fail here with what the process sees, not at the broker spy.
+  // A staged CPU copy leaves the GPU weight missing, which still means no model work here.
+  requireModelsAbsent(resolveConfig(f.directory, f.environment, { persist: false }), 'N2 no-model setup');
   const spawn = spyOn(Bun, 'spawn').mockImplementation(() => { throw new Error('N2 forbids child launch'); });
   const sync = spyOn(Bun, 'spawnSync').mockImplementation(() => { throw new Error('N2 forbids sync child launch'); });
   const broker = spyOn(production, 'composeProductionBroker').mockImplementation(() => { throw new Error('N2 forbids broker launch'); });

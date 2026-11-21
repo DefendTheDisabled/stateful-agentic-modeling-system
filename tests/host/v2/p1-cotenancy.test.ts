@@ -15,6 +15,7 @@ import { releaseSingleFlightOwner, tryAcquireSingleFlight } from '../../../src/c
 import { publishSamsRuntimeReadiness, clearAllSamsRuntimeReadiness } from '../../../src/plugin/runtime-readiness.js';
 import { activeBackupJobIds, launchBackupJob, type BackupLaunchRequest } from '../../../src/lifecycle/backup-launcher.js';
 import { fixture, deferred } from './p1-fixtures.js';
+import { powerShell7, rootOf, skipWithout } from '../../fixtures/external-material.js';
 
 const key = Symbol.for('acf.cotenancy.assert');
 type Result = boolean | 'UNESTABLISHED';
@@ -47,9 +48,9 @@ async function runIsolated(name: string, timeout = 30_000) {
     for (const line of stdout.split(/\r?\n/)) if (line.startsWith('CP107-H4')) console.log(line);
   } finally { clearTimeout(watchdog); }
 }
-function h4Test(name: string, work: () => void | Promise<unknown>, timeout = 30_000) {
+function h4Test(name: string, work: () => void | Promise<unknown>, timeout = 30_000, skip = false) {
   // Keep the case's own budget; only the parent's process-start/cleanup envelope is extra.
-  test(name, isolatedCase ? work : () => runIsolated(name, timeout), isolatedCase ? timeout : timeout + 10_000);
+  test.skipIf(skip)(name, isolatedCase ? work : () => runIsolated(name, timeout), isolatedCase ? timeout : timeout + 10_000);
 }
 const receipt = (control: string, key: string, expected: Result, observed: Result) => {
   console.log('CP107-H4 ' + JSON.stringify({ control, key, expected, observed }));
@@ -360,6 +361,7 @@ h4Test('H4 readiness: non-adopted shaping publication cannot earn a guarded-rout
   receipt('non-adopted-shaping-publication', 'readiness', false, await check('readiness', a.activation));
 });
 
+const PWSH = powerShell7();
 h4Test('H4 specifics: actual files, a live owned child and false residual completion discriminate', async () => {
   const f = fixture('cp107-h4-specifics'); const a = await activate(f, f.directory);
   await sample('activated'); await a.activation.cleanup(); await sample('disposed');
@@ -368,7 +370,7 @@ h4Test('H4 specifics: actual files, a live owned child and false residual comple
   const script = fileURLToPath(new URL('../../../scripts/v2/h4/check-specifics.ps1', import.meta.url));
   const run = () => {
     const began = performance.now();
-    const r = Bun.spawnSync(['C:\\Program Files\\PowerShell\\7\\pwsh.exe','-NoProfile','-File',script,'-Home',f.root,'-Snapshot',snapshot], { stdout:'pipe',stderr:'pipe' });
+    const r = Bun.spawnSync([rootOf(PWSH),'-NoProfile','-File',script,'-Home',f.root,'-Snapshot',snapshot], { stdout:'pipe',stderr:'pipe' });
     console.log('CP107-H4-SPECIFICS-STEP ' + JSON.stringify({ ms: performance.now() - began }));
     expect(r.exitCode).toBe(0); expect(r.stderr.toString()).toBe('');
     const text=r.stdout.toString().trim();expect(['true','false','UNESTABLISHED']).toContain(text);
@@ -399,7 +401,7 @@ h4Test('H4 specifics: actual files, a live owned child and false residual comple
   gate.resolve(); await wait(()=>b.activation.disposed);
 // Five external PowerShell/process censuses plus the live-child wait need an
 // execution envelope, not a weakened resource/lease/false-completion predicate.
-}, 40_000);
+}, 40_000, skipWithout(PWSH, import.meta.path, 'the PowerShell 7 H4 specifics check'));
 
 h4Test('H4 fixture isolation discriminates an unrelated active backup job', async () => {
   const f = fixture('cp107-h4-foreign-job');

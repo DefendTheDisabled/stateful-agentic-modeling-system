@@ -51,6 +51,13 @@ const SAFE_INHERITED_ENV_KEYS = [
   // ancestor/HOME/XDG discovery; never point this at an ordinary user's cache.
   'SAMS_TEST_PUBLIC_MODELS_ROOT',
   'SAMS_TEST_COMPILED_OPENCODE',
+  // Material that does not ship with SAMS (tests/fixtures/external-material.ts):
+  // the private parent repository, an OpenCode checkout and an earlier SAMS
+  // build used as an oracle. Each names a folder to read; when absent, the
+  // tests that need it skip and print why.
+  'SAMS_TEST_PRIVATE_PARENT',
+  'SAMS_TEST_OPENCODE_CORE',
+  'SAMS_TEST_SAMS_CONTROL',
   // CP121: owning Linux runner's public CPU-only bundle, never a GPU or user cache.
   'SAMS_TEST_LLAMA_LINUX_CPU_BUNDLE',
   // Release item M: the DTD daily service config that release-m.test.ts reads, read-only. Unset, those checks skip.

@@ -4,10 +4,11 @@ import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { parseCp060SkillForOpenCodeDiscovery } from '../../src/migration/agent-identity.js';
 
-const STATE_MODEL_ROOT = resolve(import.meta.dir, '../../..');
+// The package's own canonical copy; the staging copy lives in the private parent and is only counted here.
+const PACKAGE_ROOT = resolve(import.meta.dir, '../..');
 const SKILL_PATHS = [
-  join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', 'sams-calibrated-sqlite-migration', 'SKILL.md'),
-  join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', 'sams-calibrated-sqlite-migration', 'SKILL.md'),
+  join(PACKAGE_ROOT, 'src', 'templates', 'skills', 'sams-calibrated-sqlite-migration', 'SKILL.md'),
+  join(PACKAGE_ROOT, '..', 'sams-opencode-config', 'skills', 'sams-calibrated-sqlite-migration', 'SKILL.md'),
 ];
 
 function sha256(bytes: Buffer): string {
@@ -112,8 +113,7 @@ describe('calibrated SQLite migration skill', () => {
 
   test('lightweight eval fixture has three actionable cases', () => {
     const fixture = JSON.parse(readFileSync(join(
-      STATE_MODEL_ROOT,
-      'sams',
+      PACKAGE_ROOT,
       'tests',
       'fixtures',
       'sams-calibrated-sqlite-migration-evals.json',

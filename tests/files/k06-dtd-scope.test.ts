@@ -13,6 +13,7 @@ import { DEFAULT_FILE_AUTHORITY_PATTERNS, DEFAULT_FILE_EXCLUDE_PATTERNS, DEFAULT
 import { FileScope } from '../../src/files/scope.js';
 import { resolveConfigDetailed, CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { admitStoredSchemas } from '../../src/host/v2/admission.js';
+import { setRemoteDatabaseAdmission } from '../../src/core/remote-admission.js';
 import { initializePlugin, shutdownPlugin, type SAMSPluginState } from '../../src/plugin/index.js';
 import { openFederation } from '../../src/core/federation.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
@@ -101,6 +102,9 @@ describe('K-06 DTD home delta keeps DTD\'s effective file scope and fingerprint'
 // Re-review MUST 4: v2 admission probed <root>/_dev-registry whatever the flag; under contained projectRoots an empty
 // ordinary sibling of that name then refused the project (OUTSIDE_PROJECT_ROOTS) and v2 setup disabled it.
 describe('K-06 v2 admission probes the registry only when enabled', () => {
+  // admitStoredSchemas installs the process-wide remote-database admission. Remove it, or later files in the
+  // same run (tests/write/cross-project.test.ts) open their targets through v2 admission and are refused.
+  afterEach(() => { setRemoteDatabaseAdmission(); });
   test('contained roots: an empty _dev-registry sibling does not refuse the project while off; enabled, the probe still runs', () => {
     const ws = createIsolatedTestDir('k06-admit-'), project = join(ws, 'proj');
     mkdirSync(join(ws, '_dev-registry')); mkdirSync(project); openFederation(ws).close();

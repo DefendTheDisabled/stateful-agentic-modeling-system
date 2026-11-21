@@ -106,11 +106,11 @@ import {
 import { generateToken } from '../../src/embedding/broker/protocol.js';
 import type { AutoStartConfig } from '../../src/embedding/broker/client.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
+import { privateParentPath } from '../fixtures/external-material.js';
 
 const IS_WINDOWS = process.platform === 'win32';
 
-const PACKAGE_ROOT = join(import.meta.dir, '..', '..');
-const RAW_ROOT = join(PACKAGE_ROOT, '..', 'Artifacts_Agents', 'evidence', 'cp063', 'stage-b', 'raw', 'b8');
+const RAW_ROOT = privateParentPath('Artifacts_Agents', 'evidence', 'cp063', 'stage-b', 'raw', 'b8');
 
 /**
  * Present ⇒ run the 30-second platform-bound reproduction. Its contents are the run id.
@@ -122,6 +122,11 @@ const RAW_ROOT = join(PACKAGE_ROOT, '..', 'Artifacts_Agents', 'evidence', 'cp063
  */
 const PLATFORM_BOUND_MARKER = join(RAW_ROOT, 'MEASURE-PLATFORM-BOUND');
 const MEASURE_PLATFORM_BOUND = existsSync(PLATFORM_BOUND_MARKER);
+// Said at load, so a run that selects only a gated case (-t) still prints why it skipped.
+if (!MEASURE_PLATFORM_BOUND) {
+  process.stderr.write(
+    `[cp063-b8] platform-bound reproduction NOT run: marker absent at ${PLATFORM_BOUND_MARKER}\n`);
+}
 
 const PROFILE: ComparedCore = buildComparedCore({
   model: 'nomic-ai/nomic-embed-text-v1.5',
@@ -1024,10 +1029,6 @@ describe('CP-063 §4.4 — against a REAL saturated listener (§b6\'s instrument
 
 describe('CP-063 §b8 — the platform bound the client bound replaces', () => {
   test('ANNOUNCES why the 30-second reproduction did not run — never a silent skip', () => {
-    if (!MEASURE_PLATFORM_BOUND) {
-      process.stderr.write(
-        `[cp063-b8] platform-bound reproduction NOT run: marker absent at ${PLATFORM_BOUND_MARKER}\n`);
-    }
     expect(MEASURE_PLATFORM_BOUND).toBe(existsSync(PLATFORM_BOUND_MARKER));
   });
 

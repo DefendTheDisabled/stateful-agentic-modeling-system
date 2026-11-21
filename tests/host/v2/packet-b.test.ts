@@ -2,6 +2,7 @@ import { afterEach, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { setup } from '../../../src/host/v2/server.js';
 import { configuredModelAbsence } from '../../../src/host/v2/model-availability.js';
 import * as production from '../../../src/embedding/broker/production.js';
@@ -20,9 +21,12 @@ import { rateRetrieval } from '../../../src/read/feedback.js';
 import { parseStateUpdateAgents, SystemInstructionHandler } from '../../../src/plugin/system-instructions.js';
 import { loadSetupInstructions } from '../../../src/prompts/loader.js';
 import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
+import { rootOf, samsControl, skipWithout } from '../../fixtures/external-material.js';
 import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';
 import { fixture } from './p1-fixtures.js';
 import { fakeHost } from './fake-host.js';
+import { requireModelsAbsent } from '../../fixtures/model-premise.js';
+import { MODEL_CACHE_AVAILABLE } from '../../fixtures/embedding-broker/worker-fixture.js';
 import { fixture as stateFixture, federationFixture, seed, body, meta, UUID, OTHER } from '../../fixtures/cp084.js';
 
 const cleanups: Array<() => unknown | Promise<unknown>> = [];
@@ -47,10 +51,18 @@ async function status(host: ReturnType<typeof fakeHost>) {
   return JSON.parse(output.content[0].text).projects[0];
 }
 
-test('packet b absent models: setup status, startup backfill and file drains stay quiet and pending', async () => {
+// With a supplied public model copy (SAMS_TEST_PUBLIC_MODELS_ROOT), other files stage its CPU files into this run's
+// shared model cache, and that cache is a protected root a test may not redirect (CP-061 T-30). This test needs all
+// four GPU-closure files missing, so it runs only without a copy: every public clone, and any run without one.
+if (MODEL_CACHE_AVAILABLE) console.warn('[SAMS] tests/host/v2/packet-b.test.ts: packet b absent models skipped: a public model '
+  + 'copy is supplied (SAMS_TEST_PUBLIC_MODELS_ROOT), and other tests stage it into the shared model cache this test needs empty');
+test.skipIf(MODEL_CACHE_AVAILABLE)('packet b absent models: setup status, startup backfill and file drains stay quiet and pending', async () => {
   resetEmbeddingHealthForTests();
   const f = fixture('packet-b-absence'), h = fakeHost(f.directory), before = tree(f.config);
   writeFileSync(join(f.directory, 'sams.json'), JSON.stringify({ federation_root: false, file_include_patterns: CONFIG_DEFAULTS.file_include_patterns }));
+  // Release item C: an order-dependent failure in full runs; fail here with what the process sees.
+  requireModelsAbsent(resolveConfig(f.directory, f.environment, { persist: false }), 'packet b absent models',
+    ['config.json', 'model_fp16.onnx', 'tokenizer.json', 'tokenizer_config.json']);
   let state!: ReturnType<typeof initializePlugin>;
   const cleanup = await setup(h, { environment: f.environment, observe(_activation, value) { state = value; } });
   cleanups.push(cleanup);
@@ -325,12 +337,14 @@ test('packet b federation shape admits 3.x and refuses unknown columns, indexes,
   }
 });
 
-test('N2 federation guard admits genuine N+2.1 federation from the owned control, byte-identical at admission', async () => {
-  const buildN = 'C:/ai-work/DTD/_agent-worktrees/state-model/sams/cp107-n2/control';
+// The genuine N+2.1 federation is made by the clean 47085def field build (SAMS_TEST_SAMS_CONTROL).
+const CONTROL = samsControl();
+test.skipIf(skipWithout(CONTROL, import.meta.path, 'the N+2.1 field-build federation test'))('N2 federation guard admits genuine N+2.1 federation from the owned control, byte-identical at admission', async () => {
+  const buildN = rootOf(CONTROL).replaceAll('\\', '/');
   const head = Bun.spawnSync(['git', '-C', buildN, 'rev-parse', 'HEAD'], { stdout: 'pipe', stderr: 'pipe' });
   expect(head.exitCode).toBe(0); expect(head.stdout.toString().trim()).toBe('47085defa304d9b8f5637343e95e0b2be3f41728');
   expect(Bun.spawnSync(['git', '-C', buildN, 'diff', '--quiet', 'HEAD', '--'], { stdout: 'pipe', stderr: 'pipe' }).exitCode).toBe(0);
-  const source = new URL(`file:///${buildN}/src/core/federation.ts`).href;
+  const source = pathToFileURL(join(buildN, 'src/core/federation.ts')).href;
   const newer = await import(source);
   const f = fixture('packet-b-build-n-federation'), db: Database = newer.openFederation(f.root);
   newer.registerProject(db, 'fixture-project', f.directory, 'fixture-project');

@@ -48,12 +48,16 @@ import type {
   WitnessSide,
 } from '../fixtures/state-manager-replacement-witness.js';
 import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationRoot } from '../isolation/harness.js';
+import { privateParent, skipWithout } from '../fixtures/external-material.js';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const CONTRACT_PATH = join(ROOT, 'tests/fixtures/cp061-state-manager-replacement-contract.json');
+// The accepted durable receipt lives in the private parent (SAMS_TEST_PRIVATE_PARENT); without it,
+// the comparison with it is skipped (and reported) and the rest of the replacement test runs.
+const PARENT = privateParent();
+const noParent = skipWithout(PARENT, import.meta.path, 'comparison with the accepted durable RC receipt');
 const DURABLE_RECEIPT_PATH = resolve(
-  ROOT,
-  '..',
+  PARENT.root ?? resolve(ROOT, '..'),
   'Artifacts_Agents/tests/cp061/2026-07-17T16-01-56-06-00_state-manager-replacement-capability/mechanical-capability-receipt.json',
 );
 const SAMS_DB_RELATIVE_PATH = 'sams-project/.state/sams.db';
@@ -1601,10 +1605,12 @@ describe('historical CP-061 state-manager replacement capability evidence', () =
       // The accepted mechanical receipt is immutable historical evidence. It
       // intentionally records the pre-correction RC-11 transport defect and is
       // therefore not rewritten to equal this corrected observation receipt.
-      const durable = JSON.parse(readFileSync(DURABLE_RECEIPT_PATH, 'utf8')) as { scenarioReceipt: ObservationScenarioReceipt };
-      const historicalRc11 = durable.scenarioReceipt.observations.find(item => item.scenarioId === 'RC-11')!;
-      expect(String(historicalRc11.agentPerformance?.schemaTransportNormalization)).toBe('strip-one-terminal-semicolon');
-      expect(durable.scenarioReceipt).not.toEqual(scenarioReceipt);
+      if (!noParent) {
+        const durable = JSON.parse(readFileSync(DURABLE_RECEIPT_PATH, 'utf8')) as { scenarioReceipt: ObservationScenarioReceipt };
+        const historicalRc11 = durable.scenarioReceipt.observations.find(item => item.scenarioId === 'RC-11')!;
+        expect(String(historicalRc11.agentPerformance?.schemaTransportNormalization)).toBe('strip-one-terminal-semicolon');
+        expect(durable.scenarioReceipt).not.toEqual(scenarioReceipt);
+      }
 
       // Demonstrate oracle independence: changing an unused witness copy cannot
       // alter a verdict because the pure oracle accepts no WitnessResult input.

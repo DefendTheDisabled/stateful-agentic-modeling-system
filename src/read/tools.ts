@@ -2398,7 +2398,8 @@ export function executeMaintenanceSQL(
       : 0;
     const result = db.prepare(input.query).run(...params);
     // Finding E fix (CP-052 redesign): the blast cap counts LOGICAL rows, not driver `.changes`.
-    // bun:sqlite's `.run().changes` includes trigger side-effects, so a single logical edit can report
+    // On Bun 1.3.14 and 1.4.2, bun:sqlite's `.run().changes` includes trigger side-effects (Bun 1.4.4 counts
+    // only the statement's own rows, and none for an INSTEAD OF view insert), so a single logical edit can report
     // >1 and was falsely blocked at max_rows:1 — e.g. state_entries_update_modified's nested same-row
     // modified_at write on UPDATE, and trg_validation_confidence_reduce's state_entries write on an
     // INSERT INTO validation_findings. Logical counts are trigger-immune:
@@ -2657,7 +2658,16 @@ function executeValidationFindingInsert(
     const before = readJournalImage(db, targetId);
     if (!before) throw new Error(`validation finding target ${plan.entryId} has no journal image`);
 
-    const result = db.prepare(request.query).run(...(request.params ?? []));
+    // The logical count: one finding written, or none. The statement is one VALUES tuple, and the INSTEAD OF
+    // trigger's only write is that finding's INSERT, so SQLite's total_changes() advances exactly when a finding
+    // is written (or replaces another) and stays put when OR IGNORE skips it. The driver's `changes` cannot be
+    // used: SQLite counts no rows for an INSERT on a view that an INSTEAD OF trigger carries out, which Bun 1.4.4
+    // reports as 0, while Bun 1.3.14 and 1.4.2 reported a total_changes() difference that also counted the
+    // confidence reduction's write (2 or more for a high-severity finding). Comparing before and after, rather
+    // than reading row IDs, holds for any rowid, including those beyond JavaScript's exact integers.
+    const changesBefore = db.query<{ n: number }, []>('SELECT total_changes() AS n').get()!.n;
+    db.prepare(request.query).run(...(request.params ?? []));
+    const inserted = db.query<{ n: number }, []>('SELECT total_changes() AS n').get()!.n === changesBefore ? 0 : 1;
     const after = readJournalImage(db, targetId);
     if (!after) throw new Error(`validation finding target ${plan.entryId} has no journal image after the INSERT`);
     const finding = db.query<{ severity: string }, [bigint]>(
@@ -2676,11 +2686,11 @@ function executeValidationFindingInsert(
       sessionContext,
       'INSERT',
       'validation_findings_api',
-      result.changes,
+      inserted,
     );
     db.exec('COMMIT');
     inTransaction = false;
-    return { rows: [], columns: [], row_count: result.changes, write_audit_id: auditId };
+    return { rows: [], columns: [], row_count: inserted, write_audit_id: auditId };
   } catch (error) {
     if (inTransaction) {
       try { db.exec('ROLLBACK'); } catch { /* preserve the original error */ }

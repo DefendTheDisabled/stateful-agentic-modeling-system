@@ -85,7 +85,7 @@ for (const sibling of [false, true]) test(`packet c outside ${sibling ? 'segment
 test('packet c planted outside database bytes and adjacent files stay exact', async () => {
   const f = home('packet-c-planted'), directory = join(f.root, 'outside'); mkdirSync(join(directory, '.state'), { recursive: true });
   const db = new Database(join(directory, '.state/sams.db')); db.exec('PRAGMA user_version = 7'); db.close();
-  json(join(directory, 'sams.json'), { federation_root: 'C:/ai-work/DTD' });
+  json(join(directory, 'sams.json'), { federation_root: join(f.root, 'named-federation') });
   const before = tree(directory), { h } = await start(f, directory, { projectRoots: [f.directory] });
   expect(h.tools.size).toBe(0); expect(tree(directory)).toEqual(before);
   expect(h.rpcEvents.map(event => event.selector)).toEqual(['disabled:outside_project_roots']);
@@ -153,7 +153,7 @@ test('packet c home pins all path settings and reports ignored custom/project ke
     file_authority_patterns: { user_authored: ['home/**'] } };
   json(f.global, homeConfig);
   const expectedHome = resolveConfig(f.directory, f.environment, { persist: false, homeOnlyPaths: true });
-  const escaped = { federation_root: 'C:/ai-work/DTD', backup_path: join(f.root, 'outside-backups'),
+  const escaped = { federation_root: join(f.root, 'named-federation'), backup_path: join(f.root, 'outside-backups'),
     file_include_patterns: ['../outside/**'], file_exclude_patterns: ['../outside/**'], file_authority_patterns: { user_authored: ['../outside/**'] },
     // Release item L (K-02): a project cannot raise the shared service's per-file read bound.
     file_index_max_bytes: 512 * 1024 * 1024,

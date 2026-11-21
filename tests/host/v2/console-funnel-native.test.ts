@@ -1,8 +1,9 @@
 /** Core's actual writers and file schema, then P4's independent read-only connection; no provider or server. */
-import { expect, test } from 'bun:test';
+import { expect, test as bunTest } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { join } from 'node:path';
-import { realCore, served, tokens } from './p3-replica-core-fixtures.js';
+import { realCore, served, tokens, skipWithoutCore } from './p3-replica-core-fixtures.js';
+const test = bunTest.skipIf(skipWithoutCore(import.meta.path));
 import { getCurrentIsolationRoot } from '../../isolation/harness.js';
 import { createTestDb, seedProjectMeta } from '../../fixtures/test-helpers.js';
 import { sessionDatabase } from '../../../src/host/v2/session-db.js';

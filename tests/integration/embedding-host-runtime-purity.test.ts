@@ -43,11 +43,11 @@
  */
 
 import { describe, expect, test } from 'bun:test';
-import { writeFileSync } from 'node:fs';
+import { readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
+import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../isolation/harness.js';
 import { platformDefaultEmbeddingMode } from '../../src/embedding/mode.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
@@ -67,6 +67,34 @@ interface CensusResult {
 }
 
 /**
+ * The first lines of every census child: it may not reach the network. The in-process provider downloads a
+ * missing model on first use, into this run's shared cache, where later files then find it (release item C).
+ * A census needs the core's modules, which load before any download, not the model, so the child's fetch
+ * refuses every request before the host module is imported.
+ */
+const DENY_NETWORK = [
+  'globalThis.fetch = async (input) => { throw new Error("census child: network denied: " + String((input && input.url) || input)); };',
+];
+
+/** The run's shared model cache, as relative names and sizes; a missing folder is empty. A census child must leave it
+ *  as it found it. (A child may still load model files staged there; it may not fetch or write any.) */
+function modelCache(): string[] {
+  const root = join(getCurrentIsolationLayout().xdgCacheHome, 'sams', 'models'), out: string[] = [];
+  const walk = (dir: string): void => {
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+    for (const entry of entries) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) { out.push(`${relative(root, path)}/`); walk(path); }
+      else out.push(`${relative(root, path)} ${statSync(path).size}`);
+    }
+  };
+  walk(root);
+  return out.sort();
+}
+
+/**
  * Run `body` in an isolated child and report the module registry it ended with.
  *
  * The child emits a single line so a partial stdout read cannot be mistaken for a clean census,
@@ -77,6 +105,7 @@ async function census(body: string): Promise<CensusResult> {
   const dir = createIsolatedTestDir('host-runtime-census-');
   const script = join(dir, 'census-child.mjs');
   writeFileSync(script, [
+    ...DENY_NETWORK,
     'const emit = (o) => process.stdout.write("CENSUS " + JSON.stringify(o) + "\\n");',
     'let note = null;',
     'try {',
@@ -88,7 +117,7 @@ async function census(body: string): Promise<CensusResult> {
     '',
   ].join('\n'));
 
-  const child = Bun.spawn([process.execPath, script], {
+  const child = Bun.spawn([process.execPath, '--no-env-file', script], {
     cwd: PACKAGE_ROOT,
     env: buildCurrentIsolatedChildEnvironment({ SAMS_DEBUG: '' }),
     stdout: 'pipe',
@@ -173,17 +202,20 @@ describe('CP-063 Phase D — runtime module census of the plugin host', () => {
   }, 180_000);
 
   test('DISABLED loads the core — the confusable positive that makes the next arm mean something', async () => {
-    // §14.2's rollback genuinely puts the model in this process, by an explicit config act.
+    // §14.2's rollback genuinely puts the model core in this process, by an explicit config act. (The census child
+    // cannot reach the network, so no model is downloaded or loaded: the arm proves module residency, not inference.)
     //
     // This arm is what proves the census can SEE the core arrive through the dynamic import.
     // Without it, "the core is absent" on the enabled path would be satisfied just as well by a
     // census that never looked, or by a child that failed before reaching the provider.
+    const cacheBefore = modelCache();
     const result = await census(hostBody(false));
 
     expect({ ok: result.ok, error: result.error }).toEqual({ ok: true, error: undefined });
     // The child really did take the in-process branch, self-reported rather than inferred.
     expect(result.note).toBe('InProcessEmbeddingProvider');
     expect(loadedCore(result.modules)).toBe(true);
+    expect(modelCache()).toEqual(cacheBefore);
   }, 180_000);
 
   test('DD-09 — ENABLED but uncomposable loads NO core and NO governed package', async () => {
@@ -215,12 +247,14 @@ describe('CP-063 Phase D — runtime module census of the plugin host', () => {
   test('the two host paths differ in exactly the way DD-09 names', async () => {
     // The discrimination stated as one comparison rather than inferred across two tests: same
     // child, same call, same instrument — only the config differs, and only one of them ends
-    // with a model in the process.
+    // with the model core in the process.
+    const cacheBefore = modelCache();
     const [disabled, enabled] = await Promise.all([census(hostBody(false)), census(ENABLED_REFUSED)]);
 
     expect({ ok: disabled.ok, error: disabled.error }).toEqual({ ok: true, error: undefined });
     expect({ ok: enabled.ok, error: enabled.error }).toEqual({ ok: true, error: undefined });
     expect({ disabled: loadedCore(disabled.modules), enabled: loadedCore(enabled.modules) })
       .toEqual({ disabled: true, enabled: false });
+    expect(modelCache()).toEqual(cacheBefore);
   }, 240_000);
 });

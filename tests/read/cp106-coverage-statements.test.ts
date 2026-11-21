@@ -29,6 +29,7 @@ import { fixture as homeFixture, federationFixture, seed as seedEntry, vector, U
 import { attestTestVectors, TEST_VECTOR_ATTRIBUTION } from '../fixtures/cp106-vectors.js';
 import { certifyTestSessions } from '../session/session-test-helpers.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+import { recordStatements } from '../fixtures/statement-recorder.js';
 
 const ATTR = { binding: 'webgpu/fp16', modelArtifactManifest: 'cp106-model-a', tokenizerArtifactManifest: 'cp106-tokenizer-a' };
 const SPACE = spaceFromAttribution(ATTR)!;
@@ -87,15 +88,10 @@ function fixture(): { path: string; a: Database } {
 
 /** Statements prepared on `db` while `run` executes (through `prepare` or `query`), and whether `run` threw. */
 function prepared(db: Database, run: () => unknown): { statements: Statement[]; failure: unknown } {
-  const statements: Statement[] = [], original = Database.prototype.prepare;
-  const spy = spyOn(Database.prototype, 'prepare').mockImplementation(function (this: Database, ...args: any[]) {
-    const statement = (original as any).apply(this, args) as Statement;
-    if (this === db) statements.push(statement);
-    return statement;
-  } as any);
+  const recorder = recordStatements(conn => conn === db);
   let failure: unknown;
-  try { run(); } catch (error) { failure = error; } finally { spy.mockRestore(); }
-  return { statements, failure };
+  try { run(); } catch (error) { failure = error; } finally { recorder.restore(); }
+  return { statements: recorder.statements, failure };
 }
 function expectFinalized(label: string, statements: Statement[]): void {
   expect(statements.length).toBeGreaterThan(0); // the path really prepared something
@@ -166,9 +162,16 @@ describe('CP-106 coverage finalizes every statement it prepares before returning
 
 describe('Windows: a per-call connection releases its file after coverage', () => {
   function renameAndRestore(path: string): void { renameSync(path, `${path}.moved`); renameSync(`${path}.moved`, path); }
+  /** Bun 1.3.14 caches a connection's first 20 distinct `db.query` texts and finalizes only those on close. Bun 1.4.2
+   * and 1.4.4 still cache 20 texts, but close() also finalizes the query statements the cache evicted, leaving raw
+   * `prepare` statements as the only ones close() does not finalize; there the coverage checks below guard that
+   * remaining case. The version test is calibrated on those three Buns only. */
+  const CLOSE_LEAVES_EVICTED_QUERIES = Bun.version.startsWith('1.3.');
   /** Fills the rest of `db`'s 20-statement query cache without leaving an uncached statement: from here on every
-   * distinct `db.query` text is one only garbage collection finalizes. */
+   * distinct `db.query` text is one only garbage collection finalizes. On 1.4.2 and 1.4.4 close() finalizes those
+   * too, so there is nothing to fill. */
   function fillQueryCache(db: Database): void {
+    if (!CLOSE_LEAVES_EVICTED_QUERIES) return;
     for (let i = 0; ; i++) {
       const sql = `SELECT ${i} AS filler`, first = db.query(sql), again = db.query(sql);
       if (first !== again) { first.finalize(); again.finalize(); return; } // not cached: the cache is full
@@ -199,7 +202,9 @@ describe('Windows: a per-call connection releases its file after coverage', () =
     a.close(); Bun.gc(true);
     const b = new Database(path, { readonly: true });
     fillQueryCache(b);
-    const leaked = b.query('SELECT count(*) FROM state_entries');
+    // A statement close() leaves to garbage collection: past the full cache on Bun 1.3, a raw prepare on later Buns.
+    const leakedSql = 'SELECT count(*) FROM state_entries';
+    const leaked = CLOSE_LEAVES_EVICTED_QUERIES ? b.query(leakedSql) : b.prepare(leakedSql);
     expect(leaked.get()).toBeDefined();
     b.close();
     let failure: unknown;
@@ -213,26 +218,24 @@ describe('Windows: a per-call connection releases its file after coverage', () =
 describe('per-call search leases finalize every statement prepared on them when they close', () => {
   function renameAndRestore(path: string): void { renameSync(path, `${path}.moved`); renameSync(`${path}.moved`, path); }
   /** A lease on a fixture file that 25 distinct query texts, a direct prepare and a transaction have used. */
-  function usedLease(): { path: string; db: Database; recorded: Statement[] } {
+  function usedLease(): { path: string; db: Database; recorded: Statement[]; raw: Statement } {
     const { path, a } = fixture();
     a.close(); Bun.gc(true);
-    const recorded: Statement[] = [], original = Database.prototype.prepare;
-    const spy = spyOn(Database.prototype, 'prepare').mockImplementation(function (this: Database, ...args: any[]) {
-      const statement = (original as any).apply(this, args) as Statement;
-      if (this.filename === path) recorded.push(statement);
-      return statement;
-    } as any);
+    // Installed before the lease opens: watchStatements binds the lease's own prepare/query at open.
+    const recorder = recordStatements(conn => conn.filename === path), recorded = recorder.statements;
     try {
       const lease = openSearchProject({ path: join(path, '..'), db_relative: 'sams.db' } as SearchProject)!;
       for (let i = 0; i < 25; i++) lease.db.query(`SELECT ${i} AS n FROM state_entries LIMIT 1`).all();
-      lease.db.prepare('SELECT count(*) AS n FROM project_files').get();
+      const raw = lease.db.prepare('SELECT count(*) AS n FROM project_files');
+      raw.get();
       lease.db.transaction(() => lease.db.query('SELECT 1 AS one').get())();
-      return { path, db: lease.db, recorded };
-    } finally { spy.mockRestore(); }
+      return { path, db: lease.db, recorded, raw };
+    } finally { recorder.restore(); }
   }
   test('every recorded statement is finalized by close (any platform)', () => {
-    const { db, recorded } = usedLease();
+    const { db, recorded, raw } = usedLease();
     expect(recorded.length).toBeGreaterThan(20);
+    expect(recorded).toContain(raw); // the raw prepare, which close() alone would not finalize, is among them
     db.close();
     expect(recorded.filter(s => !(s as any).isFinalized).length).toBe(0);
   });

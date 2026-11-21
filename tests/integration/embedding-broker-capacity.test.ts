@@ -47,9 +47,9 @@ import {
   startWorker,
   type WorkerHandle,
 } from '../fixtures/embedding-broker/worker-fixture.js';
+import { privateParentPath } from '../fixtures/external-material.js';
 
-const PACKAGE_ROOT = join(import.meta.dir, '..', '..');
-const RAW_ROOT = join(PACKAGE_ROOT, '..', 'Artifacts_Agents', 'evidence', 'cp063', 'stage-b', 'raw', 'b5');
+const RAW_ROOT = privateParentPath('Artifacts_Agents', 'evidence', 'cp063', 'stage-b', 'raw', 'b5');
 
 /** Present ⇒ run the measurement. Its contents are the run id. Removed on completion. */
 const MARKER = join(RAW_ROOT, 'MEASURE-NOW');
@@ -59,6 +59,12 @@ const RUNNABLE = MODEL_CACHE_AVAILABLE && MEASURE;
 const RUN_ID = MEASURE
   ? (readFileSync(MARKER, 'utf8').trim() || `b5-${Date.now()}`)
   : `b5-${Date.now()}`;
+// Said at load, so a run that selects only a gated case (-t) still prints why it skipped.
+if (!RUNNABLE) {
+  process.stderr.write(
+    `[cp063-b5] measurement NOT run: modelCache=${MODEL_CACHE_AVAILABLE} `
+    + `marker=${MEASURE ? 'present' : 'absent'} at ${MARKER}\n`);
+}
 
 /** §4.5's per-item ceiling. 2,048 is the client's truncation bound, so it is the top cell. */
 const TEXT_LENGTHS = [64, 512, 1_024, 2_048] as const;
@@ -113,11 +119,6 @@ const median = (values: readonly number[]): number => {
 
 describe('CP-063 B5 — per-item cost, CPU/q8', () => {
   test('ANNOUNCES why the measurement did not run — never a silent skip', () => {
-    if (!RUNNABLE) {
-      process.stderr.write(
-        `[cp063-b5] measurement NOT run: modelCache=${MODEL_CACHE_AVAILABLE} `
-        + `marker=${MEASURE ? 'present' : 'absent'} at ${MARKER}\n`);
-    }
     expect(RUNNABLE).toBe(MODEL_CACHE_AVAILABLE && MEASURE);
   });
 

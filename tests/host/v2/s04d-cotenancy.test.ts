@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { connect } from 'node:net';
 import { BrokerClient } from '../../../src/embedding/broker/client.js';
@@ -14,6 +14,10 @@ import { registerCotenancyProbe } from '../../../src/host/v2/cotenancy-probe.js'
 import { testInterpreterProof } from '../../fixtures/broker-interpreter-fixture.js';
 import { fixture, start } from './p1-fixtures.js';
 import { profile } from './s04d-profile.js';
+import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
+import { powerShell7, rootOf, skipWithout } from '../../fixtures/external-material.js';
+
+const PWSH = powerShell7();
 
 type Result = boolean | 'UNESTABLISHED';
 const assertionKey = Symbol.for('acf.cotenancy.assert');
@@ -27,8 +31,8 @@ function client(root: string) {
 }
 const embed = (broker: BrokerClient) => broker.embed({texts:['S04d synthetic query'],kind:'query',serviceClass:'foreground'});
 
-test('S04d actual clients and slots survive reloads; replacement, duplicate, repair and Cleanup-close mutants fail', async () => {
-  const root=mkdtempSync('C:\\ai-work\\testing\\_test-runs\\cp107-s04d-'+Bun.version+'-');
+test.skipIf(skipWithout(PWSH, import.meta.path, 'the S04d co-tenancy test (it runs the PowerShell 7 H4 checks)'))('S04d actual clients and slots survive reloads; replacement, duplicate, repair and Cleanup-close mutants fail', async () => {
+  const root=createIsolatedTestDir('cp107-s04d-'+Bun.version+'-');
   writeFileSync(join(root,'test-root-owner.json'),JSON.stringify({owner:'Partner-GPT ses_e3d12643affeTNdEbO7dOyeM80',purpose:'model-free H4 witnesses',pid:process.pid}));
   const registry=new Map<string,Map<string,(stage:string)=>Promise<Result>>>(); realm[assertionKey]=registry;
   const keys=['dtd.sams.embedding-broker','dtd.sams.embedding-broker.spaces','dtd.sams.embedding-space-health','dtd.sams.embedding-space-providers','dtd.sams.embedding-space-contexts'];
@@ -104,7 +108,7 @@ test('S04d actual clients and slots survive reloads; replacement, duplicate, rep
     const snapshot=join(f.root,'s04d-snapshot.json');writeFileSync(snapshot,JSON.stringify({pid:process.pid,stage}));
     const sourceScript=join(import.meta.dir,'../../../scripts/v2/h4/check-specifics.ps1');
     const external=(script=sourceScript)=>{
-      const child=Bun.spawnSync(['C:\\Program Files\\PowerShell\\7\\pwsh.exe','-NoProfile','-File',script,'-Home',f.root,'-Snapshot',snapshot],{stdout:'pipe',stderr:'pipe'});
+      const child=Bun.spawnSync([rootOf(PWSH),'-NoProfile','-File',script,'-Home',f.root,'-Snapshot',snapshot],{stdout:'pipe',stderr:'pipe'});
       expect(child.exitCode).toBe(0);expect(child.stderr.toString()).toBe('');return child.stdout.toString().trim();
     };
     expect(external()).toBe('true');

@@ -1,32 +1,36 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
+import { PACKAGE_ROOT, privateParent, skipWithout } from '../fixtures/external-material.js';
 import { parseCp060SkillForOpenCodeDiscovery } from '../../src/migration/agent-identity.js';
 import matter from 'gray-matter';
 
-const STATE_MODEL_ROOT = resolve(import.meta.dir, '../../..');
+// CP-060 acceptance reads the private parent (SPEC, staging, evidence): internal-only.
+const PARENT = privateParent();
+const noParent = skipWithout(PARENT, import.meta.path);
+const STATE_MODEL_ROOT = PARENT.root ?? resolve(PACKAGE_ROOT, '..');
 const REMOVED_IDENTITY_SKILL_PATHS = [
-  join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', 'sams-agent-identity-migration', 'SKILL.md'),
+  join(PACKAGE_ROOT, 'src', 'templates', 'skills', 'sams-agent-identity-migration', 'SKILL.md'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', 'sams-agent-identity-migration', 'SKILL.md'),
 ];
 
 const CALIBRATED_SKILL_PATHS = [
-  join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', 'sams-calibrated-sqlite-migration', 'SKILL.md'),
+  join(PACKAGE_ROOT, 'src', 'templates', 'skills', 'sams-calibrated-sqlite-migration', 'SKILL.md'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', 'sams-calibrated-sqlite-migration', 'SKILL.md'),
 ];
 
 const STATE_MIGRATION_PATHS = [
-  join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', 'state-migration', 'SKILL.md'),
+  join(PACKAGE_ROOT, 'src', 'templates', 'skills', 'state-migration', 'SKILL.md'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', 'state-migration', 'SKILL.md'),
 ];
 
 const STATE_MANAGER_PATHS = [
-  join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'agent', 'state-manager.md'),
+  join(PACKAGE_ROOT, 'src', 'templates', 'agent', 'state-manager.md'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'agents', 'state-manager.md'),
 ];
 
 const SAMS_SCHEMA_PATHS = [
-  join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', 'sams-schema', 'SKILL.md'),
+  join(PACKAGE_ROOT, 'src', 'templates', 'skills', 'sams-schema', 'SKILL.md'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'skills', 'sams-schema', 'SKILL.md'),
 ];
 
@@ -34,14 +38,14 @@ const CP066_CURRENT_GOVERNED_PATHS = [
   ...STATE_MIGRATION_PATHS,
   ...STATE_MANAGER_PATHS,
   ...SAMS_SCHEMA_PATHS,
-  join(STATE_MODEL_ROOT, 'sams', 'src', 'plugin', 'tools.ts'),
-  join(STATE_MODEL_ROOT, 'sams', 'src', 'plugin', 'mcp-bridge.ts'),
+  join(PACKAGE_ROOT, 'src', 'plugin', 'tools.ts'),
+  join(PACKAGE_ROOT, 'src', 'plugin', 'mcp-bridge.ts'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'initial-migration.md'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'tool-access-matrix.md'),
   join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS.md'),
 ];
 
-describe('CP-060 post-success active-skill cleanup', () => {
+describe.skipIf(noParent)('CP-060 post-success active-skill cleanup', () => {
   test('one-time identity skill is absent while source and staging calibrated copies stay discoverable', () => {
     expect(REMOVED_IDENTITY_SKILL_PATHS.every(path => !existsSync(path))).toBe(true);
 
@@ -232,11 +236,11 @@ describe('CP-060 post-success active-skill cleanup', () => {
    */
   test('T-11 three-rule acceptance over the seven generic bodies (SS4.5 placement)', () => {
     const bodies = [
-      join(STATE_MODEL_ROOT, 'sams', 'src', 'prompts', 'system-instructions', 'base.md'),
-      join(STATE_MODEL_ROOT, 'sams', 'src', 'prompts', 'system-instructions', 'state-update.md'),
-      join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'agent', 'state-manager.md'),
+      join(PACKAGE_ROOT, 'src', 'prompts', 'system-instructions', 'base.md'),
+      join(PACKAGE_ROOT, 'src', 'prompts', 'system-instructions', 'state-update.md'),
+      join(PACKAGE_ROOT, 'src', 'templates', 'agent', 'state-manager.md'),
       ...['sams-state-update', 'sams-schema', 'state-migration', 'sams-calibrated-sqlite-migration'].map(skill =>
-        join(STATE_MODEL_ROOT, 'sams', 'src', 'templates', 'skills', skill, 'SKILL.md'),
+        join(PACKAGE_ROOT, 'src', 'templates', 'skills', skill, 'SKILL.md'),
       ),
     ].map(path => readFileSync(path, 'utf8'));
     expect(bodies).toHaveLength(7);
