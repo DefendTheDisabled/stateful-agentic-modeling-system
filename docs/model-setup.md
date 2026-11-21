@@ -1,6 +1,6 @@
 # SAMS model setup
 <!-- Author: Partner-Opus 2026-11-20T15:18-06:00 - CP-stm-097 Part B operator guide. -->
-<!-- Edited by: Partner-Opus 2026-11-20T18:50-06:00 - first-run order and project roots (release K-03). -->
+<!-- Edited by: Partner-Opus 2026-11-20T19:40-06:00 - first-run order and project roots (release K-03); Linux extraction child. -->
 
 SAMS's semantic search needs an embedding model on the computer; keyword search works without one. Model setup reads
 the computer, lists the options it can use, and installs the one the user chooses. It never runs by itself: an agent
@@ -64,7 +64,9 @@ free-memory check cannot see Windows-side GPU use.
 2. The job claims M (`M/.sams-setup/claim-<n>.json`) and records progress in `M/.sams-setup/job-<id>.json`.
 3. For GPU options it downloads the engine archives, checks their SHA-256, extracts only the pinned members, verifies
    them, places them, deletes the archives, and runs device detection. If the measured computer will not run the
-   chosen option, the job stops in `needs_decision` before the model download.
+   chosen option, the job stops in `needs_decision` before the model download. On Linux each archive is extracted by
+   a short-lived child process, which holds the archive in memory (about 0.9 GB for the larger one) so the OpenCode
+   service is not slowed.
 4. It downloads the model files, verifies them, and places each by hard link, which never replaces an existing file.
 5. For Qwen options it writes the receipt the service reads, so the first start does not hash the files again.
 6. A coordinated OpenCode service restart applies the new files. A non-default option also needs the configuration
