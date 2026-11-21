@@ -72,8 +72,9 @@ describe('performBackup with the premigration option', () => {
     const [name] = premigrationFiles(p.backups);
     expect(name).toMatch(new RegExp(`^sams-premigration-\\d{8}T\\d{9}Z-v22-v${tip}-[a-z0-9]{6}\\.db\\.br$`));
     expect(result!.path).toBe(join(p.backups, name!));
-    // Where the restore script will look (K-12): recorded inside the project.
-    expect(readBackupLocation(p.project)).toEqual({ folder: resolve(p.backups), current: true });
+    // Where the restore script will look (K-12) is recorded by the backup-and-upgrade sequence once it has approved the
+    // backup (round 7, review S2), not by this direct call; migration-gate.test.ts checks the sequence records it.
+    expect(readBackupLocation(p.project)).toBeNull();
 
     const plain = join(p.project, 'inspect.db');
     writeFileSync(plain, brotliDecompressSync(readFileSync(result!.path)));

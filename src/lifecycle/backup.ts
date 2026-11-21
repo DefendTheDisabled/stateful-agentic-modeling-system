@@ -1340,17 +1340,18 @@ export async function performBackup(
     }
     step('after_publish');
 
-    // 4. Get backup file size
-    const stat = statSync(finalPath);
-    const sizeBytes = stat.size;
+    // 4. Get backup file size: of the file just published, in the folder as admitted (round 7, review S2)
+    assertBackupDestination(files.destination, backupDir, 'flushed');
+    const stat = statSync(finalPath, { bigint: true });
+    if (stat.dev !== published.dev || stat.ino !== published.ino) throw new Error(`${finalPath} is not the file this backup just published`);
+    const sizeBytes = Number(stat.size);
     // The new name must survive a crash too: flush its folder entry where the platform allows (review R2-05), and the
     // entries of any folder created for it (review round 3). A failed flush fails the backup.
     syncDirectory(backupDir);
     for (const parent of createdIn) syncDirectory(parent);
-    // Release item D (K-12): say where this project's backups are, inside the project, so the restore script finds
-    // them without repeating the configuration lookup, and still finds them if the database itself is lost. Only for
-    // the project's own database: a backup of some other file (the operator CLI's) must not repoint it (R2-03).
-    if (sameFile(db.filename, join(projectRoot, '.state', 'sams.db'))) recordBackupLocation(projectRoot, backupDir);
+    // Release item D (K-12): say where this project's backups are (recordProjectBackupLocation). A pre-migration
+    // backup's sequence says it only once the backup is approved (round 7, review S2).
+    if (!premigration) recordProjectBackupLocation(db.filename, projectRoot, backupDir, files.destination);
 
     if (premigration) {
       // Not yet a recovery point, and not recorded (round 6, review R5-01): the backup-and-upgrade sequence re-reads

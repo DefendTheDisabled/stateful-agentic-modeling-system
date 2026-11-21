@@ -11,22 +11,28 @@
  * 3. classify the file against this build's manifest on that connection (core/migration-gate.ts); anything other
  *    than an older database with a sound stamp prefix ends the sequence unchanged;
  * 4. run the caller's preflight (the CLI's identity checks), still before any write;
- * 5. back it up (backup.ts performBackup, pre-migration mode): a VACUUM INTO copy through this connection, checked,
- *    published create-only into the admitted folder, its digests taken;
+ * 5. back it up (backup.ts performBackup, pre-migration mode): a VACUUM INTO copy through this connection, cleaned,
+ *    then digested, validated (integrity, stamps, this source's project UUID) and digested again, the two digests
+ *    equal (round 7, review R6-01), and published create-only into the admitted folder;
  * 6. open the published file and hold that descriptor; just before the first migration, require that the published
  *    name still names that file and re-read all of it through the descriptor for the digest (round 6, review R5-01);
- * 7. only then approve it (a `.approval.json` beside it, create-only, backup.ts writePremigrationApproval) and write
- *    `last_premigration_backup` into the database: before this, the file is no recovery point;
+ * 7. only then approve it (a `.approval.json` beside it, create-only, backup.ts writePremigrationApproval), write
+ *    `last_premigration_backup` into the database and record the backup folder in the project: before this, the
+ *    file is no recovery point;
  * 8. set the connection's pragmas and run the migrations (core/project-migration.ts), the same routine activation
  *    runs;
- * 9. re-read the backup through the same descriptor once more: if it no longer has its digest, withdraw its approval
- *    and record and report the upgrade as having no backup;
- * 10. prune older approved pre-migration backups in the same admitted folder, while still holding the lock.
+ * 9. re-read the backup through the same descriptor once more, and re-read its approval: if either is not as approved,
+ *    withdraw the approval and record and report the upgrade as having no backup (round 7, review S1).
  *
- * A recovery point is therefore a file this sequence published, whose bytes it found unchanged both before the first
- * migration and after the last; the restore script then installs it only if the bytes it stages have the approved
- * digest (scripts/restore-backup.ts). The remaining window: a change to the file after the last re-read is not seen
- * here, and that restore check refuses it then (the backup is lost, never wrongly installed).
+ * A recovery point is therefore a file this sequence published, whose approved digest is of the bytes it validated,
+ * and which it found unchanged, with its approval in place, both before the first migration and after the last; the
+ * restore script then installs it only if the bytes it stages have the approved digest (scripts/restore-backup.ts).
+ * The remaining window: a change to the file after the last re-read is not seen here, and that restore check refuses
+ * it then (the backup is lost, never wrongly installed).
+ *
+ * SAMS never deletes a pre-migration backup (round 7, reviews R6-02/R6-03): one is made only when a database's schema
+ * is upgraded, so a project gains one per upgrading release. Removing old ones is the user's, by hand, with the
+ * approval beside each (INSTALL). The periodic backups' own rotation (backup.ts enforceRotation) is separate.
  *
  * What this makes true by construction: the backup is of the file that is then migrated (the same open connection, so
  * the same file whatever is put at its path meanwhile), at the stamps that are then migrated (nothing else can write
@@ -174,6 +180,27 @@ function holdPublished(backup: VerifiedBackup, identity: FileIdentity): HeldBack
 /** An approval this sequence wrote, and how to take it back. */
 interface Approved { identity: FileIdentity; destination: AdmittedBackupDestination }
 
+/**
+ * Round 7 (review S1): why the approval this sequence wrote no longer makes its backup a recovery point, or null. The
+ * name must still lead to the approval file written (not one put in its place), and it must pass the restore
+ * script's own eligibility test (backup.ts premigrationApprovalFor) with this backup's digests.
+ */
+function approvalProblem(backup: VerifiedBackup, approved: Approved): string | null {
+  const path = premigrationApprovalPath(backup.path);
+  let named;
+  try { named = lstatSync(path, { bigint: true }); } catch { return `its approval ${path} was removed or moved`; }
+  if (!named.isFile() || named.dev !== approved.identity.dev || named.ino !== approved.identity.ino) {
+    return `its approval ${path} was replaced`;
+  }
+  const eligible = premigrationApprovalFor(backup.path);
+  if ('problem' in eligible) return `its approval no longer makes it a recovery point: ${eligible.problem}`;
+  const a = eligible.approval;
+  if (a.sha256 !== backup.sha256 || a.content_sha256 !== backup.contentSha256 || a.size_bytes !== backup.sizeBytes) {
+    return `its approval ${path} no longer names this backup's bytes`;
+  }
+  return null;
+}
+
 /** Withdraw this sequence's approval and its record; returns what could not be withdrawn, if anything. */
 function withdraw(db: Database, backup: VerifiedBackup, approved: Approved): string | null {
   const left = withdrawPremigrationApproval(backup.path, approved.identity, approved.destination);
@@ -264,6 +291,9 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
           approval: premigrationApprovalPath(backup.path),
         }));
       } finally { q.finalize(); }
+      // Where this project's backups are, inside the project (K-12), said only now the backup is a recovery point,
+      // and only while the folder is the admitted one (round 7, review S2).
+      recordProjectBackupLocation(request.dbPath, request.projectRoot, dirname(backup.path), made.destination);
     } catch (err) {
       const left = approved ? withdraw(db, backup, approved) : null;
       return { status: 'backup_failed', step, reason: message(err) + (left ? `; ${left}` : '') };
@@ -284,10 +314,14 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
       version = result?.current_version ?? step.fromVersion;
     }
     hooks.onStep?.('after_migrations');
-    // Round 6 (review R5-01): the backup is a valid rollback only if it still has its checked bytes now, after the
-    // last migration committed (or failed). If not, its approval and record are withdrawn and it is not reported.
+    // Rounds 6 and 7 (reviews R5-01, S1): the backup is a valid rollback only if, now, after the last migration
+    // committed (or failed), it still has its checked bytes and its approval is still the one this sequence wrote and
+    // still makes it eligible. If not, its approval and record are withdrawn and it is not reported.
     let changed: string | null = null;
-    try { held!.confirm('during the upgrade'); } catch (err) { changed = message(err); }
+    try {
+      held!.confirm('during the upgrade');
+      changed = approvalProblem(backup, approved!);
+    } catch (err) { changed = message(err); }
     if (changed !== null) {
       const left = withdraw(db, backup, approved!);
       changed = `${changed}; it is not offered for restore${left ? ` (${left})` : ''}`;

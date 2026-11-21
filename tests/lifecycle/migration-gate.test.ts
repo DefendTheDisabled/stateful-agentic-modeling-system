@@ -29,7 +29,7 @@ import { FEDERATION_DDL, ensureFederationProjectsShape, openTargetDb } from '../
 import { assertNoUnbackedUpgrade } from '../../src/core/migration-gate.js';
 import { initializePlugin, registerDevRegistryPseudoProject, shutdownPlugin } from '../../src/plugin/index.js';
 import { bootstrapProject } from '../../src/migration/bootstrap.js';
-import { admittedBackupDestination, performBackup, setDirectorySyncForTests, type BackupStep } from '../../src/lifecycle/backup.js';
+import { admittedBackupDestination, performBackup, readBackupLocation, setDirectorySyncForTests, type BackupStep } from '../../src/lifecycle/backup.js';
 import { premigrationBackupConfig } from '../../src/lifecycle/premigration-backup.js';
 import { upgradeWithBackup, type UpgradeRequest } from '../../src/lifecycle/premigration-upgrade.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
@@ -117,6 +117,8 @@ describe('P2: the backup-and-upgrade sequence backs up and migrates the same fil
     const name = outcome.backup.path.slice(p.backups.length + 1);
     expect(premigrationFiles(p)).toEqual([name, name + '.approval.json']);
     expect(digest(outcome.backup.path)).toBe(outcome.backup.sha256);
+    // The project's record of its backup folder, written once the backup is approved (round 7, review S2).
+    expect(readBackupLocation(p.project)).toEqual({ folder: resolve(p.backups), current: true });
     const record = JSON.parse(one<{ value: string }>(p.dbPath, "SELECT value FROM project_meta WHERE key = 'last_premigration_backup'").value);
     expect(record).toMatchObject({ path: outcome.backup.path, from_version: 22, to_version: tip, sha256: outcome.backup.sha256 });
     const copy = backupDatabase(p, outcome.backup.path);
