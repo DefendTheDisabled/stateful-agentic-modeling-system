@@ -149,7 +149,7 @@ describe('CP-stm-111 §8.1 — the claims in the texts are true of the mechanism
   });
 
   test('file_path_pattern: the search applies the filter to the manifest path with GLOB', () => {
-    expect(read('src/files/search.ts')).toMatch(/file_path\s+GLOB\s+\?/);
+    expect(read('src/files/search-snapshot.ts')).toMatch(/file_path\s+GLOB\s+\?/);
   });
 
   test('section_heading: the bound in the text is the chunker\'s label bound', () => {
