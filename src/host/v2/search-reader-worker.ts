@@ -27,7 +27,7 @@ export type SessionHomeJob = { kind: 'session-home'; db: { path: string; route: 
     fence: { source: string; epoch: string; publishedKeys: readonly string[] };
   } };
 export type SearchReaderJob = FileHomeJob | SessionHomeJob
-  | { kind: 'test-hold' | 'test-crash'; db: FileHomeJob['db']; input: { projectId: string; ms: number } };
+  | { kind: 'test-hold'; db: FileHomeJob['db']; input: { projectId: string; ms: number } };
 export type SearchReaderRequest = SearchReaderJob & { id: number; protocol: 1; debug: { enabled: boolean; verbose: boolean } };
 export type SearchReaderOutput = { result: FileSearchOutput; outcomes?: Array<[FileList, boolean]> };
 export type ReaderOutputFor<Job extends SearchReaderJob> = Job extends SessionHomeJob ? SessionSnapshotReply : SearchReaderOutput;
@@ -88,7 +88,7 @@ function validRequest(value: unknown): value is SearchReaderRequest {
   if (value.kind === 'session-home') return (value.db.route === 'session-own' || value.db.route === 'session-peer')
     && validSessionInput(value.input);
   if (value.db.route !== 'file-own' && value.db.route !== 'file-peer') return false;
-  if (value.kind === 'test-hold' || value.kind === 'test-crash') {
+  if (value.kind === 'test-hold') {
     return shape(value.input, ['projectId', 'ms']) && typeof value.input.projectId === 'string'
       && typeof value.input.ms === 'number' && Number.isFinite(value.input.ms) && value.input.ms >= 0 && value.input.ms <= 300_000;
   }
@@ -162,10 +162,9 @@ globalThis.addEventListener('message', (event: MessageEvent) => {
   const id = (value as { id: unknown }).id;
   if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0) throw new Error('SEARCH_READER_PROTOCOL: invalid message ID');
   if (!validRequest(value)) { post({ id, ok: false, code: 'SEARCH_READER_PROTOCOL', message: 'invalid request' }); return; }
-  if ((value.kind === 'test-hold' || value.kind === 'test-crash') && process.env.SAMS_TEST_PROCESS !== '1') {
+  if (value.kind === 'test-hold' && process.env.SAMS_TEST_PROCESS !== '1') {
     post({ id, ok: false, code: 'SEARCH_READER_PROTOCOL', message: 'test job is disabled' }); return;
   }
-  if (value.kind === 'test-crash') process.exit(86); // Deliberately outside job handling and cleanup.
   const started = performance.now();
   samsDebug.configure({ debug: value.debug.enabled, debug_verbose: value.debug.verbose });
   let db: SearchReaderDatabase;
