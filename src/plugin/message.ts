@@ -1803,7 +1803,8 @@ export class MessageHandler {
   getRecentTurns(messages: OpenCodeMessage[]): Turn[] {
     // Release item M (K-10): find the last ACTIVATION_KEYWORD_WINDOW turn starts from the end and
     // build only those turns. Earlier authored user messages are counted, not processed, so each
-    // kept turn's turnIndex is unchanged and nothing before the window is stripped or scanned.
+    // kept turn's turnIndex is unchanged: earlier message headers are still read for that count,
+    // but no part before the window is stripped or scanned.
     const starts: number[] = [];
     for (let i = messages.length - 1; i >= 0 && starts.length < ACTIVATION_KEYWORD_WINDOW; i--) {
       const info = messages[i]?.info;

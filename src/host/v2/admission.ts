@@ -71,6 +71,8 @@ export function admitDatabase(path: string, federation = false): void {
 export function admitStoredSchemas(project: string, config: SamsConfig, environment: NodeJS.ProcessEnv, admitPath?: (path: string) => void): void {
   const projectDb = join(project, '.state', 'sams.db');
   const root = discoverWorkspaceRoot(config.federation_root, project, environment);
+  // Release item M: SAMS writes .state/.gitignore beside the database, so the folder itself must be admitted too.
+  admitPath?.(join(project, '.state'));
   admitPath?.(projectDb);
   if (config.backup_path) admitPath?.(config.backup_path);
   if (root) {

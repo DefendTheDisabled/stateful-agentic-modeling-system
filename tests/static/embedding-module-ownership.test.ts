@@ -466,6 +466,8 @@ const FROZEN_TOOL_NAMES = [
   'sams_assessment',
   // CP-stm-128 C9 adds the read-only tool that follows recorded links, for every agent, under its own authority.
   'sams_links',
+  // SAMS release item M (K-11) adds the state-manager-only fresh-adoption tool, under the release plan's authority.
+  'sams_adopt',
 ] as const;
 
 /**
@@ -733,9 +735,13 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // default v1 acknowledgement values stay unchanged. Pin the immutable reviewed Git blob (also at 4ce3f0d0),
     // not a hash derived from the working candidate. These bytes include seven LF-only added lines amid CRLF;
     // no newline normalisation is performed. N2 C1 positive/negative tests cover pending vs delivered rows.
+    // Re-pinned by SAMS release item M (K-10): deliverChangeNotice builds the semantic stimulus only when
+    // Mode 2 is on, and getRecentTurns scans from the end for its last turns. Both remove work; no hook,
+    // message part, push or payload is added. Added lines are CRLF; the seven LF-only lines are unchanged.
+    // tests/host/v2/release-m.test.ts K-10 covers both. Previous pin f34a30f8.
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('f34a30f82f5a9780babd6373f70999b2e39ae68ae2b0e70da855774d900ad33d');
+      .toBe('a535d9c0b92c6c5dab10bf33307ba7dd958be2dbd52eeebebb89dfa0b0a971c3');
   });
 
   test('the registered hook set is frozen - none added', () => {

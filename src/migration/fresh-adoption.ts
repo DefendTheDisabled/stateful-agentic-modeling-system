@@ -5,16 +5,17 @@
  * First activation seeds `migration_status='not_started'` and SAMS withholds normal state until
  * the exact value is `adopted` (CP-061). Projects with earlier state adopt through the
  * /state-migration path. A new project has nothing to migrate, so it takes this one explicit,
- * guarded step instead. The caller's classification is the authority (CP-061: freshness is
- * never inferred from the absence of files); the guards below refuse where the database or the
- * folder shows the classification is wrong.
+ * guarded step instead. The user's decision to start empty, relayed by the caller, is the
+ * authority (CP-061: freshness is never inferred from the absence of files); the guards below
+ * refuse where the database or the folder shows the classification is wrong. They are checks
+ * against a wrong classification, not an inventory of earlier state.
  *
  * One BEGIN IMMEDIATE transaction re-reads the lifecycle, checks that no entries and no
  * migration manifest exist, sets exact `adopted` and records one tool_write_log row. Nothing
  * else changes. A project already adopted is reported, not rewritten.
  */
 import type { Database } from 'bun:sqlite';
-import { existsSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { ADOPTED_MIGRATION_STATUS } from '../plugin/lifecycle-authority.js';
 
@@ -39,9 +40,12 @@ export interface FreshAdoptionActor {
 
 const MIGRATION_ROUTE = 'Use the /state-migration path instead; fresh adoption is only for a project with no earlier state.';
 
-/** Read-only folder guard, outside the transaction: names the earlier state files present. */
+/** Read-only folder guard, outside the transaction: names the earlier state files present, or that could not be checked. */
 export function legacyStateFilesPresent(projectPath: string): string[] {
-  return LEGACY_STATE_FILES.filter(name => existsSync(join(projectPath, name)));
+  return LEGACY_STATE_FILES.filter(name => {
+    try { statSync(join(projectPath, name)); return true; }
+    catch (error) { return (error as NodeJS.ErrnoException).code !== 'ENOENT'; }
+  });
 }
 
 export function adoptFreshProject(db: Database, projectPath: string, actor: FreshAdoptionActor): FreshAdoptionResult {
@@ -72,7 +76,7 @@ export function adoptFreshProject(db: Database, projectPath: string, actor: Fres
       return refuse('migration_manifest_present', `A migration manifest is recorded for this project. ${MIGRATION_ROUTE}`);
     }
     if (legacy.length) {
-      return refuse('legacy_state_files', `Earlier state files exist in the project folder: ${legacy.join(', ')}. ${MIGRATION_ROUTE}`);
+      return refuse('legacy_state_files', `Earlier state files exist in the project folder, or could not be checked: ${legacy.join(', ')}. ${MIGRATION_ROUTE}`);
     }
     const changed = db.query("UPDATE project_meta SET value = ?, modified_at = datetime('now') WHERE key = 'migration_status' AND value = 'not_started'")
       .run(ADOPTED_MIGRATION_STATUS).changes;

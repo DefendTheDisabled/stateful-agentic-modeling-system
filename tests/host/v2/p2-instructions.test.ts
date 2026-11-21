@@ -61,11 +61,14 @@ test('N2 CP119 Maintenance is the field-exact fact suffix, not stable rules; its
 
 // Release item M (K-11): the two not_started guidance passages that changed, as retired and as shipped.
 const RETIRED_NOT_STARTED = 'Adoption has not started. Inventory all legacy/session sources and obtain an explicit fresh-or-migrate classification.';
-const ITEM_M_NOT_STARTED = 'Adoption has not started. Establish with the user whether this project has earlier state to bring in: state files such as project-state.md, or earlier sessions whose content should become SAMS state (a subagent returns this question to its caller). '
-  + 'A new project with none adopts in one step: once the user confirms it is new, task state-manager to run `sams_adopt` with classification `fresh-no-legacy`; normal SAMS state is then served from the next request. '
-  + 'A project with earlier state adopts through `/state-migration`.';
+const ITEM_M_NOT_STARTED = 'Adoption has not started. SAMS is not yet this project\'s state authority, and the user decides how it starts. '
+  + 'With the user, account for every source of earlier project state (state or notes files from ACF or another system, other stores, and OpenCode sessions in this project before this one whose content should carry into SAMS), then ask whether to start SAMS empty or bring that state in. '
+  + 'If the user chooses to start empty with nothing to bring in, task state-manager to run `sams_adopt` with classification `fresh-no-legacy`, giving the user\'s decision as its reason. '
+  + 'If there is state to bring in, adoption goes through state-manager and the `/state-migration` skill. Until the user has answered, leave the lifecycle as it is. '
+  + 'A subagent not directed to settle this returns the question to its caller; state-manager runs `sams_adopt` itself when its caller relays the user\'s decision. '
+  + 'Once `sams_adopt` reports adoption, SAMS state is authoritative from the next request, although this session keeps these instructions; new sessions start with the normal ones.';
 const RETIRED_ADOPTED_BULLET = '- Do not set adopted until the approved migration checks and exclusive neutral-hold closeout are complete.';
-const ITEM_M_ADOPTED_BULLET = "- Apart from `sams_adopt`'s one-step route for a new project, set adopted only after the approved migration checks and exclusive neutral-hold closeout are complete.";
+const ITEM_M_ADOPTED_BULLET = '- A migrated project is set adopted only after the approved migration checks and the exclusive neutral-hold closeout in `/state-migration` are complete; `sams_adopt` is the one-step route only for a project starting empty.';
 
 describe('P2-T9 instruction composition and retained N+2.1 oracle', () => {
   for (const fixture of instructionCases) for (const pending of [false, true]) for (const fit of [false, true]) {

@@ -1,4 +1,4 @@
-<!-- Edited by: Partner-Opus 2026-11-20T17:47-06:00 — Release item M (K-11): a new project adopts through sams_adopt. -->
+<!-- Edited by: Partner-Opus 2026-11-20T18:43-06:00 — Release item M (K-11): a project starting empty adopts through sams_adopt. -->
 ## SAMS Project Lifecycle Setup
 
 This project is not currently authorized for normal SAMS state payloads. Diagnose its lifecycle before persistent state work. Exact `migration_status='adopted'` is the only positive authority value.
@@ -7,7 +7,7 @@ This project is not currently authorized for normal SAMS state payloads. Diagnos
 
 Absence of one markdown file does not prove the project is fresh. Inventory every possible legacy source, including `project-state.md`, `project-state-archive.md`, `agent-state.md`, `working-model.md`, other framework state/memory files, and OpenCode session history. Confirm the inventory and user intent before classifying the project.
 
-- **Explicitly fresh / no legacy state**: requires an affirmative, source-complete classification confirmed by the user. Do not create markdown state for an explicitly fresh project. Task state-manager to run `sams_adopt` with classification `fresh-no-legacy`: that one step is the whole adoption, and normal SAMS state is served from the next request. It refuses, changing nothing, where the lifecycle, the database or known state files show earlier state.
+- **Explicitly fresh / no legacy state**: requires an affirmative, source-complete classification and the user's choice to start SAMS empty. Do not create markdown state for an explicitly fresh project. Task state-manager to run `sams_adopt` with classification `fresh-no-legacy`, giving the user's decision as its reason: that one step is the whole adoption, and SAMS treats the project as adopted from the next request. It refuses, changing nothing, where the lifecycle, the database or known state files show earlier state; those checks do not replace the inventory.
 - **Legacy files or session history exist**: preserve them and use `/state-migration`; do not collapse file migration and session bootstrap into “fresh.”
 - **Opted out, malformed, unknown, or unavailable lifecycle**: diagnose without inventing authority. Explicit reads are non-authoritative until lifecycle is resolved.
 

@@ -78,7 +78,7 @@ for (const sibling of [false, true]) test(`packet c outside ${sibling ? 'segment
     expect(existsSync(join(directory, '.state'))).toBe(false); expect(existsSync(join(directory, '.gitignore'))).toBe(false);
     expect(h.rpcEvents.map(event => event.selector)).toEqual(['disabled:outside_project_roots']);
     expect(TOASTS[h.rpcEvents[0].selector]).toEqual({ title: 'SAMS: off for this folder',
-      message: "SAMS is off here and has changed nothing. To use it here, add this folder or a folder above it to SAMS's projectRoots, keep it out of projectRootsExclude, then restart OpenCode.", variant: 'info', duration: 8000 });
+      message: "SAMS is off here and has changed nothing. To use it here, add this folder or one above it to projectRoots in the SAMS plugin options of your OpenCode config, keep it out of projectRootsExclude, then restart OpenCode.", variant: 'info', duration: 8000 });
   } finally { resolve.mockRestore(); }
 });
 

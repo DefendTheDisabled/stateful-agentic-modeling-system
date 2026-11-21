@@ -37,12 +37,13 @@ export function normaliseFilePath(value: string): string | null {
 }
 
 /**
- * Release item M (K-03 c): the file-indexing off switch. An empty `file_include_patterns` with no
- * `file_index_code_extensions` selects no file, so SAMS neither walks nor watches the tree and the
- * existing index empties through the ordinary per-file removal.
+ * Release item M (K-03 c): the file-indexing off switch. An empty `file_include_patterns` selects no
+ * file, whatever `file_index_code_extensions` says: SAMS neither walks nor watches the tree, local
+ * file_search reads no local rows, and the existing index empties through the ordinary per-file removal.
+ * (Before release M an empty list meant the defaults, so no earlier configuration used it to index code only.)
  */
-export function fileIndexingOff(config: Pick<FileScopeConfig, 'file_include_patterns' | 'file_index_code_extensions'>): boolean {
-  return config.file_include_patterns.length === 0 && config.file_index_code_extensions.length === 0;
+export function fileIndexingOff(config: Pick<FileScopeConfig, 'file_include_patterns'>): boolean {
+  return config.file_include_patterns.length === 0;
 }
 export const FILE_INDEXING_OFF_NOTE = "File indexing is off in this project: SAMS's file_include_patterns setting is empty, so its files are neither indexed nor searched here.";
 
@@ -108,8 +109,9 @@ export class FileScope {
         && this.matches(`${path}/`, 'soft')) return no('soft_scope');
       return { selected: true, path };
     }
-    if (!this.matches(path, 'include')
-      && !this.config.file_index_code_extensions.includes(extname(path).toLowerCase())) return no('format');
+    // Release item M: an empty include list is the off switch, so code extensions select nothing either.
+    if (fileIndexingOff(this.config) || (!this.matches(path, 'include')
+      && !this.config.file_index_code_extensions.includes(extname(path).toLowerCase()))) return no('format');
     if (this.matches(path, 'soft') && !this.matches(path, 'allow')) return no('soft_scope');
     return { selected: true, path };
   }

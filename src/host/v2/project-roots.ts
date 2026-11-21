@@ -1,4 +1,5 @@
 import { realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { SAMSError, ValidationError } from '../../errors.js';
 
@@ -52,9 +53,22 @@ export function projectRootsPolicy(options: Record<string, unknown> = {}) {
 }
 
 /**
+ * Release item M (K-03): the home folders SAMS protects, as this process sees them: HOME,
+ * USERPROFILE, HOMEDRIVE+HOMEPATH and the OS-reported home. A service started with every one of
+ * these overridden hides the account's real home from SAMS; that is the bounded limit.
+ */
+export function accountHomes(environment: NodeJS.ProcessEnv = process.env): string[] {
+  const drivePath = environment.HOMEDRIVE && environment.HOMEPATH ? environment.HOMEDRIVE + environment.HOMEPATH : undefined;
+  let osHome: string | undefined;
+  try { osHome = homedir(); } catch { osHome = undefined; }
+  return [...new Set([environment.HOME, environment.USERPROFILE, drivePath, osHome]
+    .filter((home): home is string => !!home && isAbsolute(home)))];
+}
+
+/**
  * Release item M (K-03): a user home or a filesystem/drive/share root is never a SAMS project,
  * even inside a named root. A broad root such as the home folder admits the projects under it,
- * not the folder itself. `homes` are the environment's home and the OS profile directory.
+ * not the folder itself. `homes` normally comes from accountHomes().
  * Checked before any SAMS config read or write; an unresolvable path is refused too.
  */
 export function isUnsafeProjectLocation(path: string, homes: readonly string[]): boolean {
@@ -63,6 +77,26 @@ export function isUnsafeProjectLocation(path: string, homes: readonly string[]):
     if (dirname(target) === target) return true;
     return homes.some(home => { try { return !!home && isAbsolute(home) && canonical(home) === target; } catch { return false; } });
   } catch { return true; }
+}
+
+/**
+ * Release item M (K-03): the same rule for storage SAMS opens by path, such as a registered
+ * federation peer's database. A file directly inside a `.state` folder belongs to the folder
+ * above it; it is refused when that project folder is a home or a filesystem root.
+ */
+export function isUnsafeProjectStorage(path: string, homes: readonly string[]): boolean {
+  const parent = dirname(resolve(path));
+  if (basename(parent).toLowerCase() !== '.state') return false;
+  return isUnsafeProjectLocation(dirname(parent), homes);
+}
+
+/** Root containment plus the home/filesystem-root rule, for every database or backup path SAMS opens. */
+export function storageAdmission(roots: { admit(path: string): void }, homes: readonly string[]) {
+  return (path: string): void => {
+    roots.admit(path);
+    if (isUnsafeProjectStorage(path, homes)) throw new SAMSError('OUTSIDE_PROJECT_ROOTS',
+      "SAMS will not access a project's storage in a home folder or at the top of a drive.");
+  };
 }
 
 export function containedFederationRoot(options: Record<string, unknown>): string | false {

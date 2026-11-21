@@ -20,8 +20,7 @@ import { registerTemplates, validateStateManagerOverrides } from './templates.js
 import { registerCompaction } from './compaction.js';
 import { registerOutage } from './outage.js';
 import { SAMSError } from '../../errors.js';
-import { projectRootsPolicy, containedFederationRoot, isUnsafeProjectLocation } from './project-roots.js';
-import { homedir } from 'node:os';
+import { projectRootsPolicy, containedFederationRoot, isUnsafeProjectLocation, accountHomes, storageAdmission } from './project-roots.js';
 import { bindDatabaseAdmission } from '../../core/remote-admission.js';
 import { FROZEN_TOAST_PAYLOADS } from '../../core/embedding-health.js';
 import type { PluginOptionName } from './rpc.js';
@@ -71,16 +70,19 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     }
     // Release item M (K-03): never a home folder or a drive/filesystem root, even inside a
     // named root. Like the root check, this precedes every SAMS config read and write.
-    if (isUnsafeProjectLocation(paths.project, [paths.home, homedir()])) {
+    const homes = [...new Set([paths.home, ...accountHomes(options.environment ?? process.env)])];
+    if (isUnsafeProjectLocation(paths.project, homes)) {
       outage.disable('disabled:unsafe_project_location');
       return activation.cleanup;
     }
+    // The same rule for every database or backup SAMS opens by path, registered federation peers included.
+    const admitStorage = storageAdmission(roots, homes);
     const sources: ConfigSource[] = [];
     const ignoredKeys: string[] = [];
     host.resolvedConfig = resolveConfig(paths.project, paths.environment, { persist: false, sources,
       homeOnlyPaths: roots.contained, ignoredKeys });
     if (roots.contained) host.resolvedConfig.federation_root = federationRoot;
-    try { admitStoredSchemas(paths.project, host.resolvedConfig, paths.environment, roots.contained ? roots.admit : undefined); }
+    try { admitStoredSchemas(paths.project, host.resolvedConfig, paths.environment, roots.contained ? admitStorage : undefined); }
     catch (error) {
       if (!(error instanceof SAMSError)) throw error;
       if (error.code === 'NEWER_SAMS_DATABASE') outage.refuseNewerDatabase();
@@ -116,7 +118,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     activation.own(`runtime:${state.dbPath}`, () => shutdownPlugin(state));
     const indexer=createSessionIndexer(state,activation,()=>bulk.get()); Object.assign(nativeRunner!,indexer);
     if (roots.contained) for (const db of [state.db, state.readDb, state.internalDb, state.federationDb, state.federationReadDb]) {
-      if (db) bindDatabaseAdmission(db, roots.admit);
+      if (db) bindDatabaseAdmission(db, admitStorage);
     }
     // Stop the live watcher before draining any handler that may be using its DB.
     activation.register(() => state.fileWatcher?.stop());

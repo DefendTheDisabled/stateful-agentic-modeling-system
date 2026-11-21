@@ -19,7 +19,8 @@ import * as projectRoots from '../../../src/host/v2/project-roots.js';
 import { projectRootsPolicy } from '../../../src/host/v2/project-roots.js';
 import { outageToast } from '../../../src/host/v2/rpc.js';
 import * as constants from '../../../src/constants.js';
-import { closeCachedTargetDbs } from '../../../src/core/federation.js';
+import { closeCachedTargetDbs, resolveRegisteredReadProject } from '../../../src/core/federation.js';
+import { executeFileSearchAsync } from '../../../src/files/search.js';
 import { setRemoteDatabaseAdmission } from '../../../src/core/remote-admission.js';
 import { resetEmbeddingHealthForTests } from '../../../src/core/embedding-health.js';
 import { readFileSourceReceipt } from '../../../src/files/source-state.js';
@@ -119,6 +120,7 @@ for (const [label, prepare, refused] of [
   ['legacy state files', (f: ReturnType<typeof home>) => writeFileSync(join(f.directory, 'project-state.md'), '# earlier state'), 'legacy_state_files'],
   ['an existing entry', null, 'entries_exist'],
   ['an in-progress migration', null, 'lifecycle_not_fresh'],
+  ['only a migration manifest', null, 'migration_manifest_present'],
 ] as const) test(`M K-11: sams_adopt refuses, changing nothing, with ${label}`, async () => {
   const f = home(`m-k11-refuse-${refused}`);
   if (prepare) prepare(f);
@@ -126,11 +128,35 @@ for (const [label, prepare, refused] of [
   if (refused === 'entries_exist') state!.db!.query(`INSERT INTO state_entries(entry_id,type,title,content,actor_type,content_hash)
     VALUES ('m:1','observation','imported','imported earlier content','agent',?)`).run(computeContentHash('imported earlier content'));
   if (refused === 'lifecycle_not_fresh') state!.db!.query("UPDATE project_meta SET value='in_progress' WHERE key='migration_status'").run();
+  if (refused === 'migration_manifest_present') state!.db!.query(
+    "INSERT OR REPLACE INTO project_meta(key,value) VALUES ('migration_manifest','{\"sources\":[]}')").run();
   const before = status(state!);
   const result = JSON.parse(await invoke(h, 'sams_adopt', { classification: 'fresh-no-legacy' }));
   expect(result).toMatchObject({ adopted: false, refused });
   expect(status(state!)).toBe(before);
   expect(state!.db!.query("SELECT COUNT(*) AS n FROM tool_write_log WHERE tool_name='sams_adopt'").get()).toEqual({ n: 0 });
+});
+
+test('M K-11: a failure after the lifecycle change rolls the whole adoption back', async () => {
+  const f = home('m-k11-audit-fails'), { h, state } = await start(f, f.directory, { projectRoots: [f.root] });
+  state!.db!.exec(`CREATE TRIGGER m_fail_audit BEFORE INSERT ON tool_write_log WHEN NEW.tool_name = 'sams_adopt'
+    BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END;`);
+  const text = await invoke(h, 'sams_adopt', { classification: 'fresh-no-legacy' }).catch((error: unknown) => String(error));
+  expect(text).toContain('injected audit failure');
+  expect(status(state!)).toBe('not_started');
+  expect(state!.db!.query("SELECT COUNT(*) AS n FROM tool_write_log WHERE tool_name='sams_adopt'").get()).toEqual({ n: 0 });
+  expect(state!.db!.inTransaction).toBe(false);
+});
+
+test('M K-11: the adopting session keeps its not-started instructions; a new session gets the normal ones', async () => {
+  const f = home('m-k11-same-session'), { h, state } = await start(f, f.directory, { projectRoots: [f.root] });
+  const instructions = (sessionID: string) => state!.systemInstructionHandler!.getStableInstructions('ordinary-agent', false, sessionID)!;
+  expect(instructions('ses_first')).toContain('Adoption has not started');
+  const adopted = JSON.parse(await invoke(h, 'sams_adopt', { classification: 'fresh-no-legacy', reason: 'user chose an empty start' }));
+  expect(adopted.note).toContain('still describe the project as not started');
+  expect(instructions('ses_first')).toContain('Adoption has not started');
+  expect(instructions('ses_after')).not.toContain('Adoption has not started');
+  expect(instructions('ses_after')).not.toContain('Normal SAMS state instructions and payloads are withheld');
 });
 
 test('M K-11: sams_adopt is a state-manager tool, hidden from other agents like the other write tools', async () => {
@@ -174,6 +200,30 @@ test('M K-03 (b): filesystem roots and homes are unsafe locations; their childre
   expect(projectRoots.isUnsafeProjectLocation(f.directory, ['', 'relative'])).toBe(false);
 });
 
+test('M K-03 (b): every home the process can see is protected, not only HOME', async () => {
+  const homes = projectRoots.accountHomes({ HOME: 'C:\\h1', USERPROFILE: 'C:\\h2', HOMEDRIVE: 'C:', HOMEPATH: '\\h3' } as NodeJS.ProcessEnv);
+  for (const expected of ['C:\\h1', 'C:\\h2', 'C:\\h3']) expect(homes).toContain(expected);
+  // A service whose HOME points elsewhere still refuses the profile folder named by USERPROFILE.
+  const f = home('m-k03-userprofile');
+  const g = { ...f, environment: { ...f.environment, HOME: join(f.root, 'other-home'), USERPROFILE: f.root } };
+  const refused = await start(g, f.root, { projectRoots: [f.root] });
+  expect(refused.state).toBeUndefined();
+  expect(refused.h.rpcEvents.map(event => event.selector)).toEqual(['disabled:unsafe_project_location']);
+  expect(existsSync(join(f.root, '.state'))).toBe(false);
+});
+
+test('M K-03 (b): a registered federation peer in a home folder is refused; a peer under the same root is not', async () => {
+  const f = home('m-k03-peer'), { state } = await start(f, f.directory, { projectRoots: [f.root], federationRoot: f.root });
+  const fed = state!.federationDb!;
+  expect(fed).toBeTruthy();
+  fed.query('INSERT INTO projects(id, name, path) VALUES (?, ?, ?)').run('m-home-peer', 'home-peer', f.root);
+  fed.query('INSERT INTO projects(id, name, path) VALUES (?, ?, ?)').run('m-near-peer', 'near-peer', join(f.root, 'near'));
+  // The fixture's HOME is f.root: its .state/sams.db lies inside the named root but belongs to the home folder.
+  expect(() => resolveRegisteredReadProject(fed, 'home-peer')).toThrow('home folder or at the top of a drive');
+  // Control: admitted by root and location, then refused only because no database exists there.
+  expect(() => resolveRegisteredReadProject(fed, 'near-peer')).toThrow('Project database not found');
+});
+
 test('M K-03 (a): SAMS leaves the project .gitignore alone and writes .state/.gitignore once', async () => {
   const f = home('m-k03-gitignore');
   writeFileSync(join(f.directory, '.gitignore'), 'node_modules/\n');
@@ -197,6 +247,13 @@ test('M K-03 (c): an empty file_include_patterns turns file indexing off and emp
   const manifests = (state: SAMSPluginState) => state.db!.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM project_file_manifest').get()!.n;
   const on = await start(f, f.directory, { projectRoots: [f.root] });
   expect(await waitFor(() => manifests(on.state!) === 1 && readFileSourceReceipt(on.state!.db!)?.state === 'ready')).toBe(true);
+  // Off is enforced when search reads, not only once cleanup has emptied the index.
+  const meta = (key: string) => on.state!.db!.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get(key)?.value;
+  const home_ = { project_id: meta('project_id')!, project_uuid: meta('project_uuid'), root: f.directory };
+  const read = (include: string[]) => executeFileSearchAsync(on.state!.db!, { query: 'off switch' } as any, null, home_, null,
+    { ...on.state!.resolvedConfig, file_include_patterns: include });
+  expect((await read(['**/*.md'])).results.length).toBeGreaterThan(0);
+  expect((await read([])).results).toEqual([]);
   await on.cleanup();
 
   json(f.global, { ...CONFIG_DEFAULTS, federation_root: false, backup_enabled: false, file_include_patterns: [] });
@@ -206,6 +263,35 @@ test('M K-03 (c): an empty file_include_patterns turns file indexing off and emp
   expect(off.state!.fileWatcher ?? null).toBeNull();
   const searched = JSON.parse(await invoke(off.h, 'file_search', { query: 'off switch' }));
   expect(searched.file_indexing).toBe(scope.FILE_INDEXING_OFF_NOTE);
+  await off.cleanup();
+
+  // Turning it back on indexes the untouched file again.
+  expect(readFileSync(join(f.directory, 'notes.md'), 'utf8')).toContain('release-m off switch');
+  json(f.global, { ...CONFIG_DEFAULTS, federation_root: false, backup_enabled: false, file_include_patterns: ['**/*.md'] });
+  const again = await start(f, f.directory, { projectRoots: [f.root] });
+  expect(await waitFor(() => manifests(again.state!) === 1 && readFileSourceReceipt(again.state!.db!)?.state === 'ready')).toBe(true);
+});
+
+test('M K-03 (c): an empty include list selects no file, whatever file_index_code_extensions says', () => {
+  const off = new scope.FileScope({ file_include_patterns: [], file_index_code_extensions: ['.ts'] });
+  expect(off.classify('src/a.ts')).toMatchObject({ selected: false, reason: 'format' });
+  expect(off.classify('notes.md')).toMatchObject({ selected: false, reason: 'format' });
+  expect(scope.fileIndexingOff(off.config)).toBe(true);
+  // Control: with an include list, code extensions still add code files.
+  const on = new scope.FileScope({ file_include_patterns: ['**/*.md'], file_index_code_extensions: ['.ts'] });
+  expect(on.classify('src/a.ts')).toMatchObject({ selected: true });
+  expect(scope.fileIndexingOff(on.config)).toBe(false);
+});
+
+test('M K-03 (c): a project cannot turn indexing back on with code extensions when the home turns it off', async () => {
+  const f = home('m-k03-code-ext', { file_include_patterns: [] });
+  json(join(f.directory, 'sams.json'), { federation_root: false, file_index_code_extensions: ['.ts'] });
+  writeFileSync(join(f.directory, 'tool.ts'), 'export const offSwitch = true;\n');
+  const { state } = await start(f, f.directory, { projectRoots: [f.root] });
+  expect(state!.resolvedConfig.file_index_code_extensions).toEqual(['.ts']);
+  expect(await waitFor(() => readFileSourceReceipt(state!.db!)?.state === 'ready')).toBe(true);
+  expect(state!.db!.query('SELECT COUNT(*) AS n FROM project_file_manifest').get()).toEqual({ n: 0 });
+  expect(state!.fileWatcher ?? null).toBeNull();
 });
 
 /** The DTD daily home's SAMS plugin options and its projects (folders holding .state/sams.db), read-only; null off DTD. */
@@ -234,10 +320,31 @@ test('M K-03: the DTD daily config shape (read-only) admits every DTD project an
   expect(policy.allows(join(parse(shape.root).root, 'elsewhere'))).toBe(false);
 });
 
+// Portable: the same option shape (one broad root, its homes excluded, an explicit federation root) on synthetic folders,
+// through real activation. The two tests above are the internal comparison with the actual daily config.
+test('M K-03: a DTD-shaped configuration activates its projects and refuses its excluded homes (portable)', async () => {
+  const f = home('m-k03-dtd-shape'), root = join(f.root, 'workspace');
+  const excluded = ['test-home.retired-x', 'oc-home', 'home'].map(name => join(root, name));
+  for (const folder of [...excluded, join(root, 'project-a'), join(root, '_agent-worktrees/project-a/task/worktree')]) mkdirSync(folder, { recursive: true });
+  const options = { projectRoots: [root], projectRootsExclude: excluded, federationRoot: root };
+  for (const project of [join(root, 'project-a'), join(root, '_agent-worktrees/project-a/task/worktree')]) {
+    const admitted = await start(f, project, options);
+    expect({ project, admitted: !!admitted.state?.db, events: admitted.h.rpcEvents.length }).toEqual({ project, admitted: true, events: 0 });
+    await admitted.cleanup();
+  }
+  for (const folder of excluded) {
+    const refused = await start(f, join(folder, 'workspace-project'), options);
+    expect(refused.state).toBeUndefined();
+    expect(refused.h.rpcEvents.map(event => event.selector)).toEqual(['disabled:outside_project_roots']);
+  }
+  const outside = await start(f, f.directory, options);
+  expect(outside.state).toBeUndefined();
+});
+
 test('M K-03: no DTD project is a home folder or a filesystem root', () => {
   const shape = dtdShape();
   if (!shape) return;
-  const homes = [process.env.USERPROFILE ?? '', process.env.HOME ?? ''].filter(Boolean);
+  const homes = projectRoots.accountHomes(process.env);
   for (const project of shape.projects) {
     expect({ project, unsafe: projectRoots.isUnsafeProjectLocation(project, homes) }).toEqual({ project, unsafe: false });
   }

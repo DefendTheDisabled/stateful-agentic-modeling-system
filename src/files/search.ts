@@ -20,6 +20,7 @@ import { anyNomicFamily, consumerReadTable, defaultReaderSpaceResolver, requestS
   type ReaderSpaceResolver, type RequestSpace } from '../embedding/space-readers.js';
 import type { ScopeSpaceRecord } from '../core/scope-space.js';
 import type { SearchHomeContext, SearchProject, SearchScope, SearchListOutcomes } from '../core/search-scope.js';
+import { fileIndexingOff } from './scope.js';
 import { fileSourceReadContext, fileReadFlags, type FileReadManifest } from './source-read.js';
 import { turnBetweenTargets, yieldToLoop } from '../core/loop-yield.js';
 export type { SearchHomeContext } from '../core/search-scope.js';
@@ -267,7 +268,7 @@ function searchFileProjectSnapshot(
 }
 
 interface PreparedProject { project: SearchProject; db: Database; vecLoaded: boolean; remote: boolean; matches: boolean }
-function prepareProjects(db: Database, params: FileSearchParams, scope: SearchScope): PreparedProject[] {
+function prepareProjects(db: Database, params: FileSearchParams, scope: SearchScope, localOff = false): PreparedProject[] {
   const targets: PreparedProject[] = [];
   for (const project of scope.projects) {
     let remote: Database | undefined;
@@ -275,7 +276,9 @@ function prepareProjects(db: Database, params: FileSearchParams, scope: SearchSc
       const lease = project.home ? { db, vecLoaded: true } : openSearchProject(project, db);
       if (!lease) { scope.not_searched.push(searchProjectFailure(project, 'unavailable')); continue; }
       if (!project.home) remote = lease.db;
-      targets.push({ project, ...lease, remote: !project.home, matches: hasMatchingManifest(lease.db, manifestFilterSql(params)) });
+      // Release item M (K-03 c): with this project's file indexing off, its rows are not read, even before cleanup empties them.
+      targets.push({ project, ...lease, remote: !project.home,
+        matches: !(project.home && localOff) && hasMatchingManifest(lease.db, manifestFilterSql(params)) });
     } catch (error) {
       remote?.close();
       scope.not_searched.push(searchProjectFailure(project, 'error'));
@@ -361,10 +364,12 @@ export function executeFileSearch(
   home: SearchHomeContext | string, federationDb?: Database | null, config?: SamsConfig,
 ): FileSearchOutput {
   const context = homeContext(home);
-  if (!searchScopeMode(params).report) return searchFileProject(db, params, context.project_id, null, config, { sourceRoot: context.root });
+  const localOff = config ? fileIndexingOff(config) : false;
+  if (!searchScopeMode(params).report) return localOff ? { results: [], total_matches: 0, truncated: false }
+    : searchFileProject(db, params, context.project_id, null, config, { sourceRoot: context.root });
   const scope = resolveSearchScope(db, params, context, federationDb);
   if (!sanitizeFTS5Query(params.query)) return { sources: searchSources<'hybrid' | 'keyword', FileList>(scope), results: [], total_matches: 0, truncated: false };
-  const targets = prepareProjects(db, params, scope);
+  const targets = prepareProjects(db, params, scope, localOff);
   try { return finishFileSearch(targets, scope, params, { vector: null, space: null }, config); }
   finally { for (const target of targets) if (target.remote) target.db.close(); }
 }
@@ -376,7 +381,10 @@ export async function executeFileSearchAsync(
   spaceResolver?: ReaderSpaceResolver, onRequestSpace?: (request: FileRequestSpace) => void,
 ): Promise<FileSearchOutput> {
   const context = homeContext(home);
+  // Release item M (K-03 c): file indexing off here means no local rows are read, before any query embedding.
+  const localOff = config ? fileIndexingOff(config) : false;
   if (!searchScopeMode(params).report) {
+    if (localOff) return { results: [], total_matches: 0, truncated: false };
     if (!embeddingProvider) return searchFileProject(db, params, context.project_id, null, config, { sourceRoot: context.root });
     if (!sanitizeFTS5Query(params.query) || !hasMatchingManifest(db, manifestFilterSql(params))) return { results: [], total_matches: 0, truncated: false };
     const { result, ...request } = await embedFileRequest([{ db, projectId: context.project_id }], embeddingProvider, params.query, spaceResolver);
@@ -386,7 +394,7 @@ export async function executeFileSearchAsync(
   }
   const scope = resolveSearchScope(db, params, context, federationDb);
   if (!sanitizeFTS5Query(params.query)) return { sources: searchSources<'hybrid' | 'keyword', FileList>(scope), results: [], total_matches: 0, truncated: false };
-  const targets = prepareProjects(db, params, scope);
+  const targets = prepareProjects(db, params, scope, localOff);
   try {
     // Inference exceptions remain call-level errors, outside every list/project catch.
     const request = embeddingProvider && targets.some(target => target.matches)
