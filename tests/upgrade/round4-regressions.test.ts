@@ -28,6 +28,10 @@
  * `audit-release-d-round7.test.ts`, lines 220 and 248) and a project-binding case: each regression fails on the
  * round-7 member (d3bdc8dd) and passes on round 8, each control on both.
  *
+ * Round 9 adds the round-8 review's witnesses (`2026-11-21T03-05_review_sams-release-d-round8.md`; source
+ * `audit-release-d-round8.test.ts`, lines 142, 165 and 212) and the v2-start case of R8-02: each regression fails on
+ * the round-8 member (406cdb9c) and passes on round 9, each control on both.
+ *
  * Author: Partner-Opus 2026-11-20 (ses_e0390f4a9ffe), SAMS release item D round 5; round 6 2026-11-21.
  */
 import { expect, spyOn, test } from 'bun:test';
@@ -43,6 +47,7 @@ import { openTargetDb } from '../../src/core/federation.js';
 import { admitDatabase } from '../../src/host/v2/admission.js';
 import { setup } from '../../src/host/v2/server.js';
 import { admittedBackupDestination, backupNamespace, performBackup, readBackupLocation, resolveBackupDir } from '../../src/lifecycle/backup.js';
+import { runBackupJob } from '../../src/lifecycle/backup-job.js';
 import { premigrationBackupConfig } from '../../src/lifecycle/premigration-backup.js';
 import { upgradeWithBackup } from '../../src/lifecycle/premigration-upgrade.js';
 import { initializePlugin, shutdownPlugin } from '../../src/plugin/index.js';
@@ -890,7 +895,7 @@ test('R7-02 regression: a backup never rewrites another project\'s backup-folder
   } finally { rmdirSync(p.stateDir); }
 }, 30_000);
 
-test('R7-02 control: with .state left where it was, the record is written in this project\'s own folder, the other project\'s untouched, on both builds', async () => {
+test('R7-02 control (round 8): with .state left where it was, the record is written in this project\'s own folder, the other project\'s untouched, on both builds', async () => {
   const q = project('r8-locator-control-other', 'b');
   await upgraded(q);
   const qLocator = join(q.stateDir, 'backup-location.json'), qBefore = digest(qLocator);
@@ -901,5 +906,158 @@ test('R7-02 control: with .state left where it was, the record is written in thi
     expect(existsSync(join(physical, 'backup-location.json'))).toBe(true);
     expect(digest(qLocator)).toBe(qBefore);
     expect(cli(p, basename(own.path), '--verify').exit).toBe(0);
+  } finally { rmdirSync(p.stateDir); }
+}, 30_000);
+
+// ─── Round 9: the round-8 review's witnesses ───────────────
+
+const applyScript = join(checkout, 'scripts', 'apply-migrations.ts');
+function applyCli(p: Project, ...args: string[]) {
+  const result = Bun.spawnSync([process.execPath, '--no-env-file', 'run', applyScript, ...args],
+    { env: p.environment, cwd: checkout, stdout: 'pipe', stderr: 'pipe', timeout: 30_000 });
+  return { exit: result.exitCode, out: result.stdout.toString(), err: result.stderr.toString() };
+}
+const liveUuid = (path: string) =>
+  row<{ value: string } | null>(path, "SELECT value FROM project_meta WHERE key='project_uuid'")?.value ?? null;
+
+/** Default recovery of `name` in all three modes, and whether the live database stayed as it was. */
+function defaultRecovery(p: Project, name: string) {
+  const before = digest(p.path);
+  const listing = list(p);
+  const verified = cli(p, name, '--verify');
+  const restored = cli(p, name);
+  return { offered: listing.offered.includes(name), verifies: verified.exit === 0, restores: restored.exit === 0,
+    unchanged: digest(p.path) === before, err: restored.err };
+}
+
+test('R8-01 regression: SAMS\'s record of project A does not override a readable live database of project B', async () => {
+  const p = project('r9-stale'), q = project('r9-stale-replacement', 'b');
+  const own = await upgraded(p);
+  await upgraded(q);
+  expect(cli(p, basename(own.path), '--verify').exit).toBe(0);
+  copyFileSync(q.path, p.path); // a closed database replaced; the record and the backup pair are left as they were
+  expect(liveUuid(p.path)).toBe(uuid('b'));
+  const outcome = defaultRecovery(p, basename(own.path));
+  expect(outcome).toMatchObject({ offered: false, verifies: false, restores: false, unchanged: true });
+  expect(outcome.err).toContain(uuid('a'));
+  expect(outcome.err).toContain(uuid('b'));
+  expect(entry(p.path)).toBe('value-b');
+}, 30_000);
+
+test('R8-01 control: with the live database moved aside, the record identifies the project and its own backup restores on both builds', async () => {
+  const p = project('r9-stale-control');
+  const own = await upgraded(p);
+  renameSync(p.path, join(p.root, 'parked.db'));
+  expect(list(p).offered).toContain(basename(own.path));
+  expect(cli(p, basename(own.path), '--verify').exit).toBe(0);
+  expect(cli(p, basename(own.path)).exit).toBe(0);
+  expect(version(p.path)).toBe(22);
+  expect(entry(p.path)).toBe('value-a');
+}, 30_000);
+
+/** A schema-22 project without a project UUID, upgraded through the operator CLI. */
+function uuidLess(label: string, id: string) {
+  const p = project(label, id);
+  const projectId = `r9-no-uuid-${id}`;
+  sql(p.path, `DELETE FROM project_meta WHERE key='project_uuid'; UPDATE project_meta SET value='${projectId}' WHERE key='project_id';`);
+  const result = applyCli(p, '--database', p.path, '--expected-project-id', projectId, '--expected-before-version', '22',
+    '--expect-project-uuid-absent');
+  return { p, result };
+}
+
+test('R8-02 regression: two projects upgraded without a project UUID are not one project to a restore', async () => {
+  const { p, result: a } = uuidLess('r9-no-uuid', 'a');
+  const { p: q, result: b } = uuidLess('r9-no-uuid-other', 'b');
+  expect(a).toMatchObject({ exit: 0, out: expect.stringContaining('result: applied') });
+  expect(b.exit).toBe(0);
+  // Each was given its own identity before its backup, which carries it.
+  const pUuid = liveUuid(p.path), qUuid = liveUuid(q.path);
+  expect(pUuid).not.toBeNull();
+  expect(qUuid).not.toBeNull();
+  expect(pUuid).not.toBe(qUuid);
+  const own = premigrationFiles(p.backups)[0]!, foreign = premigrationFiles(q.backups)[0]!;
+  expect(JSON.parse(readFileSync(sidecar(join(p.backups, own)), 'utf8')).project_uuid).toBe(pUuid);
+  expect(cli(p, own, '--verify').exit).toBe(0);
+  copyFileSync(join(q.backups, foreign), join(p.backups, foreign));
+  copyFileSync(sidecar(join(q.backups, foreign)), sidecar(join(p.backups, foreign)));
+  expect(defaultRecovery(p, foreign)).toMatchObject({ offered: false, verifies: false, restores: false, unchanged: true });
+  expect(entry(p.path)).toBe('value-a');
+}, 60_000);
+
+test('R8-02 regression (v2 start): a database without a project UUID is given one before its backup, named in the admitted folder', async () => {
+  const p = project('r9-no-uuid-v2');
+  sql(p.path, "DELETE FROM project_meta WHERE key='project_uuid'");
+  const shared = join(p.directory, 'configured');
+  p.config({ backup_path: shared });
+  await start(p);
+  const given = liveUuid(p.path);
+  expect(given).not.toBeNull();
+  expect(version(p.path)).toBe(tip);
+  const folder = join(shared, backupNamespace(p.directory, given));
+  const [name] = premigrationFiles(folder);
+  expect(name).toBeDefined();
+  expect(JSON.parse(readFileSync(sidecar(join(folder, name!)), 'utf8')).project_uuid).toBe(given);
+  expect(cli(p, name!, '--verify').exit).toBe(0);
+}, 30_000);
+
+test('R8-02 control: a project with its UUID, upgraded through the operator CLI, keeps it and its backup verifies on both builds', async () => {
+  const p = project('r9-uuid-cli');
+  const projectId = 'r9-uuid-cli';
+  sql(p.path, `UPDATE project_meta SET value='${projectId}' WHERE key='project_id';`);
+  const result = applyCli(p, '--database', p.path, '--expected-project-id', projectId, '--expected-before-version', '22',
+    '--expected-project-uuid', uuid('a'));
+  expect(result).toMatchObject({ exit: 0, out: expect.stringContaining('result: applied') });
+  expect(liveUuid(p.path)).toBe(uuid('a'));
+  expect(cli(p, premigrationFiles(p.backups)[0]!, '--verify').exit).toBe(0);
+}, 30_000);
+
+/** The periodic backup Worker's body for `p`, current, backing up into the admitted configured folder. */
+async function periodicBackup(label: string, redirectTo: string | null) {
+  const { p, physical, config, destination } = boundState(label);
+  await upgraded(p, { config, destination });
+  let redirected = false;
+  const original = Database.prototype.exec;
+  const spy = spyOn(Database.prototype, 'exec').mockImplementation(function (this: Database, statement: string, ...rest: unknown[]) {
+    const result = (original as (...args: unknown[]) => ReturnType<typeof original>).call(this, statement, ...rest);
+    if (redirectTo && this.filename === p.path && statement.startsWith('PRAGMA busy_timeout') && !redirected) {
+      rmdirSync(p.stateDir); // between the Worker's open and the backup
+      symlinkSync(redirectTo, p.stateDir, 'junction');
+      redirected = true;
+    }
+    return result;
+  } as typeof original);
+  try {
+    const job = await runBackupJob({ jobId: `${label}-job`, protectedJobIds: [], config, project: {
+      dbPath: p.path, projectRoot: p.directory, sessionIndex: 7, force: true, vecAvailable: false, destination,
+    } });
+    return { p, physical, job, redirected };
+  } finally { spy.mockRestore(); }
+}
+
+test('R8-03 regression: the periodic Worker does not write another project\'s record when .state moves just after its open', async () => {
+  const q = project('r9-periodic-other', 'b');
+  const qBackup = await upgraded(q, { config: { ...rawConfig(), backupPath: join(q.directory, 'configured') } });
+  const qLocator = join(q.stateDir, 'backup-location.json'), qBefore = digest(qLocator);
+  const { p, job, redirected } = await periodicBackup('r9-periodic', q.stateDir);
+  try {
+    expect(redirected).toBe(true);
+    expect(job.project?.status).toBe('created');
+    expect(entry(job.project!.path!)).toBe('value-a');
+    expect(digest(qLocator)).toBe(qBefore);
+    expect(readdirSync(q.stateDir).filter(n => n.startsWith('backup-location.json.'))).toEqual([]);
+    expect(cli(q, basename(qBackup.path), '--verify').exit).toBe(0);
+  } finally { rmdirSync(p.stateDir); }
+}, 30_000);
+
+test('R8-03 control: the same periodic backup with .state left in place records this project\'s folder, on both builds', async () => {
+  const q = project('r9-periodic-control-other', 'b');
+  await upgraded(q);
+  const qLocator = join(q.stateDir, 'backup-location.json'), qBefore = digest(qLocator);
+  const { p, physical, job } = await periodicBackup('r9-periodic-control', null);
+  try {
+    expect(job.project?.status).toBe('created');
+    expect(readBackupLocation(p.directory)).toMatchObject({ folder: dirname(job.project!.path!), current: true });
+    expect(existsSync(join(physical, 'backup-location.json'))).toBe(true);
+    expect(digest(qLocator)).toBe(qBefore);
   } finally { rmdirSync(p.stateDir); }
 }, 30_000);

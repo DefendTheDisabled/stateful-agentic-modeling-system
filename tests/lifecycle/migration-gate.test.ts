@@ -29,7 +29,7 @@ import { FEDERATION_DDL, ensureFederationProjectsShape, openTargetDb } from '../
 import { assertNoUnbackedUpgrade } from '../../src/core/migration-gate.js';
 import { initializePlugin, registerDevRegistryPseudoProject, shutdownPlugin } from '../../src/plugin/index.js';
 import { bootstrapProject } from '../../src/migration/bootstrap.js';
-import { admittedBackupDestination, performBackup, readBackupLocation, setDirectorySyncForTests, type BackupStep } from '../../src/lifecycle/backup.js';
+import { admittedBackupDestination, performBackup, premigrationApprovalFor, readBackupLocation, recoveryIdentity, setDirectorySyncForTests, type BackupStep } from '../../src/lifecycle/backup.js';
 import { premigrationBackupConfig } from '../../src/lifecycle/premigration-backup.js';
 import { upgradeWithBackup, type UpgradeRequest } from '../../src/lifecycle/premigration-upgrade.js';
 import { canonicalStoragePath } from '../../src/host/v2/project-roots.js';
@@ -520,5 +520,74 @@ describe('every source caller of the migration runner classifies the file first'
     // A gate in an earlier function does not cover a later one.
     expect(ungated('\nfunction a(db) { migrationPlan(db); }\nfunction b(db) {\n  initializeProjectDatabase(db);\n}\n', 'x.ts'))
       .toEqual(['x.ts:4']);
+  });
+});
+
+describe('one recovery-identity resolver (round 9, reviews R8-01, R8-02)', () => {
+  const setUuid = (path: string, value: string | null) => {
+    const db = new Database(path);
+    try {
+      db.exec("DELETE FROM project_meta WHERE key = 'project_uuid'");
+      if (value !== null) db.query("INSERT INTO project_meta (key, value) VALUES ('project_uuid', ?)").run(value);
+    } finally { db.close(); }
+  };
+
+  test('a readable live database governs; the record is used only when the database is missing or unreadable', async () => {
+    const p = projectAt22('identity-live');
+    const outcome = await sequence(p);
+    expect(outcome.status).toBe('upgraded');
+    const own = one<{ value: string }>(p.dbPath, "SELECT value FROM project_meta WHERE key = 'project_uuid'").value;
+    expect(recoveryIdentity(p.project, p.dbPath)).toEqual({ uuid: own, basis: p.dbPath, conflict: null });
+    // Another project's database in its place: its own UUID governs, and the disagreement is named.
+    setUuid(p.dbPath, 'another-project-uuid');
+    const replaced = recoveryIdentity(p.project, p.dbPath);
+    expect(replaced.uuid).toBe('another-project-uuid');
+    expect(replaced.conflict).toContain(own);
+    // A readable database without a UUID is no identity, and the record is not adopted over it.
+    setUuid(p.dbPath, null);
+    const none = recoveryIdentity(p.project, p.dbPath);
+    expect(none.uuid).toBeNull();
+    expect(none.conflict).toContain(own);
+    // Unreadable, then missing: the record's UUID.
+    writeFileSync(p.dbPath, 'not a database');
+    expect(recoveryIdentity(p.project, p.dbPath)).toMatchObject({ uuid: own, conflict: null });
+    renameSync(p.dbPath, p.dbPath + '.parked');
+    expect(recoveryIdentity(p.project, p.dbPath)).toMatchObject({ uuid: own, conflict: null });
+  });
+
+  test('missing never equals missing: an approval without a UUID matches no project, and no project matches without one', async () => {
+    const p = projectAt22('identity-null');
+    const outcome = await sequence(p);
+    if (outcome.status !== 'upgraded') throw new Error(JSON.stringify(outcome));
+    const own = one<{ value: string }>(p.dbPath, "SELECT value FROM project_meta WHERE key = 'project_uuid'").value;
+    expect(premigrationApprovalFor(outcome.backup.path, own)).toHaveProperty('approval');
+    expect(premigrationApprovalFor(outcome.backup.path, null)).toHaveProperty('problem');
+    expect(premigrationApprovalFor(outcome.backup.path, '')).toHaveProperty('problem');
+    const approvalPath = outcome.backup.path + '.approval.json';
+    const approval = JSON.parse(readFileSync(approvalPath, 'utf8'));
+    writeFileSync(approvalPath, JSON.stringify({ ...approval, project_uuid: null }));
+    expect(premigrationApprovalFor(outcome.backup.path, null)).toHaveProperty('problem');
+    expect(premigrationApprovalFor(outcome.backup.path, own)).toHaveProperty('problem');
+  });
+
+  test('the sequence gives a database without a UUID one before its backup; the backup, approval and record carry it', async () => {
+    const p = projectAt22('identity-assign');
+    setUuid(p.dbPath, null);
+    const outcome = await sequence(p, { newProjectUuid: 'chosen-by-the-host' });
+    expect(outcome).toMatchObject({ status: 'upgraded', assignedProjectUuid: 'chosen-by-the-host' });
+    if (outcome.status !== 'upgraded') return;
+    expect(one<{ value: string }>(p.dbPath, "SELECT value FROM project_meta WHERE key = 'project_uuid'").value).toBe('chosen-by-the-host');
+    expect(JSON.parse(readFileSync(outcome.backup.path + '.approval.json', 'utf8')).project_uuid).toBe('chosen-by-the-host');
+    const copy = backupDatabase(p, outcome.backup.path);
+    expect(one<{ value: string }>(copy, "SELECT value FROM project_meta WHERE key = 'project_uuid'").value).toBe('chosen-by-the-host');
+    expect(highest(copy)).toBe(22);
+    expect(readBackupLocation(p.project)).toMatchObject({ projectUuid: 'chosen-by-the-host' });
+    // Control: a database with its UUID keeps it, and nothing is reported as given.
+    const kept = projectAt22('identity-kept');
+    const before = one<{ value: string }>(kept.dbPath, "SELECT value FROM project_meta WHERE key = 'project_uuid'").value;
+    const plain = await sequence(kept, { newProjectUuid: 'not-used' });
+    expect(plain.status).toBe('upgraded');
+    expect(plain).not.toHaveProperty('assignedProjectUuid');
+    expect(one<{ value: string }>(kept.dbPath, "SELECT value FROM project_meta WHERE key = 'project_uuid'").value).toBe(before);
   });
 });
