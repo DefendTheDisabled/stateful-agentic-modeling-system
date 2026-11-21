@@ -973,7 +973,7 @@ describe('CP-064 reduced test supervisor', () => {
     expect(existsSync(inherited)).toBe(false);
   });
 
-  test('AT-14 a Worker sees the roots passed at launch; a late assignment is the case the preload refuses', () => {
+  test('AT-14 a Worker sees the roots passed at launch; a late assignment is the case the preload refuses', async () => {
     const real = exactFixtureLayout('cp107-at14-real');
     const inherited = exactFixtureLayout('cp107-at14-inherited');
     const roots = (layout: IsolationLayout) => ({
@@ -985,27 +985,32 @@ describe('CP-064 reduced test supervisor', () => {
     const view = "Object.fromEntries(['XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME']"
       + '.map(key => [key, process.env[key] ?? null]))';
     const main = join(real.temp, 'echo-main.mjs');
-    writeFileSync(join(real.temp, 'echo-worker.mjs'), `globalThis.addEventListener('message', () => {});\npostMessage(${view});\n`);
+    writeFileSync(join(real.temp, 'echo-worker.mjs'), `globalThis.addEventListener('message', () => postMessage(${view}), { once: true });\n`);
     writeFileSync(main, [
       'if (process.env.SAMS_TEST_LATE_ROOTS) Object.assign(process.env, JSON.parse(process.env.SAMS_TEST_LATE_ROOTS));',
-      "const worker = new Worker(new URL('./echo-worker.mjs', import.meta.url).href);",
-      `worker.addEventListener('message', event => { console.log(JSON.stringify({ main: ${view}, worker: event.data })); process.exit(0); });`,
+      "const worker = new Worker(new URL('./echo-worker.mjs', import.meta.url).href, { ref: false });",
+      "const deadline = setTimeout(() => { throw new Error('Worker did not return its launch roots'); }, 8_000);",
+      `worker.addEventListener('message', event => { clearTimeout(deadline); console.log(JSON.stringify({ main: ${view}, worker: event.data })); }, { once: true });`,
+      'worker.postMessage(null);',
     ].join('\n'));
-    const echo = (launch: IsolationLayout, late?: IsolationLayout) => {
-      const run = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', main], {
-        cwd: ROOT, stdout: 'pipe', stderr: 'pipe', timeout: 20_000,
+    const echo = async (launch: IsolationLayout, late?: IsolationLayout) => {
+      const run = Bun.spawn([process.execPath, '--no-env-file', '--no-install', main], {
+        cwd: ROOT, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
         env: isolatedEnvironment(launch, late ? { SAMS_TEST_LATE_ROOTS: JSON.stringify(isolatedEnvironment(late)) } : {}),
       });
-      expect(run.exitCode, run.stderr.toString()).toBe(0);
-      return JSON.parse(run.stdout.toString());
+      const watchdog = setTimeout(() => run.kill(), 10_000);
+      try {
+        const [exit, stdout, stderr] = await Promise.all([run.exited, new Response(run.stdout).text(), new Response(run.stderr).text()]);
+        expect(exit, JSON.stringify({ signal: run.signalCode, stderr })).toBe(0);
+        return JSON.parse(stdout);
+      } finally { clearTimeout(watchdog); }
     };
-    expect(echo(real).worker).toEqual(roots(real)); // roots passed at launch reach the Worker
-    const late = echo(inherited, real); // launched with the inherited roots, then the real ones assigned
+    expect((await echo(real)).worker).toEqual(roots(real)); // roots passed at launch reach the Worker
+    const late = await echo(inherited, real); // launched with the inherited roots, then the real ones assigned
     expect(late.main).toEqual(roots(real)); // the main thread looks isolated
     expect([real.xdgConfigHome, inherited.xdgConfigHome]).toContain(late.worker.XDG_CONFIG_HOME);
     expect(late.worker).toEqual(roots(late.worker.XDG_CONFIG_HOME === real.xdgConfigHome ? real : inherited));
-    // The Windows 1.3.14 witness demonstrates why late repair cannot be trusted. Do not rely on late
-    // assignment in any Bun: 1.4.2 has observed both behaviours in different launch fixtures.
-    if (process.platform === 'win32' && Bun.version === '1.3.14') expect(late.worker).toEqual(roots(inherited));
-  });
+    // Both behaviours have been observed even on the same Bun across launch fixtures. Pin the
+    // launch-time invariant above, and use AT-13 to prove that a late-only repair is refused.
+  }, 25_000);
 });

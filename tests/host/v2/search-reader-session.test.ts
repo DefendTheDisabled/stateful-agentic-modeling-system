@@ -118,7 +118,8 @@ test('M2b T1/T5: local, named and all native tools match the service-thread cont
     expect(out.results.length).toBeGreaterThan(0);
     expect(out.results.every((r: { session_id: string }) => r.session_id !== 'withheld')).toBe(true);
     if (params.project === 'all') {
-      expect(out.words_only_projects).toEqual(['alpha', 'zeta']);
+      // The control already checks byte order above; registration enumeration need not be alphabetical.
+      expect([...out.words_only_projects].sort()).toEqual(['alpha', 'zeta']);
       expect(out.partial_failures.map((r: { project: string }) => r.project)).toEqual(['broken']);
     } else if (!params.project && !params.session_id) expect(out.results[0].match_type).toBe('both');
   }
