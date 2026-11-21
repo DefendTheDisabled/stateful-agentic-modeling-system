@@ -1980,7 +1980,9 @@ export function inspectLocalProjectIdentity(db: Database, projectPath: string, w
   const atReservedPath = workspaceRoot !== null
     && federationPathKey(projectPath) === federationPathKey(join(workspaceRoot, '_dev-registry'));
   if (atReservedPath) return reservedFolderIdentity(uuid, projectId);
-  if (fixedMarker && uuid === null) {
+  // Either stored shape of the fixed identity (the marker alone, or the fixed UUID) is the registry's; outside the
+  // selected reserved folder (or with dev_registry off, when no folder is reserved) it is never registered as ordinary.
+  if ((fixedMarker && uuid === null) || uuid === DEV_REGISTRY_PROJECT_ID) {
     return { kind: 'conflict', reason: 'The fixed registry identity was found outside the selected reserved folder; its metadata was left unchanged' };
   }
   return { kind: 'ordinary' };

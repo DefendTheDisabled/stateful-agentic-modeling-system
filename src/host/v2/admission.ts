@@ -78,9 +78,8 @@ export function admitStoredSchemas(project: string, config: SamsConfig, environm
     // That option grants this federation endpoint, not another project/storage root. Keep
     // project DBs, backups, the registry and remote targets under their own path checks.
     // Reopen this boundary if contained setup ever permits another selector to choose it.
-    // Release item L (K-06): the registry pseudo-project exists only where the home enables it.
     const registry = join(root, '_dev-registry');
-    if (config.dev_registry && existsSync(registry)) admitPath?.(join(registry, '.state', 'sams.db'));
+    if (existsSync(registry)) admitPath?.(join(registry, '.state', 'sams.db'));
   }
   admitDatabase(projectDb);
   if (root) admitDatabase(join(root, '.sams', 'federation.db'), true);

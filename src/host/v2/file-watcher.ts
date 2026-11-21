@@ -41,6 +41,12 @@ export function watchProjectFiles(project: string, scope: FileScope, events: Par
       }
     }
   };
+  const absence = (error: unknown) => ['ENOENT', 'ENOTDIR'].includes(String((error as NodeJS.ErrnoException).code));
+  // Release item L (K-13): what is at `name` now — null once it is gone, 'unknown' when it cannot be inspected.
+  const presentAt = (name: string): { dev: number; ino: number } | null | 'unknown' => {
+    try { const now = lstatSync(join(project, name)); return now.isDirectory() ? { dev: now.dev, ino: now.ino } : null; }
+    catch (error) { return absence(error) ? null : 'unknown'; }
+  };
   const refresh = (name: string, catchExisting: boolean) => {
     if (stopped || !name || name.includes('/') || name.includes('\\')) return;
     const previous = children.get(name);
@@ -53,7 +59,11 @@ export function watchProjectFiles(project: string, scope: FileScope, events: Par
       stat = lstatSync(join(project, name));
     } catch (error) {
       if (previous) { closeChild(name); events.removedDirectory(name); }
-      if (!['ENOENT', 'ENOTDIR'].includes(String((error as NodeJS.ErrnoException).code))) failed(name, error);
+      if (!absence(error)) {
+        failed(name, error);
+        // K-13: a watched subtree that is still there but cannot be inspected is now unwatched.
+        if (previous && !stopped) events.lost?.('child_inspect_failed');
+      }
       return;
     }
     if (previous?.dev === stat.dev && previous.ino === stat.ino) return;
@@ -65,14 +75,21 @@ export function watchProjectFiles(project: string, scope: FileScope, events: Par
       children.set(name, { watcher, dev: stat.dev, ino: stat.ino });
       watcher.on('error', error => {
         failed(name, error);
-        if (children.get(name)?.watcher === watcher) {
-          closeChild(name); events.removedDirectory(name);
-          // Release item L (K-13): nothing re-arms this subtree until a root event for it or the next start.
-          if (!stopped) events.lost?.('child_watch_error');
-        }
+        if (children.get(name)?.watcher !== watcher) return;
+        closeChild(name); events.removedDirectory(name);
+        if (stopped) return;
+        // K-13: a removal explains the error, and so does a replacement (its root event arms the new directory).
+        // A directory still there unchanged is unwatched until the next start: nothing re-arms it.
+        const now = presentAt(name);
+        if (now === null || (now !== 'unknown' && (now.dev !== stat.dev || now.ino !== stat.ino))) return;
+        events.lost?.('child_watch_error');
       });
       if (catchExisting) void catchUp(name).catch(error => failed(name, error));
-    } catch (error) { failed(name, error); if (!stopped) events.lost?.('child_watch_failed'); }
+    } catch (error) {
+      failed(name, error);
+      // K-13: a directory that vanished between its stat and the arm is a removal, not a loss.
+      if (!stopped && presentAt(name) !== null) events.lost?.('child_watch_failed');
+    }
   };
   const scanTopLevel = (catchExisting: boolean) => {
     for (const entry of readdirSync(project, { withFileTypes: true })) {
@@ -86,7 +103,8 @@ export function watchProjectFiles(project: string, scope: FileScope, events: Par
     // Bun 1.3 Windows reports only the old name of a renamed directory. Discover
     // its destination from that disappearance, not from a periodic project scan.
     if (event === 'rename' && known && !children.has(name)) {
-      try { scanTopLevel(true); } catch (error) { failed(project, error); }
+      // K-13: a failed rescan can leave the renamed directory's destination unwatched.
+      try { scanTopLevel(true); } catch (error) { failed(project, error); if (!stopped) events.lost?.('rename_rescan_failed'); }
     }
     events.changed(filename, event);
   });

@@ -7,7 +7,7 @@
  */
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { processFile, backfillFileEmbeddings } from '../../src/files/indexer.js';
 import { FileScope } from '../../src/files/scope.js';
@@ -101,7 +101,7 @@ describe('K-02 source-size admission', () => {
 
   test('old chunks of a file that grows over the limit are hidden, not deleted: no search arm, claim or coverage', async () => {
     if (!vecAvailable) throw new Error('K-02 hidden-chunk test requires sqlite-vec');
-    const { claimablePendingFileCount } = await import('../../src/core/file-layout-schema.js') as Record<string, any>;
+    const { claimablePendingFileCount, FILE_VALID_SPAN_SQL } = await import('../../src/core/file-layout-schema.js') as Record<string, any>;
     expect(typeof claimablePendingFileCount).toBe('function');
     writeFileSync(join(root, 'big.md'), '# Big\nalpha quagga\n');
     writeFileSync(join(root, 'other.md'), '# Other\nbeta quagga\n');
@@ -136,7 +136,7 @@ describe('K-02 source-size admission', () => {
     expect(claimablePendingFileCount(db)).toBe(1);
     // Oracle: the backfill claim's own row predicate, written as the direct join the cheap form replaces.
     const direct = () => db.query<{ n: number }, []>(`SELECT count(*) AS n FROM project_files WHERE embedding_status='pending'
-      AND source_start_utf16 IS NOT NULL AND source_end_utf16 IS NOT NULL AND file_id IN (SELECT id FROM project_file_manifest
+      AND ${FILE_VALID_SPAN_SQL} AND file_id IN (SELECT id FROM project_file_manifest
       WHERE layout_version=2 AND scope_generation=(SELECT json_extract(value,'$.scope_generation') FROM project_meta
       WHERE key='file_index_source_state'))`).get()!.n;
     expect(claimablePendingFileCount(db)).toBe(direct());
@@ -148,6 +148,20 @@ describe('K-02 source-size admission', () => {
     expect(embeddingDrainWork(db, provider).files).toBe(0);
     expect(claimablePendingFileCount(db)).toBe(direct());
     expect(fileSourceState(db)).toMatchObject({ state: 'ready', oversize_files: 1, exception_files: 0, exception_bound_ok: true });
+    // The other non-current shapes: a stale scope generation (still layout 2) and a manifest downgraded by its guard
+    // trigger after a chunk lost its span; a current file is the control.
+    for (const name of ['stale.md', 'edited.md', 'fresh.md']) {
+      writeFileSync(join(root, name), `# ${name}\ngamma kiwi ${name}\n`);
+      expect(run(name).outcome).toBe('indexed');
+    }
+    db.query(`UPDATE project_file_manifest SET scope_generation=scope_generation+1, source_revision=source_revision+1
+      WHERE file_path='stale.md'`).run();
+    expect(manifest('stale.md')!.layout_version).toBe(2);
+    db.query('UPDATE project_files SET source_start_utf16=NULL, source_end_utf16=NULL WHERE id=?').run(chunkIds('edited.md')[0]!);
+    expect(manifest('edited.md')!.layout_version).toBe(0);
+    expect(direct()).toBe(chunkIds('fresh.md').length);
+    expect(claimablePendingFileCount(db)).toBe(direct());
+    for (const name of ['stale.md', 'edited.md', 'fresh.md']) db.query('DELETE FROM project_files WHERE file_id=?').run(manifest(name)!.id);
     // Without a source receipt nothing is claimable, and nothing is counted.
     db.query("UPDATE project_files SET embedding_status='pending' WHERE id=?").run(otherChunk!);
     expect(claimablePendingFileCount(db)).toBe(1);
@@ -185,6 +199,49 @@ describe('K-02 source-size admission', () => {
     const tighter = new FileScope({ file_index_max_bytes: LIMIT - 16384 });
     expect((await planFileSourceReconciliation(db, root, lowered)).paths).toEqual(['big.md']);
     expect((await planFileSourceReconciliation(db, root, tighter)).paths).toEqual(['big.md', 'mid.md']);
+  });
+
+  // Review L-02.1: a decode error kept the earlier certified chunks; under a lowered limit it must not stay terminal.
+  test('the planner re-queues an unchanged decode error once the file is over the limit; the omission then hides its kept chunks', async () => {
+    writeFileSync(join(root, 'bad.md'), '# Bad\nalpha quagga\n');
+    expect(run('bad.md').outcome).toBe('indexed');
+    const kept = chunkIds('bad.md');
+    writeFileSync(join(root, 'bad.md'), `# Bad\n${'x'.repeat(80 * 1024)}\0\n`); // under LIMIT, over the 64 KiB floor
+    expect(run('bad.md').outcome).toBe('error');
+    expect(JSON.parse(manifest('bad.md')!.error_message!).kind).toBe('decode');
+    expect(chunkIds('bad.md')).toEqual(kept);
+    expect((await planFileSourceReconciliation(db, root, scope)).paths).toEqual([]); // within the limit: terminal (control)
+    const tighter = new FileScope({ file_index_max_bytes: 64 * 1024 });
+    expect((await planFileSourceReconciliation(db, root, tighter)).paths).toEqual(['bad.md']);
+    expect(run('bad.md', {}, tighter).outcome).toBe('error');
+    expect(manifest('bad.md')!.layout_version).toBe(0);
+    expect(JSON.parse(manifest('bad.md')!.error_message!).kind).toBe('size');
+    expect(chunkIds('bad.md')).toEqual(kept); // hidden, not deleted
+  });
+
+  // Review L-02.1: an omission keeps the last indexed stat in file_mtime/file_size; a file restored with exactly that stat
+  // must still be re-admitted by the rename reconcile, which compares the stat the omission recorded instead.
+  test('the directory reconcile queues an omitted file restored with its earlier stat, and skips an unchanged omission', async () => {
+    const { FileWatcher } = await import('../../src/files/watcher.js');
+    const seconds = 1_760_000_000;
+    const at = (name: string, text: string, s: number) => { writeFileSync(join(root, name), text); utimesSync(join(root, name), s, s); };
+    at('r.md', '# R\nrestored text\n', seconds);
+    at('big.md', big('alpha'), seconds);
+    expect(run('r.md').outcome).toBe('indexed');
+    expect(run('big.md').outcome).toBe('error');
+    at('r.md', big('beta'), seconds + 60);
+    expect(run('r.md').outcome).toBe('error');
+    at('r.md', '# R\nrestored text\n', seconds); // the backup restore: the earlier good stat exactly
+    const watcher = new FileWatcher({ db, projectPath: root, excludePatterns: [], includePatterns: ['**/*.md'], codeExtensions: [],
+      debounceMs: 1, embeddingProvider: null, categorySuffixes: {}, authorityPatterns: {}, renameReconcile: true, scope });
+    try {
+      (watcher as unknown as { handleEvent(n: string, t?: string): void }).handleEvent('.r.md.tmp', 'rename');
+      await Bun.sleep(5);
+      watcher.processQuietFiles();
+      expect(watcher.lastReconcileTick.directories).toBe(1);
+      const queued = [...(watcher as unknown as { dirtyFiles: Map<string, unknown> }).dirtyFiles.keys()];
+      expect(queued).toEqual(['r.md']); // big.md is unchanged and still over the limit
+    } finally { watcher.stop(); }
   });
 
   test('file_index_max_bytes defaults to 4 MiB, is clamped, and is home-owned when the home contains its projects', () => {

@@ -111,6 +111,8 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttemp
   try {
     // Run initial filesystem scan to populate manifest
     const scope = new FileScope(config);
+    // K-13: a loss recorded before this plan is caught up by it; one recorded later is not this start's to clear.
+    const priorLoss = readFileSourceReceipt(db)?.watch;
     const plan = await planFileSourceReconciliation(db, projectPath, scope, { signal, familyOps: deps.familyOps });
     if (plan.root_failed) throw new Error('CP111_ROOT_ENUMERATION_FAILED');
     samsDebug.info('files', 'Initial file scan complete', {
@@ -182,6 +184,7 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttemp
     // (no FK cascade). Unconditional: one cheap SELECT…NOT IN, returns 0 when clean.
     const cleanup = cleanupFileSourceFamilies(db, deps.familyOps);
     if (!watcher.policyMismatch && readFileSourceReceipt(db)?.state === 'reconciling') publishFileSourceReady(db, plan.producer);
+    if (!watcher.policyMismatch) watcher.settleStartupWatch(plan.producer, priorLoss);
     if (cleanup.removed > 0) {
       samsDebug.info('files', 'Startup vec0 orphan drain', { removed: cleanup.removed });
     }

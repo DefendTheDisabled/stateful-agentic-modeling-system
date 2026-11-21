@@ -31,9 +31,9 @@ import {
 } from '../constants.js';
 import type { OwnedRun } from '../host/v2/activation.js';
 import { listDirectoryCandidates } from './manifest.js';
-import { processFile, backfillFileEmbeddings, removeIndexedFile, type FileSourceFamilyOps, type FileManifestSnapshot } from './indexer.js';
+import { processFile, backfillFileEmbeddings, removeIndexedFile, fileSizeOmission, type FileSourceFamilyOps, type FileManifestSnapshot } from './indexer.js';
 import { FileScope } from './scope.js';
-import { readFileSourceReceipt, attachFileProducer, markFileWatchLost, clearFileWatchLost } from './source-state.js';
+import { readFileSourceReceipt, attachFileProducer, markFileWatchLost, clearFileWatchLost, type FileProducerToken } from './source-state.js';
 import { claimablePendingFileCount } from '../core/file-layout-schema.js';
 
 /** Optional host watcher; the default remains the standalone/v1 recursive fs.watch. */
@@ -94,6 +94,9 @@ export class FileWatcher {
   private stalePolicy = false;
   /** K-13: why live updates stopped, once they have; null while the watch is live. */
   private lostReason: string | null = null;
+  private lostSince: string | null = null;
+  /** K-13: the loss recorded before this start, cleared once startup work has settled with this watch live. */
+  private startupClear: { producer: FileProducerToken; loss: { since: string; reason: string } } | null = null;
   private receiptRetry: ReturnType<typeof setTimeout> | null = null;
 
   constructor(opts: {
@@ -171,20 +174,34 @@ export class FileWatcher {
       this.watchLost('watch_start_failed');
       return;
     }
-    // K-13: this start follows the startup reconcile, so an earlier run's recorded loss is caught up.
-    if (!this.lostReason) this.writeWatchReceipt('clear');
   }
 
-  /** K-13: true once live updates stopped (test/diagnostic observability). */
-  get watchLostReason(): string | null { return this.lostReason; }
+  /**
+   * K-13: called by startup once its queued work is flushed and published. An earlier run's recorded loss is cleared
+   * only while this watch is still live with no loss of its own, and only after every queued startup file has been
+   * processed (a busy retry keeps it queued; the 5 s tick clears afterwards).
+   */
+  settleStartupWatch(producer: FileProducerToken, loss: { since: string; reason: string } | null | undefined): void {
+    if (this.stopped || this.lostReason || !loss) return;
+    this.startupClear = { producer, loss: { since: loss.since, reason: loss.reason } };
+    this.clearIfSettled();
+  }
+
+  private clearIfSettled(): void {
+    if (!this.startupClear || this.stopped || this.lostReason || this.dirtyFiles.size > 0 || this.processing) return;
+    this.writeWatchReceipt('clear');
+  }
 
   /**
    * K-13: live updates stopped. Coverage is disclosed through the file-source receipt (file_search's
    * incomplete_source and watch_lost); readiness is unchanged and nothing re-arms until the next start.
+   * The receipt write retries briefly on a busy database (30 × 1 s), then only logs: persistence is bounded,
+   * best-effort, and carries the time the loss was seen.
    */
   private watchLost(reason: string): void {
     if (this.stopped || this.lostReason) return;
-    this.lostReason = reason;
+    this.lostReason = reason; this.lostSince = new Date().toISOString();
+    this.startupClear = null;
     samsDebug.warn('watcher', 'File watch lost; edits are not indexed until the next start', { reason });
     this.writeWatchReceipt('lost');
   }
@@ -192,9 +209,10 @@ export class FileWatcher {
   private writeWatchReceipt(kind: 'lost' | 'clear', attempt = 0): void {
     if (this.receiptRetry) { clearTimeout(this.receiptRetry); this.receiptRetry = null; }
     if (this.stopped) return;
+    if (kind === 'clear' && (this.lostReason || !this.startupClear)) return; // a loss since then: nothing to clear
     try {
-      if (kind === 'lost') markFileWatchLost(this.db, this.lostReason ?? 'unknown');
-      else clearFileWatchLost(this.db);
+      if (kind === 'lost') markFileWatchLost(this.db, this.lostReason ?? 'unknown', this.lostSince ?? undefined);
+      else { clearFileWatchLost(this.db, this.startupClear!.producer, this.startupClear!.loss); this.startupClear = null; }
     } catch (error) {
       if (!isSqliteBusy(error) || attempt >= WATCH_RECEIPT_RETRIES) {
         samsDebug.warn('watcher', 'File watch receipt not written', { kind, code: isSqliteBusy(error) ? 'SQLITE_BUSY' : 'source_receipt_error' });
@@ -257,6 +275,7 @@ export class FileWatcher {
   processQuietFiles(): void {
     if (this.stopped || this.stalePolicy) return;
     if (this.policyMismatch) { this.stalePolicy = true; return; }
+    this.clearIfSettled(); // K-13: a startup clear that waited for a busy retry
     // Native directory handles can close before the removed subtree emits its leaf events.
     // Expand only those event-named prefixes, never a periodic filesystem scan.
     for (const [prefix, changedAt] of this.removedDirectories) {
@@ -522,13 +541,18 @@ export class FileWatcher {
     const present = new Set(candidates);
     // Both statements are finalized here, error paths included: an unfinalized bun:sqlite
     // statement keeps its native resources (and, on Windows, the database file) until GC.
-    const rowFor = this.db.prepare('SELECT file_mtime, file_size FROM project_file_manifest WHERE file_path = ?');
+    const rowFor = this.db.prepare('SELECT file_mtime, file_size, index_status, error_message FROM project_file_manifest WHERE file_path = ?');
+    const limit = this.scope.config.file_index_max_bytes;
     try {
       for (const relPath of candidates) {
         let stat: { mtimeMs: number; size: number };
         try { stat = statSync(join(this.projectPath, relPath)); } catch { continue; }
-        const row = rowFor.get(relPath) as { file_mtime: number; file_size: number } | null;
-        if (row && row.file_mtime === stat.mtimeMs / 1000 && row.file_size === stat.size) continue;
+        const row = rowFor.get(relPath) as { file_mtime: number; file_size: number; index_status: string; error_message: string | null } | null;
+        // K-02: a size omission keeps the last indexed stat, so it is compared with the stat it recorded instead.
+        const omission = fileSizeOmission(row);
+        if (omission) {
+          if (omission.stat[0] === stat.mtimeMs && omission.stat[1] === stat.size && stat.size > limit) continue;
+        } else if (row && row.file_mtime === stat.mtimeMs / 1000 && row.file_size === stat.size) continue;
         if (!this.dirtyFiles.has(relPath)) this.queueFile(relPath);
       }
     } finally {

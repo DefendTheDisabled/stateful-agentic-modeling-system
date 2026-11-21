@@ -139,8 +139,10 @@ export async function planFileSourceReconciliation(db: Database, projectPath: st
           && error.revision === current.source_revision && Array.isArray(error.stat);
         if (terminal) {
           const stat = statSync(join(projectPath, path));
-          // An omitted file is re-admitted once it changes or the limit rises above its size.
-          terminal = error.stat[0] === stat.mtimeMs && error.stat[1] === stat.size && (error.kind !== 'size' || stat.size > limit);
+          // An omitted file is re-admitted once it changes or the limit rises above its size. A decode or processing
+          // error stays terminal only while the file is within the limit: over it, processFile records the omission.
+          terminal = error.stat[0] === stat.mtimeMs && error.stat[1] === stat.size
+            && (error.kind === 'size' ? stat.size > limit : stat.size <= limit);
         }
       } catch { terminal = false; }
     }

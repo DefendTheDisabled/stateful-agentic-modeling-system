@@ -285,23 +285,28 @@ export function failFileSourceRun(db: Database, token: FileProducerToken, reason
  * K-13: record that live file updates stopped. Keeps the first loss's time; readiness and generations are untouched
  * (a 'pending' reset would make the next writer start a new generation). False when there is no receipt yet.
  */
-export function markFileWatchLost(db: Database, reason: string): boolean {
+export function markFileWatchLost(db: Database, reason: string, since = new Date().toISOString()): boolean {
   return fileWrite(db, () => {
     const previous = readFileSourceReceipt(db);
     if (!previous) return false;
     if (previous.watch?.state === 'lost') return true;
-    saveReceipt(db, { ...previous, watch: { state: 'lost', since: new Date().toISOString(), reason } });
+    saveReceipt(db, { ...previous, watch: { state: 'lost', since, reason } });
     return true;
   });
 }
 
-/** K-13: a live watcher started after the startup reconcile; reads nothing else and writes only when a loss is recorded. */
-export function clearFileWatchLost(db: Database): void {
-  if (!readFileSourceReceipt(db)?.watch) return;
+/**
+ * K-13: clear the loss a start has caught up — only that record (same time and reason), and only while the
+ * starting producer still owns the receipt. Reads nothing else; writes only when that loss is still recorded.
+ */
+export function clearFileWatchLost(db: Database, token: FileProducerToken, loss: { since: string; reason: string }): void {
+  const matches = (receipt: FileSourceReceipt | null) => sameToken(receipt, token)
+    && receipt!.watch?.since === loss.since && receipt!.watch?.reason === loss.reason;
+  if (!matches(readFileSourceReceipt(db))) return;
   fileWrite(db, () => {
     const previous = readFileSourceReceipt(db);
-    if (!previous?.watch) return;
-    const { watch: _cleared, ...rest } = previous;
+    if (!matches(previous)) return;
+    const { watch: _cleared, ...rest } = previous!;
     saveReceipt(db, rest);
   });
 }

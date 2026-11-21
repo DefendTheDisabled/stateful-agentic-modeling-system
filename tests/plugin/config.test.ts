@@ -1020,9 +1020,10 @@ describe('CP-stm-111 §2.3 — file_scope_exclude_patterns (UNION) and file_scop
     return resolveConfig(projectDir, environment);
   }
 
-  test('no sams.json value: the 17 compiled soft exclusions and no allows, as copies of the constants', () => {
+  // Release item L (K-06): 15 since the two DTD globs (tui-captures, evidence/oc-migrations runs) moved to DTD's home.
+  test('no sams.json value: the 15 compiled soft exclusions and no allows, as copies of the constants', () => {
     const config = resolveLayers({});
-    expect(DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS).toHaveLength(17);
+    expect(DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS).toHaveLength(15);
     expect(config.file_scope_exclude_patterns).toEqual([...DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS]);
     expect(config.file_scope_allow_patterns).toEqual([...DEFAULT_FILE_SCOPE_ALLOW_PATTERNS]);
     expect(config.file_scope_allow_patterns).toEqual([]);

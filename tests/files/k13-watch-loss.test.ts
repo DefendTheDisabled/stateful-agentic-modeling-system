@@ -64,11 +64,51 @@ test('K-13 v2 watch: a root error, a child error and a failed child arm report a
   } finally { owned?.close(); control?.close(); handles.restore(); }
 });
 
-function startup(db: ReturnType<typeof createTestDb>['db'], project: string, watchFiles?: FileWatchFactory) {
+// Review L-13.1: confusable orders. An error that arrives before its directory's removal event is a removal; an armed
+// directory that is still there but cannot be inspected, or a failed rename rescan, leaves a subtree unwatched.
+test('K-13 v2 watch: an uninspectable armed child and a failed rename rescan are losses; an error before its removal event is not', async () => {
+  const directory = createIsolatedTestDir('k13-order-');
+  for (const name of ['docs', 'gone', 'moved']) fs.mkdirSync(join(directory, name));
+  const scope = new FileScope({ file_include_patterns: ['**/*.md'] });
+  const handles = countHandles(), lost: string[] = [];
+  const watcherAt = (path: string) => handles.opened.find(item => item.path === normalize(path))!.watcher;
+  let owned: ReturnType<typeof watchProjectFiles> | undefined;
+  try {
+    owned = watchProjectFiles(directory, scope, { changed() {}, removedDirectory() {}, lost: reason => lost.push(reason) });
+    const gone = watcherAt(join(directory, 'gone'));
+    fs.rmSync(join(directory, 'gone'), { recursive: true });
+    gone.emit('error', new Error('synthetic: the handle of a directory just removed')); // before the root event arrives
+    expect(lost).toEqual([]);
+    const realLstat = fs.lstatSync;
+    const lstat = spyOn(fs, 'lstatSync').mockImplementation(((path: fs.PathLike, ...rest: unknown[]) => {
+      if (normalize(String(path)) === normalize(join(directory, 'docs'))) throw Object.assign(new Error('synthetic EACCES'), { code: 'EACCES' });
+      return (realLstat as (...values: unknown[]) => fs.Stats)(path, ...rest);
+    }) as typeof fs.lstatSync);
+    // A real root event for 'docs' (its times change) makes the root re-inspect it; Bun's listener is not an emitter event.
+    try {
+      fs.utimesSync(join(directory, 'docs'), new Date(), new Date(Date.now() - 60_000));
+      await until(() => lost.length > 0);
+    } finally { lstat.mockRestore(); }
+    expect(lost).toEqual(['child_inspect_failed']);
+    const realReaddir = fs.readdirSync;
+    const readdir = spyOn(fs, 'readdirSync').mockImplementation(((path: fs.PathLike, ...rest: unknown[]) => {
+      if (normalize(String(path)) === normalize(directory)) throw Object.assign(new Error('synthetic EMFILE'), { code: 'EMFILE' });
+      return (realReaddir as (...values: unknown[]) => unknown)(path, ...rest);
+    }) as typeof fs.readdirSync);
+    try {
+      fs.rmSync(join(directory, 'moved'), { recursive: true }); // a known directory disappears: the rename rescan runs
+      await until(() => lost.length > 1);
+    } finally { readdir.mockRestore(); }
+    expect(lost).toEqual(['child_inspect_failed', 'rename_rescan_failed']);
+  } finally { owned?.close(); handles.restore(); }
+});
+
+function startup(db: ReturnType<typeof createTestDb>['db'], project: string, watchFiles?: FileWatchFactory,
+  extra: Partial<Parameters<typeof runFileIndexStartup>[0]> = {}) {
   const abort = new AbortController(), owner = createOwnerToken('k13');
   let watcher: FileWatcher | null = null;
   const done = runFileIndexStartup({ db, projectPath: project, config: { ...CONFIG_DEFAULTS, file_include_patterns: ['**/*.md'] },
-    embeddingProvider: null, vecAvailable: false, signal: abort.signal, owner, watchFiles, setWatcher: value => { watcher = value; } });
+    embeddingProvider: null, vecAvailable: false, signal: abort.signal, owner, watchFiles, setWatcher: value => { watcher = value; }, ...extra });
   return { done, watcher: () => watcher as FileWatcher | null,
     stop() { abort.abort(); (watcher as FileWatcher | null)?.stop(); releaseSingleFlightOwner(owner); } };
 }
@@ -124,4 +164,59 @@ test('K-13: a watcher that fails to start, or a standalone recursive watch that 
     expect(() => recursive.watcher.emit('error', new Error('synthetic standalone'))).not.toThrow();
     expect(readFileSourceReceipt(db)!.watch).toMatchObject({ state: 'lost', reason: 'watch_error' });
   } finally { standalone.stop(); handles.restore(); db.close(); }
+});
+
+// Review L-13.2: a live handle does not prove the start caught up. The earlier loss stays disclosed until startup's
+// queued work is processed and published; a loss during startup is kept; a newer loss record is never cleared.
+test('K-13: an earlier loss stays disclosed until the start has caught up, and only that loss is cleared', async () => {
+  const project = createIsolatedTestDir('k13-settle-'), { db } = createTestDb();
+  fs.writeFileSync(join(project, 'a.md'), '# A\nfirst\n');
+  let events!: Parameters<FileWatchFactory>[2];
+  const capture: FileWatchFactory = (_p, _s, callbacks) => { events = callbacks; return fakeRoot(); };
+  const first = startup(db, project, capture);
+  try { expect(await first.done).toBe('completed'); events.lost!('root_watch_error'); } finally { first.stop(); }
+  const loss = readFileSourceReceipt(db)!.watch;
+  fs.writeFileSync(join(project, 'a.md'), '# A\nsecond, edited while unwatched\n'); // offline edit, queued by the plan
+  let atStart: unknown;
+  const second = startup(db, project, () => fakeRoot(), { yieldTurn: async point => {
+    if (point === 'after_watcher_start') atStart = { watch: readFileSourceReceipt(db)?.watch, incomplete: fileSourceReadContext(db).qualification.incomplete_source };
+  } });
+  try {
+    expect(await second.done).toBe('completed');
+    expect(atStart).toEqual({ watch: loss, incomplete: true }); // the edit is not indexed yet: still disclosed
+    expect(readFileSourceReceipt(db)!.watch).toBeUndefined(); // settled: cleared
+  } finally { second.stop(); }
+  // A loss recorded during startup is this run's own: kept.
+  const third = startup(db, project, capture, { yieldTurn: async point => { if (point === 'after_watcher_start') events.lost!('child_watch_error'); } });
+  try {
+    expect(await third.done).toBe('completed');
+    expect(readFileSourceReceipt(db)!.watch).toMatchObject({ state: 'lost', reason: 'child_watch_error' });
+  } finally { third.stop(); }
+  // A start that catches up one loss leaves a different (newer) record alone.
+  const fourth = startup(db, project, () => fakeRoot(), { yieldTurn: async point => {
+    if (point === 'after_flush') db.query(`UPDATE project_meta SET value=json_set(value,'$.watch.since','2099-01-01T00:00:00.000Z')
+      WHERE key='file_index_source_state'`).run();
+  } });
+  try {
+    expect(await fourth.done).toBe('completed');
+    expect(readFileSourceReceipt(db)!.watch).toMatchObject({ state: 'lost', since: '2099-01-01T00:00:00.000Z' });
+  } finally { fourth.stop(); }
+  db.close();
+});
+
+test('K-13: a startup clear waits for queued files, then the watcher tick clears it', async () => {
+  const project = createIsolatedTestDir('k13-wait-'), { db } = createTestDb();
+  fs.writeFileSync(join(project, 'a.md'), '# A\n');
+  let events!: Parameters<FileWatchFactory>[2];
+  const first = startup(db, project, (_p, _s, callbacks) => { events = callbacks; return fakeRoot(); });
+  try { expect(await first.done).toBe('completed'); events.lost!('root_watch_error'); } finally { first.stop(); }
+  // A file still queued when startup settles, as a busy retry would leave it.
+  const second: ReturnType<typeof startup> = startup(db, project, () => fakeRoot(), { yieldTurn: async point => {
+    if (point === 'after_flush') second.watcher()!.queueFile('a.md');
+  } });
+  try {
+    expect(await second.done).toBe('completed');
+    expect(readFileSourceReceipt(db)!.watch).toMatchObject({ reason: 'root_watch_error' });
+    await until(() => { second.watcher()!.processQuietFiles(); return !readFileSourceReceipt(db)!.watch; }, 10_000);
+  } finally { second.stop(); db.close(); }
 });

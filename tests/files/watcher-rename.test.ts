@@ -256,10 +256,11 @@ describe('CP-stm-092 P3: the reconcile itself (any platform)', () => {
     const dbPath = join(dir, 'manifest.db');
     const fileDb = new Database(dbPath);
     try {
-      fileDb.exec('PRAGMA journal_mode = WAL; CREATE TABLE project_file_manifest (file_path TEXT PRIMARY KEY, file_mtime REAL, file_size INTEGER)');
+      fileDb.exec(`PRAGMA journal_mode = WAL; CREATE TABLE project_file_manifest (file_path TEXT PRIMARY KEY, file_mtime REAL, file_size INTEGER,
+        index_status TEXT DEFAULT 'indexed', error_message TEXT)`);
       writeFileSync(join(project, 'same.md'), 'unchanged');
       const st = statSync(join(project, 'same.md'));
-      fileDb.exec(`INSERT INTO project_file_manifest VALUES ('same.md', ${st.mtimeMs / 1000}, ${st.size})`);
+      fileDb.exec(`INSERT INTO project_file_manifest(file_path,file_mtime,file_size) VALUES ('same.md', ${st.mtimeMs / 1000}, ${st.size})`);
       const watcher = new FileWatcher({
         db: fileDb, projectPath: project, excludePatterns: [], includePatterns: ['**/*.md'], codeExtensions: [],
         debounceMs: 1, embeddingProvider: null, categorySuffixes: {}, authorityPatterns: {}, renameReconcile: true,

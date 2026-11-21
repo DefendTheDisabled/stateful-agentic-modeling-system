@@ -141,4 +141,32 @@ describe('K-06 registry pseudo-project is opt-in', () => {
     expect(local.project_id).not.toBe(DEV_REGISTRY_PROJECT_ID);
     expect(registryRow(ws)).toBeNull();
   });
+
+  // Review L-06.1: either stored shape of the fixed identity is refused as an ordinary registration while off.
+  test('off: an existing registry database in either fixed-ID shape is not registered; on, both register as the registry', () => {
+    for (const shape of ['marker', 'uuid'] as const) {
+      const ws = createIsolatedTestDir(`k06-ws-${shape}-`), registry = join(ws, '_dev-registry');
+      mkdirSync(registry); openFederation(ws).close();
+      const toggle = (on: boolean) => writeFileSync(join(registry, 'sams.json'), JSON.stringify({ dev_registry: on }));
+      const dropRow = () => { const f = new Database(join(ws, '.sams', 'federation.db'));
+        try { f.query('DELETE FROM projects WHERE id = ?').run(DEV_REGISTRY_PROJECT_ID); } finally { f.close(); } };
+      toggle(true); start(registry, ws); shutdownPlugin(state!); state = null; // the enabled registry writes the marker
+      expect(registryRow(ws)).toMatchObject({ id: DEV_REGISTRY_PROJECT_ID });
+      if (shape === 'uuid') {
+        const local = new Database(join(registry, '.state', 'sams.db'));
+        try { local.query("INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('project_uuid', ?, datetime('now'))").run(DEV_REGISTRY_PROJECT_ID); }
+        finally { local.close(); }
+      }
+      dropRow();
+      const identity = () => { const m = meta(registry); return { uuid: m.project_uuid, id: m.project_id, name: m.project_name }; };
+      const before = identity();
+      expect(shape === 'uuid' ? before.uuid : before.id).toBe(DEV_REGISTRY_PROJECT_ID);
+      toggle(false); start(registry, ws); shutdownPlugin(state!); state = null;
+      expect(registryRow(ws)).toBeNull();
+      expect(identity()).toEqual(before); // identity bytes untouched; no ordinary UUID added
+      toggle(true); start(registry, ws);
+      expect(registryRow(ws)).toMatchObject({ id: DEV_REGISTRY_PROJECT_ID, path: registry });
+      shutdownPlugin(state!); state = null;
+    }
+  });
 });

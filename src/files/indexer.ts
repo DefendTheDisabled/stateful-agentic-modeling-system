@@ -77,7 +77,7 @@ export interface ProcessFileOptions {
   /** Deterministic CAS/rollback test seam; runs after observation, before the transaction. */
   beforeCommit?: () => void;
   /** Test seam for the source read; receives the limit and may return more bytes than it, as a grown file would. */
-  readBytes?: (path: string, maxBytes: number) => Buffer;
+  readBytes?: (path: string, maxBytes: number, expectedBytes: number) => Buffer;
   /** Test/diagnostic seam; consumers must not persist raw source in error messages. */
   onError?: (error: unknown) => void;
 }
@@ -179,21 +179,26 @@ export function removeIndexedFileWithCounts(db: Database, path: string, token?: 
 
 /**
  * Read at most maxBytes+1 bytes. A result longer than maxBytes means the file is over the limit, even if it grew
- * after the caller's stat; the caller never holds more than one limit's worth of a file it will not index.
+ * after the caller's stat. One buffer sized from the caller's stat (plus a byte to see growth) serves the common
+ * case; only a file that grows while being read widens it, still within maxBytes+1. The limit bounds input bytes,
+ * not parse latency or heap.
  */
-export function readSourceBytes(path: string, maxBytes: number): Buffer {
+export function readSourceBytes(path: string, maxBytes: number, expectedBytes = 0): Buffer {
   const fd = openSync(path, 'r');
   try {
-    const cap = maxBytes + 1, parts: Buffer[] = [];
+    const cap = maxBytes + 1;
+    let buffer = Buffer.allocUnsafe(Math.min(cap, Math.max(1, expectedBytes + 1)));
     let total = 0;
     while (total < cap) {
-      const part = Buffer.allocUnsafe(Math.min(cap - total, 1 << 20));
-      const read = readSync(fd, part, 0, part.length, null);
+      if (total === buffer.length) {
+        const wider = Buffer.allocUnsafe(Math.min(cap, Math.max(buffer.length * 2, total + (1 << 16))));
+        buffer.copy(wider, 0, 0, total); buffer = wider;
+      }
+      const read = readSync(fd, buffer, total, buffer.length - total, null);
       if (read === 0) break;
-      parts.push(read === part.length ? part : part.subarray(0, read));
       total += read;
     }
-    return parts.length === 1 ? parts[0]! : Buffer.concat(parts, total);
+    return buffer.subarray(0, total);
   } finally { closeSync(fd); }
 }
 
@@ -273,7 +278,7 @@ export function processFile(
     const certified = captured?.layout_version === FILE_INDEX_LAYOUT_VERSION && captured.scope_generation === token.scope_generation
       && captured.parser_type === parser && captured.file_category === category && captured.write_authority === authority;
     if (certified && captured!.index_status === 'indexed' && captured!.file_mtime === before.mtimeMs / 1000 && captured!.file_size === before.size) return result('unchanged');
-    const bytes = (options.readBytes ?? readSourceBytes)(absPath, limit);
+    const bytes = (options.readBytes ?? readSourceBytes)(absPath, limit, before.size);
     if (bytes.length > limit) {
       const grown = statSync(absPath);
       return grown.size > limit ? omit(grown) : result('retry');

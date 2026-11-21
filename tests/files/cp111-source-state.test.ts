@@ -131,7 +131,16 @@ describe('CP111 policy is explicit, reversible and model/root-free', () => {
   test('defaults discriminate authored/report/first-party from raw and transport', () => {
     const s = new FileScope();
     for (const path of ['sams/docs/guide.md', 'Artifacts_Agents/evidence/a/report.md', 'stdout-guide.md', 'mystdoutnotes.txt']) expect(s.classify(path).selected).toBeTrue();
-    for (const path of ['a/raw/report.md', 'x/test-output.txt', 'build_stdout.txt', 'x/evidence/cp/runs/1/a.txt']) expect(s.classify(path).selected).toBeFalse();
+    for (const path of ['a/raw/report.md', 'x/test-output.txt', 'build_stdout.txt']) expect(s.classify(path).selected).toBeFalse();
+  });
+  // Release item L, K-06: the evidence/oc-migrations run-output glob is a DTD convention, kept in DTD's home sams.json.
+  test('the DTD run-output glob is not a public default; DTD\'s home layer excludes it, an ordinary report beside it stays', () => {
+    expect(new FileScope().classify('x/evidence/cp/runs/1/a.txt').selected).toBeTrue();
+    const dtd = new FileScope({ file_scope_exclude_patterns: ['**/tui-captures/**', '**/{evidence,oc-migrations}/**/runs/**/*.txt'] });
+    expect(dtd.classify('x/evidence/cp/runs/1/a.txt').selected).toBeFalse();
+    expect(dtd.classify('x/oc-migrations/v/runs/2/b.txt').selected).toBeFalse();
+    expect(dtd.classify('x/evidence/cp/report.md').selected).toBeTrue();
+    expect(dtd.classify('x/evidence/cp/runs/1/notes.md').selected).toBeTrue();
   });
   test('allow all never bypasses hard/name/include guards', () => {
     const s = new FileScope({ file_scope_allow_patterns: ['**'] });
