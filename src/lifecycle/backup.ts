@@ -671,7 +671,8 @@ export function readPremigrationApproval(backupPath: string): { approval: Premig
   }
   const hex = (v: unknown) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
   if (value?.kind !== 'sams-premigration-approval' || value.format !== 1 || value.file !== basename(backupPath)
-    || typeof value.size_bytes !== 'number' || !hex(value.sha256) || !hex(value.content_sha256)) {
+    || typeof value.size_bytes !== 'number' || !hex(value.sha256) || !hex(value.content_sha256)
+    || (value.project_uuid !== null && typeof value.project_uuid !== 'string')) {
     return { problem: `its approval ${basename(path)} is not one SAMS wrote for this file` };
   }
   return { approval: value as PremigrationApproval };
@@ -679,13 +680,23 @@ export function readPremigrationApproval(backupPath: string): { approval: Premig
 
 /**
  * The one eligibility test for a pre-migration backup as a recovery point (round 7, review R6-02): its approval reads
- * as one SAMS wrote for this file name, and the file has the approved size. The restore script's listing, verify and
- * restore use it, as does the backup-and-upgrade sequence's final check; verify and restore then also require the
- * approved digest of the bytes they read. A metadata screen: it reads no file content.
+ * as one SAMS wrote for this file name, it was approved for the project being recovered (round 8, review R7-01: the
+ * same project UUID; `undefined`, a project SAMS cannot identify, is never matched), and the file has the approved
+ * size. The restore script's listing, verify and restore use it, as does the backup-and-upgrade sequence's final
+ * check; verify and restore then also require the approved digest of the bytes they read and that UUID inside them.
+ * A metadata screen: it reads no file content.
  */
-export function premigrationApprovalFor(backupPath: string): { approval: PremigrationApproval } | { problem: string } {
+export function premigrationApprovalFor(backupPath: string, projectUuid: string | null | undefined):
+  { approval: PremigrationApproval } | { problem: string } {
   const found = readPremigrationApproval(backupPath);
   if ('problem' in found) return found;
+  if (projectUuid === undefined) {
+    return { problem: 'SAMS cannot tell which project it must belong to, as the project being restored cannot be identified' };
+  }
+  if (found.approval.project_uuid !== projectUuid) {
+    return { problem: `it is a backup of another project (${found.approval.project_uuid ?? 'one without a project UUID'}), `
+      + `not of this one (${projectUuid ?? 'without a project UUID'})` };
+  }
   let size: number;
   try { size = statSync(backupPath).size; } catch (err) {
     return { problem: `it cannot be read (${err instanceof Error ? err.message : String(err)})` };

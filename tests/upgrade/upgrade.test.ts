@@ -217,8 +217,13 @@ describe('the pre-migration backup is a working recovery point', () => {
     const [backup] = premigrationFiles(first);
     expect(backup).toBeDefined();
 
-    // A second project whose (closed, unrelated) database the restore replaces.
+    // The same project in a second folder, whose (closed, otherwise unrelated) database the restore replaces. It
+    // carries the project's UUID: a pre-migration backup is restored only into the project it was taken of (round 8,
+    // review R7-01).
     const second = world('upgrade-recover-target');
+    const sourceDb = open(first.dbPath);
+    const projectUuid = (sourceDb.query("SELECT value FROM project_meta WHERE key = 'project_uuid'").get() as { value: string }).value;
+    sourceDb.close();
     const stale = new Database(second.dbPath);
     stale.exec('CREATE TABLE replaced_by_restore (x INTEGER)');
     stale.close();
@@ -226,9 +231,19 @@ describe('the pre-migration backup is a working recovery point', () => {
     copyFileSync(join(first.backups, backup!), join(second.backups, backup!));
     // With its approval (round 6): a pre-migration backup moved without one is not restored.
     copyFileSync(join(first.backups, backup! + '.approval.json'), join(second.backups, backup! + '.approval.json'));
-    const restore = Bun.spawnSync([process.execPath, '--no-env-file', resolve(import.meta.dir, '../../scripts/restore-backup.ts'),
+    const restoreIt = () => Bun.spawnSync([process.execPath, '--no-env-file', resolve(import.meta.dir, '../../scripts/restore-backup.ts'),
       '--project', second.project, '--backup-dir', second.backups, '--backup', backup!, '--confirm-closed', '--no-safety-copy'],
     { env: second.environment, stdout: 'pipe', stderr: 'pipe' });
+    // While the target cannot be identified as this project, it is refused and left as it was.
+    const unidentified = restoreIt();
+    expect(unidentified.exitCode).toBe(1);
+    expect(unidentified.stderr.toString()).toContain('cannot tell which project');
+    const marked = new Database(second.dbPath);
+    expect(marked.query("SELECT name FROM sqlite_master WHERE name = 'replaced_by_restore'").get()).not.toBeNull();
+    marked.exec('CREATE TABLE project_meta (key TEXT PRIMARY KEY, value TEXT)');
+    marked.query("INSERT INTO project_meta (key, value) VALUES ('project_uuid', ?)").run(projectUuid);
+    marked.close();
+    const restore = restoreIt();
     expect(restore.stderr.toString()).toBe('');
     expect(restore.exitCode).toBe(0);
     expect(stampsOf(open(second.dbPath))).toEqual(oldest!.stamps);

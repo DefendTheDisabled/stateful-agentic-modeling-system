@@ -16,9 +16,11 @@
  *    equal (round 7, review R6-01), and published create-only into the admitted folder;
  * 6. open the published file and hold that descriptor; just before the first migration, require that the published
  *    name still names that file and re-read all of it through the descriptor for the digest (round 6, review R5-01);
- * 7. only then approve it (a `.approval.json` beside it, create-only, backup.ts writePremigrationApproval), write
- *    `last_premigration_backup` into the database and record the backup folder in the project: before this, the
- *    file is no recovery point;
+ * 7. only then approve it (a `.approval.json` beside it, create-only, backup.ts writePremigrationApproval, naming this
+ *    database's project UUID: a restore offers it to that project only, round 8, review R7-01), write
+ *    `last_premigration_backup` into the database and record the backup folder in the project, in the database's
+ *    own folder as found before the open and again under the lock (round 8, review R7-02): before this, the file is
+ *    no recovery point;
  * 8. set the connection's pragmas and run the migrations (core/project-migration.ts), the same routine activation
  *    runs;
  * 9. re-read the backup through the same descriptor once more, and re-read its approval: if either is not as approved,
@@ -177,13 +179,14 @@ function holdPublished(backup: VerifiedBackup, identity: FileIdentity): HeldBack
   }
 }
 
-/** An approval this sequence wrote, and how to take it back. */
-interface Approved { identity: FileIdentity; destination: AdmittedBackupDestination }
+/** An approval this sequence wrote, for the locked database's project UUID, and how to take it back. */
+interface Approved { identity: FileIdentity; destination: AdmittedBackupDestination; projectUuid: string | null }
 
 /**
  * Round 7 (review S1): why the approval this sequence wrote no longer makes its backup a recovery point, or null. The
  * name must still lead to the approval file written (not one put in its place), and it must pass the restore
- * script's own eligibility test (backup.ts premigrationApprovalFor) with this backup's digests.
+ * script's own eligibility test (backup.ts premigrationApprovalFor), for this database's project (round 8), with this
+ * backup's digests.
  */
 function approvalProblem(backup: VerifiedBackup, approved: Approved): string | null {
   const path = premigrationApprovalPath(backup.path);
@@ -192,7 +195,7 @@ function approvalProblem(backup: VerifiedBackup, approved: Approved): string | n
   if (!named.isFile() || named.dev !== approved.identity.dev || named.ino !== approved.identity.ino) {
     return `its approval ${path} was replaced`;
   }
-  const eligible = premigrationApprovalFor(backup.path);
+  const eligible = premigrationApprovalFor(backup.path, approved.projectUuid);
   if ('problem' in eligible) return `its approval no longer makes it a recovery point: ${eligible.problem}`;
   const a = eligible.approval;
   if (a.sha256 !== backup.sha256 || a.content_sha256 !== backup.contentSha256 || a.size_bytes !== backup.sizeBytes) {
@@ -285,6 +288,7 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
           to_version: step.toVersion, project_uuid: projectUuid, approved_at: approvedAt,
         }, made.destination),
         destination: made.destination,
+        projectUuid,
       };
       // Inside the database too, so the backup can be found without a debug log. It binds nothing: the sequence
       // backs up and migrates the same open file under one lock. A database that cannot take this write could not

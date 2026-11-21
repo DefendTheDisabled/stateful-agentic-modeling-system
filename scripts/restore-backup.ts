@@ -38,6 +38,7 @@ import * as zlib from 'node:zlib';
 import { prepareRestore, publishRestore, reserveRestoreStage, type RestoreStage } from './restore-steps.js';
 import { projectSchemaProblem, storedKind, storedStamps } from '../src/core/stamp-check.js';
 import { admitDatabase } from '../src/host/v2/admission.js';
+import { canonicalStoragePath } from '../src/host/v2/project-roots.js';
 import {
   BACKUP_LOCATION_FILE, PREMIGRATION_BACKUP_PREFIX, premigrationApprovalFor, readBackupLocation,
   sha256OfDescriptor, sha256OfFile, sortBackupNames, type PremigrationApproval,
@@ -152,8 +153,12 @@ until the restore finishes. For --federation that is every window in every proje
 of the workspace.
 
 A backup SAMS took before an upgrade (sams-premigration-...) is listed, verified and
-restored only with the .approval.json SAMS wrote beside it, and only if its bytes are
-the ones SAMS approved. When you move such a backup, move its .approval.json with it.
+restored only with the .approval.json SAMS wrote beside it, only for the project it was
+taken of (by project UUID), and only if its bytes are the ones SAMS approved. When you
+move such a backup, move its .approval.json with it and keep both file names. The
+folder SAMS recorded for this project's backups is not followed once it leads somewhere
+else than where SAMS wrote them; pass --backup-dir then. --list reads names and
+approvals only; --verify reads the bytes.
 
 Examples:
   bun run sams/scripts/restore-backup.ts --list
@@ -217,6 +222,19 @@ function resolveBackupDir(projectPath: string, explicit: string | null): { dir: 
   if (explicit) return { dir: resolve(explicit), note: 'from --backup-dir' };
   const recorded = readBackupLocation(projectPath);
   if (recorded?.current) {
+    // Round 8 (review R7-01): the recorded folder is used only while it still leads where SAMS wrote the backups. One
+    // moved or re-pointed since (a junction changed to another project's folder) is not followed, and nothing else is
+    // guessed in its place: the user names the folder.
+    if (recorded.resolved) {
+      let now: string | null = null;
+      try { now = canonicalStoragePath(recorded.folder); } catch { /* reported below */ }
+      if (now !== recorded.resolved) {
+        fail(`SAMS recorded this project's backup folder as ${recorded.folder} (in .state/${BACKUP_LOCATION_FILE}). `
+          + `When SAMS wrote the backups it led to ${recorded.resolved}; it now leads to `
+          + `${now ?? 'a place that cannot be resolved'}. It was moved or re-pointed since, so this script does not `
+          + "follow it. Pass --backup-dir <folder> naming the folder that holds this project's backups.");
+      }
+    }
     return { dir: recorded.folder, note: `recorded in .state/${BACKUP_LOCATION_FILE} by SAMS's last backup; if `
       + 'backup_path changed since, older backups are in the earlier folder (pass --backup-dir)' };
   }
@@ -268,15 +286,55 @@ function isPremigrationBackup(filename: string): boolean {
 }
 
 /**
- * The approval a pre-migration backup must have to be listed, verified or restored, or why it has none: backup.ts's
- * one eligibility test (round 7). The bytes are checked against it where they are used: what --backup stages, what
- * --verify reads.
+ * Round 8 (review R7-01): the project being restored, by its project UUID: the one SAMS recorded with this project's
+ * backup folder (written for this project folder), else the one in the project's database, read-only. Unknown when
+ * neither can be read; no pre-migration backup is then offered (backup.ts premigrationApprovalFor never matches it).
  */
-const premigrationApproval = premigrationApprovalFor;
+type RecoveringProject = { uuid: string | null; from: string } | { unknown: string };
+
+function recoveringProject(projectPath: string, dbPath: string): RecoveringProject {
+  const recorded = readBackupLocation(projectPath);
+  if (recorded?.current && recorded.projectUuid !== undefined) {
+    return { uuid: recorded.projectUuid, from: `.state/${BACKUP_LOCATION_FILE}` };
+  }
+  if (!existsSync(dbPath)) return { unknown: `${dbPath} does not exist, and SAMS has no record naming this project` };
+  try {
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      const row = db.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key = 'project_uuid'").get();
+      return { uuid: row?.value ?? null, from: dbPath };
+    } finally { db.close(); }
+  } catch (err) {
+    return { unknown: `${dbPath} could not be read as a SAMS project database (${(err as Error).message}), and SAMS has `
+      + 'no record naming this project' };
+  }
+}
+
+/** Set once the target is known (main, below); federation operations never consult it. */
+let recovering: RecoveringProject = { unknown: 'not determined' };
+
+/**
+ * The approval a pre-migration backup must have to be listed, verified or restored, or why it has none: backup.ts's
+ * one eligibility test (round 7), for this project (round 8). The bytes are checked against it where they are used:
+ * what --backup stages, what --verify reads, including the project UUID inside them.
+ */
+function premigrationApproval(backupPath: string): ReturnType<typeof premigrationApprovalFor> {
+  return premigrationApprovalFor(backupPath, 'uuid' in recovering ? recovering.uuid : undefined);
+}
+
+/** Whether the database image read or staged is of the approved project (round 8): its own project UUID, inside it. */
+function imageProjectProblem(db: Database, approval: PremigrationApproval): string | null {
+  let uuid: string | null = null;
+  try {
+    uuid = db.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key = 'project_uuid'").get()?.value ?? null;
+  } catch { /* no project_meta: compared as none */ }
+  return uuid === approval.project_uuid ? null
+    : `the database inside it is of project ${uuid ?? 'none'}, not of this one (${approval.project_uuid ?? 'none'})`;
+}
 
 /** The refusal for a pre-migration backup without a usable approval, with the deliberate way past it. */
 function unapprovedMessage(filename: string, problem: string): string {
-  return `${filename} is not a pre-migration backup SAMS approved: ${problem}. SAMS installs only the exact bytes it `
+  return `${filename} is not a pre-migration backup SAMS approved for this project: ${problem}. SAMS installs only the exact bytes it `
     + 'checked before an upgrade. If you are sure this file is the copy you want, copy it to a name that does not start '
     + `with ${PREMIGRATION_BACKUP_PREFIX} and restore that copy; it is then checked as any other backup file is`;
 }
@@ -477,6 +535,10 @@ function verifyBackup(backupDir: string, filename: string, federation: boolean):
         console.error(`  ✗ Integrity check FAILED: ${check?.integrity_check}`);
         return false;
       }
+      if (approval) {
+        const problem = imageProjectProblem(db, approval);
+        if (problem) { console.error(`  ✗ Refused: ${problem}. A restore refuses it too.`); return false; }
+      }
 
       // Show some metadata
       try {
@@ -609,6 +671,13 @@ function restoreBackup(
           return false;
         }
         console.log('  ✓ Backup integrity verified');
+        if (approval) {
+          const problem = imageProjectProblem(db, approval);
+          if (problem) {
+            console.error(`  ✗ Refused: ${filename}: ${problem}. Nothing was changed.`);
+            return false;
+          }
+        }
         // Before anything touches the live database: a backup this build cannot open is refused here, not after
         // the live database has been replaced.
         const schema = schemaProblem(db, sourcePath, options.federation);
@@ -720,6 +789,10 @@ if (args.federation) {
   backupDir = resolved.dir;
   console.log(`Backup folder: ${backupDir} (${resolved.note})`);
   dbPath = resolveDbPath(args.projectPath);
+  recovering = recoveringProject(args.projectPath, dbPath);
+  console.log('uuid' in recovering
+    ? `Project: ${recovering.uuid ?? 'no project UUID'} (from ${recovering.from}); pre-migration backups of other projects are not offered`
+    : `Project not identified: ${recovering.unknown}; no pre-migration backup is offered`);
 }
 
 if (args.list) {
