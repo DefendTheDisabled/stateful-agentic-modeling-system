@@ -32,6 +32,7 @@ import { bootstrapProject } from '../../src/migration/bootstrap.js';
 import { admittedBackupDestination, performBackup, readBackupLocation, setDirectorySyncForTests, type BackupStep } from '../../src/lifecycle/backup.js';
 import { premigrationBackupConfig } from '../../src/lifecycle/premigration-backup.js';
 import { upgradeWithBackup, type UpgradeRequest } from '../../src/lifecycle/premigration-upgrade.js';
+import { canonicalStoragePath } from '../../src/host/v2/project-roots.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 
@@ -118,7 +119,8 @@ describe('P2: the backup-and-upgrade sequence backs up and migrates the same fil
     expect(premigrationFiles(p)).toEqual([name, name + '.approval.json']);
     expect(digest(outcome.backup.path)).toBe(outcome.backup.sha256);
     // The project's record of its backup folder, written once the backup is approved (round 7, review S2).
-    expect(readBackupLocation(p.project)).toEqual({ folder: resolve(p.backups), current: true });
+    // Round 8 (review R7-01): with where the folder resolved and the project's UUID.
+    expect(readBackupLocation(p.project)).toEqual({ folder: resolve(p.backups), current: true, resolved: canonicalStoragePath(p.backups), projectUuid: one<{ value: string }>(p.dbPath, "SELECT value FROM project_meta WHERE key = 'project_uuid'").value });
     const record = JSON.parse(one<{ value: string }>(p.dbPath, "SELECT value FROM project_meta WHERE key = 'last_premigration_backup'").value);
     expect(record).toMatchObject({ path: outcome.backup.path, from_version: 22, to_version: tip, sha256: outcome.backup.sha256 });
     const copy = backupDatabase(p, outcome.backup.path);

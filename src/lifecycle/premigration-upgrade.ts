@@ -57,9 +57,9 @@ import { ProjectMigrationError, runProjectMigrations } from '../core/project-mig
 import { isSqliteBusy } from '../core/short-busy.js';
 import { SAMSError } from '../errors.js';
 import {
-  performBackup, premigrationApprovalFor, premigrationApprovalPath, recordProjectBackupLocation, sha256OfDescriptor,
-  withdrawPremigrationApproval, writePremigrationApproval,
-  type AdmittedBackupDestination, type BackupConfig, type BackupStep, type FileIdentity,
+  performBackup, premigrationApprovalFor, premigrationApprovalPath, recordProjectBackupLocation, sameSourceLocation,
+  sha256OfDescriptor, sourceLocation, withdrawPremigrationApproval, writePremigrationApproval,
+  type AdmittedBackupDestination, type BackupConfig, type BackupStep, type FileIdentity, type SourceLocation,
 } from './backup.js';
 
 /** How long the sequence waits for other connections to the database to close before it refuses. */
@@ -215,6 +215,10 @@ function withdraw(db: Database, backup: VerifiedBackup, approved: Approved): str
 /** Run the sequence for the database at `request.dbPath`. Never throws. */
 export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeHooks = {}): Promise<UpgradeOutcome> {
   let db: Database;
+  // Round 8 (review R7-02): where the database is, read before it is opened and again once it is locked. Only if both
+  // readings agree is the backup-folder record written, and only there (backup.ts recordProjectBackupLocation).
+  const sourceBefore = sourceLocation(request.dbPath);
+  let source: SourceLocation | null = null;
   try {
     // Existing only, no pragmas. A connection that finalizes every statement prepared on it when it closes, the
     // migrations' own included: an unfinalized statement would keep the closed connection, and in exclusive locking
@@ -235,6 +239,9 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
           + 'database browser), then restart OpenCode'
         : `${request.dbPath} could not be locked for its upgrade (${message(err)})` };
     }
+
+    const sourceLocked = sourceLocation(request.dbPath);
+    source = sourceBefore && sourceLocked && sameSourceLocation(sourceBefore, sourceLocked) ? sourceLocked : null;
 
     // From here no other connection reads or writes the file. Classified on this connection, before any write.
     let plan;
@@ -292,8 +299,13 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
         }));
       } finally { q.finalize(); }
       // Where this project's backups are, inside the project (K-12), said only now the backup is a recovery point,
-      // and only while the folder is the admitted one (round 7, review S2).
-      recordProjectBackupLocation(request.dbPath, request.projectRoot, dirname(backup.path), made.destination);
+      // only while the folder is the admitted one (round 7, review S2), and only into the locked database's own
+      // folder as it was found (round 8, review R7-02).
+      if (source === null) {
+        samsDebug.warn('backup', 'Backup folder record not written: the database\'s folder changed while it was opened',
+          { dbPath: request.dbPath });
+      }
+      recordProjectBackupLocation(source, request.projectRoot, dirname(backup.path), made.destination, projectUuid);
     } catch (err) {
       const left = approved ? withdraw(db, backup, approved) : null;
       return { status: 'backup_failed', step, reason: message(err) + (left ? `; ${left}` : '') };

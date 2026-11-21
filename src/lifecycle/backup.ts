@@ -262,55 +262,114 @@ export function backupNamespace(projectRoot: string, projectUuid?: string | null
 export const BACKUP_LOCATION_FILE = 'backup-location.json';
 
 /**
- * Record `backupDir` as this project's backup folder, with the project folder it was written for (a copied project
- * carries the file along; the reader checks it). Best effort: the backup itself is what matters.
+ * Round 8 (review R7-02): the folder a project database was opened in (`<project>/.state`), where that folder resolved
+ * then (junctions followed), and the database file's identity then. The backup-folder record is written into that
+ * folder, and only while it still resolves to the same place and its database name still leads to that same file:
+ * never into another project's `.state` that a re-pointed junction now leads to.
  */
-export function recordBackupLocation(projectRoot: string, backupDir: string): void {
-  const stateDir = join(projectRoot, '.state');
-  if (!existsSync(stateDir)) return;
-  const target = join(stateDir, BACKUP_LOCATION_FILE);
-  const temp = `${target}.${process.pid}.tmp`;
+export interface SourceLocation {
+  dbPath: string;
+  stateDir: string;
+  resolved: string;
+  identity: FileIdentity;
+}
+
+/** Where the database at `dbPath` is now, or null when that cannot be told (no such file, not a file, unresolvable). */
+export function sourceLocation(dbPath: string): SourceLocation | null {
   try {
-    writeFileSync(temp, JSON.stringify({ folder: resolve(backupDir), project: resolve(projectRoot),
-      written_at: new Date().toISOString() }, null, 2) + '\n');
-    renameWithRetry(temp, target);
-  } catch (err) {
-    unlinkQuiet(temp);
-    samsDebug.warn('backup', 'Backup folder record could not be written', {
-      file: target, error: err instanceof Error ? err.message : String(err) });
+    const path = resolve(dbPath);
+    const identity = identityAt(path);
+    if (identity === null || identity === 'other') return null;
+    const stateDir = dirname(path);
+    return { dbPath: path, stateDir, resolved: canonicalStoragePath(stateDir), identity };
+  } catch { return null; }
+}
+
+/** The same database, in the same place: two readings of {@link sourceLocation} agree. */
+export function sameSourceLocation(a: SourceLocation, b: SourceLocation): boolean {
+  return a.dbPath === b.dbPath && a.resolved === b.resolved && sameIdentity(b.identity, a.identity);
+}
+
+/** Why the database is no longer where `source` found it, or null when it still is. */
+function sourceMoved(source: SourceLocation): string | null {
+  let now: string;
+  try { now = canonicalStoragePath(source.stateDir); } catch (err) {
+    return `${source.stateDir} could not be resolved (${err instanceof Error ? err.message : String(err)})`;
   }
+  if (now !== source.resolved) return `${source.stateDir} now leads to ${now}, not to ${source.resolved} where the database was`;
+  if (!sameIdentity(identityAt(source.dbPath), source.identity)) {
+    return `${source.dbPath} no longer names the database that was backed up`;
+  }
+  return null;
 }
 
 /**
- * Record `backupDir` for the project whose own database (`<project>/.state/sams.db`) was backed up, while the folder
- * is still the admitted one: inside the project, so the restore script finds the backups without repeating the
- * configuration lookup, and still finds them if the database itself is lost. A backup of some other file (the
- * operator CLI's) must not repoint it (R2-03). Best effort, as `recordBackupLocation`.
+ * Record `backupDir` for the project whose own database (`<project>/.state/sams.db`) was backed up: inside the
+ * project, so the restore script finds the backups without repeating the configuration lookup, and still finds them if
+ * the database itself is lost. With it, where the folder resolved (the restore script refuses to follow it once it
+ * leads elsewhere) and the project's UUID (the only project whose pre-migration backups it offers; round 8, review
+ * R7-01). Written only while the backup folder is the admitted one, and only into the database's own folder as it was
+ * when the database was opened (`source`; review R7-02), through a temp this call creates and alone removes. A backup
+ * of some other file (the operator CLI's) must not repoint it (R2-03). Best effort: the backup itself is what matters.
  */
-export function recordProjectBackupLocation(dbFilename: string, projectRoot: string, backupDir: string,
-  destination: AdmittedBackupDestination): void {
-  if (!sameFile(dbFilename, join(projectRoot, '.state', 'sams.db'))) return;
+export function recordProjectBackupLocation(source: SourceLocation | null, projectRoot: string, backupDir: string,
+  destination: AdmittedBackupDestination, projectUuid: string | null): void {
+  if (!source || !sameFile(source.dbPath, join(projectRoot, '.state', 'sams.db'))) return;
+  const target = join(source.stateDir, BACKUP_LOCATION_FILE);
+  const notWritten = (reason: string) => samsDebug.warn('backup', 'Backup folder record not written', { file: target, reason });
   try { assertBackupDestination(destination, backupDir, 'recorded'); } catch (err) {
-    samsDebug.warn('backup', 'Backup folder record not written', { error: err instanceof Error ? err.message : String(err) });
+    notWritten(err instanceof Error ? err.message : String(err));
     return;
   }
-  recordBackupLocation(projectRoot, backupDir);
+  const moved = sourceMoved(source);
+  if (moved) { notWritten(moved); return; }
+  const temp = `${target}.${process.pid}-${nonce()}.tmp`;
+  let identity: FileIdentity | null = null;
+  try {
+    const fd = openSync(temp, 'wx');
+    try {
+      identity = identityOfDescriptor(fd);
+      writeAllDurably(fd, Buffer.from(JSON.stringify({ folder: resolve(backupDir), resolved: destination.resolved,
+        project: resolve(projectRoot), project_uuid: projectUuid, written_at: new Date().toISOString() }, null, 2) + '\n'));
+    } finally { closeSync(fd); }
+    const before = sourceMoved(source);
+    if (before) throw new Error(before);
+    if (!sameIdentity(identityAt(temp), identity)) throw new Error(`${temp} is no longer the file this backup wrote`);
+    renameWithRetry(temp, target);
+  } catch (err) {
+    // Its own temp only, removed only while the folder is still the database's; else left and named.
+    const removable = identity !== null && sourceMoved(source) === null && sameIdentity(identityAt(temp), identity);
+    if (removable) unlinkQuiet(temp);
+    notWritten(`${err instanceof Error ? err.message : String(err)}${identity && !removable ? `; ${temp} was left as it is` : ''}`);
+  }
 }
 
+/** The record {@link recordProjectBackupLocation} wrote, read back. */
+export type RecordedBackupLocation =
+  /** Written for this project folder: where its backups went, where that folder then resolved, and its project UUID. */
+  | { folder: string; current: true; resolved?: string; projectUuid?: string | null }
+  /** Written for another folder (it came with a copied or moved project): only a candidate. */
+  | { folder: string; current: false; writtenFor: string };
+
 /**
- * The folder `recordBackupLocation` last recorded for this project: `current` when it was written for this project
- * folder; `other` (with the folder it was written for) when it came with a copied or moved project, which is only a
- * candidate; null when there is none.
+ * The folder SAMS last recorded for this project: `current` when it was written for this project folder (with where
+ * that folder resolved and the project's UUID, when recorded); `other` (with the folder it was written for) when it
+ * came with a copied or moved project; null when there is none.
  */
-export function readBackupLocation(projectRoot: string):
-  { folder: string; current: true } | { folder: string; current: false; writtenFor: string } | null {
+export function readBackupLocation(projectRoot: string): RecordedBackupLocation | null {
   try {
     const value = JSON.parse(readFileSync(join(projectRoot, '.state', BACKUP_LOCATION_FILE), 'utf8')) as
-      { folder?: unknown; project?: unknown };
+      { folder?: unknown; project?: unknown; resolved?: unknown; project_uuid?: unknown };
     if (typeof value.folder !== 'string' || value.folder.length === 0) return null;
     const writtenFor = typeof value.project === 'string' ? value.project : '';
-    return sameFile(writtenFor, projectRoot) ? { folder: value.folder, current: true }
-      : { folder: value.folder, current: false, writtenFor: writtenFor || 'an unrecorded folder' };
+    if (!sameFile(writtenFor, projectRoot)) {
+      return { folder: value.folder, current: false, writtenFor: writtenFor || 'an unrecorded folder' };
+    }
+    return {
+      folder: value.folder, current: true,
+      ...(typeof value.resolved === 'string' && value.resolved ? { resolved: value.resolved } : {}),
+      ...(typeof value.project_uuid === 'string' || value.project_uuid === null ? { projectUuid: value.project_uuid } : {}),
+    };
   } catch { return null; }
 }
 
@@ -1097,6 +1156,8 @@ export async function performBackup(
   // CP-027 audit F9: Defensive config.enabled check. A pre-migration backup is not part of the periodic schedule
   // that setting turns off: it is what protects the upgrade, so it runs regardless.
   if (!config.enabled && !premigration) return null;
+  // Round 8 (review R7-02): where the database is as the backup starts; the backup-folder record is written there only.
+  const source = premigration ? null : sourceLocation(db.filename);
 
   // Duplicate guard: skip if already backed up this session (uses global session_index)
   if (!premigration && alreadyBackedUpThisSession(db, sessionIndex)) {
@@ -1351,7 +1412,7 @@ export async function performBackup(
     for (const parent of createdIn) syncDirectory(parent);
     // Release item D (K-12): say where this project's backups are (recordProjectBackupLocation). A pre-migration
     // backup's sequence says it only once the backup is approved (round 7, review S2).
-    if (!premigration) recordProjectBackupLocation(db.filename, projectRoot, backupDir, files.destination);
+    if (!premigration) recordProjectBackupLocation(source, projectRoot, backupDir, files.destination, projectUuid);
 
     if (premigration) {
       // Not yet a recovery point, and not recorded (round 6, review R5-01): the backup-and-upgrade sequence re-reads
