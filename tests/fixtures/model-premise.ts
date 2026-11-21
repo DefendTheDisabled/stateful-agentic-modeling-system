@@ -4,11 +4,11 @@
  * Two v2 setup tests assume this process sees no embedding model files. The model probe reads the
  * run's shared cache (`XDG_CACHE_HOME/sams/models`), which earlier files can fill: a supplied public
  * model copy stages its CPU files there, and before release item C two tests downloaded the model
- * into it. `useEmptyModelsRoot` points this process's model root (`SAMS_MODELS_ROOT`) at an empty
- * owned folder for one test. `requireModelsAbsent` then checks the premise with the production
- * decision itself (`configuredModelAbsence`) and, when it does not hold, fails with this report:
- * which roots the process resolves, what each closure file's stat says, whether a spy replaces the
- * probe, and which realm-global broker/health slots an earlier file has populated.
+ * into it. Both roots are protected keys, which tests may not change (CP-061 T-30). So before setup
+ * the tests check the premise with the production decision itself (`configuredModelAbsence`) and,
+ * when it does not hold, fail with this report: which roots the process resolves, what each closure
+ * file's stat says, whether a spy replaces the probe, and which realm-global broker/health slots an
+ * earlier file has populated.
  */
 import * as fs from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -16,7 +16,6 @@ import * as production from '../../src/embedding/broker/production.js';
 import { resolveModelsRoot } from '../../src/embedding/broker/constants.js';
 import { configuredModelAbsence } from '../../src/host/v2/model-availability.js';
 import type { SamsConfig } from '../../src/plugin/config.js';
-import { createIsolatedTestDir } from './isolation-paths.js';
 
 const REALM_SLOTS = ['dtd.sams.embedding-broker', 'dtd.sams.embedding-health.v1',
   'dtd.sams.embedding-realm-guard.v1', 'dtd.sams.single-flight-registry'];
@@ -66,13 +65,6 @@ export function modelAbsencePremise(config: SamsConfig): Record<string, unknown>
     }
   }));
   return report;
-}
-
-/** Point this process's model root at an empty owned folder; call the returned function to restore it. */
-export function useEmptyModelsRoot(): () => void {
-  const had = Object.prototype.hasOwnProperty.call(process.env, 'SAMS_MODELS_ROOT'), previous = process.env.SAMS_MODELS_ROOT;
-  process.env.SAMS_MODELS_ROOT = createIsolatedTestDir('no-models-');
-  return () => { if (had) process.env.SAMS_MODELS_ROOT = previous; else delete process.env.SAMS_MODELS_ROOT; };
 }
 
 /** Throw with the report unless the production decision says the model files are missing, and, when

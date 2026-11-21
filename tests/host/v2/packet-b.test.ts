@@ -25,18 +25,15 @@ import { rootOf, samsControl, skipWithout } from '../../fixtures/external-materi
 import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';
 import { fixture } from './p1-fixtures.js';
 import { fakeHost } from './fake-host.js';
-import { requireModelsAbsent, useEmptyModelsRoot } from '../../fixtures/model-premise.js';
+import { requireModelsAbsent } from '../../fixtures/model-premise.js';
+import { MODEL_CACHE_AVAILABLE } from '../../fixtures/embedding-broker/worker-fixture.js';
 import { fixture as stateFixture, federationFixture, seed, body, meta, UUID, OTHER } from '../../fixtures/cp084.js';
 
 const cleanups: Array<() => unknown | Promise<unknown>> = [];
-let restoreModelsRoot: (() => void) | undefined;
 const newerRefusal = 'This SAMS database was migrated by a newer SAMS version; this SAMS will not open or write it.';
 afterEach(async () => {
-  try { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); }
-  finally {
-    restoreModelsRoot?.(); restoreModelsRoot = undefined;
-    closeCachedTargetDbs(); setRemoteDatabaseAdmission(); resetEmbeddingHealthForTests();
-  }
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  closeCachedTargetDbs(); setRemoteDatabaseAdmission(); resetEmbeddingHealthForTests();
 });
 function tree(root: string): Record<string, string> {
   const result: Record<string, string> = {};
@@ -54,14 +51,16 @@ async function status(host: ReturnType<typeof fakeHost>) {
   return JSON.parse(output.content[0].text).projects[0];
 }
 
-test('packet b absent models: setup status, startup backfill and file drains stay quiet and pending', async () => {
+// With a supplied public model copy (SAMS_TEST_PUBLIC_MODELS_ROOT), other files stage its CPU files into this run's
+// shared model cache, and that cache is a protected root a test may not redirect (CP-061 T-30). This test needs all
+// four GPU-closure files missing, so it runs only without a copy: every public clone, and any run without one.
+if (MODEL_CACHE_AVAILABLE) console.warn('[SAMS] tests/host/v2/packet-b.test.ts: packet b absent models skipped: a public model '
+  + 'copy is supplied (SAMS_TEST_PUBLIC_MODELS_ROOT), and other tests stage it into the shared model cache this test needs empty');
+test.skipIf(MODEL_CACHE_AVAILABLE)('packet b absent models: setup status, startup backfill and file drains stay quiet and pending', async () => {
   resetEmbeddingHealthForTests();
   const f = fixture('packet-b-absence'), h = fakeHost(f.directory), before = tree(f.config);
   writeFileSync(join(f.directory, 'sams.json'), JSON.stringify({ federation_root: false, file_include_patterns: CONFIG_DEFAULTS.file_include_patterns }));
-  // Release item C: the run's shared model cache can hold files earlier tests staged (a supplied public model
-  // copy stages its CPU files there). Give this test an empty model root (afterEach restores it, even when a
-  // cleanup fails), and if the premise still does not hold, fail here with what the process sees.
-  restoreModelsRoot = useEmptyModelsRoot();
+  // Release item C: an order-dependent failure in full runs; fail here with what the process sees.
   requireModelsAbsent(resolveConfig(f.directory, f.environment, { persist: false }), 'packet b absent models',
     ['config.json', 'model_fp16.onnx', 'tokenizer.json', 'tokenizer_config.json']);
   let state!: ReturnType<typeof initializePlugin>;

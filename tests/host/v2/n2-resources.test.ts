@@ -21,7 +21,7 @@ import { createTestDb, seedProjectMeta } from '../../fixtures/test-helpers.js';
 import { fixture, start, gatedProvider, deferred } from './p1-fixtures.js';
 import { fakeHost } from './fake-host.js';
 import { resolveConfig } from '../../../src/plugin/config.js';
-import { requireModelsAbsent, useEmptyModelsRoot } from '../../fixtures/model-premise.js';
+import { requireModelsAbsent } from '../../fixtures/model-premise.js';
 import { setRemoteDatabaseAdmission } from '../../../src/core/remote-admission.js';
 
 // v2 setup installs the process-wide remote-database admission for the life of the module graph. Remove it
@@ -76,11 +76,9 @@ test('N2 activation Cleanup releases its OWL archived timer/corpus and memo, nev
 
 test('N2 no-model v2 setup creates no recovery runtime, GPU probe, broker or child process', async () => {
   const f = fixture('n2-no-models'), host = fakeHost(f.directory);
-  // Release item C: the run's shared model cache can hold files earlier tests staged. Give this test an empty
-  // model root, and if the premise still does not hold, fail here with what the process sees, not at the broker spy.
-  const restoreModels = useEmptyModelsRoot();
-  try { requireModelsAbsent(resolveConfig(f.directory, f.environment, { persist: false }), 'N2 no-model setup'); }
-  catch (error) { restoreModels(); throw error; }
+  // Release item C: an order-dependent failure in full runs; fail here with what the process sees, not at the broker spy.
+  // A staged CPU copy leaves the GPU weight missing, which still means no model work here.
+  requireModelsAbsent(resolveConfig(f.directory, f.environment, { persist: false }), 'N2 no-model setup');
   const spawn = spyOn(Bun, 'spawn').mockImplementation(() => { throw new Error('N2 forbids child launch'); });
   const sync = spyOn(Bun, 'spawnSync').mockImplementation(() => { throw new Error('N2 forbids sync child launch'); });
   const broker = spyOn(production, 'composeProductionBroker').mockImplementation(() => { throw new Error('N2 forbids broker launch'); });
@@ -99,8 +97,7 @@ test('N2 no-model v2 setup creates no recovery runtime, GPU probe, broker or chi
     await cleanup();
     expect(owlCorpusStatus(state.db)).toMatchObject({ projects: 0 });
   } finally {
-    try { await cleanup?.(); spawn.mockRestore(); sync.mockRestore(); broker.mockRestore(); cuda.mockRestore(); vulkan.mockRestore(); }
-    finally { restoreModels(); }
+    await cleanup?.(); spawn.mockRestore(); sync.mockRestore(); broker.mockRestore(); cuda.mockRestore(); vulkan.mockRestore();
   }
 });
 
