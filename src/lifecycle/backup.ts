@@ -77,8 +77,8 @@ export interface BackupResult {
  * CP-stm-086 D8: named steps of a backup job, for interruption tests. `after_backup_verified` and `after_migrations`
  * are the backup-and-upgrade sequence's steps just before and just after it migrates (premigration-upgrade.ts).
  */
-export type BackupStep = 'after_vacuum_into' | 'after_clean' | 'after_compress' | 'after_publish' | 'after_metadata'
-  | 'after_backup_verified' | 'after_migrations';
+export type BackupStep = 'after_vacuum_into' | 'after_clean' | 'after_validate' | 'after_compress' | 'after_publish'
+  | 'after_metadata' | 'after_backup_verified' | 'after_migrations';
 
 /**
  * Release item D (round 5, review R4-04): a backup folder the host admitted under its storage policy (release item M,
@@ -613,6 +613,27 @@ function assertPremigrationStamps(copy: Database, step: PremigrationStep): void 
     throw new Error(`the database changed while it was being backed up: expected schema ${step.fromVersion}, the copy `
       + `holds schema ${highest}`);
   }
+}
+
+/**
+ * Round 7 (review R6-01): validate a cleaned pre-migration copy as it now is on disk, read-only: SQLite's integrity
+ * check, the stamps a restore accepts at the step's starting schema, and the project UUID of the locked source (a
+ * cheap refusal of another project's copy; two copies of one project share it, which the digests around this call
+ * bind instead).
+ */
+function validatePremigrationCopy(files: JobFiles, path: string, step: PremigrationStep, sourceUuid: string | null): void {
+  files.check(path, 'checked');
+  const copy = new Database(path, { readonly: true });
+  try {
+    const check = copy.query<{ quick_check: string }, []>('PRAGMA quick_check').get();
+    if (check?.quick_check !== 'ok') throw new Error(`Backup integrity check failed: ${check?.quick_check}`);
+    assertPremigrationStamps(copy, step);
+    let copyUuid: string | null = null;
+    try { copyUuid = getMetaValue(copy, 'project_uuid'); } catch { /* no project_meta: compared as none */ }
+    if (copyUuid !== sourceUuid) {
+      throw new Error(`the backup copy is not of this database (project ${copyUuid ?? 'none'}, not ${sourceUuid ?? 'none'})`);
+    }
+  } finally { copy.close(); }
 }
 
 /** UTC time for a file name: `YYYYMMDDTHHMMSSmmmZ` (milliseconds kept, so names taken the same second differ). */
@@ -1210,21 +1231,23 @@ export async function performBackup(
         }
       }
 
-      // Verify backup integrity
-      const check = backupDb.query<{ quick_check: string }, []>('PRAGMA quick_check').get();
-      if (check?.quick_check !== 'ok') {
-        throw new Error(`Backup integrity check failed: ${check?.quick_check}`);
+      // Verify backup integrity. A pre-migration copy is verified below instead, between its two digests (round 7).
+      if (!premigration) {
+        const check = backupDb.query<{ quick_check: string }, []>('PRAGMA quick_check').get();
+        if (check?.quick_check !== 'ok') {
+          throw new Error(`Backup integrity check failed: ${check?.quick_check}`);
+        }
       }
     } finally {
       backupDb.close();
     }
-    files.check(tmpPath, 'checked'); // still the file that was cleaned and checked
+    files.check(tmpPath, 'checked'); // still the file that was cleaned
     step('after_clean');
 
     // 3. CP-027 Rev 5: Brotli compression
     const rawSize = files.size(tmpPath);
     let finalPath: string;
-    // Release item D (rounds 5 and 6): a pre-migration backup's digests of exactly the bytes checked here and
+    // Release item D (rounds 5 to 7): a pre-migration backup's digests of exactly the bytes validated here and
     // published, and of the database image they hold.
     let sha256: string | undefined;
     let contentSha256: string | undefined;
@@ -1233,8 +1256,24 @@ export async function performBackup(
     const roomForCompressed = readFree(backupDir);
     const compress = rawSize <= config.brotliMaxSize
       && (roomForCompressed === null || roomForCompressed >= rawSize + spaceMargin(rawSize));
+    // Round 7 (review R6-01): the digest a pre-migration backup is approved by is of the bytes that were validated, by
+    // construction. The copy is read and digested first (for compression, into the buffer that is then compressed),
+    // then validated (integrity, stamps, and the locked source's project UUID), then digested again; the two must be
+    // equal. A change before the first digest is validated like any copy (a foreign project's is refused by its
+    // UUID); a change between them is refused; a change after the second is caught by the published-file checks.
+    let rawData: Buffer | null = null;
+    if (premigration) {
+      const before = compress ? createHash('sha256').update(rawData = files.read(tmpPath)).digest('hex')
+        : files.hash(tmpPath).sha256;
+      validatePremigrationCopy(files, tmpPath, premigration, projectUuid);
+      step('after_validate');
+      if (files.hash(tmpPath).sha256 !== before) {
+        throw new Error('the backup copy changed while it was being checked; nothing was published');
+      }
+      contentSha256 = before;
+    }
     if (compress) {
-      const rawData = files.read(tmpPath);
+      rawData ??= files.read(tmpPath);
       const compressed = zlib.brotliCompressSync(rawData, {
         params: { [zlib.constants.BROTLI_PARAM_QUALITY]: BACKUP_BROTLI_QUALITY },
       });
@@ -1247,7 +1286,6 @@ export async function performBackup(
           throw new Error('Pre-migration backup read-back failed: the compressed file does not reproduce the checked copy');
         }
         sha256 = createHash('sha256').update(onDisk).digest('hex');
-        contentSha256 = createHash('sha256').update(rawData).digest('hex');
       }
       files.remove(tmpPath); // Delete raw only after compressed is fully written
       step('after_compress');
@@ -1259,7 +1297,7 @@ export async function performBackup(
       samsDebug.warn('backup', 'Backup stored uncompressed: larger than brotliMaxSize, or no room to compress it', {
         size: rawSize, threshold: config.brotliMaxSize, free: roomForCompressed,
       });
-      if (premigration) contentSha256 = sha256 = files.hash(tmpPath).sha256;
+      if (premigration) sha256 = contentSha256; // the raw file is the image; published by a link, the same bytes
       step('after_compress');
       if (destination) assertBackupDestination(destination, backupDir, 'published');
       published = files.publish(tmpPath, backupPath, !!premigration);
