@@ -133,7 +133,8 @@ function licences(option: SetupOption): string {
   const parts: string[] = [];
   if (option.engine) parts.push('llama.cpp/ggml engine from github.com/ggml-org/llama.cpp release b11811 (MIT)'
     + (option.engine.provider === 'llamacpp-cuda' ? '; its CUDA runtime libraries are NVIDIA\'s, under the NVIDIA CUDA Toolkit EULA' : '')
-    + (option.engine.files.some(f => f.path.endsWith('libomp.dll')) ? '; LLVM OpenMP (Apache-2.0 with LLVM exception)' : ''));
+    + (option.engine.files.some(f => f.path.endsWith('libomp.dll')) ? '; LLVM OpenMP (Apache-2.0 with LLVM exception)' : '')
+    + (option.engine.files.some(f => f.path.endsWith('llama-server-impl.dll')) ? '; BoringSSL, statically linked (Apache-2.0)' : ''));
   if (option.models.some(s => s.artifact.path.endsWith('.gguf'))) parts.push('Qwen3-Embedding GGUF from huggingface.co/Qwen (Apache-2.0)');
   if (option.models.some(s => s.artifact.path.startsWith('nomic-ai/'))) parts.push('nomic-embed-text-v1.5 from huggingface.co/nomic-ai (Apache-2.0)');
   return parts.join('; ');

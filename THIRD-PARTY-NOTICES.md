@@ -8,7 +8,7 @@ attribution; this is not legal advice.
 | Component | Publisher and source | Licence |
 |---|---|---|
 | llama.cpp and ggml (`llama-server`, `libllama`, `ggml*.dll`/`.so`), build b11811 (commit dfeea520058802ef3528d7a262d3fc4a91268cf9) | ggml-org, https://github.com/ggml-org/llama.cpp/releases/tag/b11811 | MIT (text below) |
-| BoringSSL, which the upstream Windows release build links into llama.cpp's HTTP support (`LLAMA_BUILD_BORINGSSL=ON` in its build recipe; listed as a precaution until the shipped binaries' closure is confirmed) | Google, https://boringssl.googlesource.com/boringssl | BoringSSL's licence (ISC-style, with OpenSSL/SSLeay legacy notices): https://boringssl.googlesource.com/boringssl/+/HEAD/LICENSE |
+| BoringSSL 0.20261020.0, statically linked into the Windows engines' HTTP support: llama.cpp b11811 builds it with `LLAMA_BUILD_BORINGSSL=ON` at the version its `vendor/cpp-httplib/CMakeLists.txt` pins, and the CUDA build's `llama-server-impl.dll`, `llama-common.dll` and `llama-cli-impl.dll` carry its strings; the Vulkan build's copies of those files are byte-identical (the same pinned SHA-256). The Linux engine instead links the system's OpenSSL 3 (`libssl.so.3`), which the user's distribution supplies; setup downloads no OpenSSL. | Google, https://boringssl.googlesource.com/boringssl | Apache-2.0 (text below), per BoringSSL's `LICENSE` at that tag; the Go-licensed parts it names belong to its TLS test suite and are not compiled into libcrypto or libssl |
 | LLVM OpenMP runtime (`libomp.dll`, Windows) | LLVM project | Apache-2.0 with LLVM exception; its licence is installed beside it as `LICENSE-LLVM-OpenMP` |
 | NVIDIA CUDA runtime and cuBLAS (`cudart64_13.dll`, `cublas64_13.dll`, `cublasLt64_13.dll`; Linux `libcudart.so.13`, `libcublas.so.13`, `libcublasLt.so.13`) | NVIDIA, packaged in llama.cpp's release (`cudart-llama-…` archives) | NVIDIA CUDA Toolkit End User License Agreement, https://docs.nvidia.com/cuda/eula/ (with its Attachment B third-party notices for cuBLAS). The user obtains these files from llama.cpp's release under NVIDIA's terms. |
 | Qwen3-Embedding-8B, -4B and -0.6B GGUF (Q8_0) | Qwen, https://huggingface.co/Qwen | Apache-2.0 (text below), as declared in each repository's metadata at the pinned revision |
@@ -42,7 +42,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## Qwen3-Embedding and nomic-embed-text-v1.5 — Apache License 2.0
+## Qwen3-Embedding, nomic-embed-text-v1.5 and BoringSSL — Apache License 2.0
 
 ```text
                                  Apache License
