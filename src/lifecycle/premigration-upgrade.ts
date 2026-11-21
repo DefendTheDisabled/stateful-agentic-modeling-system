@@ -56,10 +56,10 @@
 
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { closeSync, fstatSync, lstatSync, openSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { BUSY_TIMEOUT } from '../constants.js';
-import { applyConnectionPragmas, FinalizingDatabase } from '../core/database.js';
+import { BoundDir, BoundFile, type HeldFile } from '../core/bound-fs.js';
+import { applyConnectionPragmas } from '../core/database.js';
 import { samsDebug } from '../core/debug.js';
 import { migrationPlan, PREMIGRATION_RECORD_KEY, type MigrationStep } from '../core/migration-gate.js';
 import { ProjectMigrationError, runProjectMigrations } from '../core/project-migration.js';
@@ -67,10 +67,10 @@ import { isSqliteBusy } from '../core/short-busy.js';
 import { SAMSError } from '../errors.js';
 import {
   openBound, performBackup, premigrationApprovalFor, premigrationApprovalPath, projectIdentityOf,
-  recordProjectBackupLocation, sha256OfDescriptor, sourceMoved, sourceProblem, withdrawPremigrationApproval,
-  writePremigrationApproval,
+  recordProjectBackupLocation, sourceMoved, sourceProblem, withdrawPremigrationApproval, writePremigrationApproval,
   type AdmittedBackupDestination, type BackupConfig, type BackupStep, type FileIdentity, type SourceLocation,
 } from './backup.js';
+import type { FileBinding } from '../core/bound-fs.js';
 
 /** How long the sequence waits for other connections to the database to close before it refuses. */
 export const UPGRADE_LOCK_WAIT_MS = 30_000;
@@ -170,40 +170,30 @@ function loadVec(db: Database): boolean {
 
 /** The published file, held open by the sequence from just after publication until it closes. */
 interface HeldBackup {
-  fd: number;
+  held: HeldFile;
   /**
-   * Throws unless the published name still names the held file (a file renamed over it, or put in its place, fails)
-   * and all of that file, re-read through the descriptor, has the digest and size that were checked (round 6, review
-   * R5-01: an in-place rewrite keeping size and times fails too; identity and times are no evidence of bytes).
+   * Throws unless the published name still names the held file in its bound folder (a file renamed over it, or put in
+   * its place, or the folder moved, fails) and all of that file, re-read through the descriptor, has the digest and
+   * size that were checked (round 6, review R5-01: an in-place rewrite keeping size and times fails too; identity and
+   * times are no evidence of bytes).
    */
   confirm(when: string): void;
 }
 
-function holdPublished(backup: VerifiedBackup, identity: FileIdentity): HeldBackup {
-  const fd = openSync(backup.path, 'r');
-  try {
-    const held = fstatSync(fd, { bigint: true });
-    if (held.dev !== identity.dev || held.ino !== identity.ino) {
-      throw new Error(`${backup.path} is not the file this backup published`);
-    }
-    return {
-      fd,
-      confirm(when: string): void {
-        let named;
-        try { named = lstatSync(backup.path, { bigint: true }); } catch {
-          throw new Error(`the backup ${backup.path} was removed or renamed ${when}`);
-        }
-        if (named.dev !== held.dev || named.ino !== held.ino) throw new Error(`the backup ${backup.path} was replaced ${when}`);
-        const { sha256, bytes } = sha256OfDescriptor(fd);
-        if (sha256 !== backup.sha256 || bytes !== backup.sizeBytes) {
-          throw new Error(`the backup ${backup.path} does not hold the bytes that were checked ${when}`);
-        }
-      },
-    };
-  } catch (err) {
-    closeSync(fd);
-    throw err;
-  }
+/** Round 12: held through the binding of the file performBackup published (core/bound-fs.ts). */
+function holdPublished(backup: VerifiedBackup, published: FileBinding): HeldBackup {
+  const held = BoundFile.of(published).hold();
+  return {
+    held,
+    confirm(when: string): void {
+      const problem = held.problem();
+      if (problem) throw new Error(`the backup ${backup.path} was moved, removed or replaced ${when} (${problem})`);
+      const { sha256, bytes } = held.hash();
+      if (sha256 !== backup.sha256 || bytes !== backup.sizeBytes) {
+        throw new Error(`the backup ${backup.path} does not hold the bytes that were checked ${when}`);
+      }
+    },
+  };
 }
 
 /** An approval this sequence wrote, for the locked database's project UUID, and how to take it back. */
@@ -217,12 +207,13 @@ interface Approved { identity: FileIdentity; destination: AdmittedBackupDestinat
  */
 function approvalProblem(backup: VerifiedBackup, approved: Approved): string | null {
   const path = premigrationApprovalPath(backup.path);
-  let named;
-  try { named = lstatSync(path, { bigint: true }); } catch { return `its approval ${path} was removed or moved`; }
-  if (!named.isFile() || named.dev !== approved.identity.dev || named.ino !== approved.identity.ino) {
-    return `its approval ${path} was replaced`;
-  }
-  const eligible = premigrationApprovalFor(backup.path, approved.projectUuid);
+  // Round 12: read through the admitted folder's binding, the approval by the identity written.
+  let folder: BoundDir;
+  try { folder = BoundDir.of(approved.destination.folder!); } catch (err) { return `its folder is not bound (${message(err)})`; }
+  const written = new BoundFile(folder, basename(path), approved.identity);
+  const problem = written.problem();
+  if (problem) return `its approval ${path} was removed, moved or replaced (${problem})`;
+  const eligible = premigrationApprovalFor(backup.path, approved.projectUuid, folder);
   if ('problem' in eligible) return `its approval no longer makes it a recovery point: ${eligible.problem}`;
   const a = eligible.approval;
   if (a.sha256 !== backup.sha256 || a.content_sha256 !== backup.contentSha256 || a.size_bytes !== backup.sizeBytes) {
@@ -258,8 +249,11 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
     // Existing only, no pragmas. A connection that finalizes every statement prepared on it when it closes, the
     // migrations' own included: an unfinalized statement would keep the closed connection, and in exclusive locking
     // mode the whole file, held until garbage collection (the CLI and tests run the sequence in their own thread).
+    // Round 12 (review R11-03): opened through the database's folder as the caller bound it with the database
+    // (`source.folder`, core/bound-fs.ts): a folder renamed or replaced at the same name since is refused before the open.
+    const folder = BoundDir.of(source.folder);
     ({ opened: db, source: opened } = openBound(request.dbPath,
-      () => new FinalizingDatabase(request.dbPath, { create: false, readwrite: true })));
+      () => folder.openDatabase(basename(request.dbPath), { kind: 'finalizing' })));
   } catch (err) {
     return { status: 'refused', stage: 'open', reason: `${request.dbPath} could not be opened (${message(err)})` };
   }
@@ -329,11 +323,11 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
         premigration: step, destination: request.destination ?? null, jobId: request.jobId,
         protectedJobIds: request.protectedJobIds, onStep: hooks.onStep,
       });
-      if (!made?.sha256 || !made.contentSha256 || !made.identity || !made.destination) {
+      if (!made?.sha256 || !made.contentSha256 || !made.identity || !made.destination || !made.published) {
         throw new Error('the backup step returned no verified file');
       }
       backup = { path: made.path, sizeBytes: made.sizeBytes, sha256: made.sha256, contentSha256: made.contentSha256 };
-      held = holdPublished(backup, made.identity);
+      held = holdPublished(backup, made.published);
       hooks.onStep?.('after_backup_verified');
       // The last point before the first change: the published name still names the held file, and its bytes are the
       // checked ones. A file that fails here was never approved or recorded, so nothing offers it for a restore; it
@@ -422,7 +416,7 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
   } catch (err) {
     return { status: 'refused', stage: 'open', reason: message(err) };
   } finally {
-    if (held) { try { closeSync(held.fd); } catch { /* the outcome stands */ } }
+    if (held) { try { held.held.close(); } catch { /* the outcome stands */ } }
     try { db.close(); } catch { /* the outcome stands */ }
   }
 }

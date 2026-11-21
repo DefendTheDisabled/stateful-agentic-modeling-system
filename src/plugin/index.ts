@@ -12,7 +12,7 @@
 
 import type { PluginInput, Hooks } from '@opencode-ai/plugin';
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, writeFileSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { join, dirname, resolve, basename } from 'node:path';
 import { shouldReadGpuFacts } from '../embedding/mode.js';
 import { samsDebug } from '../core/debug.js';
@@ -22,10 +22,9 @@ import {
   applyConnectionPragmas,
   applyReadonlyPragmas,
   openDatabaseUnconfigured,
-  openReadonlyUnconfigured,
-  openInternalUnconfigured,
   loadExtensions,
 } from '../core/database.js';
+import { BoundDir, BoundFsError, samePath } from '../core/bound-fs.js';
 import { isSqliteBusy, withShortBusyWait } from '../core/short-busy.js';
 import { applySchema, applyVecSchema } from '../core/schema.js';
 import { initializeProjectDatabase } from '../core/migrations.js';
@@ -317,13 +316,42 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     return now === admittedFolder ? null
       : `${stateDir} now leads to ${now ?? 'a place that cannot be resolved'}, not to ${admittedFolder} where SAMS admitted it`;
   };
-  if (!existsSync(stateDir)) {
-    const problem = stateFolderProblem();
-    if (problem) {
-      throw new SAMSError('SOURCE_MOVED', `SAMS did not create ${stateDir}: ${problem}. Nothing was written. `
-        + 'Restart OpenCode once .state is where it belongs.');
+  // Round 12 (review R11-03): .state is bound, and everything this start creates, opens or writes there goes through
+  // that binding (core/bound-fs.ts): under the v2 host the folder the host admitted (or, when it did not exist, the
+  // project folder admitted, in which it is made now); otherwise the folder as it is now. A folder renamed or replaced
+  // at the same name since admission is not the one admitted, and nothing is created or opened in it.
+  const refuseFolder = (problem: string): never => {
+    samsDebug.error('plugin', 'Database refused', { error: problem, code: 'SOURCE_MOVED', stateDir });
+    throw new SAMSError('SOURCE_MOVED', `SAMS did not open ${stateDir}: ${problem}. Nothing was written. `
+      + 'Restart OpenCode once .state is where it belongs.');
+  };
+  let stateFolder: BoundDir;
+  {
+    const boundAdmitted = host?.admittedSource?.folder ?? host?.admittedSource?.source?.folder ?? null;
+    const admittedParent = host?.admittedSource?.parent ?? null;
+    try {
+      if (boundAdmitted) {
+        stateFolder = BoundDir.of(boundAdmitted);
+        const problem = stateFolder.problem();
+        if (problem) refuseFolder(problem);
+      } else if (!admittedParent && existsSync(stateDir)) {
+        // No host binding (v1, direct callers): the folder as it is now.
+        stateFolder = BoundDir.bind(stateDir, { pinned: true });
+      } else {
+        const problem = stateFolderProblem();
+        if (problem) refuseFolder(problem);
+        const parent = admittedParent ? BoundDir.of(admittedParent) : BoundDir.bind(projectPath, { pinned: true });
+        const made = parent.ensureDir(basename(stateDir), { pinned: true });
+        // Made, or found made meanwhile (another window of this project): a real folder in the admitted project folder.
+        if (!samePath(made.dir.real, join(parent.real, basename(stateDir)))) {
+          refuseFolder(`${stateDir} leads to ${made.dir.real}, not to a folder in ${parent.real}`);
+        }
+        stateFolder = made.dir;
+      }
+    } catch (err) {
+      if (err instanceof SAMSError) throw err;
+      refuseFolder(err instanceof Error ? err.message : String(err));
     }
-    mkdirSync(stateDir, { recursive: true });
   }
   const instanceOwner = host?.owner ?? createOwnerToken('sams-plugin');
   const backgroundAbort = host?.abort ?? new AbortController();
@@ -404,7 +432,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     };
     const bound = (what: string, tail: string): void => {
       const now = sourceLocation(dbPath);
-      const problem = problemNow(now);
+      const problem = stateFolder.problem() ?? problemNow(now);
       if (problem) {
         samsDebug.error('plugin', 'Database refused', { error: problem, code: 'SOURCE_MOVED', dbPath, connection: what });
         throw new SAMSError('SOURCE_MOVED', `SAMS did not open ${dbPath} ${what}: it is not the database SAMS admitted for `
@@ -425,6 +453,18 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       }
       return track(connection);
     };
+    // Round 12: a bound .state that is no longer the folder bound refuses the open itself; that is SOURCE_MOVED.
+    const openThrough = (open: () => Database, what: string): Database => {
+      try { return open(); } catch (err) {
+        if (err instanceof BoundFsError) {
+          samsDebug.error('plugin', 'Database refused', { error: err.message, code: 'SOURCE_MOVED', dbPath, connection: what });
+          throw new SAMSError('SOURCE_MOVED', `SAMS did not open ${dbPath} ${what}: it is not the database SAMS admitted for `
+            + `this project (${err.message}). Nothing was written to the database it now leads to. Restart OpenCode once `
+            + '.state is where it belongs.');
+        }
+        throw err;
+      }
+    };
     // Round 11: a database this start (or the host's admission) found is opened as an existing file only; only a
     // fresh project's is created, in the admitted folder.
     const create = before === null && !admitted?.source;
@@ -435,7 +475,9 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
           + 'Restart OpenCode once .state is where it belongs.');
       }
     }
-    const candidate = openDatabaseUnconfigured(dbPath, create);
+    // Round 12: every connection is opened through the bound .state (core/bound-fs.ts checks it on both sides).
+    const candidate = openThrough(() => stateFolder.openDatabase(basename(dbPath), { kind: 'project-write', create }),
+      'for writing');
     try {
       bound('for writing', 'Nothing was written to it.');
       assertNoUnbackedUpgrade(candidate, dbPath);
@@ -448,9 +490,12 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
       throw err;
     }
     db = track(candidate);
-    readDb = auxiliary(() => openReadonlyUnconfigured(dbPath), 'with all its connections (its read connection)', applyReadonlyPragmas);
-    internalDb = auxiliary(() => openInternalUnconfigured(dbPath), 'with all its connections (its internal connection)',
-      applyConnectionPragmas);
+    const readWhat = 'with all its connections (its read connection)';
+    const internalWhat = 'with all its connections (its internal connection)';
+    readDb = auxiliary(() => openThrough(() => stateFolder.openDatabase(basename(dbPath), { kind: 'project-read' }), readWhat),
+      readWhat, applyReadonlyPragmas);
+    internalDb = auxiliary(() => openThrough(() => stateFolder.openDatabase(basename(dbPath), { kind: 'project-internal' }),
+      internalWhat), internalWhat, applyConnectionPragmas);
     // Once all three are open: still the same file (each connection was checked before it could write).
     bound('with all its connections', 'Each connection had been checked before it wrote; nothing was written to the '
       + 'database the path now leads to.');
@@ -466,13 +511,14 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // of Git. Exclusive create: an existing .state/.gitignore is never overwritten. After the database is admitted
   // (release item D): a refused start writes nothing into the project. Round 11: only while .state still resolves to
   // the folder of the database the connections are on.
+  // Round 12: created through the bound .state (core/bound-fs.ts), so only in the folder the connections were checked in.
   const boundFolder = (source as SourceLocation | null)?.resolved ?? null;
-  if (boundFolder !== null && folderResolution(stateDir) === boundFolder) {
+  if (boundFolder !== null && folderResolution(stateDir) === boundFolder && stateFolder!.problem() === null) {
     try {
-      writeFileSync(join(stateDir, '.gitignore'), STATE_DIR_GITIGNORE, { flag: 'wx' });
+      stateFolder!.create('.gitignore', Buffer.from(STATE_DIR_GITIGNORE));
       samsDebug.info('plugin', '.state/.gitignore created');
     } catch {
-      // Already present (EEXIST) or not writable: non-fatal, as before.
+      // Already present (EEXIST), not writable, or .state no longer the folder bound: non-fatal, as before.
     }
   } else {
     samsDebug.warn('plugin', '.state/.gitignore not written: .state no longer leads to the database folder', { stateDir });
@@ -711,7 +757,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   const candidatePath = sessionRuntime ? null : resolveOpenCodeDbPath(environment);
   if (candidatePath && existsSync(candidatePath)) {
     try {
-      sessionDb = track(watchStatements(new Database(candidatePath, { readonly: true }), 'opencode-v1-read'));
+      sessionDb = track(watchStatements(new Database(candidatePath, { readonly: true }), 'opencode-v1-read')); // bound-fs: opencode-history
       sessionDb.exec('PRAGMA query_only = ON');
       sessionDb.exec('PRAGMA busy_timeout = 2000');
       sessionDbPath = candidatePath;
@@ -1968,9 +2014,9 @@ export function registerDevRegistryPseudoProject(fed: Database, workspaceRoot: s
   if (identity.state === 'absent' || (identity.uuid === null && identity.legacyId === null)) {
     try {
       if (!existsSync(stateDir)) {
-        mkdirSync(stateDir, { recursive: true });
+        mkdirSync(stateDir, { recursive: true }); // bound-fs: dev-registry
       }
-      const devDb = openDatabaseUnconfigured(devDbPath);
+      const devDb = openDatabaseUnconfigured(devDbPath); // bound-fs: dev-registry
       try {
         // Release item D: classified before any pragma or write. An existing registry database without an identity
         // below this build's schema is not upgraded here unbacked, and a newer or foreign one is not touched; the

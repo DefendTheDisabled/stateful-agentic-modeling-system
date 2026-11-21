@@ -35,6 +35,7 @@ import { backupAndUpgrade, premigrationBackupConfig, premigrationBackupDir, prem
   upgradeFailedRefusal, upgradeRefusedRefusal, upgradeSettled } from '../../lifecycle/premigration-backup.js';
 import { isSqliteBusy } from '../../core/short-busy.js';
 import { MIGRATION_GATE_REFUSALS, readStoredPlan, type MigrationPlan } from '../../core/migration-gate.js';
+import { BoundDir } from '../../core/bound-fs.js';
 import { admittedBackupDestination, positiveProjectUuid, resolveBackupDir, sameSourceLocation, sourceLocation, type AdmittedBackupDestination,
   type SourceLocation } from '../../lifecycle/backup.js';
 
@@ -129,6 +130,10 @@ export async function setup(context: Context, options: SetupOptions = {}) {
       // through them, the periodic backup), and each refuses a different file before its first write.
       const stateFolder = join(paths.project, '.state');
       const beforeDir = canonicalStoragePath(stateFolder);
+      // Round 12 (review R11-03): the .state folder itself, bound (its real path and identity, held to its name), or,
+      // when it does not exist yet, the project folder it will be made in. The binding, not the name, is what startup
+      // later opens and creates through; a folder renamed or replaced at the same name is not the one admitted.
+      const folderBefore = BoundDir.tryBind(stateFolder, { pinned: true });
       const before = sourceLocation(projectDb);
       // Release item M: SAMS writes .state/.gitignore beside the database, so the folder itself is admitted first.
       // Here rather than in admitStoredSchemas, whose source the rollback packets pin.
@@ -138,14 +143,17 @@ export async function setup(context: Context, options: SetupOptions = {}) {
       // admission and judged against the whole manifest (core/migration-gate.ts). A database with tables but no
       // stamps, or with stamps this build does not define or a skipped slot, is refused here, before any backup or
       // change.
-      const stored = readStoredPlan(projectDb);
+      const stored = readStoredPlan(projectDb, folderBefore instanceof BoundDir ? folderBefore : undefined);
       plan = stored?.plan ?? null;
       const after = sourceLocation(projectDb);
       const afterDir = canonicalStoragePath(stateFolder);
-      // The folder resolves to the same place at both readings, and a database there at both is the same file. One
-      // that appears in that folder meanwhile (another window of this project creating it) is bound as found; an
-      // upgrade needs the same file at both readings.
-      if (afterDir !== beforeDir || (before && after && !sameSourceLocation(before, after))
+      const folderAfter = BoundDir.tryBind(stateFolder, { pinned: true });
+      // The folder resolves to the same place at both readings and is the same folder object, and a database there at
+      // both is the same file. One that appears in that folder meanwhile (another window of this project creating it)
+      // is bound as found; an upgrade needs the same file at both readings.
+      const folderChanged = folderBefore instanceof BoundDir
+        && (!(folderAfter instanceof BoundDir) || !folderBefore.same(folderAfter));
+      if (afterDir !== beforeDir || folderChanged || (before && after && !sameSourceLocation(before, after))
         || (stored?.plan.kind === 'upgrade' && !(before && after))) {
         throw new SAMSError('SOURCE_MOVED', `SAMS did not start in ${paths.project}: ${projectDb} was moved, replaced or `
           + 're-pointed while SAMS checked it, so which database was checked cannot be told. Nothing was written to it. '
@@ -154,7 +162,10 @@ export async function setup(context: Context, options: SetupOptions = {}) {
       // The bound folder itself (the canonical place both readings found) is what is admitted.
       if (roots.contained) admitStorage(afterDir);
       admittedSource = after;
-      host.admittedSource = { resolved: afterDir, source: after };
+      const parentFolder = folderAfter instanceof BoundDir ? null : BoundDir.tryBind(paths.project, { pinned: true });
+      host.admittedSource = { resolved: afterDir, source: after,
+        folder: folderAfter instanceof BoundDir ? folderAfter.binding : null,
+        parent: parentFolder instanceof BoundDir ? parentFolder.binding : null };
       if (stored?.plan.kind === 'upgrade') {
         // Release item D (round 5, review R4-04): the folder the pre-migration backup actually goes to (the project's
         // .state/backups, or its own subfolder under a configured backup_path; junctions followed) passes the same

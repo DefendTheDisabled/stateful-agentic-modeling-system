@@ -10,6 +10,7 @@ import { createOwlCorpusCache, bindOwlCorpusCache, releaseOwlCorpusCache } from 
 import { createPageMemoCache, bindPageMemoCache, releasePageMemoCache } from '../../read/search-page-memo.js';
 import type { FileWatchFactory } from '../../files/watcher.js';
 import type { SourceLocation } from '../../lifecycle/backup.js';
+import type { DirBinding } from '../../core/bound-fs.js';
 import { watchProjectFiles } from './file-watcher.js';
 
 export interface SamsHostCapabilities {
@@ -37,9 +38,11 @@ export interface SamsHostCapabilities {
   /**
    * Release item D, round 10 (review R9-01): the project's `.state` folder and database as the host admitted them
    * (server.ts). initializePlugin opens its connections only on that database (or, when there was none, only in that
-   * folder), and refuses before any pragma or write otherwise.
+   * folder), and refuses before any pragma or write otherwise. Round 12 (review R11-03): `folder` is the `.state` folder
+   * itself as bound at admission (core/bound-fs.ts), or, when it did not exist, `parent` is the project folder it is
+   * then made in; startup creates, opens and writes there only through that binding.
    */
-  admittedSource?: { resolved: string; source: SourceLocation | null };
+  admittedSource?: { resolved: string; source: SourceLocation | null; folder?: DirBinding | null; parent?: DirBinding | null };
 }
 
 /** Native history readers are separate. Never run the v1 discovery, indexer or tripwire. */

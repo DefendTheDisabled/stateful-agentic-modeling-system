@@ -23,10 +23,13 @@
  * `checkFederationBackup`) keep their contracts for direct callers and tests.
  */
 
-import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, readdirSync, unlinkSync, statSync, statfsSync, renameSync, readFileSync, writeFileSync,
-  openSync, writeSync, fsyncSync, closeSync, linkSync, copyFileSync, readSync, fstatSync, lstatSync,
-  constants as fsConstants } from 'node:fs';
+import type { Database } from 'bun:sqlite';
+// Release item D, round 12: every file and folder operation on a backup, approval, record or database file goes
+// through core/bound-fs.ts (tests/static/release-d-bound-fs.test.ts); only metadata reads are made here directly.
+import { existsSync, statSync, statfsSync } from 'node:fs';
+import {
+  BoundDir, BoundFile, flushFolderEntries, samePath, type DirBinding, type FileBinding, type FsIdentity,
+} from '../core/bound-fs.js';
 import { projectSchemaProblem } from '../core/stamp-check.js';
 import { canonicalStoragePath } from '../host/v2/project-roots.js';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -71,6 +74,8 @@ export interface BackupResult {
   identity?: FileIdentity;
   /** The folder it was published in, as admitted (round 6): its approval goes there, under the same check. */
   destination?: AdmittedBackupDestination;
+  /** A pre-migration backup's published file, bound (round 12): the sequence holds and re-reads exactly this file. */
+  published?: FileBinding;
 }
 
 /**
@@ -88,29 +93,90 @@ export type BackupStep = 'after_vacuum_into' | 'after_clean' | 'after_validate' 
 export interface AdmittedBackupDestination {
   dir: string;
   resolved: string;
+  /**
+   * Round 12 (review R11-02): the folder itself as bound at admission (its real path and identity, held to its name):
+   * a new occupant at the same name, a folder renamed or replaced since, is not this one, whatever its name resolves
+   * to. Absent when the folder did not exist yet; then {@link ancestor}.
+   */
+  folder?: DirBinding;
+  /** A folder that did not exist yet: its nearest existing ancestor, bound, and the folders to create inside it. */
+  ancestor?: { binding: DirBinding; missing: string[] };
 }
 
-/** The admitted destination for `dir` as it resolves now. */
+/** The admitted destination for `dir` as it is now: the folder bound, or its nearest existing ancestor (round 12). */
 export function admittedBackupDestination(dir: string): AdmittedBackupDestination {
-  return { dir: resolve(dir), resolved: canonicalStoragePath(dir) };
+  const named = resolve(dir);
+  const base = { dir: named, resolved: canonicalStoragePath(dir) };
+  const bound = BoundDir.tryBind(named, { pinned: true });
+  if (bound instanceof BoundDir) return { ...base, folder: bound.binding };
+  const missing: string[] = [];
+  for (let at = named; dirname(at) !== at; at = dirname(at)) {
+    missing.unshift(basename(at));
+    const parent = BoundDir.tryBind(dirname(at), { pinned: true });
+    if (parent instanceof BoundDir) return { ...base, ancestor: { binding: parent.binding, missing } };
+  }
+  return base;
 }
 
 /**
- * Throws unless `dir` is the admitted destination and still resolves where it did when it was admitted: a folder
- * swapped for a junction or link to somewhere else since is refused before anything is created, written or removed.
+ * Round 12: the admitted destination's folder, bound, for `dir`. Throws unless `dir` is the admitted destination and
+ * the folder bound at admission is still that folder at that name (a folder renamed, replaced or re-pointed since is
+ * refused before anything is created, written or removed). A folder that did not exist at admission is created here,
+ * inside its bound ancestor, one folder at a time; `createdIn` lists the folders a new one was made in (their entries
+ * are flushed with the backup's). A folder found already made meanwhile is used only if it is a real folder there, not
+ * a link to elsewhere.
+ */
+function destinationFolder(destination: AdmittedBackupDestination, dir: string, when: string):
+  { folder: BoundDir; createdIn: BoundDir[]; destination: AdmittedBackupDestination } {
+  if (!sameFile(dir, destination.dir)) {
+    throw new Error(`the backup folder ${dir} is not the folder that was checked (${destination.dir}); nothing was ${when}`);
+  }
+  // The binding is of the place the host's storage admission (release item M) admitted by name: where the bound folder
+  // (or, for one still to be made, its bound ancestor and the missing names) resolves must be that admitted place.
+  const admittedHere = (place: string): void => {
+    let now: string;
+    try { now = canonicalStoragePath(place); } catch (err) {
+      throw new Error(`the backup folder ${dir} could not be resolved (${err instanceof Error ? err.message : String(err)}); nothing was ${when}`);
+    }
+    if (now !== destination.resolved) {
+      throw new Error(`the backup folder ${dir} now leads to ${now}, not to ${destination.resolved} where it led when it was `
+        + `checked; nothing was ${when}`);
+    }
+  };
+  if (destination.folder) {
+    const folder = BoundDir.of(destination.folder);
+    folder.verify(when);
+    admittedHere(folder.real);
+    return { folder, createdIn: [], destination };
+  }
+  if (!destination.ancestor) {
+    throw new Error(`the backup folder ${dir} has no existing folder to be made in; nothing was ${when}`);
+  }
+  let at = BoundDir.of(destination.ancestor.binding);
+  at.verify(when);
+  admittedHere(join(at.real, ...destination.ancestor.missing));
+  const createdIn: BoundDir[] = [];
+  for (const name of destination.ancestor.missing) {
+    const next = at.ensureDir(name, { pinned: true });
+    if (!samePath(next.dir.real, join(at.real, name))) {
+      throw new Error(`${next.dir.path} leads to ${next.dir.real}, not a folder made in ${at.real}; nothing was ${when}`);
+    }
+    if (next.created) createdIn.push(at);
+    at = next.dir;
+  }
+  return { folder: at, createdIn, destination: { dir: destination.dir, resolved: destination.resolved, folder: at.binding } };
+}
+
+/**
+ * Throws unless `dir` is the admitted destination and its folder is still the one bound (round 12: by identity, held to
+ * its name). Kept for callers that check without acting; the actions themselves check through core/bound-fs.ts.
  */
 export function assertBackupDestination(destination: AdmittedBackupDestination, dir: string, when: string): void {
   if (!sameFile(dir, destination.dir)) {
     throw new Error(`the backup folder ${dir} is not the folder that was checked (${destination.dir}); nothing was ${when}`);
   }
-  let now: string;
-  try { now = canonicalStoragePath(dir); } catch (err) {
-    throw new Error(`the backup folder ${dir} could not be resolved (${err instanceof Error ? err.message : String(err)}); nothing was ${when}`);
-  }
-  if (now !== destination.resolved) {
-    throw new Error(`the backup folder ${dir} now leads to ${now}, not to ${destination.resolved} where it led when it was `
-      + `checked; nothing was ${when}`);
-  }
+  if (!destination.folder) throw new Error(`the backup folder ${dir} was not bound; nothing was ${when}`);
+  BoundDir.of(destination.folder).verify(when);
 }
 
 /** CP-stm-086 D8: per-job options. All optional; direct callers pass none. */
@@ -288,6 +354,12 @@ export interface SourceLocation {
   /** The database file's own canonical path, links followed (round 11). */
   file: string;
   identity: FileIdentity;
+  /**
+   * Round 12 (review R11-03): the database's folder itself, bound (its real path and identity, held to its name). Every
+   * write to this database's folder, and every open of it, goes through this binding (core/bound-fs.ts), so a folder
+   * renamed or replaced at the same name is refused, not only one that resolves elsewhere.
+   */
+  folder: DirBinding;
 }
 
 /** Where `dir` resolves now (junctions followed; a missing tail kept), or null when that cannot be told. */
@@ -315,16 +387,25 @@ function databaseIdentityAt(path: string): FileIdentity | null {
 export function sourceLocation(dbPath: string): SourceLocation | null {
   try {
     const path = resolve(dbPath);
+    const stateDir = dirname(path);
+    const folder = BoundDir.tryBind(stateDir, { pinned: true });
+    if (typeof folder === 'string') return null;
     const identity = databaseIdentityAt(path);
     if (identity === null) return null;
-    const stateDir = dirname(path);
-    return { dbPath: path, stateDir, resolved: canonicalStoragePath(stateDir), file: canonicalStoragePath(path), identity };
+    return { dbPath: path, stateDir, resolved: canonicalStoragePath(stateDir), file: canonicalStoragePath(path), identity,
+      folder: folder.binding };
   } catch { return null; }
+}
+
+/** The same folder object, at the same real path. */
+function sameFolder(a: DirBinding, b: DirBinding): boolean {
+  return a.dev === b.dev && a.ino === b.ino && samePath(a.real, b.real);
 }
 
 /** The same database, in the same place: two readings of {@link sourceLocation} agree. */
 export function sameSourceLocation(a: SourceLocation, b: SourceLocation): boolean {
-  return a.dbPath === b.dbPath && a.resolved === b.resolved && a.file === b.file && sameIdentity(b.identity, a.identity);
+  return a.dbPath === b.dbPath && a.resolved === b.resolved && a.file === b.file && sameIdentity(b.identity, a.identity)
+    && sameFolder(a.folder, b.folder);
 }
 
 /**
@@ -337,6 +418,9 @@ export function sourceProblem(expected: SourceLocation, found: SourceLocation | 
   if (found.dbPath !== expected.dbPath) return `${found.dbPath} is not ${expected.dbPath}`;
   if (found.resolved !== expected.resolved) {
     return `${expected.stateDir} now leads to ${found.resolved}, not to ${expected.resolved} where SAMS admitted the database`;
+  }
+  if (!sameFolder(found.folder, expected.folder)) {
+    return `${expected.stateDir} is now another folder than the one SAMS admitted (it was renamed or replaced)`;
   }
   if (found.file !== expected.file) {
     return `${expected.dbPath} now leads to ${found.file}, not to ${expected.file}, the file SAMS admitted`;
@@ -389,14 +473,29 @@ export type LiveIdentity =
   | { state: 'readable'; uuid: string | null; noMetadata: boolean }
   | { state: 'unreadable'; reason: string };
 
-/** Read {@link LiveIdentity} from `dbPath`, read-only. Only a path with nothing at it is `absent`. */
-export function liveIdentity(dbPath: string): LiveIdentity {
-  try { lstatSync(dbPath); } catch (err) {
-    if (errorCode(err) === 'ENOENT') return { state: 'absent' };
+/**
+ * Read {@link LiveIdentity} from `dbPath`, read-only. Only a path with nothing at it is `absent`. Round 12: read through
+ * `folder`, the database's folder as the caller bound it (the restore script: the folder it reserved its target in);
+ * bound here when not given.
+ */
+export function liveIdentity(dbPath: string, folder?: BoundDir): LiveIdentity {
+  const name = basename(dbPath);
+  let dir: BoundDir;
+  if (folder) dir = folder;
+  else {
+    const bound = BoundDir.tryBind(dirname(resolve(dbPath)), { pinned: true });
+    if (typeof bound === 'string') {
+      return existsSync(dirname(resolve(dbPath))) ? { state: 'unreadable', reason: bound } : { state: 'absent' };
+    }
+    dir = bound;
+  }
+  try {
+    if (dir.entry(name) === null) return { state: 'absent' };
+  } catch (err) {
     return { state: 'unreadable', reason: err instanceof Error ? err.message : String(err) };
   }
   try {
-    const db = new Database(dbPath, { readonly: true });
+    const db = dir.openDatabase(name, { kind: 'sqlite-read' });
     try {
       const table = db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'project_meta'");
       let found: unknown;
@@ -430,10 +529,11 @@ export interface RecoveryIdentity {
  * live database is another one or has none, `conflict` says so. With no positive identity nothing is matched: two
  * databases without a UUID are not one project.
  */
-export function recoveryIdentity(projectRoot: string, dbPath: string): RecoveryIdentity {
-  const recorded = readBackupLocation(projectRoot);
+export function recoveryIdentity(projectRoot: string, dbPath: string,
+  folders: { state?: BoundDir; target?: BoundDir } = {}): RecoveryIdentity {
+  const recorded = readBackupLocation(projectRoot, folders.state);
   const recordUuid = recorded?.current ? recorded.projectUuid ?? null : null;
-  const live = liveIdentity(dbPath);
+  const live = liveIdentity(dbPath, folders.target);
   const record = `SAMS's record of this project's backup folder (.state/${BACKUP_LOCATION_FILE}) was written for project`;
   if (live.state === 'absent') {
     return recordUuid
@@ -480,27 +580,25 @@ export function recordProjectBackupLocation(source: SourceLocation | null, proje
   }
   const moved = sourceMoved(source);
   if (moved) { notWritten(moved); return; }
-  const temp = `${target}.${process.pid}-${nonce()}.tmp`;
-  let identity: FileIdentity | null = null;
+  // Round 12: written only through the database's own folder as it was bound with the database (`source.folder`).
+  const folder = BoundDir.of(source.folder);
+  const tempName = `${BACKUP_LOCATION_FILE}.${process.pid}-${nonce()}.tmp`;
+  let temp: BoundFile | null = null;
   try {
-    const fd = openSync(temp, 'wx');
-    try {
-      identity = identityOfDescriptor(fd);
-      writeAllDurably(fd, Buffer.from(JSON.stringify({ folder: resolve(backupDir), resolved: destination.resolved,
-        project: resolve(projectRoot), project_uuid: projectUuid, written_at: new Date().toISOString() }, null, 2) + '\n'));
-    } finally { closeSync(fd); }
-    // Round 11: checked again before every attempt of the rename, retries included.
-    const own = identity!;
-    renameWithRetry(temp, target, () => {
+    temp = folder.create(tempName, Buffer.from(JSON.stringify({ folder: resolve(backupDir), resolved: destination.resolved,
+      project: resolve(projectRoot), project_uuid: projectUuid, written_at: new Date().toISOString() }, null, 2) + '\n'));
+    // Checked again before every attempt of the rename, retries included: the folder and temp by the binding, and the
+    // database still the one opened.
+    folder.rename(temp, BACKUP_LOCATION_FILE, () => {
       const before = sourceMoved(source);
       if (before) throw new Error(before);
-      if (!sameIdentity(identityAt(temp), own)) throw new Error(`${temp} is no longer the file this backup wrote`);
     });
   } catch (err) {
     // Its own temp only, removed only while the folder is still the database's; else left and named.
-    const removable = identity !== null && sourceMoved(source) === null && sameIdentity(identityAt(temp), identity);
-    if (removable) unlinkQuiet(temp);
-    notWritten(`${err instanceof Error ? err.message : String(err)}${identity && !removable ? `; ${temp} was left as it is` : ''}`);
+    let left = false;
+    if (temp && sourceMoved(source) === null) { try { folder.unlinkIfPresent(temp); } catch { left = true; } }
+    else if (temp) left = true;
+    notWritten(`${err instanceof Error ? err.message : String(err)}${left ? `; ${join(source.stateDir, tempName)} was left as it is` : ''}`);
   }
 }
 
@@ -516,9 +614,14 @@ export type RecordedBackupLocation =
  * that folder resolved and the project's UUID, when recorded); `other` (with the folder it was written for) when it
  * came with a copied or moved project; null when there is none.
  */
-export function readBackupLocation(projectRoot: string): RecordedBackupLocation | null {
+export function readBackupLocation(projectRoot: string, state?: BoundDir): RecordedBackupLocation | null {
   try {
-    const value = JSON.parse(readFileSync(join(projectRoot, '.state', BACKUP_LOCATION_FILE), 'utf8')) as
+    // Round 12: read through the project's .state as the caller bound it (the restore script), else as it is now.
+    const folder = state ?? BoundDir.tryBind(join(projectRoot, '.state'), { pinned: true });
+    if (typeof folder === 'string') return null;
+    const bytes = folder.readIfPresent(BACKUP_LOCATION_FILE);
+    if (bytes === null) return null;
+    const value = JSON.parse(bytes.toString('utf8')) as
       { folder?: unknown; project?: unknown; resolved?: unknown; project_uuid?: unknown };
     if (typeof value.folder !== 'string' || value.folder.length === 0) return null;
     const writtenFor = typeof value.project === 'string' ? value.project : '';
@@ -550,9 +653,7 @@ function sameFile(a: string, b: string): boolean {
 function syncDirectory(dir: string): void {
   try {
     if (directorySyncForTests) { directorySyncForTests(dir); return; }
-    if (process.platform === 'win32') return;
-    const fd = openSync(dir, 'r');
-    try { fsyncSync(fd); } finally { closeSync(fd); }
+    flushFolderEntries(dir);
   } catch (err) {
     throw new Error(`the backup folder ${dir} could not be flushed to disk (${err instanceof Error ? err.message : String(err)})`);
   }
@@ -564,77 +665,13 @@ export function setDirectorySyncForTests(sync: ((dir: string) => void) | null): 
   directorySyncForTests = sync;
 }
 
-/**
- * Create the backup folder and any missing parents. Returns the folders whose entries must be flushed for the new
- * ones to survive a crash: each created folder's parent, oldest first (empty when nothing was created).
- */
-function makeBackupDir(dir: string): string[] {
-  const first = mkdirSync(dir, { recursive: true });
-  if (!first) return [];
-  const created: string[] = [];
-  for (let at = resolve(dir); ; at = dirname(at)) {
-    created.unshift(at);
-    if (sameFile(at, first) || dirname(at) === at) break;
-  }
-  return created.map(path => dirname(path));
-}
+/** SHA-256 of everything readable through `fd` from its start (core/bound-fs.ts). */
+export { sha256OfDescriptor } from '../core/bound-fs.js';
 
-/** Write all of `data` through `fd` and flush it to the disk. */
-function writeAllDurably(fd: number, data: Uint8Array): void {
-  let written = 0;
-  while (written < data.length) written += writeSync(fd, data, written, data.length - written);
-  fsyncSync(fd);
-}
-
-/** Everything readable through `fd` from its start. */
-function readAll(fd: number): Buffer {
-  const size = Number(fstatSync(fd).size);
-  const buffer = Buffer.allocUnsafe(size);
-  let position = 0;
-  while (position < size) {
-    const read = readSync(fd, buffer, position, size - position, position);
-    if (read === 0) break;
-    position += read;
-  }
-  return position === size ? buffer : buffer.subarray(0, position);
-}
-
-/** SHA-256 of a file's bytes, read through one descriptor (the restore script checks a staged copy with it). */
-export function sha256OfFile(path: string): { sha256: string; bytes: number } {
-  const fd = openSync(path, 'r');
-  try { return sha256OfDescriptor(fd); } finally { closeSync(fd); }
-}
-
-/** SHA-256 of everything readable through `fd` from its start. */
-export function sha256OfDescriptor(fd: number): { sha256: string; bytes: number } {
-  const hash = createHash('sha256');
-  const chunk = Buffer.allocUnsafe(1024 * 1024);
-  let position = 0;
-  for (;;) {
-    const read = readSync(fd, chunk, 0, chunk.length, position);
-    if (read === 0) break;
-    hash.update(read === chunk.length ? chunk : chunk.subarray(0, read));
-    position += read;
-  }
-  return { sha256: hash.digest('hex'), bytes: position };
-}
-
-// ─── Files a backup job owns (release item D round 6, review R5-02) ───
+// ─── Files a backup job owns (release item D round 6, review R5-02; round 12) ───
 
 /** A file's identity on its volume: what a name must still lead to before a job touches that file again. */
-export interface FileIdentity { dev: bigint; ino: bigint }
-
-function identityOfDescriptor(fd: number): FileIdentity {
-  const s = fstatSync(fd, { bigint: true });
-  return { dev: s.dev, ino: s.ino };
-}
-
-/** What `path` itself is now (links not followed): a file's identity, `'other'` (a folder, a link), or null. */
-function identityAt(path: string): FileIdentity | 'other' | null {
-  let s;
-  try { s = lstatSync(path, { bigint: true }); } catch { return null; }
-  return s.isFile() ? { dev: s.dev, ino: s.ino } : 'other';
-}
+export type FileIdentity = FsIdentity;
 
 function sameIdentity(a: FileIdentity | 'other' | null, b: FileIdentity): boolean {
   return a !== null && a !== 'other' && a.dev === b.dev && a.ino === b.ino;
@@ -642,104 +679,77 @@ function sameIdentity(a: FileIdentity | 'other' | null, b: FileIdentity): boolea
 
 /**
  * The files one backup job makes in its folder, and only those (review R5-02). Each is created by the job, create-only,
- * and its identity kept. Before the job opens, reads, publishes or removes one again, the folder must still resolve
- * where it was admitted and the name must still lead to that same file. Failure cleanup removes only such files: one
- * whose folder has moved, or whose name now leads elsewhere, is left where it is and named in the error, so nothing is
- * ever read, changed or deleted through a redirected folder. (A redirect between a check and the very next call is not
- * covered: these guard two ordinary local storage scopes, not against a hostile process of the same user.)
+ * in the folder bound at admission (round 12, core/bound-fs.ts), and its identity kept. Before the job opens, reads,
+ * publishes or removes one again, the folder must still be that folder at its name and the name must still lead to that
+ * same file. Failure cleanup removes only such files: one whose folder has moved, or whose name now leads elsewhere, is
+ * left where it is and named in the error, so nothing is ever read, changed or deleted through a redirected or replaced
+ * folder. (A redirect between a check and the very next call is not covered: these guard two ordinary local storage
+ * scopes, not against a hostile process of the same user.)
  */
 class JobFiles {
-  private readonly owned = new Map<string, FileIdentity>();
-  constructor(private readonly dir: string, readonly destination: AdmittedBackupDestination) {}
+  private readonly owned = new Map<string, BoundFile>();
+  constructor(readonly folder: BoundDir, readonly destination: AdmittedBackupDestination) {}
 
-  /** Throws unless the folder is still the admitted one and `path` still leads to the file this job made there. */
-  check(path: string, when: string): void {
-    assertBackupDestination(this.destination, this.dir, when);
-    const expected = this.owned.get(path);
-    if (!expected) throw new Error(`${path} is not a file this backup made; nothing was ${when}`);
-    if (!sameIdentity(identityAt(path), expected)) {
-      throw new Error(`${path} is no longer the file this backup made; nothing was ${when}`);
-    }
+  /** This job's file `name`, unless the folder or the file is no longer the one this job made. */
+  file(name: string, when: string): BoundFile {
+    const file = this.owned.get(name);
+    if (!file) throw new Error(`${this.folder.at(name)} is not a file this backup made; nothing was ${when}`);
+    file.verify(when);
+    return file;
   }
 
-  /** Create `path`, refusing an existing file: empty (SQLite's VACUUM INTO then writes it), or `data`, flushed. */
-  create(path: string, data?: Uint8Array): void {
-    assertBackupDestination(this.destination, this.dir, 'created');
-    const fd = openSync(path, 'wx');
-    try {
-      this.owned.set(path, identityOfDescriptor(fd));
-      if (data) writeAllDurably(fd, data);
-    } finally { closeSync(fd); }
+  check(name: string, when: string): void { this.file(name, when); }
+
+  /** Create `name`, refusing an existing file: empty (SQLite's VACUUM INTO then writes it), or `data`, flushed. */
+  create(name: string, data?: Uint8Array): BoundFile {
+    const file = this.folder.create(name, data);
+    this.owned.set(name, file);
+    return file;
   }
 
-  /** Use this job's file through one descriptor, checked to be that file. */
-  private through<T>(path: string, when: string, flags: string, use: (fd: number) => T): T {
-    this.check(path, when);
-    const fd = openSync(path, flags);
-    try {
-      if (!sameIdentity(identityOfDescriptor(fd), this.owned.get(path)!)) {
-        throw new Error(`${path} is no longer the file this backup made; nothing was ${when}`);
-      }
-      return use(fd);
-    } finally { closeSync(fd); }
-  }
-
-  read(path: string): Buffer { return this.through(path, 'read', 'r', readAll); }
-  hash(path: string): { sha256: string; bytes: number } { return this.through(path, 'read', 'r', sha256OfDescriptor); }
-  size(path: string): number { return this.through(path, 'read', 'r', fd => Number(fstatSync(fd).size)); }
-  flush(path: string): void { this.through(path, 'flushed', 'r+', fsyncSync); }
+  read(name: string): Buffer { return this.file(name, 'read').read(); }
+  hash(name: string): { sha256: string; bytes: number } { return this.file(name, 'read').hash(); }
+  size(name: string): number { return this.file(name, 'read').size(); }
 
   /**
    * Publish this job's temp at `to`. Create-only (review R4-01) for a pre-migration backup: a hard link, then the temp
    * name removed, or, where the folder's filesystem has no hard links, an exclusive copy, flushed; an existing file at
-   * `to` is never replaced. A periodic backup is renamed into place, as before. Returns the published file's identity.
+   * `to` is never replaced. A periodic backup is renamed into place, as before. Returns the published file.
    */
-  publish(from: string, to: string, createOnly: boolean): FileIdentity {
-    this.flush(from); // its bytes on disk first (a raw copy has not been flushed otherwise)
-    this.check(from, 'published');
-    let published = this.owned.get(from)!;
+  publish(from: string, to: string, createOnly: boolean): BoundFile {
+    const temp = this.file(from, 'published');
+    temp.flush(); // its bytes on disk first (a raw copy has not been flushed otherwise)
+    let published: BoundFile;
     if (!createOnly) {
-      renameWithRetry(from, to, () => this.check(from, 'published'));
+      published = this.folder.rename(temp, to);
       this.owned.delete(from);
     } else {
       try {
-        linkSync(from, to);
+        published = this.folder.linkInto(temp, to);
       } catch (err) {
-        const code = errorCode(err);
-        if (code === 'EEXIST') throw new Error(`${to} already exists; a backup never replaces a file`);
-        if (code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'ENOSYS' && code !== 'EXDEV' && code !== 'EPERM' && code !== 'EINVAL') throw err;
-        copyFileSync(from, to, fsConstants.COPYFILE_EXCL);
-        const fd = openSync(to, 'r+');
-        try { fsyncSync(fd); published = identityOfDescriptor(fd); } finally { closeSync(fd); }
+        if (errorCode(err) === 'EEXIST') throw new Error(`${this.folder.at(to)} already exists; a backup never replaces a file`);
+        throw err;
       }
       this.remove(from);
     }
-    if (!sameIdentity(identityAt(to), published)) throw new Error(`${to} is not the file this backup just published`);
+    published.verify('published');
     return published;
   }
 
-  remove(path: string): void {
-    unlinkWithRetry(path, () => this.check(path, 'removed'));
-    this.owned.delete(path);
+  remove(name: string): void {
+    this.folder.unlink(this.file(name, 'removed'));
+    this.owned.delete(name);
   }
 
-  /** Remove every temp this job still owns, as {@link check} allows; returns those left in place, with why. */
+  /** Remove every temp this job still owns, as {@link file} allows; returns those left in place, with why. */
   cleanup(): string[] {
     const left: string[] = [];
-    for (const [path, identity] of [...this.owned]) {
+    for (const [name, file] of [...this.owned]) {
       try {
-        assertBackupDestination(this.destination, this.dir, 'removed');
-        const now = identityAt(path);
-        if (now === null) { this.owned.delete(path); continue; }
-        if (!sameIdentity(now, identity)) throw new Error('its name now leads to another file');
-        // Round 11: the folder and the file are checked again before every attempt.
-        unlinkWithRetry(path, () => {
-          assertBackupDestination(this.destination, this.dir, 'removed');
-          if (!sameIdentity(identityAt(path), identity)) throw new Error('its name now leads to another file');
-        });
-        this.owned.delete(path);
+        this.folder.unlinkIfPresent(file);
+        this.owned.delete(name);
       } catch (err) {
-        left.push(`${path} (${err instanceof Error ? err.message : String(err)})`);
+        left.push(`${file.path} (${err instanceof Error ? err.message : String(err)})`);
       }
     }
     return left;
@@ -782,16 +792,16 @@ export function writePremigrationApproval(backupPath: string, approval: Premigra
   destination: AdmittedBackupDestination): FileIdentity {
   const dir = dirname(backupPath);
   assertBackupDestination(destination, dir, 'approved');
+  const folder = BoundDir.of(destination.folder!);
   const path = premigrationApprovalPath(backupPath);
-  const fd = openSync(path, 'wx');
   let identity: FileIdentity | null = null;
   let failure: unknown = null;
+  // Round 12: created through the admitted folder's binding (core/bound-fs.ts), create-only and flushed.
   try {
-    identity = identityOfDescriptor(fd);
-    writeAllDurably(fd, Buffer.from(JSON.stringify(approval, null, 2) + '\n'));
-  } catch (err) { failure = err; } finally { closeSync(fd); }
+    identity = folder.create(basename(path), Buffer.from(JSON.stringify(approval, null, 2) + '\n')).identity;
+  } catch (err) { failure = err; }
   if (failure === null && identity !== null) {
-    try { syncDirectory(dir); } catch (err) { failure = err; }
+    try { folder.verify('flushed'); syncDirectory(dir); } catch (err) { failure = err; }
   }
   if (failure !== null || identity === null) {
     // Its own file only (a failed job leaves no approval): removed while the folder and name still lead to it.
@@ -812,14 +822,12 @@ export function withdrawPremigrationApproval(backupPath: string, identity: FileI
   const path = premigrationApprovalPath(backupPath);
   try {
     assertBackupDestination(destination, dirname(backupPath), 'removed');
-    const now = identityAt(path);
+    // Round 12: removed through the admitted folder's binding, by the identity written (checked before every attempt).
+    const folder = BoundDir.of(destination.folder!);
+    const now = folder.entry(basename(path));
     if (now === null) return null;
-    if (!sameIdentity(now, identity)) return `${path} now leads to another file, which was left as it is`;
-    // Round 11: checked again before every attempt, retries included.
-    unlinkWithRetry(path, () => {
-      assertBackupDestination(destination, dirname(backupPath), 'removed');
-      if (!sameIdentity(identityAt(path), identity)) throw new Error(`${path} now leads to another file, which was left as it is`);
-    });
+    if (!now.file || !sameIdentity(now.identity, identity)) return `${path} now leads to another file, which was left as it is`;
+    folder.unlink(new BoundFile(folder, basename(path), identity));
     return null;
   } catch (err) {
     return `${path} could not be removed (${err instanceof Error ? err.message : String(err)})`;
@@ -827,14 +835,20 @@ export function withdrawPremigrationApproval(backupPath: string, identity: FileI
 }
 
 /** The approval beside a pre-migration backup, or why there is none a restore accepts. */
-export function readPremigrationApproval(backupPath: string): { approval: PremigrationApproval } | { problem: string } {
+export function readPremigrationApproval(backupPath: string, folder?: BoundDir):
+  { approval: PremigrationApproval } | { problem: string } {
   const path = premigrationApprovalPath(backupPath);
+  const never = { problem: `SAMS never approved it: it has no ${basename(path)} beside it (its check failed, the upgrade `
+    + 'withdrew it, or the file was copied or renamed without it)' };
   let value: Partial<PremigrationApproval>;
-  try { value = JSON.parse(readFileSync(path, 'utf8')) as Partial<PremigrationApproval>; } catch (err) {
-    return { problem: (err as NodeJS.ErrnoException).code === 'ENOENT'
-      ? `SAMS never approved it: it has no ${basename(path)} beside it (its check failed, the upgrade withdrew it, or `
-        + 'the file was copied or renamed without it)'
-      : `its approval ${basename(path)} could not be read (${err instanceof Error ? err.message : String(err)})` };
+  try {
+    // Round 12: read through the backup's folder as the caller bound it (the restore script: as it chose the folder).
+    const dir = folder ?? BoundDir.bind(dirname(resolve(backupPath)), { pinned: false });
+    const bytes = dir.readIfPresent(basename(path));
+    if (bytes === null) return never;
+    value = JSON.parse(bytes.toString('utf8')) as Partial<PremigrationApproval>;
+  } catch (err) {
+    return { problem: `its approval ${basename(path)} could not be read (${err instanceof Error ? err.message : String(err)})` };
   }
   const hex = (v: unknown) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
   if (value?.kind !== 'sams-premigration-approval' || value.format !== 1 || value.file !== basename(backupPath)
@@ -854,9 +868,9 @@ export function readPremigrationApproval(backupPath: string): { approval: Premig
  * also require the approved digest of the bytes they read and that UUID inside them. A metadata screen: it reads no
  * file content.
  */
-export function premigrationApprovalFor(backupPath: string, projectUuid: string | null):
+export function premigrationApprovalFor(backupPath: string, projectUuid: string | null, folder?: BoundDir):
   { approval: PremigrationApproval } | { problem: string } {
-  const found = readPremigrationApproval(backupPath);
+  const found = readPremigrationApproval(backupPath, folder);
   if ('problem' in found) return found;
   const project = positiveProjectUuid(projectUuid);
   if (project === null) {
@@ -868,7 +882,12 @@ export function premigrationApprovalFor(backupPath: string, projectUuid: string 
       : `another project (${found.approval.project_uuid})`}, not of this one (${project})` };
   }
   let size: number;
-  try { size = statSync(backupPath).size; } catch (err) {
+  try {
+    const dir = folder ?? BoundDir.bind(dirname(resolve(backupPath)), { pinned: false });
+    const now = dir.entry(basename(backupPath));
+    if (now === null || !now.file) throw new Error(now === null ? 'it is gone' : 'it is not a regular file');
+    size = now.size;
+  } catch (err) {
     return { problem: `it cannot be read (${err instanceof Error ? err.message : String(err)})` };
   }
   if (size !== found.approval.size_bytes) {
@@ -896,14 +915,13 @@ function assertPremigrationStamps(copy: Database, step: PremigrationStep): void 
  * cheap refusal of another project's copy; two copies of one project share it, which the digests around this call
  * bind instead).
  */
-function validatePremigrationCopy(files: JobFiles, path: string, step: PremigrationStep, sourceUuid: string | null): void {
+function validatePremigrationCopy(files: JobFiles, name: string, step: PremigrationStep, sourceUuid: string | null): void {
   // Round 9 (review R8-02): only a source with a positive identity is backed up for an upgrade (the sequence gives one
   // that lacks it before the backup); a missing UUID never matches another.
   if (positiveProjectUuid(sourceUuid) === null) {
     throw new Error('the database has no project UUID, so its backup could not be tied to it');
   }
-  files.check(path, 'checked');
-  const copy = new Database(path, { readonly: true });
+  const copy = files.folder.openDatabase(name, { kind: 'sqlite-read' }, files.file(name, 'checked'));
   try {
     const check = copy.query<{ quick_check: string }, []>('PRAGMA quick_check').get();
     if (check?.quick_check !== 'ok') throw new Error(`Backup integrity check failed: ${check?.quick_check}`);
@@ -990,19 +1008,20 @@ export function federationEndpointBackupDir(federationRoot: string, federationDb
  * Create `.sams/backups` non-recursively (CP-stm-094 C1). Another creator's `EEXIST` is accepted
  * once confirmed to be a directory; a missing `.sams` (the workspace or marker disappeared) fails.
  */
-export function ensureFederationBackupDir(backupDir: string): void {
-  try {
-    mkdirSync(backupDir);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === 'ENOENT') {
-      throw new Error(`Federation backup destination parent is missing (${dirname(backupDir)}); nothing was created`);
-    }
-    if (code !== 'EEXIST') throw err;
-    let isDirectory = false;
-    try { isDirectory = statSync(backupDir).isDirectory(); } catch { /* reported below */ }
-    if (!isDirectory) throw new Error(`Federation backup destination is not a directory: ${backupDir}`);
+export function ensureFederationBackupDir(backupDir: string): BoundDir {
+  // Round 12: made and then used through bindings (core/bound-fs.ts); this carries no project identity or admission.
+  const parent = BoundDir.tryBind(dirname(resolve(backupDir)), { pinned: true });
+  if (typeof parent === 'string') {
+    throw new Error(`Federation backup destination parent is missing (${dirname(backupDir)}); nothing was created`);
   }
+  try {
+    return parent.mkdir(basename(backupDir), { pinned: true });
+  } catch (err) {
+    if (errorCode(err) !== 'EEXIST') throw err;
+  }
+  const existing = BoundDir.tryBind(backupDir, { pinned: true });
+  if (typeof existing === 'string') throw new Error(`Federation backup destination is not a directory: ${backupDir}`);
+  return existing;
 }
 
 /** A fresh backup job id: process id, time and a random suffix; no dots (temp-name parsing). */
@@ -1013,40 +1032,19 @@ export function newBackupJobId(): string {
 function errorCode(err: unknown): string | undefined {
   return typeof err === 'object' && err !== null && 'code' in err ? String((err as { code: unknown }).code) : undefined;
 }
-
 /**
- * CP-stm-086 D8 step 5: Windows reports a file another process (an indexer, an antivirus
- * scanner) has open as EBUSY/EPERM; retry a few times before giving up.
- *
- * Release item D, round 11 (review R10 SHOULD): `confirm`, when given, is the caller's check that the operation is still
- * on its own file in its admitted folder; it runs before every attempt, the first and each retry, so a wait never ends
- * in an operation the caller has not just checked. It throws to stop.
+ * The folder a sweep, rotation or job acts in (round 12): the admitted destination's binding when given (refused unless
+ * `dir` is that destination and its folder is still the one bound), a folder the caller already bound, or, for a direct
+ * caller with neither, the folder as it is now. Null when there is no folder there.
  */
-function withFsRetry(action: () => void, confirm?: () => void): void {
-  const delays = [25, 50, 100, 200, 400];
-  for (let attempt = 0; ; attempt++) {
-    confirm?.();
-    try {
-      action();
-      return;
-    } catch (err) {
-      const code = errorCode(err);
-      if ((code !== 'EBUSY' && code !== 'EPERM') || attempt >= delays.length) throw err;
-      Bun.sleepSync(delays[attempt]);
-    }
+function actingFolder(dir: string, destination: AdmittedBackupDestination | BoundDir | null, when: string): BoundDir | null {
+  if (destination instanceof BoundDir) { destination.verify(when); return destination; }
+  if (destination) {
+    if (!destination.folder) return existsSync(dir) ? BoundDir.bind(dir, { pinned: true }) : null;
+    return destinationFolder(destination, dir, when).folder;
   }
-}
-
-function renameWithRetry(from: string, to: string, confirm?: () => void): void {
-  withFsRetry(() => renameSync(from, to), confirm);
-}
-
-function unlinkWithRetry(path: string, confirm?: () => void): void {
-  withFsRetry(() => unlinkSync(path), confirm);
-}
-
-function unlinkQuiet(path: string): void {
-  try { unlinkSync(path); } catch { /* ignore */ }
+  const now = BoundDir.tryBind(dir, { pinned: true });
+  return typeof now === 'string' ? null : now;
 }
 
 // ─── Temp files (CP-stm-086 D8 step 1, GPT A3) ──────────────
@@ -1062,9 +1060,10 @@ export function backupTempJobId(fileName: string): string | null {
  * `maxAgeMs`, except temps of a job in `protectedJobIds`. Age is an eligibility heuristic,
  * not proof that a job is dead: a job still alive after 24 h whose job id is no longer known
  * (its marker expired, for example a suspended process) can lose its temp - a named residual.
- * With an admitted `destination` (release item D round 6, review R5-02), nothing is listed or removed unless the folder
- * still resolves where it was admitted, checked again before each removal; only regular files are removed. This sweep
- * is the one deliberate exception to "a job removes only files it made": it removes dead jobs' temps.
+ * Round 12: listed and removed only through the folder bound at admission (an admitted `destination`), or as bound
+ * when the sweep starts, by identity: nothing is listed or removed once that folder is no longer the one bound, and
+ * each file removed is the regular file judged old. This sweep is the one deliberate exception to "a job removes only
+ * files it made": it removes dead jobs' temps.
  * Returns the removed file names.
  */
 export function removeAgedBackupTemps(
@@ -1073,14 +1072,15 @@ export function removeAgedBackupTemps(
   protectedJobIds: ReadonlySet<string>,
   now: number = Date.now(),
   maxAgeMs: number = BACKUP_TEMP_MAX_AGE_MS,
-  destination: AdmittedBackupDestination | null = null,
+  destination: AdmittedBackupDestination | BoundDir | null = null,
 ): string[] {
-  if (!existsSync(dir)) return [];
   const removed: string[] = [];
+  let folder: BoundDir | null;
   let names: string[];
   try {
-    if (destination) assertBackupDestination(destination, dir, 'removed');
-    names = readdirSync(dir);
+    folder = actingFolder(dir, destination, 'removed');
+    if (!folder) return [];
+    names = folder.list();
   } catch (err) {
     samsDebug.warn('backup', 'Aged backup temps not swept', { dir, error: err instanceof Error ? err.message : String(err) });
     return [];
@@ -1089,17 +1089,12 @@ export function removeAgedBackupTemps(
     if (!name.startsWith(prefix) || !name.endsWith('.tmp')) continue;
     const jobId = backupTempJobId(name);
     if (jobId !== null && protectedJobIds.has(jobId)) continue;
-    const path = join(dir, name);
     try {
-      const s = lstatSync(path, { bigint: true });
-      if (!s.isFile() || now - Number(s.mtimeMs) <= maxAgeMs) continue;
-      // Round 11: the file judged dead is the one removed: before every attempt, the folder is still the admitted one
-      // and the name still leads to that file.
-      const judged: FileIdentity = { dev: s.dev, ino: s.ino };
-      unlinkWithRetry(path, () => {
-        if (destination) assertBackupDestination(destination, dir, 'removed');
-        if (!sameIdentity(identityAt(path), judged)) throw new Error(`${path} now leads to another file`);
-      });
+      const entry = folder.entry(name);
+      if (!entry || !entry.file || now - entry.mtimeMs <= maxAgeMs) continue;
+      // The file judged dead is the one removed: before every attempt, the folder is still the one bound and the name
+      // still leads to that file.
+      folder.unlink(new BoundFile(folder, name, entry.identity));
       removed.push(name);
     } catch (err) {
       samsDebug.warn('backup', 'Aged backup temp could not be removed', {
@@ -1377,16 +1372,17 @@ export async function performBackup(
   const backupDir = resolveBackupDir(config, projectRoot, projectUuid);
   // Release item D (round 5, review R4-04): only into the folder the host admitted under its storage policy, and only
   // while it still resolves where it did then; checked before the folder is created, and again below.
-  const destination = options.destination ?? null;
-  // Round 6 (review R5-02): every job, the host's or not, works only in the folder as it resolves now, and only on
-  // files it made there (JobFiles): a folder moved or redirected while the job runs stops it; nothing is touched there.
-  // Round 11: bound before the folder is created (a caller without an admitted destination: as it resolves now).
-  const files = new JobFiles(backupDir, destination ?? admittedBackupDestination(backupDir));
-  assertBackupDestination(files.destination, backupDir, 'created or written');
-
-  // Ensure backup directory exists. The folders a new one was created in are flushed with the backup's own entry.
-  const createdIn = existsSync(backupDir) ? [] : makeBackupDir(backupDir);
-  assertBackupDestination(files.destination, backupDir, 'written');
+  // Round 6 (review R5-02): every job, the host's or not, works only in its folder, and only on files it made there
+  // (JobFiles): a folder moved or redirected while the job runs stops it; nothing is touched there. Round 12 (review
+  // R11-02): that folder is the one bound at admission (core/bound-fs.ts), by identity and held to its name, carried in
+  // the destination; a folder renamed or replaced at the same name since is not it. A folder that did not exist then is
+  // created here inside its bound ancestor (the folders it was created in are flushed with the backup's own entry). A
+  // caller without an admitted destination binds the folder as it is now.
+  const established = destinationFolder(options.destination ?? admittedBackupDestination(backupDir), backupDir,
+    'created or written');
+  const folder = established.folder;
+  const files = new JobFiles(folder, established.destination);
+  const createdIn = established.createdIn;
 
   const jobId = options.jobId ?? String(process.pid);
   const now = options.now?.() ?? Date.now();
@@ -1395,16 +1391,16 @@ export async function performBackup(
   // CP-stm-086 D8 step 1: temps older than 24 h, except those of a known-active job. Both kinds: a pre-migration
   // job interrupted mid-copy leaves a temp as large as the database, and the periodic job runs far more often.
   const protectedIds = protectedJobIdsFor(db, jobId, options, now);
-  removeAgedBackupTemps(backupDir, BACKUP_FILE_PREFIX, protectedIds, now, undefined, files.destination);
-  removeAgedBackupTemps(backupDir, PREMIGRATION_BACKUP_PREFIX, protectedIds, now, undefined, files.destination);
+  removeAgedBackupTemps(backupDir, BACKUP_FILE_PREFIX, protectedIds, now, undefined, folder);
+  removeAgedBackupTemps(backupDir, PREMIGRATION_BACKUP_PREFIX, protectedIds, now, undefined, folder);
 
   const filename = premigration ? premigrationBackupFileName(premigration, now) : periodicBackupFileName(sessionIndex, now);
   const backupPath = join(backupDir, filename);
 
   // Job id in the temp name prevents concurrent-backup races. The names also carry the backup's own time and random
   // part, so no earlier attempt's temp has them; each is created create-only by this job (no pre-flight removal).
-  const tmpPath = `${backupPath}.${jobId}.tmp`;
-  const brTmpPath = `${backupPath}.br.${jobId}.tmp`;
+  const tmpName = `${filename}.${jobId}.tmp`;
+  const brTmpName = `${filename}.br.${jobId}.tmp`;
 
   try {
     // Refuse in plain words rather than fill the disk (K-05): every backup first copies the whole database. A
@@ -1419,20 +1415,17 @@ export async function performBackup(
     // CP-027 audit F4: Capture change counter BEFORE snapshot to prevent drift
     const snapshotChangeCounter = getMetaValue(db, 'backup_change_counter') ?? '0';
 
-    // 1. VACUUM INTO to temp file: one this job created, empty (SQLite writes an empty target in place)
-    files.create(tmpPath);
-    const escapedPath = tmpPath.replace(/'/g, "''");
-    files.check(tmpPath, 'written');
-    db.exec(`VACUUM INTO '${escapedPath}'`);
+    // 1. VACUUM INTO to temp file: one this job created, empty (SQLite writes an empty target in place), in the bound
+    // folder (core/bound-fs.ts checks the folder and that file before and after).
+    folder.vacuumInto(db, files.create(tmpName));
     step('after_vacuum_into');
 
     // 2. Clean backup copy: drop generated tables, reset embedding_status
     // Round 11: opened only if it exists (never created at a redirected name), and checked on both sides of the open
     // before the cleaning writes to it.
-    files.check(tmpPath, 'opened');
-    const backupDb = new Database(tmpPath, { create: false, readwrite: true });
+    const backupDb = folder.openDatabase(tmpName, { kind: 'sqlite-write' }, files.file(tmpName, 'opened'));
     try {
-      files.check(tmpPath, 'cleaned');
+      files.check(tmpName, 'cleaned');
       // A pre-migration backup must hold the schema the migration starts from (review D-02): a database another
       // process upgraded, or replaced, since the stamps were read is refused rather than published as its backup.
       if (premigration) assertPremigrationStamps(backupDb, premigration);
@@ -1539,17 +1532,17 @@ export async function performBackup(
     } finally {
       backupDb.close();
     }
-    files.check(tmpPath, 'checked'); // still the file that was cleaned
+    files.check(tmpName, 'checked'); // still the file that was cleaned
     step('after_clean');
 
     // 3. CP-027 Rev 5: Brotli compression
-    const rawSize = files.size(tmpPath);
-    let finalPath: string;
+    const rawSize = files.size(tmpName);
+    let finalName: string;
     // Release item D (rounds 5 to 7): a pre-migration backup's digests of exactly the bytes validated here and
     // published, and of the database image they hold.
     let sha256: string | undefined;
     let contentSha256: string | undefined;
-    let published: FileIdentity;
+    let published: BoundFile;
     // The compressed file sits beside the raw copy until it is complete: without room for it, keep the raw copy.
     const roomForCompressed = readFree(backupDir);
     const compress = rawSize <= config.brotliMaxSize
@@ -1561,57 +1554,54 @@ export async function performBackup(
     // UUID); a change between them is refused; a change after the second is caught by the published-file checks.
     let rawData: Buffer | null = null;
     if (premigration) {
-      const before = compress ? createHash('sha256').update(rawData = files.read(tmpPath)).digest('hex')
-        : files.hash(tmpPath).sha256;
-      validatePremigrationCopy(files, tmpPath, premigration, projectUuid);
+      const before = compress ? createHash('sha256').update(rawData = files.read(tmpName)).digest('hex')
+        : files.hash(tmpName).sha256;
+      validatePremigrationCopy(files, tmpName, premigration, projectUuid);
       step('after_validate');
-      if (files.hash(tmpPath).sha256 !== before) {
+      if (files.hash(tmpName).sha256 !== before) {
         throw new Error('the backup copy changed while it was being checked; nothing was published');
       }
       contentSha256 = before;
     }
     if (compress) {
-      rawData ??= files.read(tmpPath);
+      rawData ??= files.read(tmpName);
       const compressed = zlib.brotliCompressSync(rawData, {
         params: { [zlib.constants.BROTLI_PARAM_QUALITY]: BACKUP_BROTLI_QUALITY },
       });
-      files.create(brTmpPath, compressed);
+      files.create(brTmpName, compressed);
       // A pre-migration backup is the one copy an upgrade relies on: before it is published, prove that the file on
       // disk decompresses to the checked bytes (a write or codec fault would otherwise surface only at restore).
       if (premigration) {
-        const onDisk = files.read(brTmpPath);
+        const onDisk = files.read(brTmpName);
         if (!zlib.brotliDecompressSync(onDisk).equals(rawData)) {
           throw new Error('Pre-migration backup read-back failed: the compressed file does not reproduce the checked copy');
         }
         sha256 = createHash('sha256').update(onDisk).digest('hex');
       }
-      files.remove(tmpPath); // Delete raw only after compressed is fully written
+      files.remove(tmpName); // Delete raw only after compressed is fully written
       step('after_compress');
-      if (destination) assertBackupDestination(destination, backupDir, 'published');
       // Create-only for a pre-migration backup (review R4-01): it never replaces a file at its name.
-      published = files.publish(brTmpPath, backupPath + '.br', !!premigration);
-      finalPath = backupPath + '.br';
+      finalName = filename + '.br';
+      published = files.publish(brTmpName, finalName, !!premigration);
     } else {
       samsDebug.warn('backup', 'Backup stored uncompressed: larger than brotliMaxSize, or no room to compress it', {
         size: rawSize, threshold: config.brotliMaxSize, free: roomForCompressed,
       });
       if (premigration) sha256 = contentSha256; // the raw file is the image; published by a link, the same bytes
       step('after_compress');
-      if (destination) assertBackupDestination(destination, backupDir, 'published');
-      published = files.publish(tmpPath, backupPath, !!premigration);
-      finalPath = backupPath;
+      finalName = filename;
+      published = files.publish(tmpName, finalName, !!premigration);
     }
+    const finalPath = join(backupDir, finalName);
     step('after_publish');
 
-    // 4. Get backup file size: of the file just published, in the folder as admitted (round 7, review S2)
-    assertBackupDestination(files.destination, backupDir, 'flushed');
-    const stat = statSync(finalPath, { bigint: true });
-    if (stat.dev !== published.dev || stat.ino !== published.ino) throw new Error(`${finalPath} is not the file this backup just published`);
-    const sizeBytes = Number(stat.size);
+    // 4. Get backup file size: of the file just published, in the folder bound (round 7, review S2; round 12)
+    const sizeBytes = published.size();
     // The new name must survive a crash too: flush its folder entry where the platform allows (review R2-05), and the
     // entries of any folder created for it (review round 3). A failed flush fails the backup.
-    syncDirectory(backupDir);
-    for (const parent of createdIn) syncDirectory(parent);
+    folder.verify('flushed');
+    syncDirectory(folder.path);
+    for (const parent of createdIn) { parent.verify('flushed'); syncDirectory(parent.path); }
     // Release item D (K-12): say where this project's backups are (recordProjectBackupLocation). A pre-migration
     // backup's sequence says it only once the backup is approved (round 7, review S2).
     if (!premigration) recordProjectBackupLocation(source, projectRoot, backupDir, files.destination, projectUuid);
@@ -1624,8 +1614,8 @@ export async function performBackup(
       samsDebug.info('backup', 'Pre-migration backup published', {
         path: finalPath, fromVersion: premigration.fromVersion, toVersion: premigration.toVersion, sizeBytes, sha256,
       });
-      return { path: finalPath, sessionIndex, sizeBytes, sha256, contentSha256, identity: published,
-        destination: files.destination };
+      return { path: finalPath, sessionIndex, sizeBytes, sha256, contentSha256, identity: published.identity,
+        destination: files.destination, published: published.binding };
     }
 
     // 5. Update metadata in source DB (transactional — CP-027 audit F4). CP-stm-086 D8: the
@@ -1645,8 +1635,8 @@ export async function performBackup(
     }
     step('after_metadata');
 
-    // 6. Enforce rotation (in the admitted folder only, release item D rounds 5 and 6)
-    const deleted = await enforceRotation(backupDir, config.maxCount, basename(finalPath), files.destination);
+    // 6. Enforce rotation (in the folder bound at admission only, release item D rounds 5, 6 and 12)
+    const deleted = await enforceRotation(backupDir, config.maxCount, basename(finalPath), folder);
     if (deleted.length > 0) {
       samsDebug.info('backup', 'Rotation enforcement — old backups deleted', { count: deleted.length, files: deleted });
     }
@@ -1732,30 +1722,46 @@ export async function checkCalendarCeiling(
  * Enforce rotation limit: delete the oldest periodic backups beyond maxCount, oldest by when each was made
  * (sortBackupNames; design review K-01), never `justWritten`, and never a file whose name this build cannot date.
  * Pre-migration backups are never touched (their own prefix; SAMS never removes them, release item D round 7). Returns list of deleted filenames.
+ *
+ * Round 12 (review R11-02): listed and removed only through the backup folder as bound (the job's folder, bound at
+ * admission; or, for a direct caller, an admitted destination's binding or the folder as it is when rotation starts),
+ * by identity: once that folder is no longer the one bound (renamed, replaced by another folder at its name,
+ * re-pointed), nothing is listed or removed. Each file removed is the regular file judged old when listed.
  */
 export async function enforceRotation(backupDir: string, maxCount: number, justWritten?: string,
-  destination: AdmittedBackupDestination | null = null): Promise<string[]> {
+  destination: AdmittedBackupDestination | BoundDir | null = null): Promise<string[]> {
   // CP-027 audit F10: Clamp invalid maxCount
   if (maxCount <= 0) return [];
-  if (!existsSync(backupDir)) return [];
-  // Release item D (rounds 5 and 6): with an admitted folder, only while it still resolves there, checked before the
-  // listing and before each removal (review R5-02).
-  if (destination) assertBackupDestination(destination, backupDir, 'removed');
+  let folder: BoundDir | null;
+  let names: string[];
+  try {
+    folder = actingFolder(backupDir, destination, 'removed');
+    if (!folder) return [];
+    names = folder.list();
+  } catch (err) {
+    samsDebug.warn('backup', 'Rotation skipped: the backup folder is not the one bound', {
+      dir: backupDir, error: err instanceof Error ? err.message : String(err),
+    });
+    return [];
+  }
 
-  const backupFiles = sortBackupNames(readdirSync(backupDir)
+  const backupFiles = sortBackupNames(names
     .filter(f => f.startsWith(BACKUP_FILE_PREFIX) && (f.endsWith('.db.br') || f.endsWith('.db'))));
 
   if (backupFiles.length <= maxCount) return [];
 
   const toDelete = backupFiles.slice(0, backupFiles.length - maxCount).filter(f => f !== justWritten);
   const deleted: string[] = [];
+  // The files judged old, bound as listed (a regular file only: never a link or folder put at a backup's name).
+  const judged: Array<BoundFile | { name: string; error: unknown }> = toDelete.map(f => {
+    try { return folder!.file(f); } catch (error) { return { name: f, error }; }
+  });
 
-  for (const f of toDelete) {
+  for (const file of judged) {
+    const f = file instanceof BoundFile ? file.name : file.name;
     try {
-      if (destination) assertBackupDestination(destination, backupDir, 'removed');
-      // Round 11: a regular file only (never a link or folder put at a backup's name).
-      if (identityAt(join(backupDir, f)) === 'other') throw new Error('it is not a regular file');
-      unlinkSync(join(backupDir, f));
+      if (!(file instanceof BoundFile)) throw file.error;
+      folder.unlink(file);
       deleted.push(f);
     } catch (err) {
       samsDebug.warn('backup', 'Failed to delete old backup during rotation', {
@@ -1867,27 +1873,34 @@ export async function runFederationBackup(
   // `backups` folder is created non-recursively inside the existing `.sams`: a vanished
   // workspace is never recreated through the backup path.
   const backupDir = federationEndpointBackupDir(federationRoot, federationDb.filename);
-  ensureFederationBackupDir(backupDir);
+  // Round 12: the folder made (or found) here is bound, and the job acts only through that binding (core/bound-fs.ts).
+  // This is the same file discipline as a project backup; it does not give the federation backup a project identity
+  // or a storage admission (CP-stm-094 C's endpoint rule above is its guard).
+  const folder = ensureFederationBackupDir(backupDir);
 
   const jobId = options.jobId ?? String(process.pid);
-  removeAgedBackupTemps(backupDir, 'federation-backup-', protectedJobIdsFor(null, jobId, options, now), now);
+  removeAgedBackupTemps(backupDir, 'federation-backup-', protectedJobIdsFor(null, jobId, options, now), now, undefined, folder);
 
   const timestamp = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
   const filename = `federation-backup-${timestamp}.db`;
   const backupPath = join(backupDir, filename);
-  const tmpPath = `${backupPath}.${jobId}.tmp`;
-  const brTmpPath = `${backupPath}.br.${jobId}.tmp`;
+  const tmpName = `${filename}.${jobId}.tmp`;
+  const brTmpName = `${filename}.br.${jobId}.tmp`;
+  const owned: BoundFile[] = [];
+  const removeQuietly = (file: BoundFile | null): void => { if (file) { try { folder.unlinkIfPresent(file); } catch { /* left */ } } };
 
   try {
     // Pre-flight cleanup: clean up BOTH potential temp files (CP-027 Rev 5)
-    unlinkQuiet(tmpPath);
-    unlinkQuiet(brTmpPath);
+    for (const name of [tmpName, brTmpName]) {
+      try { removeQuietly(folder.fileIfPresent(name)); } catch { /* not a regular file: left; the create below refuses */ }
+    }
 
-    const escapedPath = tmpPath.replace(/'/g, "''");
-    federationDb.exec(`VACUUM INTO '${escapedPath}'`);
+    const tmp = folder.create(tmpName);
+    owned.push(tmp);
+    folder.vacuumInto(federationDb, tmp);
 
     // Verify integrity
-    const verifyDb = new Database(tmpPath, { readonly: true });
+    const verifyDb = folder.openDatabase(tmpName, { kind: 'sqlite-read' }, tmp);
     try {
       const check = verifyDb.query<{ quick_check: string }, []>('PRAGMA quick_check').get();
       if (check?.quick_check !== 'ok') {
@@ -1899,25 +1912,28 @@ export async function runFederationBackup(
 
     // CP-027 Rev 5: Brotli compression
     let finalPath: string;
-    const rawStats = statSync(tmpPath);
-    if (rawStats.size <= config.brotliMaxSize) {
-      const rawData = readFileSync(tmpPath);
+    let published: BoundFile;
+    const rawSize = tmp.size();
+    if (rawSize <= config.brotliMaxSize) {
+      const rawData = tmp.read();
       const compressed = zlib.brotliCompressSync(rawData, {
         params: { [zlib.constants.BROTLI_PARAM_QUALITY]: BACKUP_BROTLI_QUALITY },
       });
-      writeFileSync(brTmpPath, compressed);
-      unlinkWithRetry(tmpPath);
-      renameWithRetry(brTmpPath, backupPath + '.br');
+      const br = folder.create(brTmpName, compressed);
+      owned.push(br);
+      folder.unlink(tmp);
+      published = folder.rename(br, filename + '.br');
       finalPath = backupPath + '.br';
     } else {
       samsDebug.warn('backup', 'Federation backup exceeds brotliMaxSize — storing uncompressed', {
-        size: rawStats.size, threshold: config.brotliMaxSize,
+        size: rawSize, threshold: config.brotliMaxSize,
       });
-      renameWithRetry(tmpPath, backupPath);
+      published = folder.rename(tmp, filename);
       finalPath = backupPath;
     }
+    owned.length = 0;
 
-    const stat = statSync(finalPath);
+    const stat = { size: published.size() };
 
     // Update federation metadata (CP-027 audit F3: parameterized queries, transactional)
     try {
@@ -1951,22 +1967,21 @@ export async function runFederationBackup(
       });
     }
 
-    // Enforce rotation for federation backups
-    const files = readdirSync(backupDir)
+    // Enforce rotation for federation backups: listed and removed through the bound folder, each file as listed.
+    const files = folder.list()
       .filter(f => f.startsWith('federation-backup-') && (f.endsWith('.db.br') || f.endsWith('.db')))
       .sort();
     if (files.length > config.maxCount) {
       const toDelete = files.slice(0, files.length - config.maxCount);
       for (const f of toDelete) {
-        unlinkQuiet(join(backupDir, f));
+        try { removeQuietly(folder.fileIfPresent(f)); } catch { /* not a regular file: left */ }
       }
     }
 
     samsDebug.info('backup', 'Federation backup created', { path: finalPath, sizeBytes: stat.size });
     return { path: finalPath, sessionIndex: 0, sizeBytes: stat.size };
   } catch (err) {
-    unlinkQuiet(tmpPath);
-    unlinkQuiet(brTmpPath);
+    for (const file of owned) removeQuietly(file);
     throw err;
   }
 }

@@ -15,8 +15,8 @@
  */
 
 import type { Database } from 'bun:sqlite';
-import { existsSync } from 'node:fs';
-import { openExistingDatabase } from '../core/database.js';
+import { basename, dirname, resolve } from 'node:path';
+import { BoundDir, samePath } from '../core/bound-fs.js';
 import { BUSY_TIMEOUT } from '../constants.js';
 import {
   openBound,
@@ -96,10 +96,17 @@ function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** Open an existing database for the job; never creates one. */
-function openForJob(dbPath: string, vecAvailable: boolean): Database {
-  if (!existsSync(dbPath)) throw new Error(`backup source not found: ${dbPath}`);
-  const db = openExistingDatabase(dbPath);
+/**
+ * Open an existing database for the job; never creates one. Round 12: through `folder`, the database's folder as bound
+ * (core/bound-fs.ts): for a project, the binding the launching thread carried with the database (`source.folder`);
+ * for the federation, its folder as it is when the job starts.
+ */
+function openForJob(dbPath: string, vecAvailable: boolean, folder: BoundDir): Database {
+  if (!samePath(dirname(resolve(dbPath)), folder.path)) {
+    throw new Error(`backup source ${dbPath} is not in ${folder.path}, the folder bound with the database; no backup was made`);
+  }
+  if (folder.entry(basename(dbPath)) === null) throw new Error(`backup source not found: ${dbPath}`);
+  const db = folder.openDatabase(basename(dbPath), { kind: 'existing' });
   try {
     db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT}`);
     if (vecAvailable) {
@@ -148,7 +155,8 @@ export async function runBackupJob(input: BackupJobInput, hooks: BackupJobHooks 
       // thread admitted and opened (p.source) before this job writes its success metadata into it, copies it into
       // this project's folder or records that folder in its .state. Otherwise nothing is written.
       if (!p.source) throw new Error(`the launching thread did not say which database at ${p.dbPath} it opened; no backup was made`);
-      const bound = openBound(p.dbPath, () => openForJob(p.dbPath, p.vecAvailable));
+      const folder = BoundDir.of(p.source.folder);
+      const bound = openBound(p.dbPath, () => openForJob(p.dbPath, p.vecAvailable, folder));
       db = bound.opened;
       const different = sourceProblem(p.source, bound.source);
       if (different) throw new Error(`the database opened is not the one this project's SAMS opened: ${different}; no backup was made`);
@@ -174,7 +182,9 @@ export async function runBackupJob(input: BackupJobInput, hooks: BackupJobHooks 
     const f = input.federation;
     let fedDb: Database | null = null;
     try {
-      fedDb = openForJob(f.dbPath, false);
+      const folder = BoundDir.tryBind(dirname(resolve(f.dbPath)), { pinned: true });
+      if (typeof folder === 'string') throw new Error(`backup source not found: ${f.dbPath} (${folder})`);
+      fedDb = openForJob(f.dbPath, false, folder);
       const created = await runFederationBackup(fedDb, input.config, f.root, {
         jobId: input.jobId,
         protectedJobIds: input.protectedJobIds,

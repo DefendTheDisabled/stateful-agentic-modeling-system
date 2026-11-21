@@ -33,22 +33,25 @@
  * - Every file it writes is in a folder bound when it was chosen (round 11, review R10-02/R10-03): the stage in its
  *   reservation's physical place, resolved once just after the reservation was made, created only through the stage and
  *   used only while that folder and the staged file are still the ones it made; the safety copy in the backup folder's
- *   physical place as bound when the folder was chosen (`BoundFolder`), only while that is still the folder bound. A
+ *   physical place as bound when the folder was chosen (`bindFolder`), only while that is still the folder bound. A
  *   junction re-pointed afterwards does not lead either write elsewhere. The database's own -shm and inactive -journal
  *   are removed only just after the reservation is confirmed again.
  * - A sidecar present right after the rename shows that another process used the database during
  *   the restore; the restore then fails loudly. A clean result does not prove that no window opened:
  *   a window that writes only after the check is not seen. Starting no window while the restore
  *   runs remains the operator's precondition. Nothing here compares the result with the backup.
+ *
+ * Round 12 (review R11): every file and folder operation here goes through core/bound-fs.ts. The database's folder is
+ * bound when the restore reserves its target (held to its name: a `.state` re-pointed or replaced afterwards is
+ * refused), the stage when it is made, the backup folder when the caller chose it (its undo copy goes there), and the
+ * backup file the caller selected; each is checked by identity immediately before each operation.
  */
 
-import { Database } from 'bun:sqlite';
-import {
-  closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync,
-  openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeSync,
-} from 'node:fs';
+import type { Database } from 'bun:sqlite';
+import { readSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
+import { BoundDir, BoundFile, BoundFsError, samePath } from '../src/core/bound-fs.js';
 
 /** The files SQLite keeps beside a database, which belong to it. */
 export const SIDECAR_SUFFIXES = ['-wal', '-shm', '-journal'] as const;
@@ -82,10 +85,11 @@ export interface RestorePlan {
   backupDir: string;
   /**
    * Round 11 (review R10-02): `backupDir` as the caller bound it when it chose it (the script: once the folder was
-   * selected), or why it could not be bound. Without it, `prepareRestore` binds `backupDir` as it resolves at its start.
-   * The safety copy is written in the bound folder's physical place, and only while that is still the folder bound.
+   * selected), or why it could not be bound. Without it, `prepareRestore` binds `backupDir` as it is at its start.
+   * Round 12: a core/bound-fs.ts folder, held to its object: the safety copy is written at its real path, and only
+   * while that is still the folder bound, whatever its name leads to later.
    */
-  backupFolder?: BoundFolder | string;
+  backupFolder?: BoundDir | string;
   /** Restoring federation.db: every window of every project in the workspace holds it. */
   federation: boolean;
   noSafetyCopy: boolean;
@@ -114,13 +118,17 @@ export interface PreparedRestore {
   createOnly: boolean;
 }
 
-/** The sidecar suffixes present beside `dbPath`, in SIDECAR_SUFFIXES order. */
-export function presentSidecars(dbPath: string): SidecarSuffix[] {
-  return SIDECAR_SUFFIXES.filter(suffix => existsSync(dbPath + suffix));
+/** The sidecar suffixes present beside `dbPath`, in SIDECAR_SUFFIXES order (read through its folder's binding). */
+export function presentSidecars(dbPath: string, folder?: BoundDir): SidecarSuffix[] {
+  const dir = folder ?? BoundDir.tryBind(dirname(resolve(dbPath)), { pinned: true });
+  if (typeof dir === 'string') return [];
+  const name = basename(dbPath);
+  return SIDECAR_SUFFIXES.filter(suffix => dir.entry(name + suffix) !== null);
 }
 
 const sqliteCode = (error: unknown): string => String((error as { code?: unknown })?.code ?? '');
 const messageOf = (error: unknown): string => (error as Error)?.message ?? String(error);
+const errorCode = (error: unknown): string => String((error as { code?: unknown })?.code ?? '');
 
 function closeQuietly(db: Database | null): void {
   try { db?.close(); } catch { /* already closed */ }
@@ -152,13 +160,14 @@ type GateResult =
  * Open the live database in EXCLUSIVE locking mode and read from it (step 2a), then check its
  * journal mode (step 3). Every statement is run with `exec`, or `prepare` then `finalize`, so that
  * closing the gate releases the file at once: on Windows an unfinalized statement keeps it open
- * and the rename would fail. The read also rolls back a hot rollback journal.
+ * and the rename would fail. The read also rolls back a hot rollback journal. Round 12: opened through the
+ * database's folder as the reservation bound it, and only on the file the reservation found there.
  */
-function openGate(plan: RestorePlan, tail: string, out: RestoreReporter): GateResult {
+function openGate(plan: RestorePlan, stage: RestoreStage, tail: string, out: RestoreReporter): GateResult {
   let gate: Database | null = null;
   try {
-    // { create: false } alone is SQLITE_MISUSE in bun:sqlite; both options keep a vanished file from being created.
-    gate = new Database(plan.dbPath, { create: false, readwrite: true });
+    // Existing only (create: false with readwrite: a vanished file is never created).
+    gate = stage.folder.openDatabase(stage.name, { kind: 'sqlite-write' }, stage.targetFile());
     try {
       const sqliteVec = require('sqlite-vec');
       gate.loadExtension(sqliteVec.getLoadablePath());
@@ -187,6 +196,9 @@ function openGate(plan: RestorePlan, tail: string, out: RestoreReporter): GateRe
     return { ok: true, gate };
   } catch (error) {
     closeQuietly(gate);
+    if (error instanceof BoundFsError) {
+      return { ok: false, message: `✗ Refused: ${error.message}. The restore was decided for the database that was there; run it again to decide it for this one. ${tail}` };
+    }
     const code = sqliteCode(error);
     if (code.startsWith('SQLITE_BUSY') || code.startsWith('SQLITE_LOCKED')) {
       return { ok: false, message: busyRefusal(plan, tail) };
@@ -203,9 +215,11 @@ function openGate(plan: RestorePlan, tail: string, out: RestoreReporter): GateRe
 
 /**
  * Fold the old WAL into the database and remove the old -shm, under the gate (step 5). TRUNCATE
- * checkpoint, then journal_mode=DELETE, which removes the -wal while the lock is held.
+ * checkpoint, then journal_mode=DELETE, which removes the -wal while the lock is held. Round 12: the -shm removed is
+ * the file found at the reserved database's -shm name just after the reservation is confirmed again, removed by that
+ * identity through the bound folder.
  */
-function foldAndDispose(gate: Database, dbPath: string, confirm: () => string | null): void {
+function foldAndDispose(gate: Database, stage: RestoreStage, confirm: () => string | null): void {
   const checkpoint = gate.prepare('PRAGMA wal_checkpoint(TRUNCATE)');
   let busy: unknown;
   try {
@@ -225,23 +239,17 @@ function foldAndDispose(gate: Database, dbPath: string, confirm: () => string | 
   // Round 11 (review R10 SHOULD): the -shm removed is the reserved database's, checked just before.
   const moved = confirm();
   if (moved) throw new Error(`${moved}; its -shm was left as it is`);
-  try {
-    unlinkSync(dbPath + '-shm');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-  }
+  const shm = stage.folder.fileIfPresent(stage.name + '-shm');
+  if (shm) stage.folder.unlink(shm, () => { const now = confirm(); if (now) throw new Error(`${now}; its -shm was left as it is`); });
 }
 
 /** First eight bytes of a rollback journal; SQLite treats a journal whose first byte is zero as not hot. */
-function journalPrefixIsZero(journalPath: string): boolean {
-  const fd = openSync(journalPath, 'r');
-  try {
+function journalPrefixIsZero(journal: BoundFile): boolean {
+  return journal.use('r', fd => {
     const prefix = Buffer.alloc(8);
     const read = readSync(fd, prefix, 0, 8, 0);
     return prefix.subarray(0, read).every(byte => byte === 0);
-  } finally {
-    closeSync(fd);
-  }
+  });
 }
 
 /**
@@ -250,10 +258,22 @@ function journalPrefixIsZero(journalPath: string): boolean {
  * database after the gate closed; a -journal is removed only when its first eight bytes are zero
  * (inactive by this rule, which is stricter than SQLite's first-byte test). Reading a few bytes is
  * safe here: this process holds no lock on the database. Exported for the journal-classification tests.
+ * Round 12: through the database's folder as bound (`folder`; bound here when not given); the journal judged inactive
+ * is the one removed, by its identity.
  */
-export function checkBeforePublication(dbPath: string, confirm?: () => string | null): { ok: true } | { ok: false; message: string } {
+export function checkBeforePublication(dbPath: string, confirm?: () => string | null, folder?: BoundDir):
+  { ok: true } | { ok: false; message: string } {
+  let dir: BoundDir;
+  try { dir = folder ?? BoundDir.bind(dirname(resolve(dbPath)), { pinned: true }); } catch (error) {
+    return { ok: false, message: `✗ ${dbPath}'s folder cannot be used (${messageOf(error)}); the restore cannot continue safely. Nothing was replaced.` };
+  }
+  const name = basename(dbPath);
   for (const suffix of ['-wal', '-shm'] as const) {
-    if (existsSync(dbPath + suffix)) {
+    let present: boolean;
+    try { present = dir.entry(name + suffix) !== null; } catch (error) {
+      return { ok: false, message: `✗ Refused: ${messageOf(error)}. Nothing was replaced.` };
+    }
+    if (present) {
       return {
         ok: false,
         message: `✗ ${dbPath}${suffix} appeared after the database was checked, so another process has probably opened it; the restore cannot continue safely. Close every window, start none, then retry. Nothing was replaced.`,
@@ -261,10 +281,14 @@ export function checkBeforePublication(dbPath: string, confirm?: () => string | 
     }
   }
   const journalPath = dbPath + '-journal';
-  if (existsSync(journalPath)) {
+  let journal: BoundFile | null;
+  try { journal = dir.fileIfPresent(name + '-journal'); } catch (error) {
+    return { ok: false, message: `✗ ${journalPath} cannot be read (${messageOf(error)}); the restore cannot continue safely. Nothing was replaced.` };
+  }
+  if (journal) {
     let inactive: boolean;
     try {
-      inactive = journalPrefixIsZero(journalPath);
+      inactive = journalPrefixIsZero(journal);
     } catch (error) {
       return { ok: false, message: `✗ ${journalPath} cannot be read (${messageOf(error)}); the restore cannot continue safely. Nothing was replaced.` };
     }
@@ -278,7 +302,7 @@ export function checkBeforePublication(dbPath: string, confirm?: () => string | 
     const moved = confirm?.() ?? null;
     if (moved) return { ok: false, message: `✗ Refused: ${moved}; ${journalPath} was left as it is. Nothing was replaced.` };
     try {
-      unlinkSync(journalPath);
+      dir.unlink(journal, () => { const now = confirm?.() ?? null; if (now) throw new Error(now); });
     } catch (error) {
       return { ok: false, message: `✗ ${journalPath} could not be removed (${messageOf(error)}); the restore cannot continue safely. Nothing was replaced.` };
     }
@@ -305,12 +329,18 @@ export interface RestoreStage {
   path: string;
   /** The reserved folder's physical path, resolved once when it was reserved (round 11). */
   real: string;
-  /** Create the staged file (create-only) in the reserved folder, write it through `write` and flush it. */
-  create(write: (fd: number) => void): void;
-  /** Stage a copy of `sourcePath`'s bytes, as {@link create} does. */
-  copyFrom(sourcePath: string): void;
+  /** Round 12: the live database's folder, bound when the reservation was made (held to its name). */
+  folder: BoundDir;
+  /** The live database's file name in {@link folder}. */
+  name: string;
+  /** Create the staged file (create-only) in the reserved folder with `data` (bytes, or written through the descriptor), flushed. */
+  create(data: Uint8Array | ((fd: number) => void)): void;
+  /** Stage a copy of `source`'s bytes (a bound file, or a path bound now), read through its own checked descriptor. */
+  copyFrom(source: BoundFile | string): void;
   /** Use the staged file through one descriptor, checked to be the file this restore staged; `r+` flushes allowed. */
   use<T>(flags: 'r' | 'r+', fn: (fd: number) => T): T;
+  /** Open the staged file read-only (round 12), checked on both sides of the open. */
+  openStaged(): Database;
   /** Throws unless the reserved folder is still this restore's and the staged file is still the one it made. */
   checkStaged(when: string): void;
   /**
@@ -319,6 +349,10 @@ export interface RestoreStage {
    * folds and replaces only that same file; a database that appeared at an absent path is never replaced.
    */
   target: TargetEntry;
+  /** The live database as the reservation found it, bound (null when there was none). */
+  targetFile(): BoundFile | null;
+  /** The staged file, bound (null before it is staged). */
+  staged(): BoundFile | null;
   /**
    * Why this restore may no longer change the target, or null: its working folder must still be the one it reserved
    * (a re-pointed `.state` leads elsewhere), and the live database's path must still lead to {@link target}.
@@ -334,20 +368,19 @@ export interface RestoreStage {
 /** What a path is (links not followed): nothing, or the entry with this identity on its volume. */
 export type TargetEntry = { present: false } | { present: true; dev: bigint; ino: bigint };
 
-/** The entry at `path`, or a description of why it cannot be told. */
-function entryAt(path: string): TargetEntry | string {
-  try {
-    const s = lstatSync(path, { bigint: true });
-    return { present: true, dev: s.dev, ino: s.ino };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { present: false };
-    return `whether ${path} exists cannot be told (${messageOf(error)})`;
-  }
-}
-
 function sameEntry(a: TargetEntry, b: TargetEntry): boolean {
   if (!a.present || !b.present) return a.present === b.present;
   return a.dev === b.dev && a.ino === b.ino;
+}
+
+/** The entry `name` in `folder`, or a description of why it cannot be told. */
+function entryIn(folder: BoundDir, name: string): TargetEntry | string {
+  try {
+    const entry = folder.entry(name);
+    return entry === null ? { present: false } : { present: true, dev: entry.identity.dev, ino: entry.identity.ino };
+  } catch (error) {
+    return `whether ${folder.at(name)} exists cannot be told (${messageOf(error)})`;
+  }
 }
 
 /** The working folder a restore of `dbPath` reserves (`reserveRestoreStage`). */
@@ -361,125 +394,124 @@ const STAGE_OWNER = 'restore.json';
 /** Thrown when another restore of the same database holds its reservation (or an earlier one did not finish). */
 export class RestoreReservedError extends Error {}
 
-/** Reserve this restore's working folder; throws RestoreReservedError when another restore holds it. */
-export function reserveRestoreStage(dbPath: string): RestoreStage {
+const MOVED = '.state was moved or re-pointed';
+
+/**
+ * Reserve this restore's working folder; throws RestoreReservedError when another restore holds it. Round 12: made
+ * through `folder`, the live database's folder as the caller bound it (held to its name; bound here when not given),
+ * and everything after goes through that binding and the new folder's own.
+ */
+export function reserveRestoreStage(dbPath: string, folder?: BoundDir): RestoreStage {
   const dir = restoreStageDir(dbPath);
+  const name = basename(dbPath);
+  const stageName = basename(dir);
+  let targetFolder: BoundDir;
+  try { targetFolder = folder ?? BoundDir.bind(dirname(resolve(dbPath)), { pinned: true }); } catch (error) {
+    throw new Error(`the folder of ${dbPath} cannot be used (${messageOf(error)}). Nothing was changed.`);
+  }
+  let stageDir: BoundDir;
   try {
-    mkdirSync(dir);
+    stageDir = targetFolder.mkdir(stageName, { pinned: false });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    if (errorCode(error) !== 'EEXIST') {
+      throw new Error(`this restore's working folder ${dir} could not be made (${messageOf(error)}). Nothing was changed.`);
+    }
     let holder = '';
     try {
-      const owner = JSON.parse(readFileSync(join(dir, STAGE_OWNER), 'utf8')) as { pid?: unknown; started_at?: unknown };
-      holder = ` (process ${String(owner.pid)}, started ${String(owner.started_at)})`;
+      const owner = JSON.parse(targetFolder.child(stageName, { pinned: false }).readIfPresent(STAGE_OWNER)?.toString('utf8') ?? '{}') as
+        { pid?: unknown; started_at?: unknown };
+      if (owner.pid !== undefined) holder = ` (process ${String(owner.pid)}, started ${String(owner.started_at)})`;
     } catch { /* unreadable: named without its owner */ }
     throw new RestoreReservedError(`another restore of ${dbPath} is running${holder}, or one stopped before it finished: its `
       + `working folder ${dir} exists. A restore of one database runs alone. If no restore is running, delete that folder `
       + '(it holds only that restore\'s staged copy, never the live database), then retry. Nothing was changed.');
   }
-  // Round 11 (review R10-03): the folder just made, at its physical place, resolved once; from here the stage is that
-  // place, not whatever `.state/<db>.restore` later leads to. A folder that is not empty is not the one just made (a
-  // re-pointed .state led the name to another restore's leftover folder): it is refused and left as it is.
-  let real: string;
-  let reserved: TargetEntry | string;
+  // Round 11 (review R10-03): the folder just made, at its physical place; from here the stage is that folder object,
+  // not whatever `.state/<db>.restore` later leads to. A folder that is not empty, or not in the database's folder, is
+  // not the one just made (a re-pointed .state led the name elsewhere): it is refused and left as it is.
+  let refusal: string | null = null;
   try {
-    real = realpathSync.native(dir);
-    reserved = entryAt(real);
-    if (typeof reserved !== 'string' && readdirSync(real).length > 0) {
-      reserved = `${dir} is not the empty folder this restore just made (.state was moved or re-pointed)`;
-    }
-  } catch (error) {
-    throw new Error(`this restore's working folder ${dir} cannot be resolved (${messageOf(error)}); it was left as it is. Nothing was changed.`);
-  }
-  if (typeof reserved === 'string') throw new Error(`${reserved}; it was left as it is. Nothing was changed.`);
-  const folder = reserved;
-  const ours = (): boolean => { const now = entryAt(real); return typeof now !== 'string' && sameEntry(now, folder); };
-  const path = join(real, STAGE_FILE);
-  const ownerPath = join(real, STAGE_OWNER);
+    if (!samePath(stageDir.real, resolve(targetFolder.real, stageName))) refusal = `${dir} is not a folder made in ${targetFolder.real} (${MOVED})`;
+    else if (stageDir.list().length > 0) refusal = `${dir} is not the empty folder this restore just made (${MOVED})`;
+  } catch (error) { refusal = `this restore's working folder ${dir} cannot be read (${messageOf(error)})`; }
+  if (refusal) throw new Error(`${refusal}; it was left as it is. Nothing was changed.`);
+
   // The files this restore made in its folder, by identity: only these are removed when it is released.
-  let staged: TargetEntry | null = null;
-  let owner: TargetEntry | null = null;
-  const removeOwn = (file: string, identity: TargetEntry | null): void => {
-    if (identity === null || !ours()) return;
-    const now = entryAt(file);
-    if (typeof now !== 'string' && now.present && sameEntry(now, identity)) removeQuietly(file);
-  };
+  let staged: BoundFile | null = null;
+  let owner: BoundFile | null = null;
+  const ours = (): boolean => stageDir.problem() === null;
   let released = false;
   const release = (): void => {
     if (released) return;
     released = true;
     // Only this reservation's own folder and the files it made there; anything else is left alone.
-    removeOwn(path, staged);
-    // SQLite's own files beside the staged copy (a read of it may create them) are in this restore's folder only.
-    for (const suffix of SIDECAR_SUFFIXES) { if (ours()) removeQuietly(path + suffix); }
-    removeOwn(ownerPath, owner);
     if (!ours()) return;
-    try { rmdirSync(real); } catch { /* something else was put there: left in place, never deleted blindly */ }
+    try { if (staged) stageDir.unlinkIfPresent(staged); } catch { /* left */ }
+    // SQLite's own files beside the staged copy (a read of it may create them) are in this restore's folder only.
+    for (const suffix of SIDECAR_SUFFIXES) {
+      try { const side = stageDir.fileIfPresent(STAGE_FILE + suffix); if (side) stageDir.unlink(side); } catch { /* left */ }
+    }
+    try { if (owner) stageDir.unlinkIfPresent(owner); } catch { /* left */ }
+    // Something else was put there: left in place, never deleted blindly.
+    targetFolder.removeDir(stageDir);
+  };
+  const folderMoved = (): string | null => {
+    const folderProblem = targetFolder.problem();
+    if (folderProblem) return `this restore's working folder ${dir} is no longer the one it reserved (${MOVED}: ${folderProblem})`;
+    if (!ours()) return `this restore's working folder ${dir} is no longer the one it reserved (${MOVED})`;
+    return null;
   };
   const checkStaged = (when: string): void => {
-    if (!ours()) throw new Error(`this restore's working folder ${dir} is no longer the one it reserved, so nothing was ${when}`);
-    const now = entryAt(path);
-    if (staged === null || typeof now === 'string' || !now.present || !sameEntry(now, staged)) {
-      throw new Error(`${path} is not the file this restore staged, so nothing was ${when}`);
-    }
+    const moved = folderMoved();
+    if (moved) throw new Error(`${moved}, so nothing was ${when}`);
+    if (staged === null) throw new Error(`${stageDir.at(STAGE_FILE)} is not the file this restore staged, so nothing was ${when}`);
+    const problem = staged.problem();
+    if (problem) throw new Error(`${problem}: it is not the file this restore staged, so nothing was ${when}`);
   };
-  const create = (write: (fd: number) => void): void => {
-    if (!ours()) throw new Error(`this restore's working folder ${dir} is no longer the one it reserved; nothing was staged`);
-    if (staged !== null) throw new Error(`${path} was staged already`);
-    const fd = openSync(path, 'wx');
-    try {
-      const s = fstatSync(fd, { bigint: true });
-      staged = { present: true, dev: s.dev, ino: s.ino };
-      write(fd);
-      fsyncSync(fd);
-    } finally { closeSync(fd); }
+  const create = (data: Uint8Array | ((fd: number) => void)): void => {
+    const moved = folderMoved();
+    if (moved) throw new Error(`${moved}; nothing was staged`);
+    if (staged !== null) throw new Error(`${stageDir.at(STAGE_FILE)} was staged already`);
+    staged = stageDir.create(STAGE_FILE, data);
   };
   try {
-    const fd = openSync(ownerPath, 'wx');
-    try {
-      const s = fstatSync(fd, { bigint: true });
-      owner = { present: true, dev: s.dev, ino: s.ino };
-      writeAll(fd, Buffer.from(JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() }) + '\n'));
-    } finally { closeSync(fd); }
+    owner = stageDir.create(STAGE_OWNER, Buffer.from(JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() }) + '\n'));
   } catch (error) {
     release();
     throw new Error(`this restore's working folder ${dir} could not be marked as its own (${messageOf(error)}). Nothing was changed.`);
   }
   // Round 10 (review R9-02): the target as it is now that this restore holds the reservation; everything this restore
   // decides about the target (which project it is) is read after this, and every change is made only to this entry.
-  const target = entryAt(dbPath);
+  const target = entryIn(targetFolder, name);
   if (typeof target === 'string') {
     release();
     throw new Error(`${target}. Nothing was changed.`);
   }
+  const targetFile = target.present ? new BoundFile(targetFolder, name, { dev: target.dev, ino: target.ino }) : null;
   return {
-    dir, path, real, target, release, create, checkStaged,
-    copyFrom(sourcePath: string): void {
-      create(fd => {
-        const from = openSync(sourcePath, 'r');
-        try { copyDescriptor(from, fd); } finally { closeSync(from); }
-      });
+    dir, path: stageDir.at(STAGE_FILE), real: stageDir.real, folder: targetFolder, name, target, release, create, checkStaged,
+    targetFile: () => targetFile,
+    staged: () => staged,
+    copyFrom(source: BoundFile | string): void {
+      const file = typeof source === 'string'
+        ? BoundDir.bind(dirname(resolve(source)), { pinned: false }).file(basename(source)) : source;
+      const moved = folderMoved();
+      if (moved) throw new Error(`${moved}; nothing was staged`);
+      if (staged !== null) throw new Error(`${stageDir.at(STAGE_FILE)} was staged already`);
+      staged = stageDir.copyInto(STAGE_FILE, file);
     },
     use<T>(flags: 'r' | 'r+', fn: (fd: number) => T): T {
       checkStaged(flags === 'r' ? 'read' : 'flushed');
-      const fd = openSync(path, flags);
-      try {
-        const s = fstatSync(fd, { bigint: true });
-        if (!sameEntry({ present: true, dev: s.dev, ino: s.ino }, staged!)) {
-          throw new Error(`${path} is not the file this restore staged`);
-        }
-        return fn(fd);
-      } finally { closeSync(fd); }
+      return staged!.use(flags, fn);
+    },
+    openStaged(): Database {
+      checkStaged('read');
+      return stageDir.openDatabase(STAGE_FILE, { kind: 'sqlite-read' }, staged);
     },
     problem(): string | null {
-      if (!ours()) return `this restore's working folder ${dir} is no longer the one it reserved (.state was moved or re-pointed)`;
-      // Round 11: the database's folder still leads where it did when the reservation was made beside it.
-      let alias: string | null = null;
-      try { alias = realpathSync.native(dir); } catch { /* reported below */ }
-      if (alias === null || !samePath(alias, real)) {
-        return `${dir} now leads to ${alias ?? 'a place that cannot be resolved'}, not to this restore's working folder ${real} (.state was moved or re-pointed)`;
-      }
-      const now = entryAt(dbPath);
+      const moved = folderMoved();
+      if (moved) return moved;
+      const now = entryIn(targetFolder, name);
       if (typeof now === 'string') return now;
       if (sameEntry(now, target)) return null;
       if (!target.present) return `${dbPath} appeared after this restore began, when no database was there`;
@@ -489,56 +521,14 @@ export function reserveRestoreStage(dbPath: string): RestoreStage {
   };
 }
 
-/** Two resolved paths name the same place (case-folded on Windows). */
-function samePath(a: string, b: string): boolean {
-  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
-
-/** Write all of `data` through `fd`. */
-function writeAll(fd: number, data: Uint8Array): void {
-  let written = 0;
-  while (written < data.length) written += writeSync(fd, data, written, data.length - written);
-}
-
-/** Copy everything readable through `from` into `to`, in chunks. */
-function copyDescriptor(from: number, to: number): void {
-  const chunk = Buffer.allocUnsafe(1024 * 1024);
-  let position = 0;
-  for (;;) {
-    const read = readSync(from, chunk, 0, chunk.length, position);
-    if (read === 0) break;
-    writeAll(to, read === chunk.length ? chunk : chunk.subarray(0, read));
-    position += read;
-  }
-}
-
 /**
- * A folder as it was chosen (release item D, round 11, review R10-02): its physical path, resolved once (junctions
- * followed then), and that folder's identity. What is written into it is written at `real`, so a junction re-pointed
- * afterwards does not lead the write elsewhere; and only while `real` is still that folder.
+ * Bind `dir` as it is now (release item D, round 11, review R10-02; round 12: a core/bound-fs.ts folder held to its
+ * object), or say why it cannot be. What is written into it is written at its real path, so a junction re-pointed
+ * afterwards does not lead the write elsewhere; and only while that is still the folder bound.
  */
-export interface BoundFolder { dir: string; real: string; dev: bigint; ino: bigint }
-
-/** Bind `dir` as it resolves now, or say why it cannot be. */
-export function bindFolder(dir: string): BoundFolder | string {
-  try {
-    const real = realpathSync.native(dir);
-    const s = lstatSync(real, { bigint: true });
-    if (!s.isDirectory()) return `${dir} is not a folder`;
-    return { dir, real, dev: s.dev, ino: s.ino };
-  } catch (error) {
-    return `${dir} cannot be resolved (${messageOf(error)})`;
-  }
-}
-
-/** Why a bound folder is no longer the one it was bound to, or null. */
-export function boundFolderProblem(folder: BoundFolder): string | null {
-  const now = entryAt(folder.real);
-  if (typeof now === 'string') return now;
-  if (!now.present || now.dev !== folder.dev || now.ino !== folder.ino) {
-    return `the folder ${folder.dir} was chosen as (${folder.real}) was moved or replaced since`;
-  }
-  return null;
+export function bindFolder(dir: string): BoundDir | string {
+  const bound = BoundDir.tryBind(dir, { pinned: false });
+  return typeof bound === 'string' ? `${dir} cannot be used (${bound})` : bound;
 }
 
 /**
@@ -547,7 +537,7 @@ export function boundFolderProblem(folder: BoundFolder): string | null {
  */
 function prepareReplacement(sourcePath: string, stage: RestoreStage): void {
   if (!samePath(resolve(sourcePath), resolve(stage.path))) stage.copyFrom(sourcePath);
-  else stage.use('r+', fsyncSync);
+  else { stage.checkStaged('flushed'); stage.staged()!.flush(); }
 }
 
 /**
@@ -556,10 +546,6 @@ function prepareReplacement(sourcePath: string, stage: RestoreStage): void {
  */
 function safetyCopyName(): string {
   return `sams-pre-restore-${new Date().toISOString().replace(/[-:.]/g, '')}-${randomBytes(3).toString('hex')}.db`;
-}
-
-function removeQuietly(path: string): void {
-  try { unlinkSync(path); } catch { /* absent */ }
 }
 
 /**
@@ -600,7 +586,7 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
     if (changed('Nothing was changed.')) return refuse();
     // No database to hold, so no gate; but its sidecars must not end up beside the restored file:
     // SQLite would roll a hot journal (or a WAL) into it on the next open.
-    const left = presentSidecars(dbPath);
+    const left = presentSidecars(dbPath, stage.folder);
     if (left.length > 0) {
       out.error(`✗ ${dbPath} is missing but its ${left.join(', ')} file(s) remain. They belong to the database that was moved or deleted; move them to the same place, then retry. Nothing was changed.`);
       return refuse();
@@ -621,7 +607,7 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
   out.info('Step 2: Checking that no window has the database open...');
   // Round 11: checked just before each gate opens (its first read can roll back a hot journal, a write).
   if (changed('Nothing was changed.')) return refuse();
-  let opened = openGate(plan, 'Nothing was changed.', out);
+  let opened = openGate(plan, stage, 'Nothing was changed.', out);
   if (!opened.ok) {
     out.error(opened.message);
     return refuse();
@@ -630,9 +616,9 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
 
   try {
     if (notTheTarget(gate, 'Nothing was changed.')) return refuse();
-    // Unchanged warning; statSync does not open the file, so it leaves the gate's locks alone.
-    const walPath = `${dbPath}-wal`;
-    if (existsSync(walPath) && statSync(walPath).size > 0) {
+    // Unchanged warning; a metadata read does not open the file, so it leaves the gate's locks alone.
+    const wal = stage.folder.entry(`${stage.name}-wal`);
+    if (wal && wal.size > 0) {
       out.warn('  ⚠ WAL file exists — may indicate recent activity or unclean shutdown.');
     }
 
@@ -650,36 +636,28 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
         return refuse();
       }
       const folder = undoFolder;
-      const folderMoved = (): string | null => boundFolderProblem(folder);
       const safetyFilename = safetyCopyName();
-      const safetyPath = join(folder.real, safetyFilename);
-      if (presentSidecars(safetyPath).length > 0) {
-        out.error(`  ⚠ Safety copy failed: files named ${safetyPath}-wal/-shm/-journal already exist. Nothing was changed.`);
-        return refuse();
-      }
-      const unbound = folderMoved();
-      if (unbound) {
-        out.error(`  ⚠ Safety copy failed: ${unbound}. Nothing was changed.`);
-        return refuse();
-      }
-      let reservedCopy: TargetEntry;
+      const safetyPath = folder.at(safetyFilename);
+      let reservedCopy: BoundFile;
       try {
-        const fd = openSync(safetyPath, 'wx');
-        try { const s = fstatSync(fd, { bigint: true }); reservedCopy = { present: true, dev: s.dev, ino: s.ino }; }
-        finally { closeSync(fd); }
+        if (presentSidecars(safetyPath, folder).length > 0) {
+          out.error(`  ⚠ Safety copy failed: files named ${safetyPath}-wal/-shm/-journal already exist. Nothing was changed.`);
+          return refuse();
+        }
+        reservedCopy = folder.create(safetyFilename);
       } catch (error) {
         out.error(`  ⚠ Safety copy failed: ${safetyPath} could not be reserved (${messageOf(error)}). Nothing was changed.`);
         return refuse();
       }
-      // Round 10: the reservation is removed only while its name still leads to the file this restore created.
-      const ownCopy = (): boolean => folderMoved() === null && (() => { const now = entryAt(safetyPath); return typeof now !== 'string' && sameEntry(now, reservedCopy); })();
+      // Round 12 (review R11 SHOULD): the physical place of the copy is said, not only its name.
+      const where = `    in ${folder.real}`;
       try {
         // Through the gate: a second connection would be blocked by the gate's lock, and on POSIX
         // closing one would drop the gate's own lock. Into this restore's own reserved file, in the bound folder.
-        if (!ownCopy()) throw new Error(`${safetyPath} is no longer the file this restore reserved in ${folder.real}`);
-        gate!.exec(`VACUUM INTO '${safetyPath.replace(/'/g, "''")}'`);
+        folder.vacuumInto(gate!, reservedCopy);
         safetyCopy = safetyFilename;
         out.info(`  ✓ Safety copy created: ${safetyFilename}`);
+        out.info(where);
       } catch (vacuumError) {
         // Supported damage class: the schema reads but data pages are damaged. Close the gate,
         // copy the whole unit, then take the gate again.
@@ -689,21 +667,20 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
         out.warn('  Falling back to raw file copy for safety...');
         try {
           // The file at the name is this restore's own reservation (a failed VACUUM INTO may have written part of it);
-          // it is removed only while it still is (round 10). The raw copy is of the database this restore reserved.
-          if (!ownCopy()) throw new Error(`${safetyPath} is no longer the file this restore reserved, so it was left as it is`);
-          removeQuietly(safetyPath);
-          // Round 11: the database copied is the reserved one and the folder written is the bound one, checked before
-          // each copy.
+          // it is removed only while it still is (round 10). The raw copy is of the database this restore reserved,
+          // read through that file's own checked descriptor (round 12), and its sidecars as found at its names.
+          folder.unlink(reservedCopy);
           const before = (): void => {
-            const moved = stage.problem() ?? folderMoved();
+            const moved = stage.problem() ?? folder.problem();
             if (moved) throw new Error(moved);
           };
           before();
-          copyFileSync(dbPath, safetyPath, fsConstants.COPYFILE_EXCL);
+          folder.copyInto(safetyFilename, stage.targetFile()!);
           for (const suffix of SIDECAR_SUFFIXES) {
-            if (!existsSync(dbPath + suffix)) continue;
+            const side = stage.folder.fileIfPresent(stage.name + suffix);
+            if (!side) continue;
             before();
-            copyFileSync(dbPath + suffix, safetyPath + suffix, fsConstants.COPYFILE_EXCL);
+            folder.copyInto(safetyFilename + suffix, side);
           }
         } catch (copyError) {
           out.error(`  ⚠ Safety copy failed: ${messageOf(copyError)}`);
@@ -712,9 +689,10 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
         }
         safetyCopy = safetyFilename;
         out.info(`  ✓ Safety copy created (raw copy): ${safetyFilename}`);
+        out.info(where);
         // Round 11: checked again before the gate is taken again (its first read can write).
         if (changed(`The safety copy ${safetyFilename} was made; nothing else was changed.`)) return refuse();
-        opened = openGate(plan, `The safety copy ${safetyFilename} was made; nothing else was changed.`, out);
+        opened = openGate(plan, stage, `The safety copy ${safetyFilename} was made; nothing else was changed.`, out);
         if (!opened.ok) {
           out.error(opened.message);
           return refuse();
@@ -729,7 +707,7 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
     out.info('Step 4: Folding the WAL and removing the old database files beside it...');
     if (changed(`Nothing was replaced; ${safetyPhrase(safetyCopy)}.`)) return refuse();
     try {
-      foldAndDispose(gate!, dbPath, () => stage.problem());
+      foldAndDispose(gate!, stage, () => stage.problem());
       out.info('  ✓ WAL folded into the database; -wal and -shm removed');
     } catch (error) {
       out.error(`✗ Could not fold the live database's WAL into it: ${messageOf(error)}. The live database is intact (it may be left in DELETE mode, which SAMS's next open sets back to WAL). Nothing was replaced; ${safetyPhrase(safetyCopy)}.`);
@@ -748,7 +726,7 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
     closeQuietly(gate);
   }
 
-  const checked = checkBeforePublication(dbPath, () => stage.problem());
+  const checked = checkBeforePublication(dbPath, () => stage.problem(), stage.folder);
   if (!checked.ok) {
     out.error(checked.message);
     return refuse();
@@ -757,30 +735,14 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
 }
 
 /**
- * Put the replacement at an absent database's path, create-only (round 10, review R9-02): a hard link, or where the
- * folder's filesystem has none, an exclusive copy, flushed. A database that appeared at the path is never replaced.
- */
-function installCreateOnly(tmpPath: string, dbPath: string): void {
-  try {
-    linkSync(tmpPath, dbPath);
-    return;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code ?? '';
-    if (code === 'EEXIST') throw new Error(`${dbPath} appeared during the restore, when no database was there before; it was not replaced`);
-    if (!['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', 'EPERM', 'EINVAL'].includes(code)) throw error;
-  }
-  copyFileSync(tmpPath, dbPath, fsConstants.COPYFILE_EXCL);
-  const fd = openSync(dbPath, 'r+');
-  try { fsyncSync(fd); } finally { closeSync(fd); }
-}
-
-/**
  * Publish the prepared replacement with one rename from this restore's own folder, then verify: the sidecar check
  * first, before any connection of this script opens the restored file, then the integrity check. Releases the
  * reservation either way. Returns false on failure, after reporting it. Never removes a sidecar of the live database.
+ * Round 12: the staged file is moved, or for an absent database linked create-only, into the database's folder as
+ * reserved, by the bindings of both folders and the staged file; the target is checked again before each attempt.
  */
 export function publishRestore(prepared: PreparedRestore, out: RestoreReporter = consoleReporter): boolean {
-  const { dbPath, tmpPath, safetyCopy, stage, createOnly } = prepared;
+  const { dbPath, safetyCopy, stage, createOnly } = prepared;
   try {
     // Round 10 (review R9-02): at the publication point, the target is still the database this restore was decided
     // for (or still absent); otherwise nothing is replaced.
@@ -791,17 +753,25 @@ export function publishRestore(prepared: PreparedRestore, out: RestoreReporter =
       out.error(`  ✗ Refused: ${problem}. The live database was not replaced; ${safetyPhrase(safetyCopy)}.`);
       return false;
     }
+    const staged = stage.staged()!;
     try {
-      if (createOnly) installCreateOnly(tmpPath, dbPath);
-      else renameSync(tmpPath, dbPath);
+      if (createOnly) {
+        // Create-only (round 10): a hard link, or where the folder's filesystem has none, an exclusive copy, flushed. A
+        // database that appeared at the path is never replaced.
+        try { stage.folder.linkInto(staged, stage.name); } catch (error) {
+          if (errorCode(error) === 'EEXIST') throw new Error(`${dbPath} appeared during the restore, when no database was there before; it was not replaced`);
+          throw error;
+        }
+      } else {
+        stage.folder.moveInto(staged, stage.name, () => { const now = stage.problem(); if (now) throw new Error(now); });
+      }
     } catch (error) {
       out.error(`  ✗ Restore failed: ${messageOf(error)}. Another window probably opened the database during the restore. The live database was not replaced; ${safetyPhrase(safetyCopy)}.`);
       return false;
     }
     if (process.platform !== 'win32') {
       try {
-        const fd = openSync(dirname(dbPath), 'r');
-        try { fsyncSync(fd); } finally { closeSync(fd); }
+        stage.folder.flushEntries();
       } catch (error) {
         out.warn(`  ⚠ Could not flush the directory of ${basename(dbPath)}: ${messageOf(error)}`);
       }
@@ -809,13 +779,13 @@ export function publishRestore(prepared: PreparedRestore, out: RestoreReporter =
     out.info('  ✓ Database restored');
 
     out.info('Step 6: Verifying restored database...');
-    const present = presentSidecars(dbPath);
+    const present = presentSidecars(dbPath, stage.folder);
     if (present.length > 0) {
       out.error(`✗ Another process used ${dbPath} during the restore (its ${present.join(', ')} file(s) are present beside the restored database), so the restored data may have been overlaid. Close every window, start none, then run the restore again. ${safetySentence(safetyCopy)}`);
       return false;
     }
     try {
-      const db = new Database(dbPath, { readonly: true });
+      const db = stage.folder.openDatabase(stage.name, { kind: 'sqlite-read' });
       try {
         const check = db.query<{ integrity_check: string }, []>('PRAGMA integrity_check').get();
         if (check?.integrity_check === 'ok') {

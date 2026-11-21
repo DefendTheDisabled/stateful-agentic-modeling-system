@@ -18,8 +18,10 @@
  * name or a skipped slot (SAMS_SCHEMA_CONFLICT, with the migration runner's slot-specific diagnostic where it has one).
  */
 
-import { Database } from 'bun:sqlite';
+import type { Database } from 'bun:sqlite';
 import { statSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
+import { BoundDir } from './bound-fs.js';
 import { SAMSError } from '../errors.js';
 import { assertPostCp068RoleInvariant, assertPostV10SchemaInvariants, getMigrationManifest } from './migrations.js';
 import { stampManifestProblem } from './stamp-check.js';
@@ -122,12 +124,14 @@ function projectUuidOf(db: Database): string | null {
  * backup_path), read on a short read-only connection: the host's look before it starts the backup-and-upgrade
  * sequence. Null when there is no file. Throws as `migrationPlan` does.
  */
-export function readStoredPlan(path: string): { plan: MigrationPlan; projectUuid: string | null } | null {
+export function readStoredPlan(path: string, folder?: BoundDir): { plan: MigrationPlan; projectUuid: string | null } | null {
   try { statSync(path); } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
   }
-  const db = new Database(path, { readonly: true });
+  // Release item D, round 12: opened through the folder's binding (core/bound-fs.ts): the host's, when it gives one.
+  const dir = folder ?? BoundDir.bind(dirname(resolve(path)), { pinned: true });
+  const db = dir.openDatabase(basename(path), { kind: 'sqlite-read' });
   try { return { plan: migrationPlan(db), projectUuid: projectUuidOf(db) }; } finally { db.close(); }
 }
 

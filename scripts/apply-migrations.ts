@@ -48,10 +48,10 @@ import { Database } from 'bun:sqlite';
 import { statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import {
-  openExistingDatabase,
   applyConnectionPragmas,
   loadExtensions,
 } from '../src/core/database.js';
+import { BoundDir } from '../src/core/bound-fs.js';
 import { runMigrations, getMigrationManifest } from '../src/core/migrations.js';
 import { currentShapeProblem, migrationPlan, type MigrationPlan } from '../src/core/migration-gate.js';
 import { premigrationBackupConfig } from '../src/lifecycle/premigration-backup.js';
@@ -273,7 +273,9 @@ const target = resolveTarget(args.database);
 let db: Database;
 let source: SourceLocation | null;
 try {
-  ({ opened: db, source } = openBound(target, () => openExistingDatabase(target)));
+  // Round 12: through its folder, bound here (core/bound-fs.ts); the sequence below opens through the same binding.
+  const folder = BoundDir.bind(dirname(target), { pinned: true });
+  ({ opened: db, source } = openBound(target, () => folder.openDatabase(basename(target), { kind: 'existing' })));
 } catch (err) {
   fail(`could not open ${target}: ${err instanceof Error ? err.message : String(err)}`);
 }
