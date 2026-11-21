@@ -93,7 +93,8 @@ linux('CP121 failed/device-less/timeout checks preserve the device list; a measu
     await measureLinuxGpu({ ...r.options, probe: async () => result });
     expect(readFileSync(r.recordPath, 'utf8')).toBe(before);
   }
-  await measureLinuxGpu({ ...r.options, probe: async () => output('CUDA0: smaller card (8192 MiB, 8000 MiB free)\n') });
+  // Below every admitted Linux tier (0.6B needs 2,330 MiB since release item B), so the replacement shows as cpu_only.
+  await measureLinuxGpu({ ...r.options, probe: async () => output('CUDA0: smaller card (2048 MiB, 2000 MiB free)\n') });
   expect(defaultEmbeddingSelection('linux', { ...r.snapshot, record: r.read() }).mode).toBe('cpu_only');
 });
 linux('CP121 same-boot retry, changed boot, force setup and unreadable-record recovery', async () => {

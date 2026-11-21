@@ -37,8 +37,9 @@ test('T12 every basis is described without turning an unresolved capability into
     [base, 'no_measurement', 'GPU capability is not yet resolved'],
     [{ ...base, record: { state: 'record_unreadable' as const } }, 'record_unreadable', 'GPU mode with nomic'],
     [{ ...base, record: ok([{ ...gpu, totalMiB: 1 }]) }, 'gpu_below_need', 'smallest enabled tier'],
-    // Smaller tiers are enabled on Windows, but their Linux producer pairs remain unadmitted.
-    [{ ...base, platform: 'linux' as const, record: ok([{ ...gpu, totalMiB: 6000 }]) }, 'gpu_unadmitted', 'no fitting GPU tier is enabled and admitted'],
+    // Release item B (CP-122 D4): the Linux 0.6B pair is admitted, so 6,000 MiB gives it (the 4B needs 6,274 on Linux).
+    // gpu_unadmitted's description stays covered by CP-121 F6's source-only unadmitted table (cp121-selection-admission-actor).
+    [{ ...base, platform: 'linux' as const, record: ok([{ ...gpu, totalMiB: 6000 }]) }, 'detected_gpu', 'GPU mode with Qwen3-0.6B'],
     [{ ...base, vulkanRecord: ok([{ ...gpu, backend: 'Vulkan', vendor: 'AMD', deviceType: 'integrated' }]) }, 'integrated_only', 'only integrated graphics'],
     [{ ...base, record: ok([gpu]) }, 'detected_gpu', 'GPU mode with Qwen3-8B'],
   ] as const) {

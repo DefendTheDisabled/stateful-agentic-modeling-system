@@ -1,7 +1,8 @@
 /** CP-stm-121/122: model-free background measurement. Imported lazily after init on Windows/Linux. */
-import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { llamaBuildFor, llamaRuntimeArtifacts, llamaServerExecutable, modelArtifactReceiptPath, verifyModelArtifactSubset, type ModelArtifact } from '../core/model-artifacts.js';
+import { bundleDirectoryHoldsOnlyPinned, llamaBuildFor, llamaRuntimeArtifacts, llamaServerExecutable, modelArtifactReceiptPath,
+  verifyModelArtifactSubset, type ModelArtifact } from '../core/model-artifacts.js';
 import { resolveModelsRoot } from './broker/constants.js';
 import { resolveRuntimeDirectoryWithBranch } from './broker/runtime-root.js';
 import { llamaEnvironment } from './broker/llama-environment.js';
@@ -100,10 +101,14 @@ async function measureGpu(backend: GpuBackend, options: GpuDetectionOptions): Pr
     if (!artifacts.length) { check = result('failed', 'artifact'); return check; }
     const verified = await verifyGpuDetectionArtifacts(modelsRoot, artifacts, provider, { receiptPath: options.receiptPath, signal: options.signal });
     if (!verified.ok) { check = result('failed', 'artifact'); return check; }
+    // Release item B (#3): the probe loads every libggml-* beside the server, so stray files refuse like bad bytes.
+    if (platform === 'linux' && !await bundleDirectoryHoldsOnlyPinned(modelsRoot, artifacts,
+      options.executable ?? llamaServerExecutable(modelsRoot, platform))) { check = result('failed', 'artifact'); return check; }
     options.signal?.throwIfAborted();
     if (platform === 'linux') {
       let configAbsent = false;
-      try { await stat(options.systemConfigPath ?? '/etc/llama.cpp/config.ini'); }
+      // lstat, as the worker's checkLlamaSystemConfig: a dangling link is a present entry, not confirmed absence.
+      try { await lstat(options.systemConfigPath ?? '/etc/llama.cpp/config.ini'); }
       catch (error) { configAbsent = (error as NodeJS.ErrnoException).code === 'ENOENT'; }
       if (!configAbsent) { check = result('failed', 'system_config'); return check; }
     }

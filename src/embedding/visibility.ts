@@ -175,8 +175,8 @@ export const MODEL_SETUP_CAUSES: Readonly<Record<string, string>> = Object.freez
 export function linuxGpuSetupAction(cause?: string): string {
   if (cause === 'system_config') return 'A system-wide llama.cpp configuration file exists at /etc/llama.cpp/config.ini, or its absence cannot be confirmed. Ask the user to rename it, or explicitly choose processor mode, then reopen. SAMS never edits system files.';
   if (cause === 'runtime_library') return "Ask the user to supply glibc 2.38 or newer, GCC 13's C++ runtime (GLIBCXX_3.4.32) or newer, libgomp1 (or equivalent), OpenSSL 3 and an NVIDIA R580 or newer driver for CUDA 13, then reopen.";
-  if (cause === 'device') return 'Ask the user to check the NVIDIA driver and device files. If /dev/nvidia-uvm is missing, ask the user to run sudo nvidia-modprobe -u -c=0 or enable the NVIDIA persistence service, then reopen. WSL uses /dev/dxg instead.';
-  if (cause === 'artifact') return 'Ask the user to restore the pinned llama-server and runtime files, then reopen; device detection does not need the GGUF or a receipt.';
+  if (cause === 'device') return 'Ask the user to check the NVIDIA driver and device files. If /dev/nvidia-uvm is missing, ask the user to run sudo nvidia-modprobe -u -c=0 or enable the NVIDIA persistence service, then reopen. WSL uses /dev/dxg instead, and SAMS reads the shared GPU\'s free memory with /usr/lib/wsl/lib/nvidia-smi from the Windows NVIDIA driver; if that fails, ask the user to update the Windows driver.';
+  if (cause === 'artifact') return 'Ask the user to restore the pinned model and llama.cpp runtime files and to move any other entry out of the llama.cpp engine folder (llama.cpp loads libraries from there; links there may only name the pinned files beside them), then restart OpenCode; the hardware check itself does not need the GGUF or a receipt.';
   if (cause === 'identity_unavailable') return 'The machine ID or kernel boot ID could not be read; check /etc/machine-id and /proc/sys/kernel/random/boot_id, then reopen.';
   if (cause === 'record_unwritable') return 'The computer-local detection record could not be saved; check access to its broker state directory, then reopen.';
   return 'The hardware check did not complete. Reopen after fixing the runtime or driver; a failed check never switches GPU mode to processor mode.';
@@ -189,7 +189,7 @@ export function modelSetupRefusedText(model: string, cause?: string): string {
     : cause ? MODEL_SETUP_CAUSES[cause] : undefined;
   return `The ${model} embedding service refused to start${why ? `: ${why}` : ''}. Retrying will not fix it; SAMS tries `
     + `again only after OpenCode restarts or a model file is replaced. ${movedProjects(model)} `
-    + (process.platform === 'linux' && ['system_config', 'runtime_library', 'device'].includes(cause ?? '') ? `${linuxGpuSetupAction(cause)} ` : '')
+    + (process.platform === 'linux' && ['system_config', 'runtime_library', 'device', 'artifact'].includes(cause ?? '') ? `${linuxGpuSetupAction(cause)} ` : '')
     + computerWideAction(`tell the user ${why ? 'this cause' : `that the ${model} service refused to start`} (do not edit model files or SAMS configuration)`);
 }
 /** insufficient_gpu_memory (§12.5 S6): total memory below the binding's need; no free-memory class. */
