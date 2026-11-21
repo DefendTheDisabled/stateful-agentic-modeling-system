@@ -3,6 +3,7 @@ import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { applyConnectionPragmas, FinalizingDatabase } from '../../core/database.js';
 import { openFederation, registerProject } from '../../core/federation.js';
+import { assertNoUnbackedUpgrade } from '../../core/migration-gate.js';
 import { initializeProjectDatabase } from '../../core/migrations.js';
 import { processFile } from '../../files/indexer.js';
 import { FileScope } from '../../files/scope.js';
@@ -24,6 +25,8 @@ export function seedSearchReaderPeer(ledgerRoot: string) {
   writeFileSync(join(root, fixtureName), content, { flag: 'wx' });
   const db = new FinalizingDatabase(path, { create: true });
   try {
+    // Release item D: classify the file before any write-affecting pragma or migration. A new file passes.
+    assertNoUnbackedUpgrade(db, path);
     applyConnectionPragmas(db);
     if (!initializeProjectDatabase(db).migrationResult.success) throw new Error('H4 fixture schema did not initialize');
     db.query("INSERT OR REPLACE INTO project_meta(key,value) VALUES('project_uuid',?),('project_name',?)").run(id, 'h4-reader-peer');
