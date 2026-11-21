@@ -3,6 +3,7 @@
  * there is no rename fallback, and nothing outside the job's staging is modified or deleted. */
 import { lstat, mkdir, readdir, readlink, rename, rm, stat, symlink, unlink, link, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { verifyModelArtifactSubset, modelArtifactReceiptPath, LINUX_ARCHIVE_MEMBERS, type ArtifactStamp, type ModelArtifact,
   type LlamaProvider } from '../../core/model-artifacts.js';
 import { LLAMA_MODELS } from '../llama-models.js';
@@ -106,6 +107,23 @@ export async function assembleWindowsEngine(engine: SetupEngine, archivePaths: r
   }
 }
 
+/** One tarball's pinned members into `out`, by a child process (extract-child.ts); a cancel kills it. */
+async function extractInChild(archive: string, out: string, members: readonly string[], signal?: AbortSignal): Promise<void> {
+  const script = fileURLToPath(new URL('./extract-child.ts', import.meta.url));
+  const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', script, archive, out,
+    Buffer.from(JSON.stringify(members)).toString('base64url')],
+    { cwd: out, env: { PATH: process.env.PATH ?? '/usr/bin:/bin' }, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
+  const onAbort = () => child.kill();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    const code = await child.exited;
+    signal?.throwIfAborted();
+    if (code !== 0) throw new SetupStop('archive_layout', `extracting ${basename(archive)} failed (exit ${code})`);
+  } finally { signal?.removeEventListener('abort', onAbort); }
+}
+/** Test seam: production extracts in a child process. */
+export const extractionOps: { extract: (archive: string, out: string, members: readonly string[], signal?: AbortSignal) => Promise<void> } = { extract: extractInChild };
+
 /** Linux: Bun.Archive extracts only the pinned members of both tarballs; setup maps them into one directory, where
  * the CUDA libraries sit beside libggml-cuda.so (RUNPATH $ORIGIN) and links stay relative within it. */
 export async function assembleLinuxEngine(engine: SetupEngine, archivePaths: ReadonlyMap<string, string>, stagingDir: string,
@@ -119,8 +137,9 @@ export async function assembleLinuxEngine(engine: SetupEngine, archivePaths: Rea
     await mkdir(out, { recursive: true });
     const members = LINUX_ARCHIVE_MEMBERS.filter(member => member.archive === archive).map(member => member.member);
     // Bun 1.4.2's Bun.Archive cannot read from a Bun.file (ReadError on Linux and Windows); it takes the bytes, so each
-    // archive (the larger is 440 MB) is held in memory while it is extracted, then released (memory: CP §12 item 8).
-    await new Bun.Archive(await Bun.file(path).bytes()).extract(out, { glob: members });
+    // archive (the larger is 440 MB) is held in memory while it is extracted. In the service that blocked the event
+    // loop for up to 392 ms, so a child process extracts and holds the bytes (event-loop bar; CP §12 item 8).
+    await extractionOps.extract(path, out, members, signal);
     for (const member of LINUX_ARCHIVE_MEMBERS.filter(m => m.archive === archive)) {
       const source = join(out, ...member.member.split('/'));
       const info = await lstat(source).catch(() => null);

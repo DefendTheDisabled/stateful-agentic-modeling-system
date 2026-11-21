@@ -57,6 +57,16 @@ export const setupRoots = (ctx: SetupContext): Roots => roots(ctx);
 /** Bytes already staged that an install of each option from this source would not obtain again. Mirrors install.ts:
  * the ONE predecessor adoptStaging would take (the newest settled job of the identical plan digest, source and folder
  * included), credited by stagedCredit's rule (audit M08, R2-02). Keyed `<option>:<published name>`. */
+/** Bytes of the regular files under a folder (0 when absent); links count nothing. */
+async function treeBytes(dir: string): Promise<number> {
+  let total = 0;
+  for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) total += await treeBytes(path);
+    else if (entry.isFile()) total += (await stat(path).catch(() => null))?.size ?? 0;
+  }
+  return total;
+}
 async function stagedBytes(ctx: SetupContext, modelsRoot: string, runtimeRoot: string | null, from?: string): Promise<Map<string, number>> {
   const staged = new Map<string, number>();
   if (!runtimeRoot) return staged;
@@ -75,6 +85,10 @@ async function stagedBytes(ctx: SetupContext, modelsRoot: string, runtimeRoot: s
   for (const [optionId, record] of newest) {
     const option = options.find(o => o.id === optionId)!;
     const downloads = join(stagingRoot(modelsRoot), record.id, 'downloads');
+    // The job adopting this staging clears its assembled root and extraction before it budgets the engine phase, so
+    // the space they hold is counted as reclaimable (delta audit, R2-02).
+    const reclaim = await treeBytes(join(stagingRoot(modelsRoot), record.id, 'root')) + await treeBytes(join(stagingRoot(modelsRoot), record.id, 'extract'));
+    if (reclaim) staged.set(`${optionId}:reclaim`, reclaim);
     for (const source of [...(option.engine?.archives ?? []), ...option.models]) {
       const size = async (name: string) => { const s = await stat(join(downloads, name)).catch(() => null); return s?.isFile() ? s.size : null; };
       const complete = await size(source.name), partial = complete === null ? await size(`${source.name}.part`) : null;

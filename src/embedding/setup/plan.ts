@@ -266,10 +266,13 @@ function sizing(option: SetupOption, machine: PlanMachine, install: OptionInstal
   // reassembled in staging, each regular file once, whatever part of it M already holds (audit R2-02). The archives
   // are deleted before the model phase, which needs the remaining model bytes beside the engine members placed.
   // Each phase leaves 1 GiB free. diskBytes is the final growth, a separate figure.
-  const enginePhase = engineNeeded ? archives.reduce((n, s) => n + remaining(s), 0) + engineRegularBytes(option.engine!) : 0;
+  // The adopted staging's assembled root and extraction are cleared before that budget, so they count as free.
+  const reclaim = machine.staged.get(`${option.id}:reclaim`) ?? 0;
+  const enginePhase = engineNeeded ? Math.max(0, archives.reduce((n, s) => n + remaining(s), 0) + engineRegularBytes(option.engine!) - reclaim) : 0;
   const modelPhase = engineBytes + models.reduce((n, s) => n + remaining(s), 0);
+  // Gated on the work the job does, not the final growth: a missing Linux alias adds no bytes but rebuilds the engine.
   return { downloadBytes: machine.from ? 0 : transfer, diskBytes: engineBytes + modelBytes,
-    requiredFreeBytes: engineBytes + modelBytes ? Math.max(enginePhase, modelPhase) + GIB : 0 };
+    requiredFreeBytes: engineNeeded || models.length ? Math.max(enginePhase, modelPhase) + GIB : 0 };
 }
 
 export function buildPlan(machine: PlanMachine, layers: EmbeddingConfigLayers | null): SetupPlan {

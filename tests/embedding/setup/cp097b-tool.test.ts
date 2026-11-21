@@ -180,11 +180,17 @@ describe('T-TOOL-1, T-BOOT, T-PKT', () => {
     scan(src);
     expect(dynamic.sort()).toEqual(['plugin/tools.ts', 'read/status.ts']);
   });
-  test('the notices, guide, tool and CLI ship in the packet closure; no model or engine file is tracked', () => {
+  test('the notices, guide, tool and CLI ship in the packet closure', () => {
     expect(PACKET_OPERATOR_RESOURCES).toContain('THIRD-PARTY-NOTICES.md');
     expect(PACKET_OPERATOR_RESOURCES).toContain('docs/model-setup.md');
     const root = join(import.meta.dir, '..', '..', '..');
-    for (const path of ['THIRD-PARTY-NOTICES.md', 'docs/model-setup.md', 'src/cli/model-setup.ts', 'src/embedding/setup/tool.ts']) expect(existsSync(join(root, path))).toBe(true);
+    for (const path of ['THIRD-PARTY-NOTICES.md', 'docs/model-setup.md', 'src/cli/model-setup.ts', 'src/embedding/setup/tool.ts',
+      'src/embedding/setup/extract-child.ts']) expect(existsSync(join(root, path))).toBe(true);
+  });
+  // A copied tree (the WSL test copy) has no Git metadata; the tracked-file check needs a real checkout.
+  const checkout = Bun.spawnSync(['git', '-C', join(import.meta.dir, '..', '..', '..'), 'rev-parse', '--git-dir'], { stdout: 'pipe', stderr: 'pipe' }).exitCode === 0;
+  test.skipIf(!checkout)('no model or engine file is tracked', () => {
+    const root = join(import.meta.dir, '..', '..', '..');
     const listed = Bun.spawnSync(['git', '-C', root, 'ls-files'], { stdout: 'pipe' });
     const tracked = listed.stdout.toString().split('\n').filter(Boolean);
     // The listing must be real for its absence check to mean anything (M15): it includes the files just checked.
@@ -243,6 +249,20 @@ describe('placement seams', () => {
       planDigest: planDigest({ option, platform: 'win32', modelsRoot: ctx.M, runtimeRoot: ctx.runtimeRoot!, from: folder }), bytesDone: 0, bytesTotal: 0,
       startedAtMs: 1, updatedAtMs: 3, owner: { platform: 'win32', host: 'h', pid: 1 } });
     expect((await planFor(ctx, folder)).options.find(o => o.id === 'nomic-cpu')!.requiredFreeBytes).toBe(offline.requiredFreeBytes);
+  });
+  test('the read-only check counts the adopted staging\'s assembled root and extraction as reclaimable (delta audit, R2-02)', async () => {
+    const { planDigest } = await import('../../../src/embedding/setup/install.js');
+    const { setupOption } = await import('../../../src/embedding/setup/catalog.js');
+    const { writeJob } = await import('../../../src/embedding/setup/jobs.js');
+    const { gatherMachine } = await import('../../../src/embedding/setup/tool.js');
+    const ctx = context(), option = setupOption('qwen3-0.6b-cuda', 'win32', 'x64')!, id = crypto.randomUUID();
+    const stage = join(ctx.M, '.sams-setup', 'staging', id);
+    mkdirSync(join(stage, 'root', 'llama.cpp', 'x'), { recursive: true }); writeFileSync(join(stage, 'root', 'llama.cpp', 'x', 'a.dll'), Buffer.alloc(3000));
+    mkdirSync(join(stage, 'extract'), { recursive: true }); writeFileSync(join(stage, 'extract', 'b'), Buffer.alloc(500));
+    await writeJob(ctx.M, { schema: 'sams.model-setup.job/1', id, claim: 0, option: option.id, source: 'network', state: 'cancelled', phase: 'engine_assembly',
+      planDigest: planDigest({ option, platform: 'win32', modelsRoot: ctx.M, runtimeRoot: ctx.runtimeRoot! }), bytesDone: 0, bytesTotal: 0, startedAtMs: 1, updatedAtMs: 2,
+      owner: { platform: 'win32', host: 'h', pid: 1 } });
+    expect((await gatherMachine(ctx)).staged.get(`${option.id}:reclaim`)).toBe(3500);
   });
   test('the CLI prints the broker root it resolves, also without --runtime-root (R2-11)', async () => {
     const { main } = await import('../../../src/cli/model-setup.js');

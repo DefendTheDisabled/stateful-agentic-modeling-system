@@ -119,8 +119,10 @@ export function engineRegularBytes(engine: SetupEngine): number {
  * from job reuses only a complete copy and copies an incomplete one from zero. Shared by the plan and the job, so
  * approval and execution price the same transfer (audit R2-02). */
 export function stagedCredit(pinned: number, complete: number | null, partial: number | null, from: boolean): number {
-  if (complete !== null) return Math.min(complete, pinned);
-  return from || partial === null ? 0 : Math.min(partial, pinned);
+  // Credit only what the job keeps: a completed file at exactly its pinned size, a network partial no larger than
+  // the pin (fetch restarts an oversized one, and a wrong-size completed file is fetched or copied again).
+  if (complete !== null) return complete === pinned ? pinned : 0;
+  return from || partial === null || partial > pinned ? 0 : partial;
 }
 
 /** Metadata-only file states (§5.10). */

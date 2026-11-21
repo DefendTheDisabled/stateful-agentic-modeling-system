@@ -106,12 +106,13 @@ export async function latestClaim(modelsRoot: string, inProcess: (jobId: string)
 }
 /** Creates claim n exclusively; false when another job created it first. The record is written whole to a private
  * temporary file and published by a hard link, which never replaces a name, so a crash cannot leave a partial claim. */
-export async function createClaim(modelsRoot: string, claim: ClaimRecord): Promise<boolean> {
+export async function createClaim(modelsRoot: string, claim: ClaimRecord,
+  linkOp: (existing: string, created: string) => Promise<void> = link): Promise<boolean> {
   await mkdir(setupDirectory(modelsRoot), { recursive: true });
   const path = claimPath(modelsRoot, claim.n), temporary = `${path}.${process.pid}.${crypto.randomUUID()}.tmp`;
   try {
     await writeFile(temporary, JSON.stringify(claim) + '\n', { flag: 'wx' });
-    await link(temporary, path);
+    await linkOp(temporary, path);
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;

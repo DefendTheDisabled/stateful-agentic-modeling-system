@@ -81,6 +81,29 @@ describe('T-PLAN-1 floors and capacities', () => {
     expect(planned.requiredFreeBytes).toBe(sumBytes(linux.engine!.archives.map(s => s.artifact)) + engineRegularBytes(linux.engine!) + 1024 ** 3);
     expect(planned.diskBytes).toBeLessThan(engineRegularBytes(linux.engine!)); // final growth is only the missing member
   });
+  test('a missing Linux alias adds no bytes but its rebuild still needs the engine phase; reclaimable staging counts as free (delta audit, R2-02)', async () => {
+    const { setupOption, engineRegularBytes, sumBytes, LINUX_LINK_TARGETS } = await import('../../../src/embedding/setup/catalog.js');
+    const linux = setupOption('qwen3-8b-cuda', 'linux', 'x64')!;
+    const alias = linux.engine!.files.find(f => LINUX_LINK_TARGETS.has(f.path.split('/').at(-1)!))!;
+    const files = [...linux.engine!.files, ...linux.models.map(s => s.artifact)].map(f => ({ path: f.path, state: f === alias ? 'missing' as const : 'present' as const }));
+    const installed = new Map([['qwen3-8b-cuda', { state: 'incomplete', files, missingBytes: 0 }]]) as PlanMachine['installed'];
+    const base = { platform: 'linux', nvidia: card(16311), facts: facts('linux', [cudaDevice(16311)]), installed } as const;
+    const full = sumBytes(linux.engine!.archives.map(s => s.artifact)) + engineRegularBytes(linux.engine!);
+    const planned = option(buildPlan(machine(base), layers({ platform: 'linux' })), 'qwen3-8b-cuda');
+    expect(planned.diskBytes).toBe(0);
+    expect(planned.requiredFreeBytes).toBe(full + 1024 ** 3);
+    const reclaimed = option(buildPlan(machine({ ...base, staged: new Map([['qwen3-8b-cuda:reclaim', 300_000_000]]) }), layers({ platform: 'linux' })), 'qwen3-8b-cuda');
+    expect(reclaimed.requiredFreeBytes).toBe(full - 300_000_000 + 1024 ** 3);
+  });
+  test('only kept bytes earn credit: a completed file at exactly its pin, a partial no larger than it (delta audit, R2-02)', async () => {
+    const { stagedCredit } = await import('../../../src/embedding/setup/catalog.js');
+    expect(stagedCredit(100, 100, null, false)).toBe(100);
+    expect(stagedCredit(100, 99, null, true)).toBe(0);   // an undersized completed copy is copied again
+    expect(stagedCredit(100, 101, null, false)).toBe(0);
+    expect(stagedCredit(100, null, 40, false)).toBe(40);
+    expect(stagedCredit(100, null, 140, false)).toBe(0); // fetch restarts an oversized partial
+    expect(stagedCredit(100, null, 40, true)).toBe(0);
+  });
   test('compute capability 6.1 and driver 575 make CUDA unavailable', () => {
     expect(option(buildPlan(machine({ nvidia: card(16311, 6.1) }), layers()), 'qwen3-8b-cuda').unavailable).toMatch(/^cuda_architecture/);
     expect(option(buildPlan(machine({ nvidia: card(16311, 12.0, '575.10') }), layers()), 'qwen3-8b-cuda').unavailable).toMatch(/^driver_too_old/);

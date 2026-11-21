@@ -207,14 +207,19 @@ describe('T-DET: detection outcomes after the engine install', () => {
     expect(await run(nonzero, { detect: { cuda: async () => { currentBoot(nonzero.R, BUILD, 'CUDA', Date.now(), 1); return null; } } }))
       .toMatchObject({ state: 'failed', cause: 'detection_retry' });
   });
-  test('an option already complete runs detection only when this boot has no record (§5.3; R2-04)', async () => {
+  test('an option already complete takes the ordinary check only on a qualifying record of this boot and build (§5.3; R2-04)', async () => {
     const h = harness();
     expect((await run(h)).state).toBe('installed');
     const forced: boolean[] = [];
-    expect((await run(h, { detect: { cuda: async options => { forced.push(!!options?.force); return null; } } })).state).toBe('failed'); // no record: retry
+    const skip = { detect: { cuda: async (options?: { force?: boolean }) => { forced.push(!!options?.force); return null; } } };
+    expect((await run(h, skip)).state).toBe('failed'); // no record: a forced check is owed; skipped, it is a retry
     currentBoot(h.R);
-    expect((await run(h, { detect: { cuda: async options => { forced.push(!!options?.force); return null; } } })).state).toBe('installed');
-    expect(forced).toEqual([false, false]);
+    expect((await run(h, skip)).state).toBe('installed'); // this boot and build: the ordinary check, which may skip
+    // A current-boot record of another build: detection's own skip would stand on it and setup would reject it on
+    // every retry, so the check is forced (delta audit).
+    currentBoot(h.R, 'b11810-0000000');
+    expect(await run(h, skip)).toMatchObject({ state: 'failed', cause: 'detection_retry' });
+    expect(forced).toEqual([true, false, true]);
     expect(h.fetched.filter(u => u.endsWith('model.gguf')).length).toBe(1);
   });
   test('an installed engine is measured again: an older success never vouches for a runtime that now fails (M10)', async () => {
@@ -429,6 +434,37 @@ describe('Audit round 2 fixes: terminal records, cancel, decisions, admission', 
       const placed = modelData.filter(([path]) => existsSync(join(h.M, path)));
       expect(placed.length).toBe(1);
     } finally { placementOps.link = real; }
+  });
+  test('a cancel during the LAST placement is still observed before the job declares it too late (delta audit, R2-05)', async () => {
+    const { placementOps } = await import('../../../src/embedding/setup/place.js');
+    const h = harness(), real = placementOps.link;
+    let gate!: () => void, entered!: () => void;
+    const opened = new Promise<void>(resolve => { gate = resolve; }), reached = new Promise<void>(resolve => { entered = resolve; });
+    let models = 0;
+    placementOps.link = async (from, to) => {
+      if (/model\.gguf$|config\.json$/.test(to) && models++ === modelData.length - 1) { entered(); await opened; }
+      return real(from, to);
+    };
+    try {
+      const started = await startInstall(h.request());
+      if (started.kind !== 'started') throw new Error(started.kind);
+      await reached;
+      expect(cancelJob(h.M, started.job.id)).not.toBeNull();
+      gate();
+      const record = await started.job.done;
+      expect(record).toMatchObject({ state: 'cancelled' });
+      expect(record.outcome).toMatch(new RegExp(`${modelData.length} of this job's model files were placed`));
+      expect(modelData.every(([path]) => existsSync(join(h.M, path)))).toBe(true); // verified files stay
+      expect((await run(h)).state).toBe('installed'); // a new install finishes from them
+    } finally { placementOps.link = real; }
+  });
+  test('admission makes no shared probe file: its first link is the claim itself (delta audit D-01)', async () => {
+    const { placementOps } = await import('../../../src/embedding/setup/place.js');
+    const h = harness(), real = placementOps.link, targets: string[] = [];
+    placementOps.link = async (from, to) => { targets.push(to); return real(from, to); };
+    try { expect((await run(h)).state).toBe('installed'); } finally { placementOps.link = real; }
+    expect(targets[0]).toMatch(/[\\/]\.sams-setup[\\/]claim-0\.json$/);
+    expect(targets.some(t => /[\\/]\.sams-setup[\\/]\.link-probe/.test(t))).toBe(false);
   });
   test('needs_decision keeps the partial download adopted from an earlier job of the same plan (R2-08)', async () => {
     const h = harness(), owner = await currentOwner();

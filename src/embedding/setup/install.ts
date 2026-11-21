@@ -2,7 +2,7 @@
  * placement, forced detection, model placement, receipt, cancel. One writer per model folder M. */
 import { createHash } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { copyFile, lstat, mkdir, readFile, readdir, rename, rm, stat, unlink } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readFile, readdir, rename, rm, rmdir, stat, unlink } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { brokerJoinOnly } from '../broker/runtime-root.js';
 import { llamaBuildFor, type LlamaProvider } from '../../core/model-artifact-data.js';
@@ -19,7 +19,7 @@ import {
   type ClaimRecord, type FinalState, type JobPhase, type JobRecord, type SetupOwner,
 } from './jobs.js';
 import { assembleLinuxEngine, assembleWindowsEngine, checkEngineDirectory, noHardLinks, placeEngine, placeFile, providerReceiptPaths,
-  realDirectories, requireHardLinks, SetupStop } from './place.js';
+  placementOps, realDirectories, requireHardLinks, SetupStop } from './place.js';
 import { cuda0Device } from '../default-selection.js';
 import type { PlannedOption } from './plan.js';
 
@@ -126,9 +126,9 @@ async function admit(request: InstallRequest, digest: string, key: string, signa
     await mkdir(request.modelsRoot, { recursive: true });
     await realDirectories(request.modelsRoot, '.sams-setup');
   });
-  // Claims are published by hard link: a file system without them gets the typed refusal and the manual procedure
-  // before any claim exists (audit R2-06).
-  await requireHardLinks(setupDirectory(request.modelsRoot));
+  // Claims are published by hard link, so the claim's own link is the hard-link check: a file system without them
+  // gets the typed refusal and the manual procedure, and no claim exists (audit R2-06). No shared probe file is made
+  // before arbitration, where two contenders could remove each other's (delta audit D-01).
   const owner = await currentOwner(); // this process, which liveness checks compare against
   const id = crypto.randomUUID();
   let claim: ClaimRecord | null = null;
@@ -146,7 +146,7 @@ async function admit(request: InstallRequest, digest: string, key: string, signa
     const n = view.kind === 'none' ? 0 : view.n + 1;
     const candidate: ClaimRecord = { schema: 'sams.model-setup.claim/1', n, jobId: id, planDigest: digest, option: request.option.id, owner, startedAtMs: Date.now() };
     signal?.throwIfAborted();
-    const created = await createClaim(request.modelsRoot, candidate).catch(error => {
+    const created = await createClaim(request.modelsRoot, candidate, (a, b) => placementOps.link(a, b)).catch(error => {
       if (noHardLinks(error)) throw new SetupStop('no_safe_placement', 'the model folder\'s file system cannot make hard links; docs/model-setup.md ("No safe placement") gives the manual procedure');
       throw error;
     });
@@ -375,16 +375,20 @@ async function install(ctx: JobContext): Promise<{ state: FinalState; outcome: s
     // never vouched for by an older success (audit M10). An option already complete transfers nothing: there, as
     // §5.3 says, detection runs only if this boot has no record (audit R2-04). The model download waits on it.
     const nothingToTransfer = !engineMissing && !(await Promise.all(option.models.map(s => present(s.artifact)))).includes(false);
+    // The ordinary (unforced) check is taken only where this boot already holds a record of this build and backend;
+    // otherwise detection's own skip, which does not compare builds, could stand on a record setup then rejects on
+    // every retry (delta audit, R2-04).
+    const recordStands = nothingToTransfer && !!currentBootRecord(request, engine.provider, 0);
     await update(ctx, { phase: 'detection' });
     const measure = engine.provider === 'llamacpp-vulkan' ? request.detect?.vulkan ?? measureVulkanGpu : request.detect?.cuda ?? measureCudaGpu;
     const since = Date.now();
     const check = await measure({ platform: request.platform, runtimeRoot: request.runtimeRoot, modelsRoot: M,
-      environment: request.environment, signal: ctx.signal, force: !nothingToTransfer });
+      environment: request.environment, signal: ctx.signal, force: !recordStands });
     ctx.signal.throwIfAborted();
     if (check === null) {
       // Skipped: for a forced check only a record published by a check that finished after this one began stands in
       // (another check of this boot was running); an older success does not (audit R2-04).
-      if (!currentBootRecord(request, engine.provider, nothingToTransfer ? 0 : since)) {
+      if (!currentBootRecord(request, engine.provider, recordStands ? 0 : since)) {
         throw new SetupStop('detection_retry', 'detection did not run (another check holds this boot); run install again');
       }
     } else if (check.outcome !== 'measured') {
@@ -401,10 +405,12 @@ async function install(ctx: JobContext): Promise<{ state: FinalState; outcome: s
       // identical install; only disposable extraction output goes (audit R2-08).
       await rm(ctx.root, { recursive: true, force: true });
       await rm(join(ctx.staging, 'extract'), { recursive: true, force: true });
-      const kept = await readdir(ctx.downloads).catch(() => [] as string[]);
-      if (!kept.length) await rm(ctx.staging, { recursive: true, force: true });
+      // downloads/ is never removed recursively here: an unlistable folder is kept, and an empty one goes only by
+      // non-recursive removals, which fail rather than delete anything that appeared (delta audit, R2-08).
+      const kept = await readdir(ctx.downloads).catch(() => null);
+      if (kept?.length === 0) await rmdir(ctx.downloads).then(() => rmdir(ctx.staging)).catch(() => {});
       return { state: 'needs_decision', outcome: `The measured computer changes this choice: ${after.unavailable ?? after.blocked ?? after.outcome}. Run check and install the option chosen.`
-        + (kept.length ? ' Partial downloads are kept for the same install.' : '') };
+        + (kept?.length !== 0 ? ' Partial downloads are kept for the same install.' : '') };
     }
     edits = after.edits; // the measured computer's own key edits, which decisionNeeded found unchanged
   }
@@ -440,6 +446,9 @@ async function install(ctx: JobContext): Promise<{ state: FinalState; outcome: s
       modelStamps.set(source.artifact.path, placed.stamp);
       ctx.placed = (ctx.placed ?? 0) + 1;
     }
+    // A cancel that arrived during the last placement is still observed, before the job declares it too late; the
+    // placed files stay, verified, and a new install finishes from them (delta audit, R2-05).
+    ctx.signal.throwIfAborted();
   }
   // From here a cancel is too late: every file is in M, and the receipt and cleanup finish without the signal.
   ctx.tooLate = ctx.handle.late = true;
