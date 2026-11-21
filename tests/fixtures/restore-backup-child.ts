@@ -15,6 +15,7 @@ import { Database } from 'bun:sqlite';
 import { mkdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { applySchema, applyVecSchema } from '../../src/core/schema.js';
+import { getMigrationManifest } from '../../src/core/migrations.js';
 import { loadExtensions } from '../../src/core/database.js';
 import { performBackup, getDefaultBackupConfig } from '../../src/lifecycle/backup.js';
 
@@ -28,6 +29,9 @@ db.exec('PRAGMA busy_timeout = 5000');
 db.exec('PRAGMA foreign_keys = ON');
 db.exec('PRAGMA trusted_schema = OFF');
 applySchema(db);
+// applySchema builds this build's schema; stamp it so, as every database SAMS opens is (restore refuses unstamped).
+db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL)');
+for (const m of getMigrationManifest()) db.query('INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (?, ?)').run(m.version, m.name);
 let vecAvailable = false;
 try { vecAvailable = loadExtensions(db).vecLoaded; } catch { /* vec0 not available */ }
 if (vecAvailable) applyVecSchema(db);

@@ -208,12 +208,18 @@ function assertBackupFileName(name: string, backupDir: string): void {
 function resolveBackupDir(projectPath: string, explicit: string | null): { dir: string; note: string } {
   if (explicit) return { dir: resolve(explicit), note: 'from --backup-dir' };
   const recorded = readBackupLocation(projectPath);
-  if (recorded) {
-    return { dir: recorded, note: `recorded in .state/${BACKUP_LOCATION_FILE} by SAMS's last backup; if backup_path `
-      + 'changed since, older backups are in the earlier folder (pass --backup-dir)' };
+  if (recorded?.current) {
+    return { dir: recorded.folder, note: `recorded in .state/${BACKUP_LOCATION_FILE} by SAMS's last backup; if `
+      + 'backup_path changed since, older backups are in the earlier folder (pass --backup-dir)' };
   }
-  return { dir: join(projectPath, '.state', 'backups'),
-    note: "the project's own backup folder; if SAMS was set to back up elsewhere, pass --backup-dir" };
+  const fallback = join(projectPath, '.state', 'backups');
+  if (recorded) {
+    // A copied or moved project brought this record along (review R2-03): its folder may hold another project's
+    // backups, so it is named, never used unasked.
+    return { dir: fallback, note: `the project's own backup folder. .state/${BACKUP_LOCATION_FILE} names `
+      + `${recorded.folder}, written for ${recorded.writtenFor}, not this folder; to use it, pass --backup-dir` };
+  }
+  return { dir: fallback, note: "the project's own backup folder; if SAMS was set to back up elsewhere, pass --backup-dir" };
 }
 
 /** A raw backup with a non-empty `-wal` file beside it (a `.db.br` is self-contained). */
@@ -322,11 +328,12 @@ function schemaProblem(db: Database, federation: boolean): { problem: string | n
     return stamps.length === 0 ? { problem: null, version: 'none (federation)' }
       : { problem: `a federation database carries no migration stamps, and this one has ${stamps.length}`, version: 'N/A' };
   }
-  // A project database without stamps is accepted: SAMS backs it up and migrates it from the start when it opens it.
+  // Every project database SAMS has opened carries stamps, so does every backup it made. One without them did not
+  // come from SAMS's own backups, and a cross-project write would migrate it unprotected (review R2-01): refused.
   const top = stamps.at(-1);
-  const version = top ? `${top.version} (${top.name}); this SAMS build: ${getMigrationManifest().at(-1)!.version}`
-    : 'none (no migration stamps)';
-  return { problem: stamps.length === 0 ? null : stampManifestProblem(stamps), version };
+  if (!top) return { problem: 'this project database has no migration stamps, so it is not a backup SAMS made', version: 'none' };
+  const version = `${top.version} (${top.name}); this SAMS build: ${getMigrationManifest().at(-1)!.version}`;
+  return { problem: stampManifestProblem(stamps), version };
 }
 
 // ─── Verify Backup ──────────────────────────────────────────

@@ -25,7 +25,7 @@
  */
 
 import { readdir, stat, unlink } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { getMigrationManifest } from '../core/migrations.js';
 import { samsDebug } from '../core/debug.js';
 import { SAMSError } from '../errors.js';
@@ -117,7 +117,8 @@ export function backupBeforeMigration(request: PremigrationBackupRequest): Promi
   const shared = realm();
   const key = pathKey(request.dbPath);
   let entry = shared.waiting.get(key);
-  if (!entry) {
+  // A job whose callers have all gone is cancelled: a new caller queues its own behind it (review R2-08).
+  if (!entry || entry.controller.signal.aborted) {
     const controller = new AbortController();
     const queued: QueuedBackup = { controller, waiters: 0, job: undefined as unknown as Promise<PremigrationBackupOutcome> };
     const job = shared.tail.then(() => controller.signal.aborted ? shuttingDown()
@@ -180,14 +181,17 @@ async function runBackup(request: PremigrationBackupRequest): Promise<Premigrati
  * Never call it before the migration has completed. Asynchronous file operations only. Resolves to the removed
  * names; a failed listing or removal is logged and the file kept.
  */
-export async function prunePremigrationBackups(backupDir: string, keep: number = PREMIGRATION_BACKUPS_KEPT): Promise<string[]> {
+export async function prunePremigrationBackups(backupDir: string, keep: number = PREMIGRATION_BACKUPS_KEPT,
+  protect?: string): Promise<string[]> {
   if (keep <= 0) return [];
   let names: string[];
   try { names = await readdir(backupDir); } catch { return []; }
-  // Oldest first by the time in the name; a name this build cannot date is never removed (review D-10).
+  // Oldest first by the time in the name; a name this build cannot date is never removed (review D-10), nor the
+  // backup this start just took, whatever its name dates it to (a clock set back; review R2-05).
+  const kept = protect ? basename(protect) : null;
   const backups = sortBackupNames(names.filter(name => name.startsWith(PREMIGRATION_BACKUP_PREFIX)));
   const removed: string[] = [];
-  for (const name of backups.slice(0, Math.max(0, backups.length - keep))) {
+  for (const name of backups.slice(0, Math.max(0, backups.length - keep)).filter(name => name !== kept)) {
     try { await unlink(join(backupDir, name)); removed.push(name); } catch (err) {
       samsDebug.warn('backup', 'Old pre-migration backup could not be removed', {
         file: name, error: err instanceof Error ? err.message : String(err),
@@ -205,9 +209,9 @@ export class PremigrationBackupError extends SAMSError {
     super('MIGRATION_BACKUP_FAILED', `SAMS did not upgrade ${dbPath} from schema ${step.fromVersion} to ${step.toVersion}. `
       + `SAMS backs a database up before it upgrades it, and that backup failed: ${reason}. The database was not `
       + `upgraded. To start, the backup needs about ${describeSize(neededBytes)} free in ${backupDir} `
-      + '(the finished file is smaller). Free that space, or set "backup_path" in the sams.json of your OpenCode '
-      + 'configuration folder to a folder with room (when SAMS is limited to project roots, one inside them), then '
-      + 'restart OpenCode.');
+      + '(the finished file is smaller). Free that space, or point "backup_path" at a folder with room, in the '
+      + 'sams.json of your OpenCode configuration folder (where SAMS is limited to project roots, only that home '
+      + 'file counts, and the folder must be inside a root), then restart OpenCode.');
     this.name = 'PremigrationBackupError';
   }
 }

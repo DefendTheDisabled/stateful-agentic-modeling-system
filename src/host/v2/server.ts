@@ -4,7 +4,7 @@ import { initializePlugin, shutdownPlugin, type SAMSPluginState } from '../../pl
 import { Activation } from './activation.js';
 import { capabilities } from './capabilities.js';
 import { resolveConfig, type ConfigSource } from '../../plugin/config.js';
-import { admitStoredSchemas } from './admission.js';
+import { admitDatabase, admitStoredSchemas } from './admission.js';
 import { configuredModelAbsence } from './model-availability.js';
 import type { StatusHostView } from '../../types.js';
 import { resolvePaths } from './paths.js';
@@ -95,7 +95,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     // with the cause and remedy in a warning, as a database from a newer SAMS does. Shared outage warnings reach
     // this Location only once SAMS will serve it (admit, after the backup).
     const migration = migrationStepFrom(projectVersion);
-    let backupFolder: string | undefined;
+    let backupFolder: string | undefined, backupPath: string | undefined;
     if (migration) {
       const projectDb = join(paths.project, '.state', 'sams.db');
       const backupConfig = premigrationBackupConfig(host.resolvedConfig.backup_path);
@@ -110,6 +110,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
         return activation.cleanup;
       }
       backupFolder = dirname(backup.path);
+      backupPath = backup.path;
       sink('premigration-backup', { path: backup.path, sizeBytes: backup.sizeBytes, ...migration });
     }
     outage.admit();
@@ -130,6 +131,22 @@ export async function setup(context: Context, options: SetupOptions = {}) {
           ignored: `Ignored in this OpenCode home: ${ignoredKeys.join(', ')} (set only by the home's SAMS configuration).` } : {}),
         observation: 'SAMS reads sams.json on OpenCode v2 without writing it. Missing keys take defaults or higher-priority layers; invalid present values are not diagnosed here.' },
     };
+    // Release item D (review R2-02): the database about to be migrated must still be at the schema the backup
+    // holds. From here initializePlugin runs without a wait, so nothing can change it in between. Only on a start
+    // that migrates; an ordinary start reads nothing more.
+    if (migration) {
+      let now: number | undefined;
+      try { now = admitDatabase(join(paths.project, '.state', 'sams.db')); } catch (error) {
+        if (!(error instanceof SAMSError)) throw error;
+        now = undefined;
+      }
+      if (now !== migration.fromVersion) {
+        outage.refuseUnbackedMigration(`SAMS did not upgrade this project's database: it changed while SAMS was starting `
+          + `(schema ${migration.fromVersion} when backed up, ${now ?? 'unreadable or newer'} now). The database was not `
+          + 'upgraded. Restart OpenCode to back it up and upgrade it again.');
+        return activation.cleanup;
+      }
+    }
     const state = initializePlugin({ projectPath: paths.project, environment: paths.environment,
       embeddingProvider, host,
       onLocalBrokerNotice: kind => outage.local(FROZEN_TOAST_PAYLOADS[kind === 'unavailable'
@@ -138,7 +155,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     activation.own(`runtime:${state.dbPath}`, () => shutdownPlugin(state));
     // initializePlugin throws when a migration fails, so this runs only once the upgrade has completed. Asynchronous
     // file operations, not awaited: setup does not wait for old copies to go.
-    if (backupFolder) void prunePremigrationBackups(backupFolder);
+    if (backupFolder) void prunePremigrationBackups(backupFolder, undefined, backupPath);
     const indexer=createSessionIndexer(state,activation,()=>bulk.get()); Object.assign(nativeRunner!,indexer);
     if (roots.contained) for (const db of [state.db, state.readDb, state.internalDb, state.federationDb, state.federationReadDb]) {
       if (db) bindDatabaseAdmission(db, roots.admit);

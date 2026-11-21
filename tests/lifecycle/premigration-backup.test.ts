@@ -71,7 +71,7 @@ describe('performBackup with the premigration option', () => {
     expect(name).toMatch(new RegExp(`^sams-premigration-\\d{8}T\\d{9}Z-v22-v${tip}-[a-z0-9]{6}\\.db\\.br$`));
     expect(result!.path).toBe(join(p.backups, name!));
     // Where the restore script will look (K-12): recorded inside the project.
-    expect(readBackupLocation(p.project)).toBe(resolve(p.backups));
+    expect(readBackupLocation(p.project)).toEqual({ folder: resolve(p.backups), current: true });
 
     const plain = join(p.project, 'inspect.db');
     writeFileSync(plain, brotliDecompressSync(readFileSync(result!.path)));
@@ -228,6 +228,26 @@ describe('backupBeforeMigration', () => {
     expect(await joiner).toEqual({ ok: true, path: `${a}.backup`, sizeBytes: 1 });
   });
 
+  test('a caller arriving after every earlier caller left gets a job of its own, not the cancelled one (review R2-08)', async () => {
+    const { started, factory } = controlledWorkers();
+    const root = createIsolatedTestDir('pmb-rejoin');
+    const blocker = backupBeforeMigration(request(join(root, 'first', '.state', 'sams.db'), factory));
+    const a = join(root, 'a', '.state', 'sams.db');
+    const gone = new AbortController();
+    const cancelled = backupBeforeMigration({ ...request(a, factory), signal: gone.signal });
+    gone.abort();
+    expect(await cancelled).toMatchObject({ ok: false, reason: expect.stringContaining('shutting down') });
+    const later = backupBeforeMigration(request(a, factory));
+    await tick();
+    started[0]!.finish();
+    await blocker;
+    await tick();
+    // The cancelled job never started a Worker; the later caller's own job did.
+    expect(started.map(job => job.input.project.dbPath)).toEqual([join(root, 'first', '.state', 'sams.db'), a]);
+    started[1]!.finish();
+    expect(await later).toMatchObject({ ok: true });
+  });
+
   test('a Worker that cannot start says why', async () => {
     const root = createIsolatedTestDir('pmb-no-worker');
     const outcome = await backupBeforeMigration(request(join(root, 'a', '.state', 'sams.db'), () => { throw new Error('no threads left'); }));
@@ -243,6 +263,11 @@ test('prunePremigrationBackups keeps the newest three and touches nothing else, 
   for (const name of [...names, ...others]) writeFileSync(join(dir, name), '');
   expect(await prunePremigrationBackups(dir)).toEqual(names.slice(0, 2));
   expect(readdirSync(dir).sort()).toEqual([...names.slice(2), ...others].sort());
+  // The backup this start took is never removed, even when its name sorts oldest (a clock set back; review R2-05).
+  const early = 'sams-premigration-20250101T000000000Z-v25-v26-zzzzzz.db';
+  writeFileSync(join(dir, early), '');
+  expect(await prunePremigrationBackups(dir, 3, join(dir, early))).toEqual([]);
+  expect(existsSync(join(dir, early))).toBe(true);
 });
 
 test('a backup refusal with a changed cause is shown again; an identical one is not (review D-11)', async () => {

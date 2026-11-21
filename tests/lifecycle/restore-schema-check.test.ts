@@ -104,6 +104,7 @@ describe('restore-backup.ts checks a backup\'s schema against this build before 
     ['newer', (db: Database) => db.query('INSERT INTO schema_migrations (version, name) VALUES (?, ?)').run(tip + 1, 'later'), 'not defined by this SAMS build'],
     ['foreign', (db: Database) => db.exec("UPDATE schema_migrations SET name = 'cp999_other' WHERE version = 11"), "stamped 'cp999_other'"],
     ['skipped', (db: Database) => db.exec('DELETE FROM schema_migrations WHERE version = 11'), 'missing below'],
+    ['unstamped', (db: Database) => db.exec('DELETE FROM schema_migrations'), 'has no migration stamps'],
   ] as const) {
     test(`a ${label} stamp is refused by --verify and by --backup, and the live database is left as it was`, () => {
       const b = backupWith(`restore-${label}`, edit);

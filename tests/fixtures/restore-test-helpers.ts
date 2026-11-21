@@ -7,6 +7,7 @@ import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
+import { getMigrationManifest } from '../../src/core/migrations.js';
 
 const HOLDER = resolve(import.meta.dir, 'restore-holder.ts');
 
@@ -78,6 +79,12 @@ export function makeProbeDb(path: string, mode: 'wal' | 'delete', values: string
     db.exec(kind === 'project'
       ? 'CREATE TABLE project_meta(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE state_entries(entry_id TEXT PRIMARY KEY, invalid_at TEXT)'
       : 'CREATE TABLE projects(id TEXT PRIMARY KEY); CREATE TABLE user_preferences(key TEXT PRIMARY KEY, value TEXT)');
+    if (kind === 'project') {
+      // This build's stamps, as every project database SAMS has opened carries (restore refuses one without).
+      db.exec('CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL)');
+      const stamp = db.prepare('INSERT INTO schema_migrations(version, name) VALUES (?, ?)');
+      try { for (const m of getMigrationManifest()) stamp.run(m.version, m.name); } finally { stamp.finalize(); }
+    }
     const insert = db.prepare('INSERT INTO g1_probe VALUES (?)');
     try { for (const value of values) insert.run(value); } finally { insert.finalize(); }
     if (mode === 'wal') db.exec('PRAGMA wal_checkpoint(TRUNCATE)');

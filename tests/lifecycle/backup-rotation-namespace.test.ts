@@ -43,10 +43,11 @@ function project(root: string, uuid: string | null): { db: Database; vec: boolea
   const meta = db.prepare("INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now'))");
   for (const [key, value] of [['project_id', basename(root)], ['backup_change_counter', '0'], ['backup_count', '0'],
     ...(uuid ? [['project_uuid', uuid]] : [])]) meta.run(key, value);
-  db.prepare(`INSERT INTO state_entries (entry_id, type, title, content, section, epistemic_status, confidence,
+  meta.finalize(); // an unfinalized statement keeps the file open after close
+  db.exec(`INSERT INTO state_entries (entry_id, type, title, content, section, epistemic_status, confidence,
     actor_type, actor_id, created_session_index, access_count, retrieval_strength, negative_feedback_count, created_at,
     modified_at, embedding_status) VALUES ('p:1', 'observation', 'An entry', 'Something to back up', 'test', 'asserted',
-    0.8, 'agent', 'test', 1, 0, 1.0, 0, datetime('now'), datetime('now'), 'pending')`).run();
+    0.8, 'agent', 'test', 1, 0, 1.0, 0, datetime('now'), datetime('now'), 'pending')`);
   return { db, vec };
 }
 
@@ -187,14 +188,20 @@ describe('restore-backup.ts finds the backups SAMS wrote (K-12)', () => {
     changed(db);
     const made = await performBackup(db, 5, { ...getDefaultBackupConfig(), backupPath: shared }, root, vec, true,
       { now: at(4) });
+    db.close();
+    // A lost database: the record beside it still says where its backups are.
+    for (const suffix of ['', '-wal', '-shm']) rmSync(join(root, '.state', `sams.db${suffix}`), { force: true });
     const out = list(root);
     expect(out).toContain(`Backup folder: ${join(shared, backupNamespace(root, uuid))}`);
     expect(out).toContain(basename(made!.path));
-    // A lost database: the record alone, in a .state with no database, still says where the backups are.
-    const lost = tempRoot('restore-lost');
-    mkdirSync(join(lost, '.state'));
-    copyFileSync(join(root, '.state', 'backup-location.json'), join(lost, '.state', 'backup-location.json'));
-    expect(list(lost)).toContain(basename(made!.path));
+    // A copy of the project carries the record along: it is named, not used (review R2-03).
+    const copied = tempRoot('restore-copied');
+    mkdirSync(join(copied, '.state'));
+    copyFileSync(join(root, '.state', 'backup-location.json'), join(copied, '.state', 'backup-location.json'));
+    const fromCopy = list(copied);
+    expect(fromCopy).toContain(`Backup folder: ${join(copied, '.state', 'backups')}`);
+    expect(fromCopy).toContain(`written for ${resolve(root)}`);
+    expect(fromCopy).not.toContain(basename(made!.path));
 
     const elsewhere = tempRoot('restore-elsewhere');
     writeFileSync(join(elsewhere, 'sams-backup-20261105T000000000Z-s9-zzzzzz.db'), '');

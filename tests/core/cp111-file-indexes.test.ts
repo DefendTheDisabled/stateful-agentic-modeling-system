@@ -14,8 +14,10 @@ const present = (db: Database) => db.query<{ name: string }, []>(
 test('plugin open repairs indexes lost by migration 2 without rebuilding source tables or receipts', () => {
   const db = new Database(':memory:');
   try {
-    // Exercise the real migration-2 table rebuild, not just DROP INDEX.
+    // A database the migration-2 rebuild left without its indexes, as builds before release item D did (that build's
+    // first start now adds them; see the fresh-open test below). Dropped here to give the repair something to do.
     expect(initializeProjectDatabase(db).migrationResult.success).toBeTrue();
+    db.exec('DROP INDEX idx_files_embedding_status; DROP INDEX idx_files_file_id; DROP INDEX idx_files_section');
     expect(present(db)).toEqual([]);
     db.exec("INSERT INTO project_file_manifest(file_path,file_hash,file_mtime,file_size) VALUES('a.md','h',0,4)");
     db.exec("INSERT INTO project_files(file_id,section_key,section_hash,chunk_content) VALUES(1,'s','h','kept')");
@@ -54,14 +56,14 @@ test('complete indexes require no write lock and leave the database bytes unchan
   } finally { holder?.exec('ROLLBACK'); holder?.close(); db.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test('fresh first open stays delegated to migrations, unchanged from the deployed build', () => {
+test('fresh first open stays delegated to migrations, which leave the indexes in place (release item D)', () => {
   const db = new Database(':memory:');
   try {
     expect(ensureIndexTables(db, { beforeLock() { throw new Error('unexpected lock'); } }).outcome).toBe('fresh');
     expect(db.query('SELECT name FROM sqlite_master').all()).toEqual([]);
     expect(initializeProjectDatabase(db).migrationResult.success).toBeTrue();
-    // The pre-migration check deliberately does not change migration 2's first-open result.
-    expect(present(db)).toEqual([]);
+    // initializeProjectDatabase restores what migration 2's rebuild drops, on the first start itself.
+    expect(present(db)).toEqual(indexes);
   } finally { db.close(); }
 });
 

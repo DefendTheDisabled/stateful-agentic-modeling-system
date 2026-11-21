@@ -211,14 +211,18 @@ export function backupNamespace(projectRoot: string, projectUuid?: string | null
 /** Inside `.state`: the folder this project's backups were last written to (restore-backup.ts reads it). */
 export const BACKUP_LOCATION_FILE = 'backup-location.json';
 
-/** Record `backupDir` as this project's backup folder. Best effort: the backup itself is what matters. */
+/**
+ * Record `backupDir` as this project's backup folder, with the project folder it was written for (a copied project
+ * carries the file along; the reader checks it). Best effort: the backup itself is what matters.
+ */
 export function recordBackupLocation(projectRoot: string, backupDir: string): void {
   const stateDir = join(projectRoot, '.state');
   if (!existsSync(stateDir)) return;
   const target = join(stateDir, BACKUP_LOCATION_FILE);
   const temp = `${target}.${process.pid}.tmp`;
   try {
-    writeFileSync(temp, JSON.stringify({ folder: resolve(backupDir), written_at: new Date().toISOString() }, null, 2) + '\n');
+    writeFileSync(temp, JSON.stringify({ folder: resolve(backupDir), project: resolve(projectRoot),
+      written_at: new Date().toISOString() }, null, 2) + '\n');
     renameWithRetry(temp, target);
   } catch (err) {
     unlinkQuiet(temp);
@@ -227,12 +231,39 @@ export function recordBackupLocation(projectRoot: string, backupDir: string): vo
   }
 }
 
-/** The folder `recordBackupLocation` last recorded for this project, or null. */
-export function readBackupLocation(projectRoot: string): string | null {
+/**
+ * The folder `recordBackupLocation` last recorded for this project: `current` when it was written for this project
+ * folder; `other` (with the folder it was written for) when it came with a copied or moved project, which is only a
+ * candidate; null when there is none.
+ */
+export function readBackupLocation(projectRoot: string):
+  { folder: string; current: true } | { folder: string; current: false; writtenFor: string } | null {
   try {
-    const value = JSON.parse(readFileSync(join(projectRoot, '.state', BACKUP_LOCATION_FILE), 'utf8')) as { folder?: unknown };
-    return typeof value.folder === 'string' && value.folder.length > 0 ? value.folder : null;
+    const value = JSON.parse(readFileSync(join(projectRoot, '.state', BACKUP_LOCATION_FILE), 'utf8')) as
+      { folder?: unknown; project?: unknown };
+    if (typeof value.folder !== 'string' || value.folder.length === 0) return null;
+    const writtenFor = typeof value.project === 'string' ? value.project : '';
+    return sameFile(writtenFor, projectRoot) ? { folder: value.folder, current: true }
+      : { folder: value.folder, current: false, writtenFor: writtenFor || 'an unrecorded folder' };
   } catch { return null; }
+}
+
+/** Two paths name the same file or folder (resolved; case-folded on Windows). */
+function sameFile(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const norm = (path: string) => { const full = resolve(path); return process.platform === 'win32' ? full.toLowerCase() : full; };
+  return norm(a) === norm(b);
+}
+
+/** Flush a folder's entries (a just-renamed file's name) on platforms that support it; Windows journals renames. */
+function syncDirectory(dir: string): void {
+  if (process.platform === 'win32') return;
+  try {
+    const fd = openSync(dir, 'r');
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+  } catch (err) {
+    samsDebug.warn('backup', 'Backup folder could not be flushed', { dir, error: err instanceof Error ? err.message : String(err) });
+  }
 }
 
 /** Write a file and flush it to the disk before returning, so a published backup survives a crash after it. */
@@ -288,6 +319,7 @@ export function periodicBackupFileName(sessionIndex: number, at: number): string
  * and the best those names allow.
  */
 export function backupOrderKey(name: string): string | null {
+  if (!/\.db(\.br)?$/.test(name)) return null; // only finished backups (review R2-05): no temp or other file
   const stem = name.replace(/\.db(\.br)?$/, '');
   let match = /^sams-backup-(\d{8})T(\d{9})Z-s\d+-[a-z0-9]+$/.exec(stem);
   if (match) return `${match[1]}T${match[2]}`;
@@ -882,9 +914,12 @@ export async function performBackup(
     // 4. Get backup file size
     const stat = statSync(finalPath);
     const sizeBytes = stat.size;
+    // The new name must survive a crash too: flush its folder entry where the platform allows (review R2-05).
+    syncDirectory(backupDir);
     // Release item D (K-12): say where this project's backups are, inside the project, so the restore script finds
-    // them without repeating the configuration lookup, and still finds them if the database itself is lost.
-    recordBackupLocation(projectRoot, backupDir);
+    // them without repeating the configuration lookup, and still finds them if the database itself is lost. Only for
+    // the project's own database: a backup of some other file (the operator CLI's) must not repoint it (R2-03).
+    if (sameFile(db.filename, join(projectRoot, '.state', 'sams.db'))) recordBackupLocation(projectRoot, backupDir);
 
     if (premigration) {
       // The file is the protection; this record only lets sams_sql and an agent find it. The periodic metadata, its
