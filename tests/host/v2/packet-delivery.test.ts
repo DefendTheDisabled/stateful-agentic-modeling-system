@@ -19,7 +19,7 @@ test('packet source version mirrors authoritative package metadata', () => {
 
 test('cutover manifest binds qualified Core and P7 while keeping the console part-table dependency conditional', () => {
   const contract = PACKET_HOST_STORE_CONTRACT;
-  expect(contract.corePin).toBe('84fdf60235de068a79606bb05ef1aeeb05903c21');
+  expect(contract.corePin).toBe('f7ff6e2220898cb286b7dedc1a617ee459554bc0');
   expect(contract.tables).toBe(BULK_COLUMNS);
   expect(Object.hasOwn(contract.tables, 'session_part')).toBe(false);
   expect(contract.conditionalTables?.console).toBe(FUNNEL_COLUMNS);
