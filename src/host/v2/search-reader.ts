@@ -33,10 +33,18 @@ function validReply(value: unknown, id: number, kind: SearchReaderJob['kind']): 
   if (row.ok !== true || !Number.isFinite(row.ms) || row.ms < 0) return false;
   const out = row.output;
   if (!out || typeof out !== 'object') return false;
-  if (kind === 'session-home') return 'results' in out && Array.isArray(out.results)
-    && (out.indexScope === null || out.indexScope?.state === 'partial')
-    && out.results.every(winner => winner && typeof winner.session_id === 'string' && Number.isSafeInteger(winner.message_index)
-      && typeof winner.content_excerpt === 'string' && Number.isFinite(winner.score));
+  if (kind === 'session-home') {
+    if (!('results' in out) || !Array.isArray(out.results)) return false;
+    const { indexScope, scope, meaning_skipped: loss } = out;
+    return (indexScope === null || (indexScope?.state === 'partial'
+      && (indexScope.pending_sessions === null || Number.isSafeInteger(indexScope.pending_sessions))))
+      && (scope === undefined || (!!scope && ['filter', 'boundary', 'overfetch'].includes(scope.variant)
+        && typeof scope.allOwn === 'boolean' && Number.isFinite(scope.proofMs) && scope.proofMs >= 0))
+      && (loss === undefined || (!!loss && typeof loss.reason === 'string'))
+      && out.results.every(winner => winner && typeof winner.session_id === 'string' && Number.isSafeInteger(winner.message_index)
+        && typeof winner.role === 'string' && typeof winner.content_excerpt === 'string' && Number.isFinite(winner.score)
+        && ['keyword', 'semantic', 'both'].includes(winner.match_type));
+  }
   if (!('result' in out)) return false;
   const { result, outcomes } = out;
   return !!result && Array.isArray(result.results) && Number.isSafeInteger(result.total_matches) && typeof result.truncated === 'boolean'

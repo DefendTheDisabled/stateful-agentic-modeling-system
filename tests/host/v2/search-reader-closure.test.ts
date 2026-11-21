@@ -17,7 +17,8 @@ test('T10/T11: verify the committed closure, all sentinel bytes and a relocated 
   const initial = verifySearchReaderClosure(source);
   const relocated = createIsolatedTestDir('cp107-reader-closure');
   const client = 'src/embedding/broker/client.ts';
-  for (const path of [...initial.identityPaths, SEARCH_READER_IDENTITY, client]) copyTree(join(source, path), join(relocated, path));
+  const mainOnly = 'src/core/loop-yield.ts';
+  for (const path of [...initial.identityPaths, SEARCH_READER_IDENTITY, client, mainOnly]) copyTree(join(source, path), join(relocated, path));
   expect(verifySearchReaderClosure(relocated)).toEqual(initial);
   const adapter = join(relocated, SEARCH_READER_ADAPTER), adapterBytes = readFileSync(adapter);
   expect(initial.paths).not.toContain(SEARCH_READER_ADAPTER);
@@ -29,6 +30,9 @@ test('T10/T11: verify the committed closure, all sentinel bytes and a relocated 
   const incumbent = new SearchReader(initial.digest), mixed = new Activation('t11-adapter-only-mismatch');
   expect(() => bindSearchReader(mixed, incumbent, adapterMutation.digest).check()).toThrow('another SAMS build');
   expect(incumbent.status().state).toBe('absent');
+  expect(initial.paths).not.toContain(mainOnly);
+  appendFileSync(adapter, "import '../../core/loop-yield.js';\n");
+  expect(() => searchReaderClosure(relocated)).toThrow('Uncovered search reader adapter dependency');
   writeFileSync(adapter, adapterBytes);
   for (const asset of ASSETS) {
     expect(initial.paths).toContain(asset);

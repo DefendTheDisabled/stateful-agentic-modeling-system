@@ -29,7 +29,7 @@ export async function searchIndexedSessions(state: SAMSPluginState, hostSource: 
   admitting: () => boolean = () => true, native?: NativeSearch) {
   const local = state.readDb!,
     fed = state.federationReadDb ?? state.federationDb;
-  const limit = params.limit ?? state.resolvedConfig?.session_search_max_results, offset = params.offset ?? 0;
+  const limit = params.limit ?? state.resolvedConfig.session_search_max_results, offset = params.offset ?? 0;
   if (native) {
     if (!Number.isInteger(limit) || limit < 0 || limit > 200)
       throw new SearchReaderError('SEARCH_REQUEST_UNSUPPORTED', `limit must be a whole number from 0 to 200 (got ${limit})`);
@@ -40,6 +40,10 @@ export async function searchIndexedSessions(state: SAMSPluginState, hostSource: 
   }
   const host = typeof hostSource === 'function' ? hostSource() : hostSource;
   const connections = () => [local, host, fed, state.db, state.internalDb, state.federationDb];
+  const checkLive = () => {
+    if (!admitting()) throw new SearchReaderError('SEARCH_READER_DISPOSED', 'activation no longer admits search');
+    native?.signal.throwIfAborted();
+  };
   const noTransaction = (db?: Database) => {
     if ([...connections(), db].some(handle => handle?.inTransaction))
       throw new SearchReaderError('SEARCH_READER_UNAVAILABLE', 'unexpected open transaction');
@@ -78,6 +82,7 @@ export async function searchIndexedSessions(state: SAMSPluginState, hostSource: 
   let singleScope: unknown;
   let meaning: Record<string, unknown> = {};
   const read = async (db: Database, name: string, own: boolean, peer?: RemoteTarget, custody?: (held: boolean) => void) => {
+    if (native) checkLive();
     const published = readIndexProgress(db), publishedKeys = Object.keys(published?.excluded ?? {});
     const progress = indexProgress(db, published);
     if (!source || progress?.state !== 'reconciled' || progress.source !== source)
@@ -94,7 +99,7 @@ export async function searchIndexedSessions(state: SAMSPluginState, hostSource: 
         let vecLoaded = false;
         if (query.vector) try { vecLoaded = !!db.query('SELECT vec_version()').get(); } catch { /* source has no vec0 */ }
         const check = () => {
-          if (!admitting()) throw new SearchReaderError('SEARCH_READER_DISPOSED', 'activation no longer admits search');
+          checkLive();
           try {
             if (state.readDb !== local || (state.federationReadDb ?? state.federationDb) !== fed || db.filename !== path
               || !db.query('SELECT 1').get()) throw stale(name);
@@ -118,6 +123,7 @@ export async function searchIndexedSessions(state: SAMSPluginState, hostSource: 
         }
       } } : {}),
     });
+    if (native) checkLive();
     const after = indexProgress(db);
     if (
       after?.state !== 'reconciled'
@@ -189,6 +195,7 @@ export async function searchIndexedSessions(state: SAMSPluginState, hostSource: 
         if (i > 0) {
           // The preceding remote has finalized its statements and closed. No read snapshot crosses this turn.
           await betweenRemotes();
+          if (native) checkLive();
           if (!admitting() || state.readDb !== local || (state.federationReadDb ?? state.federationDb) !== fed)
             throw new IndexNotReady('session index search activation or federation changed between projects; retry');
         }
