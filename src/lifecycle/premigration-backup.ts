@@ -22,12 +22,12 @@
  *   Measured on a 3.3 GB project database (warm cache, Bun 1.4.2): about 19 s for the backup, to a 277 MB copy.
  * - The file is `sams-premigration-<UTC time>-v<from>-v<to>-<random>.db[.br]` in the project's backup folder, which
  *   the host admits under its storage policy first. The periodic rotation (prefix `sams-backup-`) never touches it.
- *   `prunePremigrationBackups` keeps the newest few approved ones and runs only after the migration succeeded, inside
- *   the sequence.
+ *   Nor does anything else in SAMS (round 7): one is made only when the schema is upgraded, one per upgrading release
+ *   for each project; removing old ones, each with its approval, is the user's (INSTALL).
  * - The copy is the periodic backup's format (unique state; regenerable indexes dropped), restored with
  *   `scripts/restore-backup.ts`. It is a recovery point only with the approval the sequence writes beside it once it
- *   has re-read the published file (round 6, review R5-01); the script lists, verifies and installs only such files,
- *   and only when the bytes it stages have the approved digest.
+ *   has re-read the published file (rounds 6 and 7); the script lists, verifies and installs only such files, and
+ *   only when the bytes it reads have the approved digest.
  */
 
 import { stat } from 'node:fs/promises';
@@ -38,8 +38,6 @@ import { backupSpaceNeededFor, describeSize, getDefaultBackupConfig,
   type AdmittedBackupDestination, type BackupConfig, type PremigrationStep } from './backup.js';
 import { launchBackupJob, type BackupLaunchRequest } from './backup-launcher.js';
 import type { UpgradeOutcome } from './premigration-upgrade.js';
-
-export { prunePremigrationBackups, PREMIGRATION_BACKUPS_KEPT, PREMIGRATION_PRUNE_MIN_AGE_MS } from './premigration-upgrade.js';
 
 /** The project's own backup folder setting, with the shipped defaults for the rest. */
 export function premigrationBackupConfig(backupPath?: string | null): BackupConfig {

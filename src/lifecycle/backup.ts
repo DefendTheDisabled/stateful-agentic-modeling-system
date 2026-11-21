@@ -282,6 +282,22 @@ export function recordBackupLocation(projectRoot: string, backupDir: string): vo
 }
 
 /**
+ * Record `backupDir` for the project whose own database (`<project>/.state/sams.db`) was backed up, while the folder
+ * is still the admitted one: inside the project, so the restore script finds the backups without repeating the
+ * configuration lookup, and still finds them if the database itself is lost. A backup of some other file (the
+ * operator CLI's) must not repoint it (R2-03). Best effort, as `recordBackupLocation`.
+ */
+export function recordProjectBackupLocation(dbFilename: string, projectRoot: string, backupDir: string,
+  destination: AdmittedBackupDestination): void {
+  if (!sameFile(dbFilename, join(projectRoot, '.state', 'sams.db'))) return;
+  try { assertBackupDestination(destination, backupDir, 'recorded'); } catch (err) {
+    samsDebug.warn('backup', 'Backup folder record not written', { error: err instanceof Error ? err.message : String(err) });
+    return;
+  }
+  recordBackupLocation(projectRoot, backupDir);
+}
+
+/**
  * The folder `recordBackupLocation` last recorded for this project: `current` when it was written for this project
  * folder; `other` (with the folder it was written for) when it came with a copied or moved project, which is only a
  * candidate; null when there is none.
@@ -600,6 +616,25 @@ export function readPremigrationApproval(backupPath: string): { approval: Premig
     return { problem: `its approval ${basename(path)} is not one SAMS wrote for this file` };
   }
   return { approval: value as PremigrationApproval };
+}
+
+/**
+ * The one eligibility test for a pre-migration backup as a recovery point (round 7, review R6-02): its approval reads
+ * as one SAMS wrote for this file name, and the file has the approved size. The restore script's listing, verify and
+ * restore use it, as does the backup-and-upgrade sequence's final check; verify and restore then also require the
+ * approved digest of the bytes they read. A metadata screen: it reads no file content.
+ */
+export function premigrationApprovalFor(backupPath: string): { approval: PremigrationApproval } | { problem: string } {
+  const found = readPremigrationApproval(backupPath);
+  if ('problem' in found) return found;
+  let size: number;
+  try { size = statSync(backupPath).size; } catch (err) {
+    return { problem: `it cannot be read (${err instanceof Error ? err.message : String(err)})` };
+  }
+  if (size !== found.approval.size_bytes) {
+    return { problem: `it is not the file SAMS approved: ${size} bytes now, ${found.approval.size_bytes} when approved` };
+  }
+  return found;
 }
 
 /**
@@ -1432,7 +1467,7 @@ export async function checkCalendarCeiling(
 /**
  * Enforce rotation limit: delete the oldest periodic backups beyond maxCount, oldest by when each was made
  * (sortBackupNames; design review K-01), never `justWritten`, and never a file whose name this build cannot date.
- * Pre-migration backups are not counted (prunePremigrationBackups keeps those). Returns list of deleted filenames.
+ * Pre-migration backups are never touched (their own prefix; SAMS never removes them, release item D round 7). Returns list of deleted filenames.
  */
 export async function enforceRotation(backupDir: string, maxCount: number, justWritten?: string,
   destination: AdmittedBackupDestination | null = null): Promise<string[]> {

@@ -42,8 +42,7 @@
 
 import type { Database } from 'bun:sqlite';
 import { closeSync, fstatSync, lstatSync, openSync } from 'node:fs';
-import { readdir, stat, unlink } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname } from 'node:path';
 import { BUSY_TIMEOUT } from '../constants.js';
 import { applyConnectionPragmas, FinalizingDatabase } from '../core/database.js';
 import { samsDebug } from '../core/debug.js';
@@ -52,24 +51,13 @@ import { ProjectMigrationError, runProjectMigrations } from '../core/project-mig
 import { isSqliteBusy } from '../core/short-busy.js';
 import { SAMSError } from '../errors.js';
 import {
-  assertBackupDestination, performBackup, PREMIGRATION_APPROVAL_SUFFIX, PREMIGRATION_BACKUP_PREFIX,
-  premigrationApprovalPath, sha256OfDescriptor, sortBackupNames, withdrawPremigrationApproval,
-  writePremigrationApproval,
+  performBackup, premigrationApprovalFor, premigrationApprovalPath, recordProjectBackupLocation, sha256OfDescriptor,
+  withdrawPremigrationApproval, writePremigrationApproval,
   type AdmittedBackupDestination, type BackupConfig, type BackupStep, type FileIdentity,
 } from './backup.js';
 
 /** How long the sequence waits for other connections to the database to close before it refuses. */
 export const UPGRADE_LOCK_WAIT_MS = 30_000;
-
-/** Pre-migration backups kept in a folder after a successful migration: the latest few upgrades. */
-export const PREMIGRATION_BACKUPS_KEPT = 3;
-
-/**
- * A pre-migration backup younger than this is never pruned. Every upgrade of a database in this folder completes
- * under its own lock long before that, so this keeps the backup of another file's sequence that shares the folder
- * (the operator CLI on a copy, say) while that sequence runs; a sequence suspended for longer is the bound.
- */
-export const PREMIGRATION_PRUNE_MIN_AGE_MS = 24 * 60 * 60 * 1000;
 
 export interface UpgradeRequest {
   dbPath: string;
@@ -97,10 +85,10 @@ export interface VerifiedBackup { path: string; sizeBytes: number; sha256: strin
 
 export type UpgradeOutcome =
   | { status: 'upgraded'; step: MigrationStep; backup: VerifiedBackup; applied: number[]; version: number;
-    foreignKeys: boolean; pruned: string[] }
+    foreignKeys: boolean }
   /**
-   * Upgraded, but the backup changed during the migrations (round 6, review R5-01): its approval and record were
-   * withdrawn, so it is not offered for restore, and nothing was pruned.
+   * Upgraded, but the backup or its approval changed during the migrations (rounds 6 and 7, reviews R5-01, S1): the
+   * approval and record were withdrawn, so it is not offered for restore.
    */
   | { status: 'upgraded_without_backup'; step: MigrationStep; reason: string; applied: number[]; version: number;
     foreignKeys: boolean }
@@ -321,70 +309,15 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
     if (changed !== null) {
       return { status: 'upgraded_without_backup', step, reason: changed, applied, version, foreignKeys };
     }
-
-    let pruned: string[] = [];
-    try {
-      pruned = await prunePremigrationBackups(dirname(backup.path), PREMIGRATION_BACKUPS_KEPT, backup.path, Date.now(),
-        request.destination ?? null);
-    } catch (err) {
-      samsDebug.warn('backup', 'Old pre-migration backups not pruned', { error: message(err) });
-    }
+    // No earlier pre-migration backup is removed (round 7): SAMS never deletes one.
     samsDebug.info('backup', 'Database backed up and upgraded', {
       dbPath: request.dbPath, ...step, backup: backup.path, applied, version,
     });
-    return { status: 'upgraded', step, backup, applied, version, foreignKeys, pruned };
+    return { status: 'upgraded', step, backup, applied, version, foreignKeys };
   } catch (err) {
     return { status: 'refused', stage: 'open', reason: message(err) };
   } finally {
     if (held) { try { closeSync(held.fd); } catch { /* the outcome stands */ } }
     try { db.close(); } catch { /* the outcome stands */ }
   }
-}
-
-/**
- * Keep the newest `keep` approved pre-migration backups in the folder and remove older approved ones, each with its
- * approval, after a successful migration. Asynchronous file operations only. Resolves to the removed names; a failed
- * listing or removal is logged and the file kept. Never removed: the backup this sequence took (`protect`), a name
- * this build cannot date, any written in the last day ({@link PREMIGRATION_PRUNE_MIN_AGE_MS}), and any without an
- * approval (round 6): such a file is no recovery point and does not count toward `keep`, so failed attempts never
- * crowd out real ones; it is left for the user to inspect and remove. With an admitted destination, nothing is
- * removed unless the folder still resolves where it did when it was admitted.
- */
-export async function prunePremigrationBackups(backupDir: string, keep: number = PREMIGRATION_BACKUPS_KEPT,
-  protect?: string, now: number = Date.now(), destination: AdmittedBackupDestination | null = null): Promise<string[]> {
-  if (keep <= 0) return [];
-  if (destination) assertBackupDestination(destination, backupDir, 'removed');
-  let names: string[];
-  try { names = await readdir(backupDir); } catch { return []; }
-  // Oldest first by the time in the name; a name this build cannot date is never removed (review D-10), nor the
-  // backup this sequence just took, whatever its name dates it to (a clock set back; review R2-05).
-  const present = new Set(names);
-  const backups = sortBackupNames(names.filter(name => name.startsWith(PREMIGRATION_BACKUP_PREFIX)
-    && !name.endsWith(PREMIGRATION_APPROVAL_SUFFIX) && present.has(name + PREMIGRATION_APPROVAL_SUFFIX)));
-  const removed: string[] = [];
-  for (const name of backups.slice(0, Math.max(0, backups.length - keep))) {
-    const path = join(backupDir, name);
-    if (protect && samePath(resolve(path), resolve(protect))) continue;
-    try {
-      const s = await stat(path);
-      if (!s.isFile() || now - s.mtimeMs < PREMIGRATION_PRUNE_MIN_AGE_MS) continue;
-    } catch { continue; }
-    try {
-      if (destination) assertBackupDestination(destination, backupDir, 'removed');
-      // The approval first: a backup is never left offered without its file, only (briefly) its file without one.
-      await unlink(premigrationApprovalPath(path));
-      if (destination) assertBackupDestination(destination, backupDir, 'removed');
-      await unlink(path);
-      removed.push(name);
-    } catch (err) {
-      samsDebug.warn('backup', 'Old pre-migration backup could not be removed', { file: name, error: message(err) });
-    }
-  }
-  if (removed.length) samsDebug.info('backup', 'Old pre-migration backups removed', { files: removed });
-  return removed;
-}
-
-function samePath(a: string, b: string): boolean {
-  const norm = (p: string) => p.replace(/[\\/]+/g, '/');
-  return process.platform === 'win32' ? norm(a).toLowerCase() === norm(b).toLowerCase() : norm(a) === norm(b);
 }

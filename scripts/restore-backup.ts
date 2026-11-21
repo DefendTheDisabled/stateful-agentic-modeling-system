@@ -39,8 +39,8 @@ import { prepareRestore, publishRestore, reserveRestoreStage, type RestoreStage 
 import { projectSchemaProblem, storedKind, storedStamps } from '../src/core/stamp-check.js';
 import { admitDatabase } from '../src/host/v2/admission.js';
 import {
-  BACKUP_LOCATION_FILE, PREMIGRATION_BACKUP_PREFIX, readBackupLocation,
-  readPremigrationApproval, sha256OfDescriptor, sha256OfFile, sortBackupNames, type PremigrationApproval,
+  BACKUP_LOCATION_FILE, PREMIGRATION_BACKUP_PREFIX, premigrationApprovalFor, readBackupLocation,
+  sha256OfDescriptor, sha256OfFile, sortBackupNames, type PremigrationApproval,
 } from '../src/lifecycle/backup.js';
 
 // ─── Argument Parsing ───────────────────────────────────────
@@ -268,19 +268,11 @@ function isPremigrationBackup(filename: string): boolean {
 }
 
 /**
- * The approval a pre-migration backup must have to be listed, verified or restored, or why it has none. The bytes are
- * checked against it where they are used: what --backup stages, what --verify reads.
+ * The approval a pre-migration backup must have to be listed, verified or restored, or why it has none: backup.ts's
+ * one eligibility test (round 7). The bytes are checked against it where they are used: what --backup stages, what
+ * --verify reads.
  */
-function premigrationApproval(backupPath: string): { approval: PremigrationApproval } | { problem: string } {
-  const found = readPremigrationApproval(backupPath);
-  if ('problem' in found) return found;
-  let size: number;
-  try { size = statSync(backupPath).size; } catch (err) { return { problem: `it cannot be read (${(err as Error).message})` }; }
-  if (size !== found.approval.size_bytes) {
-    return { problem: `it is not the file SAMS approved: ${size} bytes now, ${found.approval.size_bytes} when approved` };
-  }
-  return found;
-}
+const premigrationApproval = premigrationApprovalFor;
 
 /** The refusal for a pre-migration backup without a usable approval, with the deliberate way past it. */
 function unapprovedMessage(filename: string, problem: string): string {
