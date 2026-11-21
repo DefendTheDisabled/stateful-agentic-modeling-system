@@ -552,11 +552,16 @@ export function writePremigrationApproval(backupPath: string, approval: Premigra
     identity = identityOfDescriptor(fd);
     writeAllDurably(fd, Buffer.from(JSON.stringify(approval, null, 2) + '\n'));
   } catch (err) { failure = err; } finally { closeSync(fd); }
+  if (failure === null && identity !== null) {
+    try { syncDirectory(dir); } catch (err) { failure = err; }
+  }
   if (failure !== null || identity === null) {
-    if (identity && sameIdentity(identityAt(path), identity)) unlinkQuiet(path); // its own partial file only
+    // Its own file only (a failed job leaves no approval): removed while the folder and name still lead to it.
+    if (identity && withdrawPremigrationApproval(backupPath, identity, destination) !== null) {
+      samsDebug.warn('backup', 'A failed approval could not be removed', { path });
+    }
     throw new Error(`the approval for ${backupPath} could not be written (${failure instanceof Error ? failure.message : String(failure)})`);
   }
-  syncDirectory(dir);
   return identity;
 }
 

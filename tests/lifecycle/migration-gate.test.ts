@@ -439,6 +439,24 @@ describe('a backup whose folder entries may not survive a crash is not one an up
     cleanups.push(() => setDirectorySyncForTests(null));
     expect(await sequence(p)).toMatchObject({ status: 'backup_failed', reason: expect.stringMatching(/could not be flushed to disk \(EIO\)/) });
     expect(highest(p.dbPath)).toBe(22);
+    // Round 6 (review R5-01): the published file got no approval and no record, so nothing offers it for restore.
+    expect(premigrationFiles(p).filter(name => name.endsWith('.approval.json'))).toEqual([]);
+    expect(one<{ n: number }>(p.dbPath, "SELECT COUNT(*) AS n FROM project_meta WHERE key = 'last_premigration_backup'").n).toBe(0);
+  });
+
+  test('round 6: when only the approval\'s folder flush fails, its approval is removed and nothing is recorded or upgraded', async () => {
+    const p = projectAt22('gate-flush-approval');
+    let failed = 0;
+    // The backup's own flushes pass; the one made once its approval is in the folder fails.
+    setDirectorySyncForTests(dir => {
+      if (existsSync(dir) && readdirSync(dir).some(name => name.endsWith('.approval.json'))) { failed++; throw new Error('EIO'); }
+    });
+    cleanups.push(() => setDirectorySyncForTests(null));
+    expect(await sequence(p)).toMatchObject({ status: 'backup_failed', reason: expect.stringMatching(/approval .*could not be written/) });
+    expect(failed).toBe(1);
+    expect(premigrationFiles(p).filter(name => name.endsWith('.approval.json'))).toEqual([]);
+    expect(one<{ n: number }>(p.dbPath, "SELECT COUNT(*) AS n FROM project_meta WHERE key = 'last_premigration_backup'").n).toBe(0);
+    expect(highest(p.dbPath)).toBe(22);
   });
 
   test('confusable negative: a backup into new folders flushes the backup\'s folder and each new folder\'s parent', async () => {
