@@ -29,7 +29,6 @@ function isOutage(value: unknown): value is Outage {
 }
 /** Setup never waits on RPC: first paint must not depend on a network roundtrip. */
 export function setupTui(context: TuiContext): () => void {
-  const client = context.client.rpc(rpc);
   const [memory, update] = context.storage.memory('sams.outage.v1', { initial: { shown: {} as Record<string, Outage> } });
   const abort = new AbortController();
   const revisions = new Map<string, number>();
@@ -58,6 +57,7 @@ export function setupTui(context: TuiContext): () => void {
   const sync = () => {
     const location = context.location;
     if (!location || abort.signal.aborted) return;
+    const client = context.client.rpc(rpc);
     const versions = new Map(revisions), id = ++request;
     void client.currentAvailability({}, { location: { directory: location.directory }, signal: abort.signal }).then(result => {
       if (abort.signal.aborted || id !== request || !sameLocation(context.location, location)) return;
