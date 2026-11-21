@@ -23,7 +23,7 @@ import { onSingleFlightRelease, tryAcquireSingleFlight } from '../core/single-fl
 import { FileWatcher, type FileWatchFactory } from './watcher.js';
 import type { OwnedRun } from '../host/v2/activation.js';
 import { backfillFileEmbeddings, cleanupFileSourceFamilies, type FileSourceFamilyOps } from './indexer.js';
-import { FileScope } from './scope.js';
+import { FileScope, fileIndexingOff } from './scope.js';
 import { planFileSourceReconciliation } from './reconcile.js';
 import { publishFileSourceReady, readFileSourceReceipt, fileSourceState } from './source-state.js';
 import { isSqliteBusy } from '../core/short-busy.js';
@@ -116,6 +116,16 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttemp
 
     await yieldTurn('after_scan');
     if (signal.aborted) return 'disposed';
+
+    // Release item M (K-03 c): file indexing is off. The plan walked nothing and removed any
+    // earlier index; publish the empty index as ready, and arm no watcher and no backfill.
+    if (fileIndexingOff(scope.config)) {
+      cleanupFileSourceFamilies(db, deps.familyOps);
+      if (readFileSourceReceipt(db)?.state === 'reconciling') publishFileSourceReady(db, plan.producer);
+      samsDebug.info('files', 'File indexing is off (empty file_include_patterns): no scan or watcher', { projectPath });
+      completed = true;
+      return 'completed';
+    }
 
     // Create and start file watcher
     watcher = new FileWatcher({

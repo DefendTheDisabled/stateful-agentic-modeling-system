@@ -21,6 +21,11 @@ function canonical(path: string): string {
   return process.platform === 'win32' ? current.toLowerCase() : current;
 }
 
+/**
+ * Release item M (K-03): SAMS is opt-in. It runs only in folders that equal or lie inside a
+ * `projectRoots` entry and are not under a `projectRootsExclude` entry. Without `projectRoots`
+ * (absent or empty) it is off everywhere; exclusions alone admit nothing.
+ */
 export function projectRootsPolicy(options: Record<string, unknown> = {}) {
   const keys = ['projectRoots', 'projectRootsExclude'] as const;
   const contained = keys.some(key => Object.hasOwn(options, key));
@@ -33,18 +38,31 @@ export function projectRootsPolicy(options: Record<string, unknown> = {}) {
     catch { invalidOptions.push(key); return []; }
   });
   const allows = (path: string): boolean => {
-    if (invalidOptions.length || roots?.length === 0) return false;
-    if (!contained || roots === undefined && !exclusions?.length) return true; // unrestricted: no target probe
+    if (invalidOptions.length || roots === undefined || roots.length === 0) return false;
     try {
       const target = canonical(path);
       const matches = (root: string) => { const suffix = relative(root, target);
         return suffix === '' || suffix !== '..' && !suffix.startsWith('..\\') && !suffix.startsWith('../') && !isAbsolute(suffix); };
-      return !(exclusions ?? []).some(matches) && (roots === undefined || roots.some(matches));
+      return !(exclusions ?? []).some(matches) && roots.some(matches);
     } catch { return false; }
   };
   return { contained, invalid: invalidOptions.length > 0, invalidOptions, allows, admit(path: string): void {
     if (!allows(path)) throw new SAMSError('OUTSIDE_PROJECT_ROOTS', "SAMS will not access storage outside this OpenCode home's projectRoots or under its projectRootsExclude.");
   } };
+}
+
+/**
+ * Release item M (K-03): a user home or a filesystem/drive/share root is never a SAMS project,
+ * even inside a named root. A broad root such as the home folder admits the projects under it,
+ * not the folder itself. `homes` are the environment's home and the OS profile directory.
+ * Checked before any SAMS config read or write; an unresolvable path is refused too.
+ */
+export function isUnsafeProjectLocation(path: string, homes: readonly string[]): boolean {
+  try {
+    const target = canonical(path);
+    if (dirname(target) === target) return true;
+    return homes.some(home => { try { return !!home && isAbsolute(home) && canonical(home) === target; } catch { return false; } });
+  } catch { return true; }
 }
 
 export function containedFederationRoot(options: Record<string, unknown>): string | false {

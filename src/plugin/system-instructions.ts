@@ -348,7 +348,9 @@ function buildLifecycleSafeGuidance(migrationStatus: string | null | undefined):
     : migrationStatus === 'in_progress'
       ? 'A migration is in progress. Continue only the already-approved migration path through state-manager.'
       : migrationStatus === 'not_started'
-        ? 'Adoption has not started. Inventory all legacy/session sources and obtain an explicit fresh-or-migrate classification.'
+        ? 'Adoption has not started. Establish with the user whether this project has earlier state to bring in: state files such as project-state.md, or earlier sessions whose content should become SAMS state (a subagent returns this question to its caller). '
+          + 'A new project with none adopts in one step: once the user confirms it is new, task state-manager to run `sams_adopt` with classification `fresh-no-legacy`; normal SAMS state is then served from the next request. '
+          + 'A project with earlier state adopts through `/state-migration`.'
         : migrationStatus === 'verified'
           ? 'The stale verified status is not adoption. Diagnose and complete the current adoption checks before authority changes.'
           : 'Lifecycle status is missing or malformed. Diagnose it; do not guess a backend or repair metadata implicitly.';
@@ -358,7 +360,7 @@ function buildLifecycleSafeGuidance(migrationStatus: string | null | undefined):
     `${statusSpecific}\n\n` +
     `- Treat explicit SAMS reads as migration/diagnostic evidence only, not authoritative project state.\n` +
     `- Do not create markdown state without established \`markdown_legacy\`, \`markdown_emergency\`, or caller-explicit \`explicit_dual_write\` authority; infer neither legacy authority from file presence nor freshness from file absence.\n` +
-    `- Do not set adopted until the approved migration checks and exclusive neutral-hold closeout are complete.\n` +
+    `- Apart from \`sams_adopt\`'s one-step route for a new project, set adopted only after the approved migration checks and exclusive neutral-hold closeout are complete.\n` +
     `- Route any approved lifecycle or state operation through state-manager.`;
 }
 

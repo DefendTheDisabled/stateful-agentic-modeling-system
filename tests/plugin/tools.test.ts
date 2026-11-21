@@ -90,6 +90,7 @@ describe('createOpenCodeTools', () => {
 
     expect(toolNames).toEqual([
       'file_search',
+      'sams_adopt', // release item M (K-11)
       'sams_assessment', // CP-stm-126 C3
       'sams_citers',
       'sams_finding',
@@ -690,7 +691,7 @@ describe('samsPlugin', () => {
 
     expect(hooks.tool).toBeDefined();
     const toolMap = hooks.tool as Record<string, unknown>;
-    expect(Object.keys(toolMap).length).toBe(18); // CP-stm-104 adds sams_finding; CP-stm-109 C2 adds sams_citers; CP-stm-126 adds sams_assessment; CP-stm-128 C9 adds sams_links
+    expect(Object.keys(toolMap).length).toBe(19); // release item M adds sams_adopt; CP-stm-104 adds sams_finding; CP-stm-109 C2 adds sams_citers; CP-stm-126 adds sams_assessment; CP-stm-128 C9 adds sams_links
     expect(toolMap.sams_write).toBeDefined();
     expect(toolMap.sams_search).toBeDefined();
     expect(toolMap.session_list).toBeDefined();

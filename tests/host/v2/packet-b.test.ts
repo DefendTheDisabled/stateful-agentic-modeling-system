@@ -278,9 +278,10 @@ test('packet b setup refuses project/federation before any writable open, state 
     const f = fixture('packet-b-refusal'), root = join(f.root, 'workspace');
     const path = target === 'project' ? join(f.directory, '.state/sams.db') : join(root, '.sams/federation.db');
     const db = stamped(path, [{ version: 999, name: 'newer' }]); db.close();
-    if (target === 'federation') writeFileSync(join(f.directory, 'sams.json'), JSON.stringify({ federation_root: root }));
     const before = tree(f.root);
     const host = fakeHost(f.directory);
+    // Release item M (K-03): every admitted home is contained, so federation is the home's federationRoot option.
+    if (target === 'federation') host.options = { projectRoots: [f.directory], federationRoot: root };
     const cleanup = await setup(host, { environment: f.environment, embeddingProvider: null,
       observe() { throw new Error('Refused setup reached the initializer'); } });
     cleanups.push(cleanup);
@@ -326,13 +327,15 @@ test('N2 federation guard admits genuine N+2.1 federation from the owned control
   const path = join(f.root, '.sams/federation.db'), before = readFileSync(path);
   expect(() => admitDatabase(path, true)).not.toThrow();
   expect(readFileSync(path)).toEqual(before);
-  writeFileSync(join(f.directory, 'sams.json'), JSON.stringify({ federation_root: f.root }));
   const host = fakeHost(f.directory);
+  // Release item M (K-03): federation is the contained home's federationRoot option; the ignore rule lives in .state.
+  host.options = { projectRoots: [f.directory], federationRoot: f.root };
   cleanups.push(await setup(host, { environment: f.environment, embeddingProvider: null }));
   expect(host.tools.has('sams_finding')).toBe(true);
   expect(host.rpcEvents.map(event => event.selector)).not.toContain('disabled:newer_database');
   expect(existsSync(join(f.directory, '.state'))).toBe(true);
-  expect(existsSync(join(f.directory, '.gitignore'))).toBe(true);
+  expect(existsSync(join(f.directory, '.state/.gitignore'))).toBe(true);
+  expect(existsSync(join(f.directory, '.gitignore'))).toBe(false);
 });
 
 test('packet b admission sees uncheckpointed WAL stamps and preserves existing DB/WAL bytes', () => {

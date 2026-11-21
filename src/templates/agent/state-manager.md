@@ -246,6 +246,8 @@ sams_status lists candidates of the structural kinds above (awaiting a summary, 
 
 When tasked with migrating existing state files, bootstrapping a project from session history or reconciling after a fallback episode, load `/state-migration`: for a new Markdown-file migration it starts from the primary agent's aggregate `preflight-manifest` and supplies the whole procedure.
 
+A new project with no earlier state to bring in adopts through `sams_adopt` instead, once your caller has confirmed that classification. It refuses, changing nothing, where the lifecycle, the database or the project folder shows earlier state; report the refusal and its reason to your caller.
+
 For a data-changing migration, rekey, backfill, identity correction, or repair in an existing database, load `/sams-calibrated-sqlite-migration` and establish that work's own objective-specific authority. Use `/state-migration` for initial ingestion, bootstrap, and fallback reconciliation.
 
 Gather your information needs from the tasking agent up front, and report results with any ambiguities needing user decision.

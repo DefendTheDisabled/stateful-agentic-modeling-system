@@ -20,7 +20,8 @@ import { registerTemplates, validateStateManagerOverrides } from './templates.js
 import { registerCompaction } from './compaction.js';
 import { registerOutage } from './outage.js';
 import { SAMSError } from '../../errors.js';
-import { projectRootsPolicy, containedFederationRoot } from './project-roots.js';
+import { projectRootsPolicy, containedFederationRoot, isUnsafeProjectLocation } from './project-roots.js';
+import { homedir } from 'node:os';
 import { bindDatabaseAdmission } from '../../core/remote-admission.js';
 import { FROZEN_TOAST_PAYLOADS } from '../../core/embedding-health.js';
 import type { PluginOptionName } from './rpc.js';
@@ -66,6 +67,12 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     }
     if (!roots.allows(paths.project)) {
       outage.disable('disabled:outside_project_roots');
+      return activation.cleanup;
+    }
+    // Release item M (K-03): never a home folder or a drive/filesystem root, even inside a
+    // named root. Like the root check, this precedes every SAMS config read and write.
+    if (isUnsafeProjectLocation(paths.project, [paths.home, homedir()])) {
+      outage.disable('disabled:unsafe_project_location');
       return activation.cleanup;
     }
     const sources: ConfigSource[] = [];

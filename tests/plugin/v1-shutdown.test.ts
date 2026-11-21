@@ -14,7 +14,7 @@ const [root, runDir] = process.argv.slice(2);
 for (const dir of ['home', 'config', 'state', 'data', 'cache', 'oc-config', 'project'])
   mkdirSync(join(runDir, dir), { recursive: true });
 const projectPath = join(runDir, 'project');
-writeFileSync(join(projectPath, 'sams.json'), JSON.stringify({ federation_root: false, debug: false, file_include_patterns: [] }));
+writeFileSync(join(projectPath, 'sams.json'), JSON.stringify({ federation_root: false, debug: false }));
 const { initializePlugin, shutdownPlugin } = await import(pathToFileURL(join(root, 'src/plugin/index.ts')).href);
 const { MockEmbeddingProvider } = await import(pathToFileURL(join(root, 'src/write/embedding.ts')).href);
 const provider = new MockEmbeddingProvider();

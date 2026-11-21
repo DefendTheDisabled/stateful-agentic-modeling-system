@@ -12,7 +12,7 @@
 
 import type { PluginInput, Hooks } from '@opencode-ai/plugin';
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, readFileSync, appendFileSync, writeFileSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync, unlinkSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { shouldReadGpuFacts } from '../embedding/mode.js';
 import { samsDebug } from '../core/debug.js';
@@ -49,6 +49,7 @@ import {
   BACKUP_MAX_COUNT,
   BACKUP_TIMEOUT_MS,
   BACKUP_BROTLI_MAX_SIZE,
+  STATE_DIR_GITIGNORE,
 } from '../constants.js';
 import { MockEmbeddingProvider, createEmbeddingProvider } from '../write/embedding.js';
 import {
@@ -340,23 +341,15 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // handle at acquisition so a health/metadata/constructor failure unwinds the partial setup.
   try {
 
-  // ─── Ensure .state/ is in .gitignore ──────────
-  // Standard plugin hygiene: don't commit database files to git.
+  // ─── Keep .state/ out of Git (release item M, K-03 a) ──────────
+  // SAMS never edits the user's own .gitignore. It owns .state/ and puts the ignore rule there:
+  // a `*` .gitignore inside .state/ keeps the database, its backups and the rule file itself out
+  // of Git. Exclusive create: an existing .state/.gitignore is never overwritten.
   try {
-    const gitignorePath = join(projectPath, '.gitignore');
-    if (existsSync(gitignorePath)) {
-      const content = readFileSync(gitignorePath, 'utf-8');
-      if (!content.includes('.state/') && !content.includes('.state\\')) {
-        appendFileSync(gitignorePath, '\n# SAMS database (auto-added by SAMS plugin)\n.state/\n');
-        samsDebug.info('plugin', '.state/ added to .gitignore');
-      }
-    } else {
-      // No .gitignore exists — create one with .state/
-      writeFileSync(gitignorePath, '# SAMS database (auto-added by SAMS plugin)\n.state/\n');
-      samsDebug.info('plugin', '.gitignore created with .state/');
-    }
+    writeFileSync(join(stateDir, '.gitignore'), STATE_DIR_GITIGNORE, { flag: 'wx' });
+    samsDebug.info('plugin', '.state/.gitignore created');
   } catch {
-    // Non-fatal — .gitignore management is best-effort
+    // Already present (EEXIST) or not writable: non-fatal, as before.
   }
   samsDebug.info('plugin', 'Database paths resolved', { stateDir, dbPath });
 

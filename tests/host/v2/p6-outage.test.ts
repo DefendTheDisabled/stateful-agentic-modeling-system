@@ -52,7 +52,7 @@ function tui(directory: string, current: () => Promise<unknown> = async () => ({
 
 test('P6-T1: closed five selectors preserve urgency, duration and factual v2 recovery', () => {
   expect(Object.keys(TOASTS).filter(key => !key.startsWith('disabled:'))).toEqual(Object.keys(V1));
-  expect(rpc.events.outage.schema.properties.selector.enum).toEqual([...Object.keys(V1), 'disabled:newer_database', 'disabled:outside_project_roots', 'disabled:invalid_options']);
+  expect(rpc.events.outage.schema.properties.selector.enum).toEqual([...Object.keys(V1), 'disabled:newer_database', 'disabled:outside_project_roots', 'disabled:unsafe_project_location', 'disabled:invalid_options']);
   expect(rpc.events.outage.schema.additionalProperties).toBe(false);
   expect(rpc.events.outage.schema.required).toContain('location');
   for (const selector of Object.keys(V1) as Array<keyof typeof V1>) {
@@ -96,7 +96,7 @@ test('packet b refusal: one Location-only warning survives owner reload and late
   const late = tui('project-a', async () => replacement.current()); late.attach(); await tick();
   expect(late.toasts).toEqual([expected]);
 });
-for (const selector of ['disabled:outside_project_roots', 'disabled:invalid_options'] as const)
+for (const selector of ['disabled:outside_project_roots', 'disabled:unsafe_project_location', 'disabled:invalid_options'] as const)
 test(`packet c refusal carrier: ${selector} is local, once-only and available to late clients`, async () => {
   const a = route('root-a', 'root-a'), b = route('root-b', 'root-b');
   const ui = tui('root-a', async () => a.current()); ui.attach();
@@ -111,7 +111,7 @@ test(`packet c refusal carrier: ${selector} is local, once-only and available to
   ui.emit(replacement.events[0]); ui.reconnect(); await tick(); expect(ui.toasts).toHaveLength(1);
   const late = tui('root-a', async () => replacement.current()); late.attach(); await tick(); expect(late.toasts).toEqual([outageToast(a.events[0])]);
 });
-for (const selector of ['disabled:outside_project_roots', 'disabled:invalid_options', 'disabled:newer_database'] as const)
+for (const selector of ['disabled:outside_project_roots', 'disabled:unsafe_project_location', 'disabled:invalid_options', 'disabled:newer_database'] as const)
 test(`S3 refused route skips live realm events and current snapshots: ${selector}`, async () => {
   const off = route('off', 'off'), on = route('on', 'on');
   off.disable(selector, selector === 'disabled:invalid_options' ? ['stateManager'] : undefined);

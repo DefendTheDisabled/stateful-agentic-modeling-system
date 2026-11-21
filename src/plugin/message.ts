@@ -1068,17 +1068,23 @@ export class MessageHandler {
     const monitorEnabled = this.deps.resolvedConfig?.critical_monitor_enabled ?? true;
     const lines = monitorEnabled ? computeChangeList(this.deps.db, context.session_id, history.boundMs) : [];
 
-    const latest = this.findLatestUserMessage(messages);
-    const latestText = latest ? this.getMessageText(latest) : null;
-    const turns = this.getRecentTurns(messages);
-    context.recentTurns = turns;
-    const listed = new Set(lines.flatMap(line => [line.entry.entryId, line.successor?.entryId ?? '']));
-    const semantic = latestText
-      ? snapshotSemanticCandidates(this.deps.db, (await collectSemanticCandidates(
-        this.deps.db, latestText, context, this.getRecentUserMessages(messages), turns,
-        this.deps.embeddingProvider, this.deps.activationMode ?? DEFAULT_ACTIVATION_MODE, this.deps.vecAvailable ?? false,
-      )).filter(candidate => !listed.has(candidate.entry_id)))
-      : [];
+    // Release item M (K-10): with semantic activation (Mode 2) configured off, collectSemanticCandidates
+    // returns nothing, so build no stimulus: no latest-text, turn or recent-message walk per request.
+    const activationMode = this.deps.activationMode ?? DEFAULT_ACTIVATION_MODE;
+    let semantic: ReturnType<typeof snapshotSemanticCandidates> = [];
+    if (activationMode !== 'disabled') {
+      const latest = this.findLatestUserMessage(messages);
+      const latestText = latest ? this.getMessageText(latest) : null;
+      const turns = this.getRecentTurns(messages);
+      context.recentTurns = turns;
+      const listed = new Set(lines.flatMap(line => [line.entry.entryId, line.successor?.entryId ?? '']));
+      semantic = latestText
+        ? snapshotSemanticCandidates(this.deps.db, (await collectSemanticCandidates(
+          this.deps.db, latestText, context, this.getRecentUserMessages(messages), turns,
+          this.deps.embeddingProvider, activationMode, this.deps.vecAvailable ?? false,
+        )).filter(candidate => !listed.has(candidate.entry_id)))
+        : [];
+    }
     // The list was computed from held rows that a removal recorded during the await above may
     // have changed: deliver nothing this call; the next call reconciles and recomputes.
     if (this.historyChangedSince(context, generation, 'Notice host: stored history changed while forming a notice — deferred')) return;
@@ -1795,10 +1801,26 @@ export class MessageHandler {
    * replies after a notice stay in the turn of the user message they answer.
    */
   getRecentTurns(messages: OpenCodeMessage[]): Turn[] {
+    // Release item M (K-10): find the last ACTIVATION_KEYWORD_WINDOW turn starts from the end and
+    // build only those turns. Earlier authored user messages are counted, not processed, so each
+    // kept turn's turnIndex is unchanged and nothing before the window is stripped or scanned.
+    const starts: number[] = [];
+    for (let i = messages.length - 1; i >= 0 && starts.length < ACTIVATION_KEYWORD_WINDOW; i--) {
+      const info = messages[i]?.info;
+      if (info?.role === 'user' && isAuthoredUserMessage(info)) starts.push(i);
+    }
+    if (starts.length === 0) return [];
+    const first = starts[starts.length - 1]!;
+    let earlier = 0;
+    for (let i = 0; i < first; i++) {
+      const info = messages[i]?.info;
+      if (info?.role === 'user' && isAuthoredUserMessage(info)) earlier++;
+    }
     const turns: Turn[] = [];
     let currentTurn: Turn | null = null;
 
-    for (const msg of messages) {
+    for (let m = first; m < messages.length; m++) {
+      const msg = messages[m];
       const role = msg?.info?.role;
 
       if (role === 'user') {
@@ -1806,7 +1828,7 @@ export class MessageHandler {
         if (currentTurn) turns.push(currentTurn);
         const text = this.getMessageText(msg) ?? '';
         currentTurn = {
-          turnIndex: turns.length,
+          turnIndex: earlier + turns.length,
           userMessage: text.length >= 10 ? stripSAMSMarkers(text) : text,
           toolCallArgs: [],
           assistantProse: [],
@@ -1851,7 +1873,7 @@ export class MessageHandler {
     }
     if (currentTurn) turns.push(currentTurn);
 
-    return turns.slice(-ACTIVATION_KEYWORD_WINDOW);
+    return turns;
   }
 
   /**

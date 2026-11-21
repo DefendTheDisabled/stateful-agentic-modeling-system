@@ -81,7 +81,13 @@ interface HeldRow extends EntryRow {
 const ENTRY_COLUMNS = `se.id, se.entry_id, se.title, se.type, se.confidence, se.compact_summary, se.content,
        se.epistemic_status, se.invalid_at, se.version, se.modified_at`;
 
+/**
+ * Release item M (K-10): `revision` and `contentHash` are computed on first read and kept. An
+ * unchanged held entry is compared by one of them only, and only listed entries need both.
+ */
 function snapshot(row: EntryRow): EntrySnapshot {
+  let revision: string | undefined;
+  let contentHash: string | undefined;
   return {
     stateEntryId: row.id,
     entryId: row.entry_id,
@@ -94,8 +100,8 @@ function snapshot(row: EntryRow): EntrySnapshot {
     invalidAt: row.invalid_at,
     version: row.version,
     modifiedAt: row.modified_at,
-    revision: computeObservedRevision(row.content, row.epistemic_status, row.invalid_at),
-    contentHash: computeContentHash(row.content),
+    get revision() { return revision ??= computeObservedRevision(row.content, row.epistemic_status, row.invalid_at); },
+    get contentHash() { return contentHash ??= computeContentHash(row.content); },
   };
 }
 

@@ -36,6 +36,16 @@ export function normaliseFilePath(value: string): string | null {
   return normal === '..' || normal.startsWith('../') || normal === '.' ? null : normal;
 }
 
+/**
+ * Release item M (K-03 c): the file-indexing off switch. An empty `file_include_patterns` with no
+ * `file_index_code_extensions` selects no file, so SAMS neither walks nor watches the tree and the
+ * existing index empties through the ordinary per-file removal.
+ */
+export function fileIndexingOff(config: Pick<FileScopeConfig, 'file_include_patterns' | 'file_index_code_extensions'>): boolean {
+  return config.file_include_patterns.length === 0 && config.file_index_code_extensions.length === 0;
+}
+export const FILE_INDEXING_OFF_NOTE = "File indexing is off in this project: SAMS's file_include_patterns setting is empty, so its files are neither indexed nor searched here.";
+
 const within = (root: string, target: string): boolean => {
   const rel = relative(root, target);
   return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\');

@@ -1,0 +1,357 @@
+/**
+ * SAMS code release, item M: first run and activation (design review K-11, K-03, K-04, K-10).
+ *
+ * K-11  a fresh project reaches adoption through sams_adopt, and its first entry is selected at the next start.
+ * K-03  opt-in under projectRoots (the "without projectRoots" cases live in packet-c.test.ts); never a home folder
+ *       or a filesystem root; the ignore rule lives in .state/.gitignore; an empty include list turns file indexing off.
+ * K-04  maintenance leaves entry/file inference to a bound drain coordinator.
+ * K-10  no stimulus is built per request while semantic activation is off; turns are built from the end; hashes lazily.
+ */
+import { afterEach, expect, spyOn, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, parse } from 'node:path';
+import type { SessionPrompt } from '@sams/opencode-v2';
+import { setup } from '../../../src/host/v2/server.js';
+import * as configModule from '../../../src/plugin/config.js';
+import { CONFIG_DEFAULTS } from '../../../src/plugin/config.js';
+import * as projectRoots from '../../../src/host/v2/project-roots.js';
+import { projectRootsPolicy } from '../../../src/host/v2/project-roots.js';
+import { outageToast } from '../../../src/host/v2/rpc.js';
+import * as constants from '../../../src/constants.js';
+import { closeCachedTargetDbs } from '../../../src/core/federation.js';
+import { setRemoteDatabaseAdmission } from '../../../src/core/remote-admission.js';
+import { resetEmbeddingHealthForTests } from '../../../src/core/embedding-health.js';
+import { readFileSourceReceipt } from '../../../src/files/source-state.js';
+import * as scope from '../../../src/files/scope.js';
+import { runProgrammaticMaintenance } from '../../../src/lifecycle/maintenance.js';
+import { bindEmbeddingRecovery, emptyEmbeddingWork } from '../../../src/lifecycle/embedding-recovery.js';
+import { computeContentHash } from '../../../src/injection/anti-feedback.js';
+import * as antiFeedback from '../../../src/injection/anti-feedback.js';
+import { computeChangeList } from '../../../src/activation/change-monitor.js';
+import { ACTIVATION_KEYWORD_WINDOW } from '../../../src/constants.js';
+import { isAuthoredUserMessage } from '../../../src/session/notice-marker.js';
+import { stripSAMSMarkers } from '../../../src/activation/stimulus.js';
+import { MessageHandler } from '../../../src/plugin/message.js';
+import type { SAMSPluginState } from '../../../src/plugin/index.js';
+import { ProvenanceMockEmbeddingProvider } from '../../fixtures/cp106-writer-fixture.js';
+import { cleanupDb, createTestDb, seedProjectMeta } from '../../fixtures/test-helpers.js';
+import { fixture } from './p1-fixtures.js';
+import { fakeHost } from './fake-host.js';
+import { startWorld } from './p3-start-fixtures.js';
+
+const cleanups: Array<() => unknown | Promise<unknown>> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  closeCachedTargetDbs(); setRemoteDatabaseAdmission(); resetEmbeddingHealthForTests();
+});
+const json = (file: string, value: unknown) => writeFileSync(file, JSON.stringify(value));
+/** A contained home whose XDG sams.json carries `homeConfig` over the defaults. */
+function home(label: string, homeConfig: Record<string, unknown> = { file_include_patterns: ['**/__none__'] }) {
+  const f = fixture(label), xdg = join(f.root, 'config');
+  mkdirSync(join(xdg, 'opencode'), { recursive: true });
+  const environment = { ...f.environment, XDG_CONFIG_HOME: xdg, SAMS_WORKSPACE_ROOT: f.root };
+  const global = join(xdg, 'opencode/sams.json');
+  json(global, { ...CONFIG_DEFAULTS, federation_root: false, backup_enabled: false, ...homeConfig });
+  json(join(f.config, 'sams.json'), { backup_enabled: false });
+  return { ...f, environment, global };
+}
+async function start(f: ReturnType<typeof home>, directory: string, options: object) {
+  const h = fakeHost(directory); h.options = options as Record<string, unknown>;
+  h.agents = [{ id: 'ordinary-agent' }, { id: 'state-manager' }];
+  let state: SAMSPluginState | undefined;
+  const cleanup = await setup(h, { environment: f.environment, embeddingProvider: null, observe(_a, value) { state = value; } });
+  cleanups.push(cleanup);
+  return { h, state, cleanup };
+}
+const managerCall = (sessionID = 'ses_manager'): any => ({ id: `call-${sessionID}`, sessionID, messageID: `msg-${sessionID}`,
+  agent: 'state-manager', signal: new AbortController().signal, progress: async () => {} });
+async function invoke(h: ReturnType<typeof fakeHost>, name: string, args: object, call = managerCall()) {
+  const result: any = await h.tools.get(name)!.execute(args, call);
+  return result.content[0].text as string;
+}
+async function waitFor(check: () => boolean, ms = 10_000): Promise<boolean> {
+  const until = Date.now() + ms;
+  while (Date.now() < until) { if (check()) return true; await new Promise(resolve => setTimeout(resolve, 25)); }
+  return check();
+}
+async function admit(h: ReturnType<typeof fakeHost>, sessionID: string, text = 'Begin the work on this project') {
+  h.sessions.set(sessionID, { id: sessionID, agent: 'ordinary-agent' });
+  const prompt: SessionPrompt = { sessionID, messageID: `msg_${sessionID}`, delivery: 'steer', prompt: { text }, notices: [] };
+  await h.dispatch('prompt', prompt); h.queuePrompt(prompt); h.promotePrompt(prompt.messageID);
+  return prompt;
+}
+const status = (state: SAMSPluginState) => state.db!.query<{ value: string }, []>(
+  "SELECT value FROM project_meta WHERE key='migration_status'").get()?.value;
+
+// ─── K-11 ───────────────────────────────────────────────────
+
+test('M K-11: a fresh project adopts through sams_adopt and the next session start selects its first entry', async () => {
+  const f = home('m-k11-fresh'), { h, state } = await start(f, f.directory, { projectRoots: [f.root] });
+  expect(status(state!)).toBe('not_started');
+  const first = await admit(h, 'ses_first');
+  // Before adoption, a start carries no project state.
+  expect(first.notices.map(notice => notice.text).join('\n')).not.toContain('Release M first entry');
+
+  const adopted = JSON.parse(await invoke(h, 'sams_adopt', { classification: 'fresh-no-legacy', reason: 'user confirmed a new project' }));
+  expect(adopted).toMatchObject({ adopted: true, previous_status: 'not_started' });
+  expect(adopted.write_audit_id).toMatch(/^wlog:\d+$/);
+  expect(status(state!)).toBe('adopted');
+  const audit = state!.db!.query<{ tool_name: string; target_table: string; reason: string; actor_id: string; session_id: string }, []>(
+    "SELECT tool_name,target_table,reason,actor_id,session_id FROM tool_write_log WHERE tool_name='sams_adopt'").all();
+  expect(audit).toEqual([{ tool_name: 'sams_adopt', target_table: 'project_meta', reason: 'user confirmed a new project',
+    actor_id: 'state-manager', session_id: 'ses_manager' }]);
+
+  const written = await invoke(h, 'sams_write', { type: 'decision', title: 'Release M first entry',
+    content: 'Release M first entry: this project keeps its working notes in SAMS from the first session.', injection_priority: 'ALWAYS_LOADED' });
+  expect(written).toContain('CREATE');
+
+  const next = await admit(h, 'ses_next');
+  expect(next.notices).toHaveLength(1);
+  expect(next.notices[0].text).toContain('Release M first entry');
+
+  // A second call reports, and changes nothing.
+  expect(JSON.parse(await invoke(h, 'sams_adopt', { classification: 'fresh-no-legacy' }))).toEqual({ adopted: true, already: true });
+  expect(state!.db!.query("SELECT COUNT(*) AS n FROM tool_write_log WHERE tool_name='sams_adopt'").get()).toEqual({ n: 1 });
+});
+
+for (const [label, prepare, refused] of [
+  ['legacy state files', (f: ReturnType<typeof home>) => writeFileSync(join(f.directory, 'project-state.md'), '# earlier state'), 'legacy_state_files'],
+  ['an existing entry', null, 'entries_exist'],
+  ['an in-progress migration', null, 'lifecycle_not_fresh'],
+] as const) test(`M K-11: sams_adopt refuses, changing nothing, with ${label}`, async () => {
+  const f = home(`m-k11-refuse-${refused}`);
+  if (prepare) prepare(f);
+  const { h, state } = await start(f, f.directory, { projectRoots: [f.root] });
+  if (refused === 'entries_exist') state!.db!.query(`INSERT INTO state_entries(entry_id,type,title,content,actor_type,content_hash)
+    VALUES ('m:1','observation','imported','imported earlier content','agent',?)`).run(computeContentHash('imported earlier content'));
+  if (refused === 'lifecycle_not_fresh') state!.db!.query("UPDATE project_meta SET value='in_progress' WHERE key='migration_status'").run();
+  const before = status(state!);
+  const result = JSON.parse(await invoke(h, 'sams_adopt', { classification: 'fresh-no-legacy' }));
+  expect(result).toMatchObject({ adopted: false, refused });
+  expect(status(state!)).toBe(before);
+  expect(state!.db!.query("SELECT COUNT(*) AS n FROM tool_write_log WHERE tool_name='sams_adopt'").get()).toEqual({ n: 0 });
+});
+
+test('M K-11: sams_adopt is a state-manager tool, hidden from other agents like the other write tools', async () => {
+  const f = home('m-k11-hidden'), { h } = await start(f, f.directory, { projectRoots: [f.root] });
+  expect(h.tools.has('sams_adopt')).toBe(true);
+  const { SAMS_WRITE_TOOLS } = await import('../../../src/constants.js');
+  expect(SAMS_WRITE_TOOLS).toContain('sams_adopt');
+});
+
+test('M K-11: not-started guidance tells the agent the one-step fresh route and keeps the migration route', async () => {
+  const f = home('m-k11-guidance'), { state } = await start(f, f.directory, { projectRoots: [f.root] });
+  const text = state!.systemInstructionHandler!.getStableInstructions('ordinary-agent', false, 'ses_guidance')!;
+  expect(text).toContain('`sams_adopt`');
+  expect(text).toContain('`fresh-no-legacy`');
+  expect(text).toContain('`/state-migration`');
+});
+
+// ─── K-03 ───────────────────────────────────────────────────
+
+test('M K-03 (b): the home folder is never a project, even as a named root, but a project inside it is', async () => {
+  const f = home('m-k03-home'); // the fixture's HOME is f.root
+  const resolve = spyOn(configModule, 'resolveConfig');
+  try {
+    const refused = await start(f, f.root, { projectRoots: [f.root] });
+    expect(resolve).not.toHaveBeenCalled(); expect(refused.state).toBeUndefined(); expect(refused.h.tools.size).toBe(0);
+    expect(existsSync(join(f.root, '.state'))).toBe(false); expect(existsSync(join(f.root, '.gitignore'))).toBe(false);
+    expect(refused.h.rpcEvents.map(event => event.selector)).toEqual(['disabled:unsafe_project_location']);
+    expect(outageToast(refused.h.rpcEvents[0]).message).toContain('home folder');
+  } finally { resolve.mockRestore(); }
+  const inside = await start(f, f.directory, { projectRoots: [f.root] });
+  expect(inside.state?.db).toBeDefined(); expect(inside.h.rpcEvents).toEqual([]);
+});
+
+test('M K-03 (b): filesystem roots and homes are unsafe locations; their children are not', () => {
+  const f = fixture('m-k03-roots');
+  expect(projectRoots.isUnsafeProjectLocation(parse(f.root).root, [])).toBe(true);
+  expect(projectRoots.isUnsafeProjectLocation(f.root, [f.root])).toBe(true);
+  if (process.platform === 'win32') expect(projectRoots.isUnsafeProjectLocation(f.root.toUpperCase(), [f.root])).toBe(true);
+  expect(projectRoots.isUnsafeProjectLocation(f.directory, [f.root])).toBe(false);
+  expect(projectRoots.isUnsafeProjectLocation(join(f.directory, 'not-yet/created'), [f.root])).toBe(false);
+  expect(projectRoots.isUnsafeProjectLocation(f.directory, ['', 'relative'])).toBe(false);
+});
+
+test('M K-03 (a): SAMS leaves the project .gitignore alone and writes .state/.gitignore once', async () => {
+  const f = home('m-k03-gitignore');
+  writeFileSync(join(f.directory, '.gitignore'), 'node_modules/\n');
+  const { cleanup } = await start(f, f.directory, { projectRoots: [f.root] });
+  expect(readFileSync(join(f.directory, '.gitignore'), 'utf8')).toBe('node_modules/\n');
+  expect(readFileSync(join(f.directory, '.state/.gitignore'), 'utf8')).toBe(constants.STATE_DIR_GITIGNORE);
+  await cleanup();
+  writeFileSync(join(f.directory, '.state/.gitignore'), 'my own rule\n');
+  await start(f, f.directory, { projectRoots: [f.root] });
+  expect(readFileSync(join(f.directory, '.state/.gitignore'), 'utf8')).toBe('my own rule\n');
+
+  const g = home('m-k03-no-gitignore');
+  await start(g, g.directory, { projectRoots: [g.root] });
+  expect(existsSync(join(g.directory, '.gitignore'))).toBe(false);
+  expect(existsSync(join(g.directory, '.state/.gitignore'))).toBe(true);
+});
+
+test('M K-03 (c): an empty file_include_patterns turns file indexing off and empties an earlier index', async () => {
+  const f = home('m-k03-files', { file_include_patterns: ['**/*.md'] });
+  writeFileSync(join(f.directory, 'notes.md'), '# Notes\n\nA line about the release-m off switch.\n');
+  const manifests = (state: SAMSPluginState) => state.db!.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM project_file_manifest').get()!.n;
+  const on = await start(f, f.directory, { projectRoots: [f.root] });
+  expect(await waitFor(() => manifests(on.state!) === 1 && readFileSourceReceipt(on.state!.db!)?.state === 'ready')).toBe(true);
+  await on.cleanup();
+
+  json(f.global, { ...CONFIG_DEFAULTS, federation_root: false, backup_enabled: false, file_include_patterns: [] });
+  const off = await start(f, f.directory, { projectRoots: [f.root] });
+  expect(off.state!.resolvedConfig.file_include_patterns).toEqual([]);
+  expect(await waitFor(() => readFileSourceReceipt(off.state!.db!)?.state === 'ready' && manifests(off.state!) === 0)).toBe(true);
+  expect(off.state!.fileWatcher ?? null).toBeNull();
+  const searched = JSON.parse(await invoke(off.h, 'file_search', { query: 'off switch' }));
+  expect(searched.file_indexing).toBe(scope.FILE_INDEXING_OFF_NOTE);
+});
+
+/** The DTD daily home's SAMS plugin options and its projects (folders holding .state/sams.db), read-only; null off DTD. */
+function dtdShape() {
+  const configPath = process.env.SAMS_TEST_DTD_SERVICE_CONFIG ?? 'C:/ai-work/DTD/home/service-config/a/service.jsonc';
+  if (!existsSync(configPath)) { console.log(`skipped: ${configPath} not present`); return null; }
+  const parsed = (Bun as unknown as { JSONC: { parse(text: string): any } }).JSONC.parse(readFileSync(configPath, 'utf8'));
+  const options = parsed.plugins.find((plugin: { package?: string }) => /[\\/]plugins[\\/]sams[\\/]/.test(String(plugin.package))).options;
+  const root: string = options.projectRoots[0];
+  const projects = readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory()
+    && existsSync(join(root, entry.name, '.state', 'sams.db'))).map(entry => join(root, entry.name));
+  return { options, root, projects: [...projects, join(root, '_agent-worktrees/state-model/sams/some-task/worktree')] };
+}
+
+// Passes on the pre-item-M base too: the same decisions as before.
+test('M K-03: the DTD daily config shape (read-only) admits every DTD project and excludes its homes, as before', () => {
+  const shape = dtdShape();
+  if (!shape) return;
+  const policy = projectRootsPolicy(shape.options);
+  expect(policy.invalid).toBe(false);
+  expect(shape.projects.length).toBeGreaterThan(5);
+  for (const project of shape.projects) expect({ project, admitted: policy.allows(project) }).toEqual({ project, admitted: true });
+  for (const excluded of shape.options.projectRootsExclude as string[]) {
+    expect({ excluded, admitted: policy.allows(join(excluded, 'project')) }).toEqual({ excluded, admitted: false });
+  }
+  expect(policy.allows(join(parse(shape.root).root, 'elsewhere'))).toBe(false);
+});
+
+test('M K-03: no DTD project is a home folder or a filesystem root', () => {
+  const shape = dtdShape();
+  if (!shape) return;
+  const homes = [process.env.USERPROFILE ?? '', process.env.HOME ?? ''].filter(Boolean);
+  for (const project of shape.projects) {
+    expect({ project, unsafe: projectRoots.isUnsafeProjectLocation(project, homes) }).toEqual({ project, unsafe: false });
+  }
+});
+
+// ─── K-04 ───────────────────────────────────────────────────
+
+test('M K-04: with a bound drain coordinator, maintenance Tasks 4 and 6b leave inference to it and keep the reconcile', async () => {
+  const { db, vecAvailable } = createTestDb(); seedProjectMeta(db);
+  try {
+    expect(vecAvailable).toBe(true);
+    db.query(`INSERT INTO state_entries(entry_id,type,title,content,actor_type,embedding_status)
+      VALUES ('m:1','observation','pending','pending entry content','agent','pending'),
+             ('m:2','observation','false complete','false complete content','agent','complete')`).run();
+    const provider = new ProvenanceMockEmbeddingProvider();
+    const resumed: string[] = [];
+    const unbind = bindEmbeddingRecovery(db, { resume: async trigger => { resumed.push(trigger ?? ''); return {} as never; },
+      status: () => ({ running: false, parked: emptyEmbeddingWork(), eligible: emptyEmbeddingWork() }),
+      dispose: () => {}, whenIdle: async () => {} });
+    try {
+      const result = await runProgrammaticMaintenance(db, 20, { embeddingProvider: provider, vecAvailable: true, budgetMs: 10_000 });
+      expect(result.tasks_run).toContain('embedding_backfill:coordinator');
+      expect(result.tasks_run).toContain('file_embedding_backfill:coordinator');
+      expect(provider.embedDocumentBatchCalls).toEqual([]);
+      expect(resumed).toEqual(['maintenance']);
+      // The reconcile still withdrew the false claim, for the coordinator to drain.
+      expect(db.query("SELECT embedding_status AS s FROM state_entries WHERE entry_id='m:2'").get()).toEqual({ s: 'pending' });
+    } finally { unbind(); }
+    // Without a coordinator the maintenance turn embeds as before.
+    const control = await runProgrammaticMaintenance(db, 40, { embeddingProvider: provider, vecAvailable: true, budgetMs: 10_000 });
+    expect(control.tasks_run.some(task => /^embedding_backfill:\d+$/.test(task))).toBe(true);
+    expect(provider.embedDocumentBatchCalls.length).toBeGreaterThan(0);
+  } finally { cleanupDb(db); }
+});
+
+// ─── K-10 ───────────────────────────────────────────────────
+
+test('M K-10: with semantic activation off, a change-notice request builds no turns or stimulus', async () => {
+  const f = await startWorld();
+  const policy = { requestOnly: 'refuse', source: 'user' } as const;
+  try {
+    await f.admit(); await f.prepare('ses_root', true, [], policy);
+    // The v2 notice path runs on a per-history handler (forHistory), so spy on the class, not one instance.
+    const turns = spyOn(MessageHandler.prototype, 'getRecentTurns');
+    const latest = spyOn(MessageHandler.prototype, 'findLatestUserMessage');
+    f.edit();
+    await f.prepare('ses_root', true, [], policy);
+    // The notice path ran: this request formed the held entry's change notice.
+    expect(f.host.waiting.get('ses_root')![0].payload.text).toContain('test-project:1');
+    expect(turns).not.toHaveBeenCalled(); expect(latest).not.toHaveBeenCalled();
+    turns.mockRestore(); latest.mockRestore();
+  } finally { await f.close(); }
+});
+
+/** The pre-item-M forward walk, kept as the reference the backward walk must equal. */
+function referenceTurns(handler: any, messages: any[]) {
+  const turns: any[] = []; let current: any = null;
+  for (const msg of messages) {
+    const role = msg?.info?.role;
+    if (role === 'user') {
+      if (!isAuthoredUserMessage(msg.info)) continue;
+      if (current) turns.push(current);
+      const text = handler.getMessageText(msg) ?? '';
+      current = { turnIndex: turns.length, userMessage: text.length >= 10 ? stripSAMSMarkers(text) : text,
+        toolCallArgs: [], assistantProse: [], readToolOutputs: [] };
+    } else if (role === 'assistant' && current) {
+      for (const part of (msg.parts ?? [])) {
+        if (part.type === 'text' && part.text) { const s = stripSAMSMarkers(part.text); if (s.length >= 10) current.assistantProse.push(s); }
+        else if (part.type === 'tool') {
+          if (part.state?.input) { const args = Object.values(part.state.input).filter(v => typeof v === 'string').join(' '); if (args) current.toolCallArgs.push(args); }
+          if (part.state?.status === 'completed' && part.state?.output && handler.isReadTypeTool(part.tool ?? '') && part.state.output.length >= 10)
+            current.readToolOutputs.push(stripSAMSMarkers(part.state.output));
+        }
+      }
+    }
+  }
+  if (current) turns.push(current);
+  return turns.slice(-ACTIVATION_KEYWORD_WINDOW);
+}
+
+test('M K-10: building turns from the end gives exactly the forward walk\'s last turns', async () => {
+  const f = await startWorld('allow');
+  try {
+    const handler: any = f.state.messageHandler;
+    let seed = 7;
+    const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    for (let round = 0; round < 200; round++) {
+      const messages: any[] = [];
+      const count = Math.floor(random() * 30);
+      for (let i = 0; i < count; i++) {
+        const r = random();
+        if (r < 0.3) messages.push({ info: { role: 'user', id: `u${i}` }, parts: [{ type: 'text', text: `user message number ${i} with words` }] });
+        else if (r < 0.38) messages.push({ info: { role: 'user', id: `n${i}`, notice: { producer: 'sams', key: 'k', kind: 'event' } }, parts: [{ type: 'text', text: 'stored notice text here' }] });
+        else if (r < 0.42) messages.push({ info: { role: 'user', id: `s${i}`, agent: 'sams' }, parts: [{ type: 'text', text: 'sams own injected text' }] });
+        else if (r < 0.45) messages.push(undefined);
+        else messages.push({ info: { role: 'assistant', id: `a${i}` }, parts: [
+          { type: 'text', text: random() < 0.5 ? 'short' : `assistant prose for message ${i}` },
+          { type: 'tool', tool: random() < 0.5 ? 'read' : 'bash', state: { status: random() < 0.7 ? 'completed' : 'running',
+            input: { filePath: `file-${i}.md`, n: 3 }, output: `tool output text number ${i}` } },
+        ] });
+      }
+      expect(handler.getRecentTurns(messages)).toEqual(referenceTurns(handler, messages));
+    }
+  } finally { await f.close(); }
+});
+
+test('M K-10: an unchanged held entry is compared by one hash, not two', async () => {
+  const f = await startWorld('allow');
+  try {
+    await f.admit(); await f.prepare();
+    expect(f.logs().some(row => row.still_in_context === 1)).toBe(true); // a held, unchanged entry
+    const hashes = spyOn(antiFeedback, 'computeContentHash');
+    expect(computeChangeList(f.db, 'ses_root', null)).toEqual([]);
+    expect(hashes).not.toHaveBeenCalled();
+    hashes.mockRestore();
+  } finally { await f.close(); }
+});

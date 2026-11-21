@@ -107,6 +107,9 @@ import { rateRetrieval } from '../read/feedback.js';
 import type { StatusHostView } from '../types.js';
 import { admitDatabaseFrom, admitRemoteDatabase } from '../core/remote-admission.js';
 import { executeFinding, type FindingArgs } from '../repair/findings.js';
+import { adoptFreshProject } from '../migration/fresh-adoption.js';
+import { FILE_INDEXING_OFF_NOTE, fileIndexingOff } from '../files/scope.js';
+import { ADOPT_ARGS, ADOPT_DESCRIPTION, ADOPTED_NOTE } from './adopt-text.js';
 import { executeAssessment, AssessmentRefusedError, ASSESSMENT_AGENT_ROLES, ASSESSMENT_QUALITY_RATINGS, ASSESSMENT_MAX_ITEMS,
   type AssessmentArgs } from '../session/assessment.js';
 import type { HostSessionReader } from '../session/served-model.js';
@@ -1298,6 +1301,26 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
     },
   };
 
+  // Release item M (K-11): fresh adoption, state-manager's alone through SAMS_WRITE_TOOLS.
+  tools.sams_adopt = {
+    description: ADOPT_DESCRIPTION,
+    args: {
+      classification: z.literal('fresh-no-legacy').describe(ADOPT_ARGS.classification),
+      reason: z.string().optional().describe(ADOPT_ARGS.reason),
+    },
+    execute: async (args, ctx) => {
+      try {
+        const sessionContext = resolveSessionContext(deps, ctx);
+        const result = adoptFreshProject(deps.db, deps.projectPath, { session_id: sessionContext.session_id,
+          agent: sessionContext.agent_name ?? ctx.agent ?? 'state-manager', reason: typeof args.reason === 'string' ? args.reason : undefined });
+        return JSON.stringify(result.adopted && !('already' in result) ? { ...result, note: ADOPTED_NOTE } : result);
+      } catch (e: unknown) {
+        if (isBusinessError(e)) return JSON.stringify(serializeBusinessError(e));
+        throw e;
+      }
+    },
+  };
+
   // CP-stm-109 C2: state-manager's citer lookup for Cascade review; read-only, state-manager's alone through SAMS_WRITE_TOOLS.
   tools.sams_citers = {
     description: CITERS_DESCRIPTION,
@@ -1643,6 +1666,8 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         );
         // CP-stm-099 Part E (§8): an oversized chunk is shown by its location, so it cannot hide the rows below it.
         const annotated = withSemanticUnavailable(result, deps.embeddingProvider) as typeof result & Record<string, unknown>;
+        // Release item M (K-03 c): an empty include list is the off switch; say so rather than return a silent empty page.
+        if (fileIndexingOff(deps.resolvedConfig)) annotated.file_indexing = FILE_INDEXING_OFF_NOTE;
         observed = annotated;
         const budget = readOutputBudget(deps.resolvedConfig);
         const page = presentFileSearchPage(annotated, { budget });
