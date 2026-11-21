@@ -1,6 +1,6 @@
 # Known test failures
 Author: Partner-Opus 2026-11-20T19:40-06:00
-Edited by: Partner-Opus 2026-11-21T01:42-06:00 — results table; load-sensitive error signatures; release item A’s findings
+Edited by: Partner-GPT 2026-11-21T16:05-06:00 - retain remaining known failures after moving private packet checks and retiring the prebuild CLI.
 
 This lists every test that fails, or may fail, on a clean clone of this repository for a reason we know, with the cause. Compare a run's failures with it: a failure listed here, on a Bun it names, is expected; any other failure is new, so please report it (tests/README.md, *Known failures*).
 
