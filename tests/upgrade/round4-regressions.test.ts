@@ -32,6 +32,13 @@
  * `audit-release-d-round8.test.ts`, lines 142, 165 and 212) and the v2-start case of R8-02: each regression fails on
  * the round-8 member (406cdb9c) and passes on round 9, each control on both.
  *
+ * Round 10 adds the round-9 review's witnesses (`2026-11-21T03-45_review_sams-release-d-round9.md`; source
+ * `audit-release-d-round9.test.ts`, lines 337, 385 and 422) and the other paths of the same class (a check on one file,
+ * a change to another): the main connections and the periodic Worker (R9-01), a target replaced in place or put at an
+ * absent path after the restore was decided (R9-02). Each regression fails on the round-9 member (9d564c7c) and passes
+ * on round 10, each control on both. Direct calls of the sequence and the Worker body pass a source binding
+ * (`bindSource`), which older members ignore.
+ *
  * Author: Partner-Opus 2026-11-20 (ses_e0390f4a9ffe), SAMS release item D round 5; round 6 2026-11-21.
  */
 import { expect, spyOn, test } from 'bun:test';
@@ -46,7 +53,8 @@ import { FinalizingDatabase } from '../../src/core/database.js';
 import { openTargetDb } from '../../src/core/federation.js';
 import { admitDatabase } from '../../src/host/v2/admission.js';
 import { setup } from '../../src/host/v2/server.js';
-import { admittedBackupDestination, backupNamespace, performBackup, readBackupLocation, resolveBackupDir } from '../../src/lifecycle/backup.js';
+import { admittedBackupDestination, backupNamespace, performBackup, readBackupLocation, resolveBackupDir, sourceLocation,
+  type SourceLocation } from '../../src/lifecycle/backup.js';
 import { runBackupJob } from '../../src/lifecycle/backup-job.js';
 import { premigrationBackupConfig } from '../../src/lifecycle/premigration-backup.js';
 import { upgradeWithBackup } from '../../src/lifecycle/premigration-upgrade.js';
@@ -76,6 +84,11 @@ const version = (path: string) => row<{ v: number }>(path, 'SELECT MAX(version) 
 const entry = (path: string) => row<{ content: string }>(path, "SELECT content FROM state_entries WHERE entry_id='audit:1'").content;
 const digest = (path: string) => createHash('sha256').update(readFileSync(path)).digest('hex');
 const uuid = (id: string) => `3456abcd-33aa-44aa-55aa-66667777888${id}`;
+/**
+ * Round 10: the binding a caller admits a database by, read now (a direct call of the sequence or the Worker body
+ * passes one, as the host and the CLI do); older members ignore the field.
+ */
+const bindSource = (path: string): SourceLocation => sourceLocation(path)!;
 const insert = (id: string, value: string) => `INSERT INTO state_entries(entry_id, type, title, content, actor_type) VALUES('${id}', 'observation', 'audit', '${value}', 'agent');`;
 
 /** The round-4 witnesses' project: the saved schema-22 database in WAL mode, its own UUID and one entry. */
@@ -435,7 +448,7 @@ test('R5-01 regression: a backup that fails the upgrade\'s check is neither reco
   const a = project('r6-a1');
   const wrong = await foreignBackup('r6-a1-b');
   let published = '';
-  const outcome = await upgradeWithBackup({ dbPath: a.path, projectRoot: a.directory, config: rawConfig(), vecAvailable: false }, {
+  const outcome = await upgradeWithBackup({ dbPath: a.path, source: bindSource(a.path), projectRoot: a.directory, config: rawConfig(), vecAvailable: false }, {
     onStep(s) {
       if (s !== 'after_publish') return;
       published = join(a.backups, premigrationFiles(a.backups)[0]!);
@@ -461,7 +474,7 @@ test('R5-01 regression: bytes rewritten in place after the check, size and times
   const wrong = await foreignBackup('r6-mtime-b');
   const time = new Date('2026-11-19T07:20:00Z');
   let path = '', overwrote = false, failure = '';
-  const outcome = await upgradeWithBackup({ dbPath: p.path, projectRoot: p.directory, config: rawConfig(), vecAvailable: false }, {
+  const outcome = await upgradeWithBackup({ dbPath: p.path, source: bindSource(p.path), projectRoot: p.directory, config: rawConfig(), vecAvailable: false }, {
     onStep(s) {
       if (s === 'after_publish') {
         path = join(p.backups, premigrationFiles(p.backups)[0]!);
@@ -491,7 +504,7 @@ test('R5-01 regression: bytes rewritten in place after the check, size and times
 test('R5-01 regression: an approved backup changed later is refused by --verify and --backup; the live database is kept', async () => {
   const p = project('r6-later');
   const wrong = await foreignBackup('r6-later-b');
-  const outcome = await upgradeWithBackup({ dbPath: p.path, projectRoot: p.directory, config: rawConfig(), vecAvailable: false });
+  const outcome = await upgradeWithBackup({ dbPath: p.path, source: bindSource(p.path), projectRoot: p.directory, config: rawConfig(), vecAvailable: false });
   expect(outcome.status).toBe('upgraded');
   const path = join(p.backups, premigrationFiles(p.backups)[0]!);
   const { mtime } = statSync(path);
@@ -508,7 +521,7 @@ test('R5-01 regression (round 6 step): a backup changed during the migrations is
   const p = project('r6-during');
   const wrong = await foreignBackup('r6-during-b');
   let path = '';
-  const outcome = await upgradeWithBackup({ dbPath: p.path, projectRoot: p.directory, config: rawConfig(), vecAvailable: false }, {
+  const outcome = await upgradeWithBackup({ dbPath: p.path, source: bindSource(p.path), projectRoot: p.directory, config: rawConfig(), vecAvailable: false }, {
     onStep(s) {
       if (s === 'after_publish') path = join(p.backups, premigrationFiles(p.backups)[0]!);
       // A step round 6 adds; without it (round 5) nothing is changed here and the upgrade reports this backup.
@@ -526,7 +539,7 @@ test('R5-01 regression (round 6 step): a backup changed during the migrations is
 
 test('R5-01 control: an untouched backup is listed, verifies and restores this project at 22 on both builds', async () => {
   const p = project('r6-control');
-  const outcome = await upgradeWithBackup({ dbPath: p.path, projectRoot: p.directory, config: premigrationBackupConfig(null), vecAvailable: false });
+  const outcome = await upgradeWithBackup({ dbPath: p.path, source: bindSource(p.path), projectRoot: p.directory, config: premigrationBackupConfig(null), vecAvailable: false });
   expect(outcome.status).toBe('upgraded');
   const [name] = premigrationFiles(p.backups);
   expect(name).toBeDefined();
@@ -546,7 +559,7 @@ test('R5-02 regression: a folder redirected after the copy is refused, and nothi
   const destination = admittedBackupDestination(p.backups);
   let outsideFile = '', moved = false;
   try {
-    const outcome = await upgradeWithBackup({ dbPath: p.path, projectRoot: p.directory, vecAvailable: false,
+    const outcome = await upgradeWithBackup({ dbPath: p.path, source: bindSource(p.path), projectRoot: p.directory, vecAvailable: false,
       config: rawConfig(), destination }, {
       onStep(s) {
         if (s !== 'after_vacuum_into') return;
@@ -570,7 +583,7 @@ test('R5-02 regression: a folder redirected after the copy is refused, and nothi
 
 test('R5-02 control: with the folder left where it was admitted, the upgrade completes and leaves no temp behind', async () => {
   const p = project('r6-drift-control');
-  const outcome = await upgradeWithBackup({ dbPath: p.path, projectRoot: p.directory, vecAvailable: false,
+  const outcome = await upgradeWithBackup({ dbPath: p.path, source: bindSource(p.path), projectRoot: p.directory, vecAvailable: false,
     config: rawConfig(), destination: admittedBackupDestination(p.backups) });
   expect(outcome.status).toBe('upgraded');
   expect(readdirSync(p.backups).filter(n => n.endsWith('.tmp'))).toEqual([]);
@@ -611,7 +624,7 @@ test('R5-S1 control: the cross-project opener refuses the same file unchanged on
 const DAY = 86_400_000;
 const sidecar = (path: string) => path + '.approval.json';
 const pm = (p: Project, onStep?: (s: string) => void, extra: Record<string, unknown> = {}) =>
-  upgradeWithBackup({ dbPath: p.path, projectRoot: p.directory, config: rawConfig(), vecAvailable: false, ...extra },
+  upgradeWithBackup({ dbPath: p.path, source: bindSource(p.path), projectRoot: p.directory, config: rawConfig(), vecAvailable: false, ...extra },
     { onStep });
 
 test('R6-01 regression: another project\'s image written into the checked temp is refused, never approved', async () => {
@@ -1029,6 +1042,8 @@ async function periodicBackup(label: string, redirectTo: string | null) {
   try {
     const job = await runBackupJob({ jobId: `${label}-job`, protectedJobIds: [], config, project: {
       dbPath: p.path, projectRoot: p.directory, sessionIndex: 7, force: true, vecAvailable: false, destination,
+      // Round 10: the binding the launching thread passes (its connections' file), taken before the job.
+      source: bindSource(p.path),
     } });
     return { p, physical, job, redirected };
   } finally { spy.mockRestore(); }
@@ -1041,8 +1056,10 @@ test('R8-03 regression: the periodic Worker does not write another project\'s re
   const { p, job, redirected } = await periodicBackup('r9-periodic', q.stateDir);
   try {
     expect(redirected).toBe(true);
-    expect(job.project?.status).toBe('created');
-    expect(entry(job.project!.path!)).toBe('value-a');
+    // Round 9 copied A on the open connection and wrote no record; round 10 (review R9-01) writes nothing at all to a
+    // file it cannot tell is the bound one. Either way B's record and files are untouched.
+    if (job.project?.status === 'created') expect(entry(job.project!.path!)).toBe('value-a');
+    else expect(job.project?.error).toContain('not the one this project');
     expect(digest(qLocator)).toBe(qBefore);
     expect(readdirSync(q.stateDir).filter(n => n.startsWith('backup-location.json.'))).toEqual([]);
     expect(cli(q, basename(qBackup.path), '--verify').exit).toBe(0);
@@ -1060,4 +1077,174 @@ test('R8-03 control: the same periodic backup with .state left in place records 
     expect(existsSync(join(physical, 'backup-location.json'))).toBe(true);
     expect(digest(qLocator)).toBe(qBefore);
   } finally { rmdirSync(p.stateDir); }
+}, 30_000);
+// ─── Round 10: the round-9 review's witnesses ──────────────
+
+/** Two projects; the first's `.state` is a junction to its own `bound-state`, which `point` re-points. */
+function aliasedState(label: string, otherId = 'b') {
+  const p = project(label), q = project(`${label}-other`, otherId);
+  const physical = join(p.directory, 'bound-state');
+  renameSync(p.stateDir, physical);
+  symlinkSync(physical, p.stateDir, 'junction');
+  const point = (to: string) => { rmdirSync(p.stateDir); symlinkSync(to, p.stateDir, 'junction'); };
+  return { p, q, physical, point };
+}
+
+const recordsIn = (folder: string) => readdirSync(folder).filter(name => name.startsWith('backup-location.json'));
+
+test('R9-01 regression: the v2 Worker does not identify, back up, migrate or record a database .state was re-pointed to after admission', async () => {
+  const { p, q, physical, point } = aliasedState('r10-dispatch');
+  // As the witness: neither has a project UUID (the host chooses the one to give), and the backup folder is configured
+  // (admitted separately, and unchanged by the re-pointing).
+  for (const [x, id] of [[p, 'r10-dispatch-a'], [q, 'r10-dispatch-b']] as const) {
+    sql(x.path, `DELETE FROM project_meta WHERE key='project_uuid'; UPDATE project_meta SET value='${id}' WHERE key='project_id';`);
+  }
+  p.config({ backup_path: join(p.directory, 'configured') });
+  const qBytes = digest(q.path);
+  const original = Worker.prototype.postMessage;
+  let displaced = false;
+  const spy = spyOn(Worker.prototype, 'postMessage').mockImplementation(function (this: Worker, message: unknown, ...rest: unknown[]) {
+    const job = (message as { project?: { dbPath?: string; premigration?: unknown } } | null)?.project;
+    if (job?.premigration && job.dbPath === p.path && !displaced) { point(q.stateDir); displaced = true; }
+    return Reflect.apply(original, this, [message, ...rest]);
+  });
+  try {
+    // .state goes back before late activation opens anything: only the Worker boundary is tested.
+    const started = await start(p, () => { if (displaced) point(physical); });
+    expect(displaced).toBe(true);
+    const other = { stamp: version(q.path), uuid: row<{ value: string } | null>(q.path, "SELECT value FROM project_meta WHERE key='project_uuid'")?.value ?? null,
+      marker: entry(q.path), records: recordsIn(q.stateDir), unchanged: digest(q.path) === qBytes };
+    expect(other).toEqual({ stamp: 22, uuid: null, marker: 'value-b', records: [], unchanged: true });
+    expect(started.opened).toBe(false);
+  } finally { spy.mockRestore(); point(physical); rmdirSync(p.stateDir); }
+}, 30_000);
+
+test('R9-01 control: the same start with .state left in place upgrades the project, gives it the UUID and records its folder', async () => {
+  const { p, physical } = aliasedState('r10-dispatch-control');
+  sql(p.path, "DELETE FROM project_meta WHERE key='project_uuid'");
+  p.config({ backup_path: join(p.directory, 'configured') });
+  try {
+    const started = await start(p);
+    expect(started.opened).toBe(true);
+    expect(version(join(physical, 'sams.db'))).toBe(tip);
+    expect(row<{ value: string } | null>(join(physical, 'sams.db'), "SELECT value FROM project_meta WHERE key='project_uuid'")?.value).toBeTruthy();
+    expect(recordsIn(physical)).toEqual(['backup-location.json']);
+  } finally { rmdirSync(p.stateDir); }
+}, 30_000);
+
+test('R9-01 regression (main connections): SAMS does not open a database .state was re-pointed to after admission', async () => {
+  const { p, q, physical, point } = aliasedState('r10-main');
+  await upgraded(p); await upgraded(q);
+  const qBytes = digest(q.path);
+  let moved = false;
+  try {
+    const started = await start(p, () => { point(q.stateDir); moved = true; });
+    expect(moved).toBe(true);
+    expect({ opened: started.opened, unchanged: digest(q.path) === qBytes, gitignore: existsSync(join(q.stateDir, '.gitignore')) })
+      .toEqual({ opened: false, unchanged: true, gitignore: false });
+  } finally { point(physical); rmdirSync(p.stateDir); }
+}, 30_000);
+
+test('R9-01 regression (periodic Worker): the Worker copies and writes only the database its project opened', async () => {
+  // q is a copy of p's project (the same project UUID) in an unadmitted folder, so its backup folder name matches.
+  const { p, q, physical, point } = aliasedState('r10-periodic', 'a');
+  sql(q.path, "UPDATE state_entries SET content='value-copy' WHERE entry_id='audit:1'");
+  const config = { ...rawConfig(), backupPath: join(p.directory, 'configured') };
+  await upgraded(p, { config }); await upgraded(q);
+  const bound = bindSource(p.path); // as this project's connections found it
+  const destination = admittedBackupDestination(resolveBackupDir(config, p.directory, uuid('a')));
+  const copiesBefore = readdirSync(destination.dir).filter(name => name.startsWith('sams-backup-'));
+  point(q.stateDir);
+  const qBytes = digest(q.path), qRecord = digest(join(q.stateDir, 'backup-location.json'));
+  try {
+    const job = await runBackupJob({ jobId: 'r10-periodic-job', protectedJobIds: [], config, project: {
+      dbPath: p.path, projectRoot: p.directory, sessionIndex: 7, force: true, vecAvailable: false, destination, source: bound,
+    } });
+    const copies = readdirSync(destination.dir).filter(name => name.startsWith('sams-backup-'));
+    expect({ status: job.project?.status, copies, unchanged: digest(q.path) === qBytes, records: recordsIn(q.stateDir),
+      record: digest(join(q.stateDir, 'backup-location.json')) === qRecord })
+      .toEqual({ status: 'failed', copies: copiesBefore, unchanged: true, records: ['backup-location.json'], record: true });
+  } finally { point(physical); rmdirSync(p.stateDir); }
+}, 30_000);
+
+/** A restore of `name` for `p` that runs `during` (script text) when it prints its restore plan. */
+function restoreDuring(p: Project, name: string, during: string) {
+  const wrapper = join(p.root, `restore-during-${Math.random().toString(36).slice(2)}.ts`);
+  writeFileSync(wrapper, `
+    const fs = require('node:fs');
+    const original = console.log.bind(console);
+    let reached = false;
+    console.log = (...args) => {
+      if (!reached && String(args[0]).includes('Restore plan:')) { reached = true; ${during} }
+      original(...args);
+    };
+    await import(${JSON.stringify(pathToFileURL(restoreScript).href)});`);
+  const r = Bun.spawnSync([process.execPath, '--no-env-file', 'run', wrapper, '--project', p.directory, '--confirm-closed', '--backup', name],
+    { env: p.environment, cwd: checkout, stdout: 'pipe', stderr: 'pipe', timeout: 30_000 });
+  return { exit: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
+}
+
+const liveUuidOf = (path: string) => row<{ value: string } | null>(path, "SELECT value FROM project_meta WHERE key='project_uuid'")?.value ?? null;
+
+test('R9-02 regression: a restore decided before another restore of the same target cannot then replace that restore\'s result', async () => {
+  const p = project('r10-competing'), q = project('r10-competing-other', 'b');
+  const own = await upgraded(p);
+  await upgraded(q);
+  const alternate = join(p.root, 'explicit-archive'), otherName = 'sams-backup-000001-20260101.db';
+  mkdirSync(alternate);
+  copyFileSync(q.path, join(alternate, otherName));
+  const second = [process.execPath, '--no-env-file', restoreScript, '--project', p.directory, '--confirm-closed',
+    '--backup-dir', alternate, '--backup', otherName];
+  const r = restoreDuring(p, basename(own.path), `
+    const run = Bun.spawnSync(${JSON.stringify(second)}, { stdout: 'pipe', stderr: 'pipe', timeout: 15000 });
+    original('second restore exit=' + run.exitCode + ' ' + JSON.stringify(run.stderr.toString().slice(0, 400)));`);
+  const secondLine = r.out.split('\n').find(line => line.startsWith('second restore exit=')) ?? '';
+  const undo = readdirSync(p.backups).filter(name => name.startsWith('sams-pre-restore-')).sort().at(-1);
+  expect({ secondRefused: !secondLine.startsWith('second restore exit=0'), reservedMessage: secondLine.includes('another restore of'),
+    firstExit: r.exit, installed: entry(p.path), uuid: liveUuidOf(p.path), replaced: undo ? entry(join(p.backups, undo)) : null })
+    .toEqual({ secondRefused: true, reservedMessage: true, firstExit: 0, installed: 'value-a', uuid: uuid('a'), replaced: 'value-a' });
+}, 60_000);
+
+test('R9-02 regression: a target rewritten in place after the restore was decided is refused on its live connection', async () => {
+  const p = project('r10-inplace'), q = project('r10-inplace-other', 'b');
+  const own = await upgraded(p);
+  await upgraded(q);
+  const r = restoreDuring(p, basename(own.path), `
+    fs.writeFileSync(${JSON.stringify(p.path)}, fs.readFileSync(${JSON.stringify(q.path)}));
+    original('rewritten in place');`);
+  expect(r.out).toContain('rewritten in place');
+  expect({ exit: r.exit, why: r.err.includes(`is now project ${uuid('b')}`), marker: entry(p.path), uuid: liveUuidOf(p.path) })
+    .toEqual({ exit: 1, why: true, marker: 'value-b', uuid: uuid('b') });
+}, 60_000);
+
+test('R9-02 regression: a database put at an absent target after the restore was decided is never replaced', async () => {
+  const p = project('r10-appeared'), q = project('r10-appeared-other', 'b');
+  const own = await upgraded(p);
+  await upgraded(q);
+  const parked = join(p.root, 'parked');
+  mkdirSync(parked);
+  for (const suffix of ['', '-wal', '-shm']) if (existsSync(p.path + suffix)) renameSync(p.path + suffix, join(parked, 'sams.db' + suffix));
+  const r = restoreDuring(p, basename(own.path), `
+    fs.copyFileSync(${JSON.stringify(q.path)}, ${JSON.stringify(p.path)});
+    original('put in place');`);
+  expect(r.out).toContain('put in place');
+  expect({ exit: r.exit, marker: entry(p.path), uuid: liveUuidOf(p.path) }).toEqual({ exit: 1, marker: 'value-b', uuid: uuid('b') });
+}, 60_000);
+
+test('R9-03 regression: a readable replacement without a project_meta table is not a missing database', async () => {
+  const p = project('r10-metadata'), q = project('r10-metadata-other', 'b');
+  const own = await upgraded(p);
+  const locator = join(p.stateDir, 'backup-location.json'), retained = digest(locator);
+  sql(q.path, 'DROP TABLE project_meta; PRAGMA journal_mode=DELETE');
+  expect(row<{ quick_check: string }>(q.path, 'PRAGMA quick_check')).toEqual({ quick_check: 'ok' });
+  copyFileSync(q.path, p.path);
+  const before = digest(p.path);
+  expect(digest(locator)).toBe(retained);
+  const name = basename(own.path);
+  const listed = restoreCli(p, '--list'), verified = restoreCli(p, '--verify', name), installed = restoreCli(p, '--backup', name);
+  expect({
+    offered: listed.exit === 0 && listed.out.split('Not offered for restore')[0]!.includes(name),
+    verified: verified.exit === 0, installed: installed.exit === 0, marker: entry(p.path), unchanged: digest(p.path) === before,
+    reservationLeft: existsSync(p.path + '.restore'),
+  }).toEqual({ offered: false, verified: false, installed: false, marker: 'value-b', unchanged: true, reservationLeft: false });
 }, 30_000);
