@@ -22,7 +22,7 @@ import { registerCompaction } from './compaction.js';
 import { registerOutage } from './outage.js';
 import { SAMSError } from '../../errors.js';
 import { projectRootsPolicy, containedFederationRoot, isUnsafeProjectLocation, accountHomes, storageAdmission } from './project-roots.js';
-import { SAMS_OFF_LOG, logSamsOffOnce, serviceLogFile } from './service-log.js';
+import { SAMS_OFF_LOG, coreLogDirectory, logSamsOffOnce, serviceLogFile } from './service-log.js';
 import { bindDatabaseAdmission } from '../../core/remote-admission.js';
 import { FROZEN_TOAST_PAYLOADS } from '../../core/embedding-health.js';
 import type { PluginOptionName } from './rpc.js';
@@ -62,18 +62,20 @@ export async function setup(context: Context, options: SetupOptions = {}) {
       } catch { invalidOptions.push('federationRoot'); }
     }
     try { validateStateManagerOverrides(pluginOptions.stateManager); } catch { invalidOptions.push('stateManager'); }
-    // Release item M (K-03): each refusal also leaves one line in the service's own log, for headless runs.
-    const logFile = serviceLogFile(paths.data, context.app?.channel);
-    const logOff = (reason: string, message: string) => logSamsOffOnce(logFile, `${reason}\0${paths.project}`, message);
+    // Release item M (K-03): each K-03 refusal (options, roots, home/drive root, storage) also leaves one line
+    // in the service's own log, for headless runs. The newer-database refusal stays toast-only.
+    const logFile = serviceLogFile(coreLogDirectory(options.environment ?? process.env), context.app?.channel);
+    const logOff = (reason: keyof typeof SAMS_OFF_LOG, message: string) => logSamsOffOnce(logFile, `${reason}\0${paths.project}`, message);
     if (invalidOptions.length) {
       outage.disable('disabled:invalid_options', invalidOptions.sort());
       logOff('invalid', SAMS_OFF_LOG.invalid(paths.project, invalidOptions));
       return activation.cleanup;
     }
-    if (!roots.allows(paths.project)) {
+    const refusal = roots.refusal(paths.project);
+    if (refusal !== null) {
       outage.disable('disabled:outside_project_roots');
-      const rootsSet = Array.isArray(pluginOptions.projectRoots) && pluginOptions.projectRoots.length > 0;
-      logOff('outside', rootsSet ? SAMS_OFF_LOG.outside(paths.project) : SAMS_OFF_LOG.unset(paths.project));
+      const reason = refusal === 'invalid' ? 'outside' : refusal;
+      logOff(reason, SAMS_OFF_LOG[reason](paths.project));
       return activation.cleanup;
     }
     // Release item M (K-03): never a home folder or a drive/filesystem root, even inside a
@@ -100,8 +102,8 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     catch (error) {
       if (!(error instanceof SAMSError)) throw error;
       if (error.code === 'NEWER_SAMS_DATABASE') outage.refuseNewerDatabase();
-      else if (error.code === 'OUTSIDE_PROJECT_ROOTS') { outage.disable('disabled:outside_project_roots'); logOff('outside', SAMS_OFF_LOG.outside(paths.project)); }
-      else if (error.code === 'UNSAFE_PROJECT_LOCATION') { outage.disable('disabled:unsafe_project_location'); logOff('unsafe', SAMS_OFF_LOG.unsafe(paths.project)); }
+      else if (error.code === 'OUTSIDE_PROJECT_ROOTS') { outage.disable('disabled:outside_project_roots'); logOff('storageOutside', SAMS_OFF_LOG.storageOutside(paths.project)); }
+      else if (error.code === 'UNSAFE_PROJECT_LOCATION') { outage.disable('disabled:unsafe_project_location'); logOff('storageUnsafe', SAMS_OFF_LOG.storageUnsafe(paths.project)); }
       else throw error;
       // Keep only the warning carrier alive for late/reconnecting TUI clients.
       // No initializer, provider, tools, work handlers or project writes run.

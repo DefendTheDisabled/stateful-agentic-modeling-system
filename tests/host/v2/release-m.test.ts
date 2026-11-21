@@ -10,6 +10,7 @@
 import { afterEach, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
 import type { SessionPrompt } from '@sams/opencode-v2';
 import { setup } from '../../../src/host/v2/server.js';
@@ -21,7 +22,6 @@ import { outageToast } from '../../../src/host/v2/rpc.js';
 import * as constants from '../../../src/constants.js';
 import { closeCachedTargetDbs, resolveRegisteredReadProject } from '../../../src/core/federation.js';
 import { executeFileSearchAsync } from '../../../src/files/search.js';
-import { resolvePaths } from '../../../src/host/v2/paths.js';
 import { setRemoteDatabaseAdmission } from '../../../src/core/remote-admission.js';
 import { resetEmbeddingHealthForTests } from '../../../src/core/embedding-health.js';
 import { readFileSourceReceipt } from '../../../src/files/source-state.js';
@@ -242,34 +242,65 @@ test('M K-03 (b): a project whose .state is a junction into a home folder\'s .st
 
 test('M K-03: off in a folder, SAMS offers no tool or hook there and logs one service-log line per folder; inside a root it works', async () => {
   // Dynamic import: the module is new in item M, and this file must still load on the base for the comparison run.
-  const { serviceLogFile, SAMS_OFF_LOG } = await import('../../../src/host/v2/service-log.js');
-  const f = home('m-k03-off-log'), outside = join(f.root, 'outside-project'); mkdirSync(outside);
-  const logFor = (fixture: ReturnType<typeof home>) => serviceLogFile(resolvePaths(fixture.directory, fixture.environment).data, 'test'); // the fake host's channel
+  const { SAMS_OFF_LOG, samsOffLogSettled } = await import('../../../src/host/v2/service-log.js');
+  // Each fixture gets its own XDG data folder; the expected log file is written out by hand from Core's rule
+  // (<XDG_DATA_HOME>/opencode/log, opencode.log off the local channel; the fake host's channel is 'test').
+  const withData = (fixture: ReturnType<typeof home>) => ({ ...fixture, environment: { ...fixture.environment, XDG_DATA_HOME: join(fixture.root, 'xdg-data') } });
+  const logOf = (fixture: ReturnType<typeof home>) => join(fixture.root, 'xdg-data', 'opencode', 'log', 'opencode.log');
   const read = (file: string) => existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(line => line.includes('run=sams')) : [];
-  const logFile = logFor(f), lines = () => read(logFile);
-  const before = lines().length;
+  const f = withData(home('m-k03-off-log')), outside = join(f.root, 'outside-project'); mkdirSync(outside);
   for (let round = 0; round < 2; round++) {
     const off = await start(f, outside, { projectRoots: [f.directory] });
     // Tools and hooks are registered per Location; a refused Location registers none, so no SAMS tool can be called there.
     expect(off.state).toBeUndefined(); expect(off.h.tools.size).toBe(0); expect(off.h.hooks.size).toBe(0);
     await off.cleanup();
   }
-  const added = lines().slice(before);
-  expect(added).toHaveLength(1);
-  expect(added[0]).toContain(JSON.stringify(SAMS_OFF_LOG.outside(outside)));
-  expect(added[0]).toMatch(/^timestamp=\S+ level=INFO run=sams service=sams message="SAMS is off in /);
+  await samsOffLogSettled();
+  const lines = read(logOf(f));
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain(JSON.stringify(SAMS_OFF_LOG.outside(outside)));
+  expect(lines[0]).toMatch(/^timestamp=\S+ level=INFO run=sams service=sams message="SAMS is off in /);
   // Confusable negative: a folder inside the root activates, offers SAMS's tools and logs nothing.
   const inside = await start(f, f.directory, { projectRoots: [f.directory] });
   expect(inside.state?.db).toBeDefined(); expect(inside.h.tools.has('sams_search')).toBe(true);
-  expect(lines().slice(before)).toHaveLength(1);
-  // The other reasons are named plainly.
-  const g = home('m-k03-off-log-unset');
-  await start(g, g.directory, {});
-  const h = home('m-k03-off-log-home');
-  await start(h, h.root, { projectRoots: [h.root] });
-  const all = [...new Set([logFile, logFor(g), logFor(h)])].flatMap(read).join('\n');
-  expect(all).toContain(JSON.stringify(SAMS_OFF_LOG.unset(g.directory)));
-  expect(all).toContain(JSON.stringify(SAMS_OFF_LOG.unsafe(h.root)));
+  await samsOffLogSettled();
+  expect(read(logOf(f))).toHaveLength(1);
+  // The other reasons are named plainly, each for what the user has to change.
+  const cases: Array<[string, (g: ReturnType<typeof withData>) => Promise<unknown>, (g: ReturnType<typeof withData>) => string]> = [
+    ['unset', g => start(g, g.directory, {}), g => SAMS_OFF_LOG.unset(g.directory)],
+    ['excluded', g => start(g, g.directory, { projectRoots: [g.root], projectRootsExclude: [g.directory] }), g => SAMS_OFF_LOG.excluded(g.directory)],
+    ['home', g => start(g, g.root, { projectRoots: [g.root] }), g => SAMS_OFF_LOG.unsafe(g.root)],
+  ];
+  for (const [label, run, expected] of cases) {
+    const g = withData(home(`m-k03-off-log-${label}`));
+    await run(g); await samsOffLogSettled();
+    expect({ label, lines: read(logOf(g)).map(line => line.includes(JSON.stringify(expected(g)))) }).toEqual({ label, lines: [true] });
+  }
+});
+
+test('M K-03: the service-log line goes to the file Core logs to, by the rule Core uses, not by HOME', async () => {
+  const { coreLogDirectory, serviceLogFile } = await import('../../../src/host/v2/service-log.js');
+  const root = join(tmpdir(), 'sams-m-core-log');
+  // Without XDG_DATA_HOME, Core uses the OS home (os.homedir()), which on Windows need not be HOME.
+  const env = { HOME: join(root, 'home-variable'), USERPROFILE: join(root, 'profile-variable') };
+  expect(coreLogDirectory(env)).toBe(join(homedir(), '.local', 'share', 'opencode', 'log'));
+  expect(coreLogDirectory(env).startsWith(env.HOME)).toBe(false);
+  expect(coreLogDirectory({ ...env, XDG_DATA_HOME: join(root, 'data') })).toBe(join(root, 'data', 'opencode', 'log'));
+  // Core's file name: opencode-local.log on the local channel, which is also Core's default; opencode.log otherwise.
+  expect(serviceLogFile(join(root, 'log'), undefined)).toBe(join(root, 'log', 'opencode-local.log'));
+  expect(serviceLogFile(join(root, 'log'), 'local')).toBe(join(root, 'log', 'opencode-local.log'));
+  expect(serviceLogFile(join(root, 'log'), 'next')).toBe(join(root, 'log', 'opencode.log'));
+});
+
+test('M K-03: a service-log line that fails to write is tried again at the next activation, and a written one is not repeated', async () => {
+  const { logSamsOffOnce, samsOffLogSettled } = await import('../../../src/host/v2/service-log.js');
+  const f = fixture('m-k03-log-retry'), blocker = join(f.root, 'not-a-folder');
+  writeFileSync(blocker, 'a file where the log folder would go');
+  const key = `outside\0${f.directory}`, good = join(f.root, 'log', 'opencode.log');
+  logSamsOffOnce(join(blocker, 'log', 'opencode.log'), key, 'first'); await samsOffLogSettled();
+  logSamsOffOnce(good, key, 'second'); await samsOffLogSettled();
+  logSamsOffOnce(good, key, 'third'); await samsOffLogSettled();
+  expect(readFileSync(good, 'utf8').trim().split('\n').map(line => line.replace(/^.* message=/, ''))).toEqual(['"second"']);
 });
 
 test('M K-03 (a): SAMS leaves the project .gitignore alone and writes .state/.gitignore once', async () => {

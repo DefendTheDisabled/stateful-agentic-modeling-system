@@ -38,16 +38,20 @@ export function projectRootsPolicy(options: Record<string, unknown> = {}) {
     try { return (values as string[]).map(canonical); }
     catch { invalidOptions.push(key); return []; }
   });
-  const allows = (path: string): boolean => {
-    if (invalidOptions.length || roots === undefined || roots.length === 0) return false;
+  /** Why `path` is refused, or null when it is admitted. An unresolvable path counts as outside. */
+  const refusal = (path: string): 'invalid' | 'unset' | 'excluded' | 'outside' | null => {
+    if (invalidOptions.length) return 'invalid';
+    if (roots === undefined || roots.length === 0) return 'unset';
     try {
       const target = canonical(path);
       const matches = (root: string) => { const suffix = relative(root, target);
         return suffix === '' || suffix !== '..' && !suffix.startsWith('..\\') && !suffix.startsWith('../') && !isAbsolute(suffix); };
-      return !(exclusions ?? []).some(matches) && roots.some(matches);
-    } catch { return false; }
+      if (!roots.some(matches)) return 'outside';
+      return (exclusions ?? []).some(matches) ? 'excluded' : null;
+    } catch { return 'outside'; }
   };
-  return { contained, invalid: invalidOptions.length > 0, invalidOptions, allows, admit(path: string): void {
+  const allows = (path: string): boolean => refusal(path) === null;
+  return { contained, invalid: invalidOptions.length > 0, invalidOptions, allows, refusal, admit(path: string): void {
     if (!allows(path)) throw new SAMSError('OUTSIDE_PROJECT_ROOTS', "SAMS will not access storage outside this OpenCode home's projectRoots or under its projectRootsExclude.");
   } };
 }
