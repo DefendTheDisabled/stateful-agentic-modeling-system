@@ -15,12 +15,17 @@
  * - R4-04: a pre-migration backup is never written into a junction that leads outside the opted-in project roots.
  * The interruption control (process exit at template registration) is kept as an invariant both builds satisfy.
  *
- * Author: Partner-Opus 2026-11-20 (ses_e0390f4a9ffe), SAMS release item D round 5.
+ * Round 6 adds the round-5 review's witnesses (`2026-11-21T00-48_review_sams-release-d-round5.md`; source
+ * `audit-release-d-round5.test.ts`, lines 96, 434, 402 and 299) at the end: each regression fails on the round-5 member
+ * (51ceb054) and passes on round 6, each control on both. From round 6 the file also imports the backup-and-upgrade
+ * sequence directly, so it runs against round 5 or later, no longer against 13422f36.
+ *
+ * Author: Partner-Opus 2026-11-20 (ses_e0390f4a9ffe), SAMS release item D round 5; round 6 2026-11-21.
  */
 import { expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { brotliDecompressSync } from 'node:zlib';
@@ -28,8 +33,10 @@ import { getMigrationManifest, initializeProjectDatabase } from '../../src/core/
 import { openTargetDb } from '../../src/core/federation.js';
 import { admitDatabase } from '../../src/host/v2/admission.js';
 import { setup } from '../../src/host/v2/server.js';
-import { backupNamespace, performBackup } from '../../src/lifecycle/backup.js';
+import { admittedBackupDestination, backupNamespace, performBackup } from '../../src/lifecycle/backup.js';
 import { premigrationBackupConfig } from '../../src/lifecycle/premigration-backup.js';
+import { upgradeWithBackup } from '../../src/lifecycle/premigration-upgrade.js';
+import { initializePlugin, shutdownPlugin } from '../../src/plugin/index.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { fakeHost } from '../host/v2/fake-host.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
@@ -83,7 +90,9 @@ function project(label: string, id = 'a') {
 }
 type Project = ReturnType<typeof project>;
 
-const premigrationFiles = (dir: string) => existsSync(dir) ? readdirSync(dir).filter(name => name.startsWith('sams-premigration-')) : [];
+// The backups themselves; round 6 puts an approval beside each confirmed one, which this does not count.
+const premigrationFiles = (dir: string) => existsSync(dir)
+  ? readdirSync(dir).filter(name => name.startsWith('sams-premigration-') && !name.endsWith('.approval.json')) : [];
 
 /** v2 setup through the test host; `atTemplates` runs where setup awaits template registration. */
 async function start(p: Project, atTemplates?: () => void) {
@@ -383,4 +392,203 @@ test('control: a process exit at template registration leaves a verifiable backu
   expect(opened).toBe(true);
   expect(version(p.path)).toBe(tip);
   expect(entry(p.path)).toBe('value-a');
+});
+
+// ─── Round 6: the round-5 review's witnesses ───────────────
+
+const rawConfig = () => ({ ...premigrationBackupConfig(null), brotliMaxSize: 0 });
+
+/** A pre-migration backup of another project (raw), for its bytes: same schema, same size, other UUID and entry. */
+async function foreignBackup(label: string): Promise<{ path: string; sizeBytes: number }> {
+  const b = project(label, 'b');
+  const db = new Database(b.path);
+  try { return (await performBackup(db, 0, rawConfig(), b.directory, false, true, { premigration: step }))!; }
+  finally { db.close(); }
+}
+
+function list(p: Project) {
+  const result = Bun.spawnSync([process.execPath, '--no-env-file', 'run', restoreScript, '--project', p.directory, '--list'],
+    { env: p.environment, cwd: checkout, stdout: 'pipe', stderr: 'pipe', timeout: 15_000 });
+  const out = result.stdout.toString();
+  // The table of backups offered for restore; round 6 names refused files after it, under "Not offered".
+  return { exit: result.exitCode, offered: out.split('Not offered for restore')[0]!, out };
+}
+
+const record = (p: Project) =>
+  row<{ value: string } | null>(p.path, "SELECT value FROM project_meta WHERE key='last_premigration_backup'");
+
+test('R5-01 regression: a backup that fails the upgrade\'s check is neither recorded nor offered, verified or installed', async () => {
+  const a = project('r6-a1');
+  const wrong = await foreignBackup('r6-a1-b');
+  let published = '';
+  const outcome = await upgradeWithBackup({ dbPath: a.path, projectRoot: a.directory, config: rawConfig(), vecAvailable: false }, {
+    onStep(s) {
+      if (s !== 'after_publish') return;
+      published = join(a.backups, premigrationFiles(a.backups)[0]!);
+      expect(statSync(published).size).toBe(wrong.sizeBytes);
+      copyFileSync(wrong.path, published);
+    },
+  });
+  expect(outcome.status).toBe('backup_failed');
+  expect(version(a.path)).toBe(22);
+  expect(entry(a.path)).toBe('value-a');
+  expect(record(a)).toBeNull();
+  const listing = list(a);
+  expect(listing.exit).toBe(0);
+  expect(listing.offered).not.toContain(basename(published));
+  expect(cli(a, basename(published), '--verify').exit).not.toBe(0);
+  expect(cli(a, basename(published)).exit).not.toBe(0);
+  expect(entry(a.path)).toBe('value-a');
+  expect(version(a.path)).toBe(22);
+});
+
+test('R5-01 regression: bytes rewritten in place after the check, size and times kept, stop the upgrade', async () => {
+  const p = project('r6-mtime');
+  const wrong = await foreignBackup('r6-mtime-b');
+  const time = new Date('2026-11-19T07:20:00Z');
+  let path = '', overwrote = false, failure = '';
+  const outcome = await upgradeWithBackup({ dbPath: p.path, projectRoot: p.directory, config: rawConfig(), vecAvailable: false }, {
+    onStep(s) {
+      if (s === 'after_publish') {
+        path = join(p.backups, premigrationFiles(p.backups)[0]!);
+        expect(statSync(path).size).toBe(wrong.sizeBytes);
+        utimesSync(path, time, time);
+      }
+      if (s === 'after_backup_verified') {
+        try { writeFileSync(path, readFileSync(wrong.path), { flag: 'r+' }); utimesSync(path, time, time); overwrote = true; }
+        catch (e) { failure = String((e as NodeJS.ErrnoException).code); }
+      }
+    },
+  });
+  if (!overwrote) {
+    // A platform that refuses the write while the sequence holds the file: the checked bytes stay, and so may the upgrade.
+    expect(failure).toMatch(/^(EPERM|EACCES|EBUSY)$/);
+    expect(entry(path)).toBe('value-a');
+    return;
+  }
+  expect(entry(path)).toBe('value-b');
+  expect(outcome.status).toBe('backup_failed');
+  expect(version(p.path)).toBe(22);
+  expect(record(p)).toBeNull();
+  expect(cli(p, basename(path)).exit).not.toBe(0);
+  expect(entry(p.path)).toBe('value-a');
+});
+
+test('R5-01 regression: an approved backup changed later is refused by --verify and --backup; the live database is kept', async () => {
+  const p = project('r6-later');
+  const wrong = await foreignBackup('r6-later-b');
+  const outcome = await upgradeWithBackup({ dbPath: p.path, projectRoot: p.directory, config: rawConfig(), vecAvailable: false });
+  expect(outcome.status).toBe('upgraded');
+  const path = join(p.backups, premigrationFiles(p.backups)[0]!);
+  const { mtime } = statSync(path);
+  writeFileSync(path, readFileSync(wrong.path), { flag: 'r+' });
+  utimesSync(path, mtime, mtime);
+  expect(entry(path)).toBe('value-b');
+  expect(cli(p, basename(path), '--verify').exit).not.toBe(0);
+  expect(cli(p, basename(path)).exit).not.toBe(0);
+  expect(entry(p.path)).toBe('value-a');
+  expect(version(p.path)).toBe(tip);
+});
+
+test('R5-01 regression (round 6 step): a backup changed during the migrations is withdrawn, not reported or restorable', async () => {
+  const p = project('r6-during');
+  const wrong = await foreignBackup('r6-during-b');
+  let path = '';
+  const outcome = await upgradeWithBackup({ dbPath: p.path, projectRoot: p.directory, config: rawConfig(), vecAvailable: false }, {
+    onStep(s) {
+      if (s === 'after_publish') path = join(p.backups, premigrationFiles(p.backups)[0]!);
+      // A step round 6 adds; without it (round 5) nothing is changed here and the upgrade reports this backup.
+      if ((s as string) === 'after_migrations') writeFileSync(path, readFileSync(wrong.path), { flag: 'r+' });
+    },
+  });
+  expect(outcome.status as string).toBe('upgraded_without_backup');
+  expect(version(p.path)).toBe(tip);
+  expect(existsSync(path + '.approval.json')).toBe(false);
+  expect(record(p)).toBeNull();
+  expect(list(p).offered).not.toContain(basename(path));
+  expect(cli(p, basename(path)).exit).not.toBe(0);
+  expect(entry(p.path)).toBe('value-a');
+});
+
+test('R5-01 control: an untouched backup is listed, verifies and restores this project at 22 on both builds', async () => {
+  const p = project('r6-control');
+  const outcome = await upgradeWithBackup({ dbPath: p.path, projectRoot: p.directory, config: premigrationBackupConfig(null), vecAvailable: false });
+  expect(outcome.status).toBe('upgraded');
+  const [name] = premigrationFiles(p.backups);
+  expect(name).toBeDefined();
+  expect(list(p).offered).toContain(name!);
+  expect(cli(p, name!, '--verify').exit).toBe(0);
+  const restored = cli(p, name!);
+  expect(restored.exit).toBe(0);
+  expect(version(p.path)).toBe(22);
+  expect(entry(p.path)).toBe('value-a');
+});
+
+test('R5-02 regression: a folder redirected after the copy is refused, and nothing in the new place is removed', async () => {
+  const p = project('r6-drift');
+  const outside = join(p.root, 'excluded');
+  const parked = join(p.directory, 'admitted-original');
+  mkdirSync(outside);
+  const destination = admittedBackupDestination(p.backups);
+  let outsideFile = '', moved = false;
+  try {
+    const outcome = await upgradeWithBackup({ dbPath: p.path, projectRoot: p.directory, vecAvailable: false,
+      config: rawConfig(), destination }, {
+      onStep(s) {
+        if (s !== 'after_vacuum_into') return;
+        const [name] = readdirSync(p.backups).filter(n => n.endsWith('.tmp'));
+        expect(name).toBeDefined();
+        renameSync(p.backups, parked);
+        outsideFile = join(outside, name!);
+        copyFileSync(join(parked, name!), outsideFile); // a folder rehome that copied the temp; the job never made this
+        symlinkSync(outside, p.backups, 'junction');
+        moved = true;
+      },
+    });
+    expect(moved).toBe(true);
+    expect(outcome.status).toBe('backup_failed');
+    expect(existsSync(outsideFile)).toBe(true);
+    expect(readdirSync(outside)).toEqual([basename(outsideFile)]);
+    expect(readdirSync(parked).some(n => n.endsWith('.tmp'))).toBe(true);
+    expect(version(p.path)).toBe(22);
+  } finally { if (moved) rmdirSync(p.backups); }
+});
+
+test('R5-02 control: with the folder left where it was admitted, the upgrade completes and leaves no temp behind', async () => {
+  const p = project('r6-drift-control');
+  const outcome = await upgradeWithBackup({ dbPath: p.path, projectRoot: p.directory, vecAvailable: false,
+    config: rawConfig(), destination: admittedBackupDestination(p.backups) });
+  expect(outcome.status).toBe('upgraded');
+  expect(readdirSync(p.backups).filter(n => n.endsWith('.tmp'))).toEqual([]);
+  expect(version(p.path)).toBe(tip);
+});
+
+function malformedCurrent(label: string): Project {
+  const p = project(label);
+  const db = new Database(p.path);
+  try { expect(initializeProjectDatabase(db).migrationResult.success).toBe(true); } finally { db.close(); }
+  sql(p.path, 'ALTER TABLE state_entries RENAME COLUMN executor_session_id TO source_session_id; PRAGMA journal_mode=DELETE;');
+  expect(version(p.path)).toBe(tip);
+  return p;
+}
+
+test('R5-S1 regression: a file stamped current but malformed is refused by local startup before its journal mode changes', async () => {
+  const p = malformedCurrent('r6-shape');
+  const before = readFileSync(p.path);
+  let message = '';
+  try {
+    const state = initializePlugin({ projectPath: p.directory, environment: p.environment, embeddingProvider: null });
+    await shutdownPlugin(state);
+  } catch (err) { message = err instanceof Error ? err.message : String(err); }
+  expect(message).toContain('Post-v10 state_entries schema invariant failed');
+  expect(row<{ journal_mode: string }>(p.path, 'PRAGMA journal_mode').journal_mode).toBe('delete');
+  expect(readFileSync(p.path).equals(before)).toBe(true);
+  expect(entry(p.path)).toBe('value-a');
+});
+
+test('R5-S1 control: the cross-project opener refuses the same file unchanged on both builds', () => {
+  const p = malformedCurrent('r6-shape-control');
+  const before = readFileSync(p.path);
+  expect(() => openTargetDb(p.path)).toThrow('TARGET_MIGRATION_FAILED');
+  expect(readFileSync(p.path).equals(before)).toBe(true);
 });

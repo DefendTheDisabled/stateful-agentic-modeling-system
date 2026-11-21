@@ -25,9 +25,9 @@
 
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, readdirSync, unlinkSync, statSync, statfsSync, renameSync, readFileSync, writeFileSync,
-  openSync, writeSync, fsyncSync, closeSync, linkSync, copyFileSync, readSync, constants as fsConstants } from 'node:fs';
+  openSync, writeSync, fsyncSync, closeSync, linkSync, copyFileSync, readSync, fstatSync, lstatSync,
+  constants as fsConstants } from 'node:fs';
 import { projectSchemaProblem } from '../core/stamp-check.js';
-import { PREMIGRATION_RECORD_KEY } from '../core/migration-gate.js';
 import { canonicalStoragePath } from '../host/v2/project-roots.js';
 import { basename, dirname, join, resolve } from 'node:path';
 import * as zlib from 'node:zlib';
@@ -65,14 +65,20 @@ export interface BackupResult {
   sizeBytes: number;
   /** A pre-migration backup's SHA-256 of the bytes it checked and published (release item D, round 5). */
   sha256?: string;
+  /** A pre-migration backup's SHA-256 of the database image it holds: for a .db.br, decompressed (round 6). */
+  contentSha256?: string;
+  /** A pre-migration backup's published file (round 6): the sequence holds and re-reads exactly this file. */
+  identity?: FileIdentity;
+  /** The folder it was published in, as admitted (round 6): its approval goes there, under the same check. */
+  destination?: AdmittedBackupDestination;
 }
 
 /**
- * CP-stm-086 D8: named steps of a backup job, for interruption tests. `after_backup_verified` is the
- * backup-and-upgrade sequence's last step before it migrates (lifecycle/premigration-upgrade.ts).
+ * CP-stm-086 D8: named steps of a backup job, for interruption tests. `after_backup_verified` and `after_migrations`
+ * are the backup-and-upgrade sequence's steps just before and just after it migrates (premigration-upgrade.ts).
  */
 export type BackupStep = 'after_vacuum_into' | 'after_clean' | 'after_compress' | 'after_publish' | 'after_metadata'
-  | 'after_backup_verified';
+  | 'after_backup_verified' | 'after_migrations';
 
 /**
  * Release item D (round 5, review R4-04): a backup folder the host admitted under its storage policy (release item M,
@@ -121,8 +127,9 @@ export interface BackupJobOptions {
   onVectorTableDropped?: (table: string) => void;
   /**
    * The backup taken immediately before migrations change an existing database (premigration-backup.ts). It has its
-   * own file name, so the periodic rotation never removes it; it skips the change gate and duplicate guard, records
-   * itself in `last_premigration_backup` rather than the periodic metadata, and its published file is read back.
+   * own file name, so the periodic rotation never removes it; it skips the change gate and duplicate guard, leaves the
+   * periodic metadata alone, and is published create-only. It is not yet a recovery point: the backup-and-upgrade
+   * sequence approves and records it only once it has confirmed the published bytes (round 6, review R5-01).
    */
   premigration?: PremigrationStep;
   /** The folder the host admitted for this backup (release item D, round 5); checked before every write there. */
@@ -337,17 +344,27 @@ function makeBackupDir(dir: string): string[] {
   return created.map(path => dirname(path));
 }
 
-/** Write a file and flush it to the disk before returning, so a published backup survives a crash after it. */
-function writeDurably(path: string, data: Uint8Array): void {
-  const fd = openSync(path, 'w');
-  try {
-    let written = 0;
-    while (written < data.length) written += writeSync(fd, data, written, data.length - written);
-    fsyncSync(fd);
-  } finally { closeSync(fd); }
+/** Write all of `data` through `fd` and flush it to the disk. */
+function writeAllDurably(fd: number, data: Uint8Array): void {
+  let written = 0;
+  while (written < data.length) written += writeSync(fd, data, written, data.length - written);
+  fsyncSync(fd);
 }
 
-/** SHA-256 of a file's bytes, read through one descriptor (exported for the backup-and-upgrade sequence). */
+/** Everything readable through `fd` from its start. */
+function readAll(fd: number): Buffer {
+  const size = Number(fstatSync(fd).size);
+  const buffer = Buffer.allocUnsafe(size);
+  let position = 0;
+  while (position < size) {
+    const read = readSync(fd, buffer, position, size - position, position);
+    if (read === 0) break;
+    position += read;
+  }
+  return position === size ? buffer : buffer.subarray(0, position);
+}
+
+/** SHA-256 of a file's bytes, read through one descriptor (the restore script checks a staged copy with it). */
 export function sha256OfFile(path: string): { sha256: string; bytes: number } {
   const fd = openSync(path, 'r');
   try { return sha256OfDescriptor(fd); } finally { closeSync(fd); }
@@ -367,26 +384,217 @@ export function sha256OfDescriptor(fd: number): { sha256: string; bytes: number 
   return { sha256: hash.digest('hex'), bytes: position };
 }
 
+// ─── Files a backup job owns (release item D round 6, review R5-02) ───
+
+/** A file's identity on its volume: what a name must still lead to before a job touches that file again. */
+export interface FileIdentity { dev: bigint; ino: bigint }
+
+function identityOfDescriptor(fd: number): FileIdentity {
+  const s = fstatSync(fd, { bigint: true });
+  return { dev: s.dev, ino: s.ino };
+}
+
+/** What `path` itself is now (links not followed): a file's identity, `'other'` (a folder, a link), or null. */
+function identityAt(path: string): FileIdentity | 'other' | null {
+  let s;
+  try { s = lstatSync(path, { bigint: true }); } catch { return null; }
+  return s.isFile() ? { dev: s.dev, ino: s.ino } : 'other';
+}
+
+function sameIdentity(a: FileIdentity | 'other' | null, b: FileIdentity): boolean {
+  return a !== null && a !== 'other' && a.dev === b.dev && a.ino === b.ino;
+}
+
 /**
- * Publish `from` at `to` without replacing anything (review R4-01): a hard link, then the temp name removed; where the
- * folder's filesystem has no hard links, an exclusive copy, flushed. Either way an existing file at `to` is never
- * overwritten (the publish fails instead), and `from` is gone afterwards.
+ * The files one backup job makes in its folder, and only those (review R5-02). Each is created by the job, create-only,
+ * and its identity kept. Before the job opens, reads, publishes or removes one again, the folder must still resolve
+ * where it was admitted and the name must still lead to that same file. Failure cleanup removes only such files: one
+ * whose folder has moved, or whose name now leads elsewhere, is left where it is and named in the error, so nothing is
+ * ever read, changed or deleted through a redirected folder. (A redirect between a check and the very next call is not
+ * covered: these guard two ordinary local storage scopes, not against a hostile process of the same user.)
  */
-function publishCreateOnly(from: string, to: string): void {
-  // Its bytes on disk first (a raw copy has not been flushed by this code otherwise).
-  const flush = openSync(from, 'r+');
-  try { fsyncSync(flush); } finally { closeSync(flush); }
-  try {
-    linkSync(from, to);
-  } catch (err) {
-    const code = errorCode(err);
-    if (code === 'EEXIST') throw new Error(`${to} already exists; a backup never replaces a file`);
-    if (code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'ENOSYS' && code !== 'EXDEV' && code !== 'EPERM' && code !== 'EINVAL') throw err;
-    copyFileSync(from, to, fsConstants.COPYFILE_EXCL);
-    const fd = openSync(to, 'r+');
-    try { fsyncSync(fd); } finally { closeSync(fd); }
+class JobFiles {
+  private readonly owned = new Map<string, FileIdentity>();
+  constructor(private readonly dir: string, readonly destination: AdmittedBackupDestination) {}
+
+  /** Throws unless the folder is still the admitted one and `path` still leads to the file this job made there. */
+  check(path: string, when: string): void {
+    assertBackupDestination(this.destination, this.dir, when);
+    const expected = this.owned.get(path);
+    if (!expected) throw new Error(`${path} is not a file this backup made; nothing was ${when}`);
+    if (!sameIdentity(identityAt(path), expected)) {
+      throw new Error(`${path} is no longer the file this backup made; nothing was ${when}`);
+    }
   }
-  unlinkWithRetry(from);
+
+  /** Create `path`, refusing an existing file: empty (SQLite's VACUUM INTO then writes it), or `data`, flushed. */
+  create(path: string, data?: Uint8Array): void {
+    assertBackupDestination(this.destination, this.dir, 'created');
+    const fd = openSync(path, 'wx');
+    try {
+      this.owned.set(path, identityOfDescriptor(fd));
+      if (data) writeAllDurably(fd, data);
+    } finally { closeSync(fd); }
+  }
+
+  /** Use this job's file through one descriptor, checked to be that file. */
+  private through<T>(path: string, when: string, flags: string, use: (fd: number) => T): T {
+    this.check(path, when);
+    const fd = openSync(path, flags);
+    try {
+      if (!sameIdentity(identityOfDescriptor(fd), this.owned.get(path)!)) {
+        throw new Error(`${path} is no longer the file this backup made; nothing was ${when}`);
+      }
+      return use(fd);
+    } finally { closeSync(fd); }
+  }
+
+  read(path: string): Buffer { return this.through(path, 'read', 'r', readAll); }
+  hash(path: string): { sha256: string; bytes: number } { return this.through(path, 'read', 'r', sha256OfDescriptor); }
+  size(path: string): number { return this.through(path, 'read', 'r', fd => Number(fstatSync(fd).size)); }
+  flush(path: string): void { this.through(path, 'flushed', 'r+', fsyncSync); }
+
+  /**
+   * Publish this job's temp at `to`. Create-only (review R4-01) for a pre-migration backup: a hard link, then the temp
+   * name removed, or, where the folder's filesystem has no hard links, an exclusive copy, flushed; an existing file at
+   * `to` is never replaced. A periodic backup is renamed into place, as before. Returns the published file's identity.
+   */
+  publish(from: string, to: string, createOnly: boolean): FileIdentity {
+    this.flush(from); // its bytes on disk first (a raw copy has not been flushed otherwise)
+    this.check(from, 'published');
+    let published = this.owned.get(from)!;
+    if (!createOnly) {
+      renameWithRetry(from, to);
+      this.owned.delete(from);
+    } else {
+      try {
+        linkSync(from, to);
+      } catch (err) {
+        const code = errorCode(err);
+        if (code === 'EEXIST') throw new Error(`${to} already exists; a backup never replaces a file`);
+        if (code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'ENOSYS' && code !== 'EXDEV' && code !== 'EPERM' && code !== 'EINVAL') throw err;
+        copyFileSync(from, to, fsConstants.COPYFILE_EXCL);
+        const fd = openSync(to, 'r+');
+        try { fsyncSync(fd); published = identityOfDescriptor(fd); } finally { closeSync(fd); }
+      }
+      this.remove(from);
+    }
+    if (!sameIdentity(identityAt(to), published)) throw new Error(`${to} is not the file this backup just published`);
+    return published;
+  }
+
+  remove(path: string): void {
+    this.check(path, 'removed');
+    unlinkWithRetry(path);
+    this.owned.delete(path);
+  }
+
+  /** Remove every temp this job still owns, as {@link check} allows; returns those left in place, with why. */
+  cleanup(): string[] {
+    const left: string[] = [];
+    for (const [path, identity] of [...this.owned]) {
+      try {
+        assertBackupDestination(this.destination, this.dir, 'removed');
+        const now = identityAt(path);
+        if (now === null) { this.owned.delete(path); continue; }
+        if (!sameIdentity(now, identity)) throw new Error('its name now leads to another file');
+        unlinkWithRetry(path);
+        this.owned.delete(path);
+      } catch (err) {
+        left.push(`${path} (${err instanceof Error ? err.message : String(err)})`);
+      }
+    }
+    return left;
+  }
+}
+
+// ─── Pre-migration backup approval (release item D round 6, review R5-01) ───
+
+/**
+ * A pre-migration backup becomes a recovery point only with its approval beside it: `<backup file>.approval.json`,
+ * written create-only by the backup-and-upgrade sequence once it has re-read the published file and found the bytes it
+ * checked. A file that failed that check never gets one; one the sequence later finds changed has it withdrawn. The
+ * restore script lists and restores a pre-migration backup only with an approval, and only when the bytes it stages
+ * have the approved digest.
+ */
+export const PREMIGRATION_APPROVAL_SUFFIX = '.approval.json';
+
+export interface PremigrationApproval {
+  kind: 'sams-premigration-approval';
+  format: 1;
+  /** The backup's file name in the same folder. */
+  file: string;
+  /** The published file, as it was approved. */
+  size_bytes: number;
+  sha256: string;
+  /** The database image it holds (a .db.br decompressed): what a restore stages and must find. */
+  content_sha256: string;
+  from_version: number;
+  to_version: number;
+  project_uuid: string | null;
+  approved_at: string;
+}
+
+export function premigrationApprovalPath(backupPath: string): string {
+  return backupPath + PREMIGRATION_APPROVAL_SUFFIX;
+}
+
+/** Write a confirmed backup's approval, create-only and flushed, in its admitted folder. Returns its identity. */
+export function writePremigrationApproval(backupPath: string, approval: PremigrationApproval,
+  destination: AdmittedBackupDestination): FileIdentity {
+  const dir = dirname(backupPath);
+  assertBackupDestination(destination, dir, 'approved');
+  const path = premigrationApprovalPath(backupPath);
+  const fd = openSync(path, 'wx');
+  let identity: FileIdentity | null = null;
+  let failure: unknown = null;
+  try {
+    identity = identityOfDescriptor(fd);
+    writeAllDurably(fd, Buffer.from(JSON.stringify(approval, null, 2) + '\n'));
+  } catch (err) { failure = err; } finally { closeSync(fd); }
+  if (failure !== null || identity === null) {
+    if (identity && sameIdentity(identityAt(path), identity)) unlinkQuiet(path); // its own partial file only
+    throw new Error(`the approval for ${backupPath} could not be written (${failure instanceof Error ? failure.message : String(failure)})`);
+  }
+  syncDirectory(dir);
+  return identity;
+}
+
+/**
+ * Withdraw an approval written by {@link writePremigrationApproval}: removed only while its folder is the admitted one
+ * and its name still leads to that file. Returns null when removed (or already gone), else why it was left.
+ */
+export function withdrawPremigrationApproval(backupPath: string, identity: FileIdentity,
+  destination: AdmittedBackupDestination): string | null {
+  const path = premigrationApprovalPath(backupPath);
+  try {
+    assertBackupDestination(destination, dirname(backupPath), 'removed');
+    const now = identityAt(path);
+    if (now === null) return null;
+    if (!sameIdentity(now, identity)) return `${path} now leads to another file, which was left as it is`;
+    unlinkWithRetry(path);
+    return null;
+  } catch (err) {
+    return `${path} could not be removed (${err instanceof Error ? err.message : String(err)})`;
+  }
+}
+
+/** The approval beside a pre-migration backup, or why there is none a restore accepts. */
+export function readPremigrationApproval(backupPath: string): { approval: PremigrationApproval } | { problem: string } {
+  const path = premigrationApprovalPath(backupPath);
+  let value: Partial<PremigrationApproval>;
+  try { value = JSON.parse(readFileSync(path, 'utf8')) as Partial<PremigrationApproval>; } catch (err) {
+    return { problem: (err as NodeJS.ErrnoException).code === 'ENOENT'
+      ? `SAMS never approved it: it has no ${basename(path)} beside it (its check failed, the upgrade withdrew it, or `
+        + 'the file was copied or renamed without it)'
+      : `its approval ${basename(path)} could not be read (${err instanceof Error ? err.message : String(err)})` };
+  }
+  const hex = (v: unknown) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+  if (value?.kind !== 'sams-premigration-approval' || value.format !== 1 || value.file !== basename(backupPath)
+    || typeof value.size_bytes !== 'number' || !hex(value.sha256) || !hex(value.content_sha256)) {
+    return { problem: `its approval ${basename(path)} is not one SAMS wrote for this file` };
+  }
+  return { approval: value as PremigrationApproval };
 }
 
 /**
@@ -543,6 +751,9 @@ export function backupTempJobId(fileName: string): string | null {
  * `maxAgeMs`, except temps of a job in `protectedJobIds`. Age is an eligibility heuristic,
  * not proof that a job is dead: a job still alive after 24 h whose job id is no longer known
  * (its marker expired, for example a suspended process) can lose its temp - a named residual.
+ * With an admitted `destination` (release item D round 6, review R5-02), nothing is listed or removed unless the folder
+ * still resolves where it was admitted, checked again before each removal; only regular files are removed. This sweep
+ * is the one deliberate exception to "a job removes only files it made": it removes dead jobs' temps.
  * Returns the removed file names.
  */
 export function removeAgedBackupTemps(
@@ -551,18 +762,27 @@ export function removeAgedBackupTemps(
   protectedJobIds: ReadonlySet<string>,
   now: number = Date.now(),
   maxAgeMs: number = BACKUP_TEMP_MAX_AGE_MS,
+  destination: AdmittedBackupDestination | null = null,
 ): string[] {
   if (!existsSync(dir)) return [];
   const removed: string[] = [];
   let names: string[];
-  try { names = readdirSync(dir); } catch { return []; }
+  try {
+    if (destination) assertBackupDestination(destination, dir, 'removed');
+    names = readdirSync(dir);
+  } catch (err) {
+    samsDebug.warn('backup', 'Aged backup temps not swept', { dir, error: err instanceof Error ? err.message : String(err) });
+    return [];
+  }
   for (const name of names) {
     if (!name.startsWith(prefix) || !name.endsWith('.tmp')) continue;
     const jobId = backupTempJobId(name);
     if (jobId !== null && protectedJobIds.has(jobId)) continue;
     const path = join(dir, name);
     try {
-      if (now - statSync(path).mtimeMs <= maxAgeMs) continue;
+      const s = lstatSync(path);
+      if (!s.isFile() || now - s.mtimeMs <= maxAgeMs) continue;
+      if (destination) assertBackupDestination(destination, dir, 'removed');
       unlinkWithRetry(path);
       removed.push(name);
     } catch (err) {
@@ -843,6 +1063,9 @@ export async function performBackup(
   // Ensure backup directory exists. The folders a new one was created in are flushed with the backup's own entry.
   const createdIn = existsSync(backupDir) ? [] : makeBackupDir(backupDir);
   if (destination) assertBackupDestination(destination, backupDir, 'written');
+  // Round 6 (review R5-02): every job, the host's or not, works only in the folder as it resolves now, and only on
+  // files it made there (JobFiles): a folder moved or redirected while the job runs stops it; nothing is touched there.
+  const files = new JobFiles(backupDir, destination ?? admittedBackupDestination(backupDir));
 
   const jobId = options.jobId ?? String(process.pid);
   const now = options.now?.() ?? Date.now();
@@ -851,19 +1074,16 @@ export async function performBackup(
   // CP-stm-086 D8 step 1: temps older than 24 h, except those of a known-active job. Both kinds: a pre-migration
   // job interrupted mid-copy leaves a temp as large as the database, and the periodic job runs far more often.
   const protectedIds = protectedJobIdsFor(db, jobId, options, now);
-  removeAgedBackupTemps(backupDir, BACKUP_FILE_PREFIX, protectedIds, now);
-  removeAgedBackupTemps(backupDir, PREMIGRATION_BACKUP_PREFIX, protectedIds, now);
+  removeAgedBackupTemps(backupDir, BACKUP_FILE_PREFIX, protectedIds, now, undefined, files.destination);
+  removeAgedBackupTemps(backupDir, PREMIGRATION_BACKUP_PREFIX, protectedIds, now, undefined, files.destination);
 
   const filename = premigration ? premigrationBackupFileName(premigration, now) : periodicBackupFileName(sessionIndex, now);
   const backupPath = join(backupDir, filename);
 
-  // Job id in the temp name prevents concurrent-backup races
+  // Job id in the temp name prevents concurrent-backup races. The names also carry the backup's own time and random
+  // part, so no earlier attempt's temp has them; each is created create-only by this job (no pre-flight removal).
   const tmpPath = `${backupPath}.${jobId}.tmp`;
   const brTmpPath = `${backupPath}.br.${jobId}.tmp`;
-
-  // Pre-flight cleanup: clean up BOTH potential temp files from prior failed attempts (CP-027 Rev 5)
-  unlinkQuiet(tmpPath);
-  unlinkQuiet(brTmpPath);
 
   try {
     // Refuse in plain words rather than fill the disk (K-05): every backup first copies the whole database. A
@@ -878,12 +1098,15 @@ export async function performBackup(
     // CP-027 audit F4: Capture change counter BEFORE snapshot to prevent drift
     const snapshotChangeCounter = getMetaValue(db, 'backup_change_counter') ?? '0';
 
-    // 1. VACUUM INTO to temp file
+    // 1. VACUUM INTO to temp file: one this job created, empty (SQLite writes an empty target in place)
+    files.create(tmpPath);
     const escapedPath = tmpPath.replace(/'/g, "''");
+    files.check(tmpPath, 'written');
     db.exec(`VACUUM INTO '${escapedPath}'`);
     step('after_vacuum_into');
 
     // 2. Clean backup copy: drop generated tables, reset embedding_status
+    files.check(tmpPath, 'opened');
     const backupDb = new Database(tmpPath);
     try {
       // A pre-migration backup must hold the schema the migration starts from (review D-02): a database another
@@ -990,48 +1213,51 @@ export async function performBackup(
     } finally {
       backupDb.close();
     }
+    files.check(tmpPath, 'checked'); // still the file that was cleaned and checked
     step('after_clean');
 
     // 3. CP-027 Rev 5: Brotli compression
-    const rawStats = statSync(tmpPath);
+    const rawSize = files.size(tmpPath);
     let finalPath: string;
-    // Release item D (round 5): a pre-migration backup's digest of exactly the bytes checked here, and published.
+    // Release item D (rounds 5 and 6): a pre-migration backup's digests of exactly the bytes checked here and
+    // published, and of the database image they hold.
     let sha256: string | undefined;
+    let contentSha256: string | undefined;
+    let published: FileIdentity;
     // The compressed file sits beside the raw copy until it is complete: without room for it, keep the raw copy.
     const roomForCompressed = readFree(backupDir);
-    const compress = rawStats.size <= config.brotliMaxSize
-      && (roomForCompressed === null || roomForCompressed >= rawStats.size + spaceMargin(rawStats.size));
+    const compress = rawSize <= config.brotliMaxSize
+      && (roomForCompressed === null || roomForCompressed >= rawSize + spaceMargin(rawSize));
     if (compress) {
-      const rawData = readFileSync(tmpPath);
+      const rawData = files.read(tmpPath);
       const compressed = zlib.brotliCompressSync(rawData, {
         params: { [zlib.constants.BROTLI_PARAM_QUALITY]: BACKUP_BROTLI_QUALITY },
       });
-      writeDurably(brTmpPath, compressed);
+      files.create(brTmpPath, compressed);
       // A pre-migration backup is the one copy an upgrade relies on: before it is published, prove that the file on
       // disk decompresses to the checked bytes (a write or codec fault would otherwise surface only at restore).
       if (premigration) {
-        const onDisk = readFileSync(brTmpPath);
+        const onDisk = files.read(brTmpPath);
         if (!zlib.brotliDecompressSync(onDisk).equals(rawData)) {
           throw new Error('Pre-migration backup read-back failed: the compressed file does not reproduce the checked copy');
         }
         sha256 = createHash('sha256').update(onDisk).digest('hex');
+        contentSha256 = createHash('sha256').update(rawData).digest('hex');
       }
-      unlinkWithRetry(tmpPath); // Delete raw only after compressed is fully written
+      files.remove(tmpPath); // Delete raw only after compressed is fully written
       step('after_compress');
       if (destination) assertBackupDestination(destination, backupDir, 'published');
       // Create-only for a pre-migration backup (review R4-01): it never replaces a file at its name.
-      if (premigration) publishCreateOnly(brTmpPath, backupPath + '.br');
-      else renameWithRetry(brTmpPath, backupPath + '.br');
+      published = files.publish(brTmpPath, backupPath + '.br', !!premigration);
       finalPath = backupPath + '.br';
     } else {
       samsDebug.warn('backup', 'Backup stored uncompressed: larger than brotliMaxSize, or no room to compress it', {
-        size: rawStats.size, threshold: config.brotliMaxSize, free: roomForCompressed,
+        size: rawSize, threshold: config.brotliMaxSize, free: roomForCompressed,
       });
-      if (premigration) sha256 = sha256OfFile(tmpPath).sha256;
+      if (premigration) contentSha256 = sha256 = files.hash(tmpPath).sha256;
       step('after_compress');
       if (destination) assertBackupDestination(destination, backupDir, 'published');
-      if (premigration) publishCreateOnly(tmpPath, backupPath);
-      else renameWithRetry(tmpPath, backupPath);
+      published = files.publish(tmpPath, backupPath, !!premigration);
       finalPath = backupPath;
     }
     step('after_publish');
@@ -1049,25 +1275,15 @@ export async function performBackup(
     if (sameFile(db.filename, join(projectRoot, '.state', 'sams.db'))) recordBackupLocation(projectRoot, backupDir);
 
     if (premigration) {
-      // The record says, inside the database, which backup precedes its upgrade (with the backup's digest), so it can be
-      // found without a debug log. It binds nothing: the backup-and-upgrade sequence backs up and migrates the same
-      // open file under one lock (lifecycle/premigration-upgrade.ts). A database that cannot take this write could
-      // not take the migration either, so a failed write fails the job (the file stays, and is listed for a restore).
-      // The periodic metadata, its change counter and rotation are left as they were: this copy is not part of
-      // that schedule.
-      try {
-        setMetaValue(db, PREMIGRATION_RECORD_KEY, JSON.stringify({
-          path: finalPath, from_version: premigration.fromVersion, to_version: premigration.toVersion,
-          created_at: new Date(now).toISOString(), size_bytes: sizeBytes, sha256,
-        }));
-      } catch (err) {
-        throw new Error(`the backup ${finalPath} was made, but its record could not be written into the database `
-          + `(${err instanceof Error ? err.message : String(err)})`);
-      }
-      samsDebug.info('backup', 'Pre-migration backup created', {
+      // Not yet a recovery point, and not recorded (round 6, review R5-01): the backup-and-upgrade sequence re-reads
+      // this file and only then approves it and writes `last_premigration_backup` (premigration-upgrade.ts). The
+      // periodic metadata, its change counter and rotation are left as they were: this copy is not part of that
+      // schedule.
+      samsDebug.info('backup', 'Pre-migration backup published', {
         path: finalPath, fromVersion: premigration.fromVersion, toVersion: premigration.toVersion, sizeBytes, sha256,
       });
-      return { path: finalPath, sessionIndex, sizeBytes, sha256 };
+      return { path: finalPath, sessionIndex, sizeBytes, sha256, contentSha256, identity: published,
+        destination: files.destination };
     }
 
     // 5. Update metadata in source DB (transactional — CP-027 audit F4). CP-stm-086 D8: the
@@ -1087,9 +1303,8 @@ export async function performBackup(
     }
     step('after_metadata');
 
-    // 6. Enforce rotation (in the admitted folder only, release item D round 5)
-    if (destination) assertBackupDestination(destination, backupDir, 'removed');
-    const deleted = await enforceRotation(backupDir, config.maxCount, basename(finalPath));
+    // 6. Enforce rotation (in the admitted folder only, release item D rounds 5 and 6)
+    const deleted = await enforceRotation(backupDir, config.maxCount, basename(finalPath), files.destination);
     if (deleted.length > 0) {
       samsDebug.info('backup', 'Rotation enforcement — old backups deleted', { count: deleted.length, files: deleted });
     }
@@ -1103,10 +1318,12 @@ export async function performBackup(
 
     return { path: finalPath, sessionIndex, sizeBytes };
   } catch (err) {
-    // Clean up both temp files on failure (CP-027 Rev 5)
-    unlinkQuiet(tmpPath);
-    unlinkQuiet(brTmpPath);
-    throw err;
+    // Clean up this job's temps on failure (CP-027 Rev 5), only as JobFiles allows (review R5-02): a temp whose folder
+    // moved, or whose name now leads elsewhere, is left in place and said, never removed through the new path.
+    const left = files.cleanup();
+    if (left.length === 0) throw err;
+    throw new Error(`${err instanceof Error ? err.message : String(err)}; left in place, for removal once checked: `
+      + left.join('; '));
   }
 }
 
@@ -1174,10 +1391,14 @@ export async function checkCalendarCeiling(
  * (sortBackupNames; design review K-01), never `justWritten`, and never a file whose name this build cannot date.
  * Pre-migration backups are not counted (prunePremigrationBackups keeps those). Returns list of deleted filenames.
  */
-export async function enforceRotation(backupDir: string, maxCount: number, justWritten?: string): Promise<string[]> {
+export async function enforceRotation(backupDir: string, maxCount: number, justWritten?: string,
+  destination: AdmittedBackupDestination | null = null): Promise<string[]> {
   // CP-027 audit F10: Clamp invalid maxCount
   if (maxCount <= 0) return [];
   if (!existsSync(backupDir)) return [];
+  // Release item D (rounds 5 and 6): with an admitted folder, only while it still resolves there, checked before the
+  // listing and before each removal (review R5-02).
+  if (destination) assertBackupDestination(destination, backupDir, 'removed');
 
   const backupFiles = sortBackupNames(readdirSync(backupDir)
     .filter(f => f.startsWith(BACKUP_FILE_PREFIX) && (f.endsWith('.db.br') || f.endsWith('.db'))));
@@ -1189,6 +1410,7 @@ export async function enforceRotation(backupDir: string, maxCount: number, justW
 
   for (const f of toDelete) {
     try {
+      if (destination) assertBackupDestination(destination, backupDir, 'removed');
       unlinkSync(join(backupDir, f));
       deleted.push(f);
     } catch (err) {

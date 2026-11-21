@@ -22,9 +22,12 @@
  *   Measured on a 3.3 GB project database (warm cache, Bun 1.4.2): about 19 s for the backup, to a 277 MB copy.
  * - The file is `sams-premigration-<UTC time>-v<from>-v<to>-<random>.db[.br]` in the project's backup folder, which
  *   the host admits under its storage policy first. The periodic rotation (prefix `sams-backup-`) never touches it.
- *   `prunePremigrationBackups` keeps the newest few and runs only after the migration succeeded, inside the sequence.
+ *   `prunePremigrationBackups` keeps the newest few approved ones and runs only after the migration succeeded, inside
+ *   the sequence.
  * - The copy is the periodic backup's format (unique state; regenerable indexes dropped), restored with
- *   `scripts/restore-backup.ts`, which lists these files.
+ *   `scripts/restore-backup.ts`. It is a recovery point only with the approval the sequence writes beside it once it
+ *   has re-read the published file (round 6, review R5-01); the script lists, verifies and installs only such files,
+ *   and only when the bytes it stages have the approved digest.
  */
 
 import { stat } from 'node:fs/promises';
@@ -68,6 +71,8 @@ export interface PremigrationBackupRequest {
 
 export type PremigrationBackupOutcome =
   | { ok: true; upgraded: true; path: string; sizeBytes: number; sha256: string; step: PremigrationStep; applied: number[]; version: number }
+  /** Upgraded, but its backup changed during the migrations and was withdrawn (round 6): no rollback is offered. */
+  | { ok: true; upgraded: true; withdrawn: string; step: PremigrationStep; applied: number[]; version: number }
   /** Under the sequence's lock there was nothing to upgrade (another start upgraded it, or it is new). */
   | { ok: true; upgraded: false }
   | { ok: false; kind: 'refused' | 'backup_failed' | 'migration_failed' | 'not_started'; reason: string; code?: string;
@@ -168,6 +173,9 @@ function fromUpgrade(outcome: UpgradeOutcome): PremigrationBackupOutcome {
     case 'upgraded':
       return { ok: true, upgraded: true, path: outcome.backup.path, sizeBytes: outcome.backup.sizeBytes,
         sha256: outcome.backup.sha256, step: outcome.step, applied: outcome.applied, version: outcome.version };
+    case 'upgraded_without_backup':
+      return { ok: true, upgraded: true, withdrawn: outcome.reason, step: outcome.step, applied: outcome.applied,
+        version: outcome.version };
     case 'not_needed':
       return { ok: true, upgraded: false };
     case 'refused':
@@ -175,7 +183,9 @@ function fromUpgrade(outcome: UpgradeOutcome): PremigrationBackupOutcome {
     case 'backup_failed':
       return { ok: false, kind: 'backup_failed', reason: outcome.reason, step: outcome.step };
     case 'migration_failed':
-      return { ok: false, kind: 'migration_failed', reason: outcome.reason, step: outcome.step, backupPath: outcome.backup.path };
+      return { ok: false, kind: 'migration_failed', step: outcome.step,
+        reason: outcome.reason + (outcome.backupProblem ? `; its backup was changed too: ${outcome.backupProblem}` : ''),
+        ...(outcome.backup ? { backupPath: outcome.backup.path } : {}) };
   }
 }
 
@@ -238,11 +248,13 @@ export async function premigrationRefusal(dbPath: string, step: PremigrationStep
 }
 
 /** The refusal for an upgrade whose backup was made and whose migrations then failed. */
-export function upgradeFailedRefusal(dbPath: string, step: PremigrationStep, backupPath: string, reason: string): SAMSError {
-  return new SAMSError('MIGRATION_FAILED', `SAMS backed up ${dbPath} (to ${backupPath}) and began upgrading it from `
-    + `schema ${step.fromVersion} to ${step.toVersion}, but the upgrade failed: ${reason}. The migrations that finished `
-    + 'stay; the next start backs the database up again and continues. To go back to the state before this upgrade, '
-    + `restore ${backupPath} with scripts/restore-backup.ts.`);
+export function upgradeFailedRefusal(dbPath: string, step: PremigrationStep, backupPath: string | null, reason: string): SAMSError {
+  // Round 6: with no approved backup (it was found changed during the upgrade), none is offered.
+  return new SAMSError('MIGRATION_FAILED', `SAMS backed up ${dbPath}${backupPath ? ` (to ${backupPath})` : ''} and began `
+    + `upgrading it from schema ${step.fromVersion} to ${step.toVersion}, but the upgrade failed: ${reason}. The `
+    + 'migrations that finished stay; the next start backs the database up again and continues. '
+    + (backupPath ? `To go back to the state before this upgrade, restore ${backupPath} with scripts/restore-backup.ts.`
+      : 'That backup is not offered for restore; an earlier approved backup, if any, is listed by scripts/restore-backup.ts --list.'));
 }
 
 /** The refusal for a database the sequence would not open, lock or upgrade; the database is unchanged. */

@@ -29,7 +29,7 @@
 import { Database } from 'bun:sqlite';
 import {
   existsSync, readdirSync, statSync, unlinkSync,
-  readFileSync, writeFileSync, openSync, writeSync, fsyncSync, closeSync, copyFileSync, constants as fsConstants,
+  readFileSync, writeFileSync, openSync, writeSync, fsyncSync, closeSync, copyFileSync, fstatSync, constants as fsConstants,
 } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -38,7 +38,10 @@ import * as zlib from 'node:zlib';
 import { prepareRestore, publishRestore, reserveRestoreStage, type RestoreStage } from './restore-steps.js';
 import { projectSchemaProblem, storedKind, storedStamps } from '../src/core/stamp-check.js';
 import { admitDatabase } from '../src/host/v2/admission.js';
-import { BACKUP_LOCATION_FILE, readBackupLocation, sortBackupNames } from '../src/lifecycle/backup.js';
+import {
+  BACKUP_LOCATION_FILE, PREMIGRATION_BACKUP_PREFIX, readBackupLocation,
+  readPremigrationApproval, sha256OfDescriptor, sha256OfFile, sortBackupNames, type PremigrationApproval,
+} from '../src/lifecycle/backup.js';
 
 // ─── Argument Parsing ───────────────────────────────────────
 
@@ -148,6 +151,10 @@ Before restoring, close every OpenCode window that uses the database, and start 
 until the restore finishes. For --federation that is every window in every project
 of the workspace.
 
+A backup SAMS took before an upgrade (sams-premigration-...) is listed, verified and
+restored only with the .approval.json SAMS wrote beside it, and only if its bytes are
+the ones SAMS approved. When you move such a backup, move its .approval.json with it.
+
 Examples:
   bun run sams/scripts/restore-backup.ts --list
   bun run sams/scripts/restore-backup.ts --backup sams-backup-20260418T153012345Z-s142-k3x9qa.db.br
@@ -253,6 +260,42 @@ function resolveDbPath(projectPath: string): string {
   return join(projectPath, '.state', 'sams.db');
 }
 
+// ─── Pre-migration backup approval (release item D, round 6, review R5-01) ───
+
+/** A backup SAMS took before an upgrade: offered and installed only with its approval (backup.ts). */
+function isPremigrationBackup(filename: string): boolean {
+  return basename(filename).startsWith(PREMIGRATION_BACKUP_PREFIX);
+}
+
+/**
+ * The approval a pre-migration backup must have to be listed, verified or restored, or why it has none. The bytes are
+ * checked against it where they are used: what --backup stages, what --verify reads.
+ */
+function premigrationApproval(backupPath: string): { approval: PremigrationApproval } | { problem: string } {
+  const found = readPremigrationApproval(backupPath);
+  if ('problem' in found) return found;
+  let size: number;
+  try { size = statSync(backupPath).size; } catch (err) { return { problem: `it cannot be read (${(err as Error).message})` }; }
+  if (size !== found.approval.size_bytes) {
+    return { problem: `it is not the file SAMS approved: ${size} bytes now, ${found.approval.size_bytes} when approved` };
+  }
+  return found;
+}
+
+/** The refusal for a pre-migration backup without a usable approval, with the deliberate way past it. */
+function unapprovedMessage(filename: string, problem: string): string {
+  return `${filename} is not a pre-migration backup SAMS approved: ${problem}. SAMS installs only the exact bytes it `
+    + 'checked before an upgrade. If you are sure this file is the copy you want, copy it to a name that does not start '
+    + `with ${PREMIGRATION_BACKUP_PREFIX} and restore that copy; it is then checked as any other backup file is`;
+}
+
+/** Whether the bytes staged (or read) have the approved image's digest. */
+function stagedMatches(path: string, approval: PremigrationApproval): string | null {
+  const { sha256 } = sha256OfFile(path);
+  return sha256 === approval.content_sha256 ? null
+    : 'its bytes are not the ones SAMS approved (the file was changed or replaced after SAMS checked it)';
+}
+
 // ─── Brotli Decompression Helper ────────────────────────────
 
 /**
@@ -290,15 +333,32 @@ function listBackups(backupDir: string, federation: boolean): void {
 
   // Project backups: the periodic ones and those taken before a migration (sams-premigration-<time>-v<from>-v<to>).
   const prefixes = federation ? ['federation-backup-'] : ['sams-backup-', 'sams-premigration-'];
-  const names = readdirSync(backupDir)
+  const found = readdirSync(backupDir)
     .filter(f => prefixes.some(prefix => f.startsWith(prefix)) && (f.endsWith('.db.br') || f.endsWith('.db')));
+  // Round 6 (review R5-01): a pre-migration backup is offered only with its approval (a file whose check failed, or
+  // whose approval was withdrawn, never has one); the others are named below as not offered. Its bytes are checked
+  // when it is verified or restored.
+  const notOffered: string[] = [];
+  const names = found.filter(name => {
+    if (federation || !isPremigrationBackup(name)) return true;
+    const approval = premigrationApproval(join(backupDir, name));
+    if ('approval' in approval) return true;
+    notOffered.push(`${name}: ${approval.problem}`);
+    return false;
+  });
   // Oldest first, by when each was made (K-01): a project's names do not sort that way as text. Names this build
   // cannot date follow, by name.
   const dated = federation ? [] : sortBackupNames(names);
   const files = [...dated, ...names.filter(name => !dated.includes(name)).sort()];
+  const sayNotOffered = () => {
+    if (notOffered.length === 0) return;
+    console.log(`\nNot offered for restore (${notOffered.length}; SAMS did not approve them; remove them once you have looked):`);
+    for (const line of notOffered) console.log(`  ${line}`);
+  };
 
   if (files.length === 0) {
     console.log('No backup files found.');
+    sayNotOffered();
     return;
   }
 
@@ -321,6 +381,7 @@ function listBackups(backupDir: string, federation: boolean): void {
   }
 
   console.log('─'.repeat(88));
+  sayNotOffered();
 }
 
 // ─── Schema Check ───────────────────────────────────────────
@@ -371,9 +432,22 @@ function verifyBackup(backupDir: string, filename: string, federation: boolean):
     console.error(`  ✗ Not a standalone backup: ${raw}. A restore refuses it too.`);
     return false;
   }
+  // Round 6 (review R5-01): a pre-migration backup needs its approval, and the bytes checked below its digest.
+  let approval: PremigrationApproval | null = null;
+  if (!federation && isPremigrationBackup(filename)) {
+    const found = premigrationApproval(fullPath);
+    if ('problem' in found) {
+      console.error(`  ✗ ${unapprovedMessage(filename, found.problem)}. A restore refuses it too.`);
+      return false;
+    }
+    approval = found.approval;
+  }
 
   // CP-027 Rev 5: Decompress .db.br files before verification
   let decompTempFile: string | null = null;
+  // A raw pre-migration backup is checked in place, through a descriptor held from before SQLite reads it until after:
+  // its digest before and after, and its name still naming that file (no copy of a large file into the temp folder).
+  let heldRaw: { fd: number; ino: bigint; dev: bigint } | null = null;
   try {
     let dbPath = fullPath;
     if (filename.endsWith('.db.br')) {
@@ -384,6 +458,20 @@ function verifyBackup(backupDir: string, filename: string, federation: boolean):
         console.log('  Decompressed .db.br for verification');
       } catch (err) {
         console.error(`  ✗ Decompression failed: ${(err as Error).message}`);
+        return false;
+      }
+      if (approval) {
+        const problem = stagedMatches(dbPath, approval);
+        if (problem) { console.error(`  ✗ Refused: ${problem}. A restore refuses it too.`); return false; }
+        console.log('  ✓ Bytes are the ones SAMS approved');
+      }
+    } else if (approval) {
+      const fd = openSync(fullPath, 'r');
+      const s = fstatSync(fd, { bigint: true });
+      heldRaw = { fd, ino: s.ino, dev: s.dev };
+      if (sha256OfDescriptor(fd).sha256 !== approval.content_sha256) {
+        console.error('  ✗ Refused: its bytes are not the ones SAMS approved (the file was changed or replaced after '
+          + 'SAMS checked it). A restore refuses it too.');
         return false;
       }
     }
@@ -418,15 +506,26 @@ function verifyBackup(backupDir: string, filename: string, federation: boolean):
       const format = filename.endsWith('.db.br') ? 'Brotli compressed' : 'uncompressed';
       console.log(`  File size: ${(stat.size / 1024).toFixed(1)} KB (${format})`);
       console.log(`  Last modified: ${stat.mtime.toISOString()}`);
-
-      return true;
     } finally {
       db.close();
     }
+    if (heldRaw && approval) {
+      // What SQLite read was the held file, unchanged: same name, same file, same digest after as before.
+      let named;
+      try { named = statSync(fullPath, { bigint: true }); } catch { named = null; }
+      if (!named || named.ino !== heldRaw.ino || named.dev !== heldRaw.dev
+        || sha256OfDescriptor(heldRaw.fd).sha256 !== approval.content_sha256) {
+        console.error('  ✗ Refused: the file changed while it was being verified. A restore refuses it too.');
+        return false;
+      }
+      console.log('  ✓ Bytes are the ones SAMS approved');
+    }
+    return true;
   } catch (err) {
     console.error(`  ✗ Failed to open backup: ${(err as Error).message}`);
     return false;
   } finally {
+    if (heldRaw) { try { closeSync(heldRaw.fd); } catch { /* ignore */ } }
     if (decompTempFile) {
       try { rmSync(decompTempFile, { recursive: true, force: true }); } catch { /* ignore */ }
     }
@@ -455,6 +554,17 @@ function restoreBackup(
   if (raw) {
     console.error(`Refused: ${backupPath} is not a standalone backup: ${raw}. Nothing was changed.`);
     return false;
+  }
+  // Round 6 (review R5-01): a pre-migration backup is installed only with its approval, and only if the bytes staged
+  // below have the approved digest (whatever happened to the file since SAMS checked it).
+  let approval: PremigrationApproval | null = null;
+  if (!options.federation && isPremigrationBackup(filename)) {
+    const found = premigrationApproval(backupPath);
+    if ('problem' in found) {
+      console.error(`Refused: ${unapprovedMessage(filename, found.problem)}. Nothing was changed.`);
+      return false;
+    }
+    approval = found.approval;
   }
 
   console.log(`\nRestore plan:`);
@@ -486,6 +596,14 @@ function restoreBackup(
     } catch (err) {
       console.error(`  ✗ Could not stage the backup: ${(err as Error).message}. Nothing was changed.`);
       return false;
+    }
+    if (approval) {
+      const problem = stagedMatches(sourcePath, approval);
+      if (problem) {
+        console.error(`  ✗ Refused: ${filename}: ${problem}. Nothing was changed.`);
+        return false;
+      }
+      console.log('  ✓ The staged bytes are the ones SAMS approved');
     }
 
     // 2. Verify the staged backup: integrity, then whether this build can open it

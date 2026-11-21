@@ -113,7 +113,9 @@ describe('P2: the backup-and-upgrade sequence backs up and migrates the same fil
     expect(outcome.status).toBe('upgraded');
     if (outcome.status !== 'upgraded') return;
     expect(outcome.step).toEqual(STEP);
-    expect(premigrationFiles(p)).toEqual([outcome.backup.path.slice(p.backups.length + 1)]);
+    // The backup and, beside it, its approval (round 6): the one recovery point this upgrade offers.
+    const name = outcome.backup.path.slice(p.backups.length + 1);
+    expect(premigrationFiles(p)).toEqual([name, name + '.approval.json']);
     expect(digest(outcome.backup.path)).toBe(outcome.backup.sha256);
     const record = JSON.parse(one<{ value: string }>(p.dbPath, "SELECT value FROM project_meta WHERE key = 'last_premigration_backup'").value);
     expect(record).toMatchObject({ path: outcome.backup.path, from_version: 22, to_version: tip, sha256: outcome.backup.sha256 });
@@ -124,7 +126,7 @@ describe('P2: the backup-and-upgrade sequence backs up and migrates the same fil
     expect(entryOf(p.dbPath)).toBe('value-a');
     expect(outcome.foreignKeys).toBe(true);
     expect(await sequence(p)).toEqual({ status: 'not_needed', plan: 'current' });
-    expect(premigrationFiles(p)).toHaveLength(1);
+    expect(premigrationFiles(p)).toHaveLength(2);
     // Then the ordinary start finds it current and opens it.
     expect((await initialize(p)).error).toBeUndefined();
   });
@@ -236,9 +238,10 @@ describe('P2: the backup-and-upgrade sequence backs up and migrates the same fil
     const db = new Database(p.dbPath); db.exec('ALTER TABLE state_entries ADD COLUMN links TEXT'); db.close();
     const outcome = await sequence(p);
     expect(outcome).toMatchObject({ status: 'migration_failed', step: STEP, applied: [], version: 22 });
-    if (outcome.status !== 'migration_failed') return;
+    if (outcome.status !== 'migration_failed' || !outcome.backup) throw new Error('expected an approved backup');
     expect(outcome.reason).toContain('MIGRATION_FAILED');
     expect(digest(outcome.backup.path)).toBe(outcome.backup.sha256);
+    expect(existsSync(outcome.backup.path + '.approval.json')).toBe(true); // a migration failure keeps the rollback
     expect(highest(backupDatabase(p, outcome.backup.path))).toBe(22);
     expect(highest(p.dbPath)).toBe(22);
   });

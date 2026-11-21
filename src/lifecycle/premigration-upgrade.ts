@@ -12,12 +12,21 @@
  *    than an older database with a sound stamp prefix ends the sequence unchanged;
  * 4. run the caller's preflight (the CLI's identity checks), still before any write;
  * 5. back it up (backup.ts performBackup, pre-migration mode): a VACUUM INTO copy through this connection, checked,
- *    published create-only into the admitted folder, its digest recorded;
- * 6. re-read the published backup through a descriptor this sequence then holds, and require its digest; just before
- *    the first migration, require that the published name still names that same file;
- * 7. set the connection's pragmas and run the migrations (core/project-migration.ts), the same routine activation
+ *    published create-only into the admitted folder, its digests taken;
+ * 6. open the published file and hold that descriptor; just before the first migration, require that the published
+ *    name still names that file and re-read all of it through the descriptor for the digest (round 6, review R5-01);
+ * 7. only then approve it (a `.approval.json` beside it, create-only, backup.ts writePremigrationApproval) and write
+ *    `last_premigration_backup` into the database: before this, the file is no recovery point;
+ * 8. set the connection's pragmas and run the migrations (core/project-migration.ts), the same routine activation
  *    runs;
- * 8. prune older pre-migration backups in the same admitted folder, while still holding the lock.
+ * 9. re-read the backup through the same descriptor once more: if it no longer has its digest, withdraw its approval
+ *    and record and report the upgrade as having no backup;
+ * 10. prune older approved pre-migration backups in the same admitted folder, while still holding the lock.
+ *
+ * A recovery point is therefore a file this sequence published, whose bytes it found unchanged both before the first
+ * migration and after the last; the restore script then installs it only if the bytes it stages have the approved
+ * digest (scripts/restore-backup.ts). The remaining window: a change to the file after the last re-read is not seen
+ * here, and that restore check refuses it then (the backup is lost, never wrongly installed).
  *
  * What this makes true by construction: the backup is of the file that is then migrated (the same open connection, so
  * the same file whatever is put at its path meanwhile), at the stamps that are then migrated (nothing else can write
@@ -32,19 +41,21 @@
  */
 
 import type { Database } from 'bun:sqlite';
-import { closeSync, fstatSync, openSync, statSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, openSync } from 'node:fs';
 import { readdir, stat, unlink } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { BUSY_TIMEOUT } from '../constants.js';
 import { applyConnectionPragmas, FinalizingDatabase } from '../core/database.js';
 import { samsDebug } from '../core/debug.js';
-import { migrationPlan, type MigrationStep } from '../core/migration-gate.js';
+import { migrationPlan, PREMIGRATION_RECORD_KEY, type MigrationStep } from '../core/migration-gate.js';
 import { ProjectMigrationError, runProjectMigrations } from '../core/project-migration.js';
 import { isSqliteBusy } from '../core/short-busy.js';
 import { SAMSError } from '../errors.js';
 import {
-  assertBackupDestination, performBackup, PREMIGRATION_BACKUP_PREFIX, sha256OfDescriptor, sortBackupNames,
-  type AdmittedBackupDestination, type BackupConfig, type BackupStep,
+  assertBackupDestination, performBackup, PREMIGRATION_APPROVAL_SUFFIX, PREMIGRATION_BACKUP_PREFIX,
+  premigrationApprovalPath, sha256OfDescriptor, sortBackupNames, withdrawPremigrationApproval,
+  writePremigrationApproval,
+  type AdmittedBackupDestination, type BackupConfig, type BackupStep, type FileIdentity,
 } from './backup.js';
 
 /** How long the sequence waits for other connections to the database to close before it refuses. */
@@ -81,19 +92,30 @@ export interface UpgradeHooks {
   onStep?: (step: BackupStep) => void;
 }
 
-export interface VerifiedBackup { path: string; sizeBytes: number; sha256: string }
+/** An approved pre-migration backup: published by this sequence, its bytes confirmed, its approval written. */
+export interface VerifiedBackup { path: string; sizeBytes: number; sha256: string; contentSha256: string }
 
 export type UpgradeOutcome =
   | { status: 'upgraded'; step: MigrationStep; backup: VerifiedBackup; applied: number[]; version: number;
     foreignKeys: boolean; pruned: string[] }
+  /**
+   * Upgraded, but the backup changed during the migrations (round 6, review R5-01): its approval and record were
+   * withdrawn, so it is not offered for restore, and nothing was pruned.
+   */
+  | { status: 'upgraded_without_backup'; step: MigrationStep; reason: string; applied: number[]; version: number;
+    foreignKeys: boolean }
   /** Nothing to upgrade under the lock: a new database, or one already at this build's schema. */
   | { status: 'not_needed'; plan: 'create' | 'current' }
   /** Refused before any write: the file could not be opened or locked, or the classifier or preflight refused it. */
   | { status: 'refused'; stage: 'open' | 'lock' | 'classify' | 'preflight'; reason: string; code?: string }
   /** No backup was made (or its check failed); nothing was migrated. */
   | { status: 'backup_failed'; step: MigrationStep; reason: string }
-  /** The backup was made; the migrations then failed (committed ones stay committed, one transaction each). */
-  | { status: 'migration_failed'; step: MigrationStep; backup: VerifiedBackup; reason: string; applied: number[]; version: number };
+  /**
+   * The backup was made; the migrations then failed (committed ones stay committed, one transaction each). `backup` is
+   * null when it, too, was found changed afterwards and withdrawn (`backupProblem` says how).
+   */
+  | { status: 'migration_failed'; step: MigrationStep; backup: VerifiedBackup | null; backupProblem?: string;
+    reason: string; applied: number[]; version: number };
 
 function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -123,31 +145,56 @@ function loadVec(db: Database): boolean {
   } catch { return false; }
 }
 
-/**
- * Hold the published backup and check it holds the bytes that were checked (review R4-01). Returns the descriptor,
- * which the caller closes; `stillNamed` says whether the published name still names this same file.
- */
-function holdVerified(backup: VerifiedBackup): { fd: number; stillNamed(): boolean } {
+/** The published file, held open by the sequence from just after publication until it closes. */
+interface HeldBackup {
+  fd: number;
+  /**
+   * Throws unless the published name still names the held file (a file renamed over it, or put in its place, fails)
+   * and all of that file, re-read through the descriptor, has the digest and size that were checked (round 6, review
+   * R5-01: an in-place rewrite keeping size and times fails too; identity and times are no evidence of bytes).
+   */
+  confirm(when: string): void;
+}
+
+function holdPublished(backup: VerifiedBackup, identity: FileIdentity): HeldBackup {
   const fd = openSync(backup.path, 'r');
   try {
-    const { sha256, bytes } = sha256OfDescriptor(fd);
-    if (sha256 !== backup.sha256 || bytes !== backup.sizeBytes) {
-      throw new Error(`the published backup ${backup.path} does not hold the bytes that were checked`);
-    }
     const held = fstatSync(fd, { bigint: true });
+    if (held.dev !== identity.dev || held.ino !== identity.ino) {
+      throw new Error(`${backup.path} is not the file this backup published`);
+    }
     return {
       fd,
-      stillNamed(): boolean {
+      confirm(when: string): void {
         let named;
-        try { named = statSync(backup.path, { bigint: true }); } catch { return false; }
-        return named.dev === held.dev && named.ino === held.ino && named.size === held.size
-          && named.mtimeNs === held.mtimeNs;
+        try { named = lstatSync(backup.path, { bigint: true }); } catch {
+          throw new Error(`the backup ${backup.path} was removed or renamed ${when}`);
+        }
+        if (named.dev !== held.dev || named.ino !== held.ino) throw new Error(`the backup ${backup.path} was replaced ${when}`);
+        const { sha256, bytes } = sha256OfDescriptor(fd);
+        if (sha256 !== backup.sha256 || bytes !== backup.sizeBytes) {
+          throw new Error(`the backup ${backup.path} does not hold the bytes that were checked ${when}`);
+        }
       },
     };
   } catch (err) {
     closeSync(fd);
     throw err;
   }
+}
+
+/** An approval this sequence wrote, and how to take it back. */
+interface Approved { identity: FileIdentity; destination: AdmittedBackupDestination }
+
+/** Withdraw this sequence's approval and its record; returns what could not be withdrawn, if anything. */
+function withdraw(db: Database, backup: VerifiedBackup, approved: Approved): string | null {
+  const left = withdrawPremigrationApproval(backup.path, approved.identity, approved.destination);
+  let record: string | null = null;
+  try {
+    const q = db.prepare(`DELETE FROM project_meta WHERE key = ? AND json_extract(value, '$.path') = ?`);
+    try { q.run(PREMIGRATION_RECORD_KEY, backup.path); } finally { q.finalize(); }
+  } catch (err) { record = `its record in the database could not be removed (${message(err)})`; }
+  return [left, record].filter(Boolean).join('; ') || null;
 }
 
 /** Run the sequence for the database at `request.dbPath`. Never throws. */
@@ -161,7 +208,7 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
   } catch (err) {
     return { status: 'refused', stage: 'open', reason: `${request.dbPath} could not be opened (${message(err)})` };
   }
-  let held: { fd: number; stillNamed(): boolean } | null = null;
+  let held: HeldBackup | null = null;
   try {
     try {
       db.exec(`PRAGMA busy_timeout = ${Math.min(BUSY_TIMEOUT, 250)}`);
@@ -186,34 +233,82 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
     }
 
     const vecLoaded = request.vecAvailable ? loadVec(db) : false;
-    let backup: VerifiedBackup;
+    let backup!: VerifiedBackup;
+    let approved: Approved | null = null;
     try {
       const made = await performBackup(db, 0, request.config, request.projectRoot, vecLoaded, true, {
         premigration: step, destination: request.destination ?? null, jobId: request.jobId,
         protectedJobIds: request.protectedJobIds, onStep: hooks.onStep,
       });
-      if (!made?.sha256) throw new Error('the backup step returned no verified file');
-      backup = { path: made.path, sizeBytes: made.sizeBytes, sha256: made.sha256 };
-      held = holdVerified(backup);
+      if (!made?.sha256 || !made.contentSha256 || !made.identity || !made.destination) {
+        throw new Error('the backup step returned no verified file');
+      }
+      backup = { path: made.path, sizeBytes: made.sizeBytes, sha256: made.sha256, contentSha256: made.contentSha256 };
+      held = holdPublished(backup, made.identity);
       hooks.onStep?.('after_backup_verified');
-      // The last point before the first change: the name the backup was published under still names the file whose
-      // bytes were just checked (a file renamed over it, or put in its place, is refused).
-      if (!held.stillNamed()) throw new Error(`the backup ${backup.path} was replaced after it was checked`);
+      // The last point before the first change: the published name still names the held file, and its bytes are the
+      // checked ones. A file that fails here was never approved or recorded, so nothing offers it for a restore; it
+      // is left where it is (it may no longer be this sequence's bytes to remove).
+      held.confirm('before the upgrade began');
+      let projectUuid: string | null = null;
+      try {
+        const q = db.prepare("SELECT value FROM project_meta WHERE key = 'project_uuid'");
+        try { projectUuid = (q.get() as { value?: string } | null)?.value ?? null; } finally { q.finalize(); }
+      } catch { /* the approval says null */ }
+      const approvedAt = new Date().toISOString();
+      approved = {
+        identity: writePremigrationApproval(backup.path, {
+          kind: 'sams-premigration-approval', format: 1, file: basename(backup.path), size_bytes: backup.sizeBytes,
+          sha256: backup.sha256, content_sha256: backup.contentSha256, from_version: step.fromVersion,
+          to_version: step.toVersion, project_uuid: projectUuid, approved_at: approvedAt,
+        }, made.destination),
+        destination: made.destination,
+      };
+      // Inside the database too, so the backup can be found without a debug log. It binds nothing: the sequence
+      // backs up and migrates the same open file under one lock. A database that cannot take this write could not
+      // take the migration either, so a failed write fails the job (and withdraws the approval).
+      const q = db.prepare(`INSERT INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now'))
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, modified_at = excluded.modified_at`);
+      try {
+        q.run(PREMIGRATION_RECORD_KEY, JSON.stringify({
+          path: backup.path, from_version: step.fromVersion, to_version: step.toVersion, created_at: approvedAt,
+          size_bytes: backup.sizeBytes, sha256: backup.sha256, content_sha256: backup.contentSha256,
+          approval: premigrationApprovalPath(backup.path),
+        }));
+      } finally { q.finalize(); }
     } catch (err) {
-      return { status: 'backup_failed', step, reason: message(err) };
+      const left = approved ? withdraw(db, backup, approved) : null;
+      return { status: 'backup_failed', step, reason: message(err) + (left ? `; ${left}` : '') };
     }
 
     let applied: number[];
     let version: number;
+    let failure: unknown = null;
     try {
       applyConnectionPragmas(db);
       const { migrationResult } = runProjectMigrations(db, { vecLoaded, dbPath: request.dbPath });
       applied = migrationResult.applied;
       version = migrationResult.current_version;
     } catch (err) {
+      failure = err;
       const result = err instanceof ProjectMigrationError ? err.migrationResult : null;
-      return { status: 'migration_failed', step, backup, reason: message(err),
-        applied: result?.applied ?? [], version: result?.current_version ?? step.fromVersion };
+      applied = result?.applied ?? [];
+      version = result?.current_version ?? step.fromVersion;
+    }
+    hooks.onStep?.('after_migrations');
+    // Round 6 (review R5-01): the backup is a valid rollback only if it still has its checked bytes now, after the
+    // last migration committed (or failed). If not, its approval and record are withdrawn and it is not reported.
+    let changed: string | null = null;
+    try { held!.confirm('during the upgrade'); } catch (err) { changed = message(err); }
+    if (changed !== null) {
+      const left = withdraw(db, backup, approved!);
+      changed = `${changed}; it is not offered for restore${left ? ` (${left})` : ''}`;
+      samsDebug.warn('backup', 'Pre-migration backup changed during the upgrade; approval withdrawn', {
+        dbPath: request.dbPath, backup: backup.path, reason: changed });
+    }
+    if (failure !== null) {
+      return { status: 'migration_failed', step, backup: changed === null ? backup : null,
+        ...(changed === null ? {} : { backupProblem: changed }), reason: message(failure), applied, version };
     }
     // From here the database is upgraded: nothing below changes that outcome.
     let foreignKeys = false;
@@ -222,6 +317,9 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
       try { foreignKeys = (fk.get() as { foreign_keys?: number } | null)?.foreign_keys === 1; } finally { fk.finalize(); }
     } catch (err) {
       samsDebug.warn('backup', 'Foreign-key setting not read after the upgrade', { error: message(err) });
+    }
+    if (changed !== null) {
+      return { status: 'upgraded_without_backup', step, reason: changed, applied, version, foreignKeys };
     }
 
     let pruned: string[] = [];
@@ -244,11 +342,13 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
 }
 
 /**
- * Keep the newest `keep` pre-migration backups in the folder and remove older ones, after a successful migration.
- * Asynchronous file operations only. Resolves to the removed names; a failed listing or removal is logged and the
- * file kept. Never removed: the backup this sequence took (`protect`), a name this build cannot date, and any written
- * in the last day ({@link PREMIGRATION_PRUNE_MIN_AGE_MS}). With an admitted destination, nothing is removed unless the
- * folder still resolves where it did when it was admitted.
+ * Keep the newest `keep` approved pre-migration backups in the folder and remove older approved ones, each with its
+ * approval, after a successful migration. Asynchronous file operations only. Resolves to the removed names; a failed
+ * listing or removal is logged and the file kept. Never removed: the backup this sequence took (`protect`), a name
+ * this build cannot date, any written in the last day ({@link PREMIGRATION_PRUNE_MIN_AGE_MS}), and any without an
+ * approval (round 6): such a file is no recovery point and does not count toward `keep`, so failed attempts never
+ * crowd out real ones; it is left for the user to inspect and remove. With an admitted destination, nothing is
+ * removed unless the folder still resolves where it did when it was admitted.
  */
 export async function prunePremigrationBackups(backupDir: string, keep: number = PREMIGRATION_BACKUPS_KEPT,
   protect?: string, now: number = Date.now(), destination: AdmittedBackupDestination | null = null): Promise<string[]> {
@@ -258,13 +358,21 @@ export async function prunePremigrationBackups(backupDir: string, keep: number =
   try { names = await readdir(backupDir); } catch { return []; }
   // Oldest first by the time in the name; a name this build cannot date is never removed (review D-10), nor the
   // backup this sequence just took, whatever its name dates it to (a clock set back; review R2-05).
-  const backups = sortBackupNames(names.filter(name => name.startsWith(PREMIGRATION_BACKUP_PREFIX)));
+  const present = new Set(names);
+  const backups = sortBackupNames(names.filter(name => name.startsWith(PREMIGRATION_BACKUP_PREFIX)
+    && !name.endsWith(PREMIGRATION_APPROVAL_SUFFIX) && present.has(name + PREMIGRATION_APPROVAL_SUFFIX)));
   const removed: string[] = [];
   for (const name of backups.slice(0, Math.max(0, backups.length - keep))) {
     const path = join(backupDir, name);
     if (protect && samePath(resolve(path), resolve(protect))) continue;
-    try { if (now - (await stat(path)).mtimeMs < PREMIGRATION_PRUNE_MIN_AGE_MS) continue; } catch { continue; }
     try {
+      const s = await stat(path);
+      if (!s.isFile() || now - s.mtimeMs < PREMIGRATION_PRUNE_MIN_AGE_MS) continue;
+    } catch { continue; }
+    try {
+      if (destination) assertBackupDestination(destination, backupDir, 'removed');
+      // The approval first: a backup is never left offered without its file, only (briefly) its file without one.
+      await unlink(premigrationApprovalPath(path));
       if (destination) assertBackupDestination(destination, backupDir, 'removed');
       await unlink(path);
       removed.push(name);

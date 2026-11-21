@@ -172,7 +172,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
         }
         let refusal: SAMSError;
         if (outcome.kind === 'migration_failed') {
-          refusal = upgradeFailedRefusal(projectDb, outcome.step ?? migration, outcome.backupPath ?? '(see the backup folder)', outcome.reason);
+          refusal = upgradeFailedRefusal(projectDb, outcome.step ?? migration, outcome.backupPath ?? null, outcome.reason);
         } else if (outcome.kind === 'refused') {
           refusal = upgradeRefusedRefusal(projectDb, migration, outcome.reason);
         } else {
@@ -188,7 +188,11 @@ export async function setup(context: Context, options: SetupOptions = {}) {
         outage.refuseUnbackedMigration(refusal.message);
         return activation.cleanup;
       }
-      if (outcome.upgraded) {
+      if (outcome.upgraded && 'withdrawn' in outcome) {
+        // Round 6 (review R5-01): upgraded, but its backup changed during the upgrade; it is not offered as a rollback.
+        sink('premigration-backup-withdrawn', { reason: outcome.withdrawn, ...outcome.step, applied: outcome.applied,
+          version: outcome.version });
+      } else if (outcome.upgraded) {
         sink('premigration-backup', { path: outcome.path, sizeBytes: outcome.sizeBytes, sha256: outcome.sha256,
           ...outcome.step, applied: outcome.applied, version: outcome.version });
       }

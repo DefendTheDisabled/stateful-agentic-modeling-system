@@ -21,7 +21,7 @@
 import { Database } from 'bun:sqlite';
 import { statSync } from 'node:fs';
 import { SAMSError } from '../errors.js';
-import { getMigrationManifest } from './migrations.js';
+import { assertPostCp068RoleInvariant, assertPostV10SchemaInvariants, getMigrationManifest } from './migrations.js';
 import { stampManifestProblem } from './stamp-check.js';
 import {
   CP104_HISTORY_WRITE_ID_MIGRATION_NAME, CP104_HISTORY_WRITE_ID_MIGRATION_VERSION, SESSION_INDEX_DIRECTORIES_MIGRATION_NAME,
@@ -148,7 +148,32 @@ export function notUpgradedError(dbPath: string, step: MigrationStep): SAMSError
  */
 export function assertNoUnbackedUpgrade(db: Database, dbPath: string): MigrationPlan {
   const plan = migrationPlan(db);
+  if (plan.kind === 'current') {
+    // Round 6 (review R5-S1): a file stamped at this build's schema must have its shape too, checked here, read-only,
+    // before the caller's pragmas write (the runner repeats these checks after its run, as before).
+    const shape = currentShapeProblem(db);
+    if (shape) {
+      throw new SAMSError('SAMS_SCHEMA_CONFLICT', `${dbPath || 'the database'} is stamped at this SAMS build's schema, `
+        + `but ${shape}. Nothing was changed. Restore a backup SAMS made, or ask for help with this file.`);
+    }
+  }
   if (plan.kind !== 'upgrade') return plan;
   if (!dbPath || dbPath === ':memory:') return plan;
   throw notUpgradedError(dbPath, plan.step);
+}
+
+/**
+ * Why a database stamped at this build's schema does not have that schema's enduring shape, or null: the runner's own
+ * read-only post-version checks (CP-053 state_entries columns, CP-068 role constraint), as the cross-project opener
+ * runs them before its pragmas. Rebuildable index tables are not required here (startup re-creates them).
+ */
+export function currentShapeProblem(db: Database): string | null {
+  const tip = getMigrationManifest().at(-1)!.version;
+  try {
+    assertPostV10SchemaInvariants(db, tip);
+    assertPostCp068RoleInvariant(db, tip);
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
 }

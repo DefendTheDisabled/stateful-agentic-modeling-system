@@ -118,6 +118,9 @@ export async function runBackupJob(input: BackupJobInput, hooks: BackupJobHooks 
     result.upgrade = outcome;
     if (outcome.status === 'upgraded') {
       result.project = { status: 'created', path: outcome.backup.path, sizeBytes: outcome.backup.sizeBytes };
+    } else if (outcome.status === 'upgraded_without_backup') {
+      // Upgraded (the job's outcome), with no backup to offer (round 6): reported through `upgrade`, not a failure.
+      result.project = { status: 'failed', error: outcome.reason };
     } else if (outcome.status === 'not_needed') {
       result.project = { status: 'skipped' };
     } else {

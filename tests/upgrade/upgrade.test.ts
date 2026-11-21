@@ -91,8 +91,9 @@ function placeFixture(w: World, meta: FixtureMeta): void {
   writeFileSync(w.dbPath, database);
 }
 
+// The backups themselves (round 6 puts an approval beside each confirmed one; see premigrationBackupProblems).
 const premigrationFiles = (w: World) => existsSync(w.backups)
-  ? readdirSync(w.backups).filter(name => name.startsWith('sams-premigration-')) : [];
+  ? readdirSync(w.backups).filter(name => name.startsWith('sams-premigration-') && !name.endsWith('.approval.json')) : [];
 
 /**
  * The pre-migration backup check, as a list of problems (empty when it holds): exactly one backup for this step, a
@@ -103,6 +104,12 @@ function premigrationBackupProblems(w: World, meta: FixtureMeta, before: Preserv
   const expected = new RegExp(`^sams-premigration-\\d{8}T\\d{9}Z-v${meta.schema}-v${tip}-[a-z0-9]{6}\\.db(\\.br)?$`);
   if (files.length !== 1 || !expected.test(files[0]!)) return [`expected one pre-migration backup for ${meta.schema} -> ${tip}, found [${files.join(', ')}]`];
   const file = join(w.backups, files[0]!);
+  // Round 6: a recovery point only with its approval beside it, which names the file and its digest.
+  if (!existsSync(file + '.approval.json')) return [`no approval beside ${files[0]}`];
+  const approval = JSON.parse(readFileSync(file + '.approval.json', 'utf8')) as { file?: string; sha256?: string };
+  if (approval.file !== files[0] || approval.sha256 !== createHash('sha256').update(readFileSync(file)).digest('hex')) {
+    return [`the approval beside ${files[0]} does not name it and its bytes`];
+  }
   const plain = join(w.root, 'premigration-inspect.db');
   writeFileSync(plain, file.endsWith('.br') ? brotliDecompressSync(readFileSync(file)) : readFileSync(file));
   const copy = open(plain);
@@ -217,6 +224,8 @@ describe('the pre-migration backup is a working recovery point', () => {
     stale.close();
     mkdirSync(second.backups, { recursive: true });
     copyFileSync(join(first.backups, backup!), join(second.backups, backup!));
+    // With its approval (round 6): a pre-migration backup moved without one is not restored.
+    copyFileSync(join(first.backups, backup! + '.approval.json'), join(second.backups, backup! + '.approval.json'));
     const restore = Bun.spawnSync([process.execPath, '--no-env-file', resolve(import.meta.dir, '../../scripts/restore-backup.ts'),
       '--project', second.project, '--backup-dir', second.backups, '--backup', backup!, '--confirm-closed', '--no-safety-copy'],
     { env: second.environment, stdout: 'pipe', stderr: 'pipe' });

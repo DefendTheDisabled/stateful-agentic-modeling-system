@@ -50,7 +50,7 @@ import {
   loadExtensions,
 } from '../src/core/database.js';
 import { runMigrations, getMigrationManifest } from '../src/core/migrations.js';
-import { migrationPlan, type MigrationPlan } from '../src/core/migration-gate.js';
+import { currentShapeProblem, migrationPlan, type MigrationPlan } from '../src/core/migration-gate.js';
 import { premigrationBackupConfig } from '../src/lifecycle/premigration-backup.js';
 import { upgradeWithBackup } from '../src/lifecycle/premigration-upgrade.js';
 import { runCoverageAction, type CoverageAction } from '../src/lifecycle/coverage-maintenance-job.js';
@@ -333,6 +333,15 @@ try {
         closeDb();
         process.exit(0);
         break;
+      case 'upgraded_without_backup':
+        // Round 6 (review R5-01): the migration succeeded, but its backup changed during it and was withdrawn.
+        console.error(`WARNING: no pre-migration backup is offered for this upgrade: ${outcome.reason}`);
+        console.log(outcome.applied.length === 0 ? 'result: noop' : 'result: applied');
+        if (outcome.applied.length > 0) console.log(`  applied (ordered): [${outcome.applied.join(', ')}]`);
+        console.log(`  current version (from database): ${outcome.version}`);
+        closeDb();
+        process.exit(outcome.foreignKeys ? 0 : 1);
+        break;
       case 'not_needed':
         console.log('result: noop');
         console.log('  the database needed no migration once it was locked (it was upgraded meanwhile)');
@@ -346,7 +355,8 @@ try {
         fail(`pre-migration backup failed; nothing was migrated: ${outcome.reason}`);
         break;
       case 'migration_failed':
-        console.log(`pre-migration backup: ${outcome.backup.path}`);
+        if (outcome.backup) console.log(`pre-migration backup: ${outcome.backup.path}`);
+        else console.error(`WARNING: no pre-migration backup is offered for this upgrade: ${outcome.backupProblem}`);
         console.error('result: fail');
         console.error(`  committed this invocation: [${outcome.applied.join(', ')}]`);
         console.error(`  current version (from database): ${outcome.version}`);
@@ -356,7 +366,10 @@ try {
     }
   }
 
-  // At this build's schema: the runner applies nothing and keeps its post-version invariant checks.
+  // At this build's schema: the runner applies nothing and keeps its post-version invariant checks. Its read-only
+  // shape checks first (round 6, review R5-S1): a malformed file stamped current is refused before the pragmas write.
+  const shape = currentShapeProblem(db);
+  if (shape) fail(`${target} is stamped at this build's schema, but ${shape}. Nothing was changed.`);
   applyConnectionPragmas(db);
   const result = runMigrations(db);
 

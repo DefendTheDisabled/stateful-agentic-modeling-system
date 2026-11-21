@@ -83,9 +83,12 @@ describe('performBackup with the premigration option', () => {
     expect(copy.query("SELECT content FROM state_entries WHERE entry_id = 'item-d:1'").get()).toEqual({ content: 'A made-up entry.' });
 
     const meta = (key: string) => (db.query('SELECT value FROM project_meta WHERE key = ?').get(key) as { value: string } | null)?.value ?? null;
-    expect(JSON.parse(meta('last_premigration_backup')!)).toMatchObject({ path: result!.path, from_version: 22, to_version: tip,
-      sha256: createHash('sha256').update(readFileSync(result!.path)).digest('hex') });
+    // Round 6 (review R5-01): the backup alone is no recovery point. Only the backup-and-upgrade sequence, once it has
+    // re-read the published file, approves it and records it; this direct call does neither.
+    expect(meta('last_premigration_backup')).toBeNull();
+    expect(existsSync(result!.path + '.approval.json')).toBe(false);
     expect(result!.sha256).toBe(createHash('sha256').update(readFileSync(result!.path)).digest('hex'));
+    expect(result!.contentSha256).toBe(createHash('sha256').update(readFileSync(plain)).digest('hex'));
     expect(meta('last_backup_at')).toBeNull();
     expect(meta('last_backup_change_counter')).toBe('4');
     // No rotation by this backup; the periodic rotation never removes it.
@@ -301,35 +304,46 @@ describe('prunePremigrationBackups', () => {
   const names = ['20260101T000000000Z-v20-v21', '20260201T000000000Z-v21-v22', '20260301T000000000Z-v22-v23',
     '20260401T000000000Z-v23-v24', '20260501T000000000Z-v24-v25'].map(stem => `sams-premigration-${stem}-abc123.db.br`);
 
-  test('keeps the newest three and touches nothing else, nor a name it cannot date', async () => {
+  // An approved backup: the file and its approval beside it (round 6). Prune looks only for the approval's presence.
+  const place = (dir: string, name: string) => {
+    writeFileSync(join(dir, name), '');
+    writeFileSync(join(dir, name + '.approval.json'), '{}');
+  };
+  const withApprovals = (list: readonly string[]) => list.flatMap(name => [name, name + '.approval.json']);
+
+  test('keeps the newest three approved ones, each removed with its approval; touches nothing else, nor an undatable or unapproved file', async () => {
     const dir = createIsolatedTestDir('pmb-prune');
     const others = ['sams-backup-000001-20260101.db', 'notes.txt', 'sams-premigration-copied-by-hand.db'];
-    for (const name of [...names, ...others]) writeFileSync(join(dir, name), '');
+    // Round 6: files whose check failed have no approval. Older and newer than the rest, they are never removed and
+    // never take one of the three places.
+    const unapproved = ['sams-premigration-20251201T000000000Z-v19-v20-failed.db', 'sams-premigration-20260601T000000000Z-v25-v26-failed.db'];
+    for (const name of names) place(dir, name);
+    for (const name of [...others, ...unapproved]) writeFileSync(join(dir, name), '');
     expect(await prunePremigrationBackups(dir, 3, undefined, later())).toEqual(names.slice(0, 2));
-    expect(readdirSync(dir).sort()).toEqual([...names.slice(2), ...others].sort());
+    expect(readdirSync(dir).sort()).toEqual([...withApprovals(names.slice(2)), ...others, ...unapproved].sort());
     // The backup this start took is never removed, even when its name sorts oldest (a clock set back; review R2-05).
     const early = 'sams-premigration-20250101T000000000Z-v25-v26-zzzzzz.db';
-    writeFileSync(join(dir, early), '');
+    place(dir, early);
     expect(await prunePremigrationBackups(dir, 3, join(dir, early), later())).toEqual([]);
     expect(existsSync(join(dir, early))).toBe(true);
   });
 
   test('removes nothing from an admitted folder that now leads elsewhere (review R4-04); the same folder unchanged prunes', async () => {
     const dir = createIsolatedTestDir('pmb-prune-destination');
-    for (const name of names) writeFileSync(join(dir, name), '');
+    for (const name of names) place(dir, name);
     const admitted = admittedBackupDestination(dir);
     await expect(prunePremigrationBackups(dir, 3, undefined, later(), { ...admitted, resolved: `${admitted.resolved}-elsewhere` }))
       .rejects.toThrow(/now leads to .*nothing was removed/);
-    expect(readdirSync(dir)).toHaveLength(names.length);
+    expect(readdirSync(dir)).toHaveLength(2 * names.length);
     // Confusable negative: the folder as admitted.
     expect(await prunePremigrationBackups(dir, 3, undefined, later(), admitted)).toEqual(names.slice(0, 2));
   });
 
   test('never removes one written in the last day, which another process may rely on; an older one goes', async () => {
     const dir = createIsolatedTestDir('pmb-prune-recent');
-    for (const name of names) writeFileSync(join(dir, name), '');
+    for (const name of names) place(dir, name);
     expect(await prunePremigrationBackups(dir)).toEqual([]);
-    expect(readdirSync(dir).filter(name => name.startsWith('sams-premigration-'))).toHaveLength(5);
+    expect(readdirSync(dir).filter(name => name.startsWith('sams-premigration-') && !name.endsWith('.approval.json'))).toHaveLength(5);
     expect(await prunePremigrationBackups(dir, 3, undefined, later())).toEqual(names.slice(0, 2));
   });
 });
