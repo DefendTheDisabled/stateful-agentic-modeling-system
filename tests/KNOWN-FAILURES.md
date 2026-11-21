@@ -36,7 +36,7 @@ Each of these has a time limit or a timing bound that heavy load (several test s
 |---|---|---|
 | `tests/integration/agent-identity-cli.test.ts` (several tests) | test timeout | Pass; the file takes about 7 minutes |
 | `tests/integration/embedding-broker-lifecycle-process.test.ts`, "served frames are COUNTED" | test timeout | Pass (40 of 40), about 105 seconds |
-| `tests/integration/embedding-broker-lifecycle-process.test.ts`, "CENSUS: a live supervisor at its cap survives 20 repair-capable clients > DECISIVE" | ENOENT reading a client's result file: one of the 20 client processes had not finished | Pass, about 10 seconds |
+| `tests/integration/embedding-broker-lifecycle-process.test.ts`, "CENSUS: a live supervisor at its cap survives 20 repair-capable clients > DECISIVE" | ENOENT reading a client's result file: after all 20 client processes had exited, one had written no result | Pass, about 10 seconds |
 | `tests/session/cp086-busy-writes.test.ts`, "Opus recheck M1: a give-up at the default pass size releases its claims in one statement" | the measured event-loop gap exceeds its 300 ms bound (483 ms seen; the defect it guards took about 7,300 ms) | Pass |
 | `tests/migration/cp107-boot-indexes-cli.test.ts`, "real readonly CIM inspection returns structured evidence, never command line fields" | `inspectBootServices` not ok: its Windows process query has 15 seconds | Pass, about 1.4 seconds |
 

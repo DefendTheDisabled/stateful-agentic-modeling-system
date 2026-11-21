@@ -99,8 +99,8 @@ test('N2 no-model v2 setup creates no recovery runtime, GPU probe, broker or chi
     await cleanup();
     expect(owlCorpusStatus(state.db)).toMatchObject({ projects: 0 });
   } finally {
-    await cleanup?.(); spawn.mockRestore(); sync.mockRestore(); broker.mockRestore(); cuda.mockRestore(); vulkan.mockRestore();
-    restoreModels();
+    try { await cleanup?.(); spawn.mockRestore(); sync.mockRestore(); broker.mockRestore(); cuda.mockRestore(); vulkan.mockRestore(); }
+    finally { restoreModels(); }
   }
 });
 

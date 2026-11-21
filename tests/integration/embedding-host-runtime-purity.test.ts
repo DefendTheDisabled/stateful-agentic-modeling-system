@@ -76,12 +76,14 @@ const DENY_NETWORK = [
   'globalThis.fetch = async (input) => { throw new Error("census child: network denied: " + String((input && input.url) || input)); };',
 ];
 
-/** The run's shared model cache, as relative names and sizes. A census child must leave it as it found it. */
+/** The run's shared model cache, as relative names and sizes; a missing folder is empty. A census child must leave it
+ *  as it found it. (A child may still load model files staged there; it may not fetch or write any.) */
 function modelCache(): string[] {
   const root = join(getCurrentIsolationLayout().xdgCacheHome, 'sams', 'models'), out: string[] = [];
   const walk = (dir: string): void => {
     let entries;
-    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    try { entries = readdirSync(dir, { withFileTypes: true }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
     for (const entry of entries) {
       const path = join(dir, entry.name);
       if (entry.isDirectory()) { out.push(`${relative(root, path)}/`); walk(path); }

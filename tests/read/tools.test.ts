@@ -666,6 +666,21 @@ describe('CP-070: getState quarantine and the validation_findings_api plan', () 
     expect(qDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM validation_findings').get()!.c).toBe(1);
   });
 
+  test('a replacing finding counts one row', () => {
+    insertFinding('?', ['VF-REP', 'active-1', 'ses-cp070', 'factual_error', 'low', 'open']);
+    const again = executeSamsSQL(qDb, qDb, {
+      query: `INSERT OR REPLACE INTO validation_findings_api (finding_id, entry_id, session_id, finding_type, severity, disposition)
+              VALUES (?, ?, ?, ?, ?, ?)`,
+      params: ['VF-REP', 'active-1', 'ses-cp070', 'logic_gap', 'low', 'open'],
+      mode: 'write',
+      write_tables: ['validation_findings_api'],
+      reason: 'CP-070 validation-view test',
+    });
+    expect(again.row_count).toBe(1);
+    expect(auditedRows(again.write_audit_id)).toBe(1);
+    expect(qDb.query<{ t: string }, []>("SELECT group_concat(finding_type) AS t FROM validation_findings").get()!.t).toBe('logic_gap');
+  });
+
   // A finding ID can exceed JavaScript's exact integers (it is a signed 64-bit rowid), and at the largest
   // rowid SQLite picks an unused one below it: counting rows by ID would miss the new finding in both cases.
   for (const existing of ['9007199254740995', '9223372036854775807']) {
