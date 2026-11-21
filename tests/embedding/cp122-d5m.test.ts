@@ -20,4 +20,4 @@ test.skipIf(process.platform !== 'win32' || recording)('D5m frozen 06ad77ce work
 test.skipIf(process.platform !== 'win32' || recording)('S2 selection-bearing D5m retains frozen bytes plus only the asserted warm q256 pair and 325/262 timing', () => check(false, 'selection'), 20_000);
 test.skipIf(process.platform !== 'win32' || recording)('S2 wrong/prefix device name refuses before READY', () => check(false, 'selection-name'), 20_000);
 // Explicit one-time capture entry only; ordinary/Full runs never regenerate the base observation.
-test.skipIf(process.platform !== 'win32' || !recording)('D5m record base', () => check(true), 20_000);
+test.skipIf(process.platform !== 'win32' || !recording)('D5m record base (maintainers\' one-time capture entry only; skipped in every ordinary run)', () => check(true), 20_000);

@@ -105,6 +105,15 @@ const REFS_PRESENT = existsSync(REF_A) && existsSync(REF_B) && existsSync(DIGEST
 const A1_BLOCKED_BY_SPAWN = false;
 
 const RUNNABLE = MODEL_CACHE_AVAILABLE && REFS_PRESENT && !A1_BLOCKED_BY_SPAWN;
+// Said at load, so a run that selects only a gated case (-t) still prints why it skipped.
+if (!RUNNABLE) {
+  const why = A1_BLOCKED_BY_SPAWN
+    ? 'Bun.spawn does not return inside the CP-064 supervised test process (evidence §11). '
+      + 'A1 has NEVER reached a parity verdict and falsifies nothing about F1.'
+    : `modelCache=${MODEL_CACHE_AVAILABLE} refs=${REFS_PRESENT}`;
+  // eslint-disable-next-line no-console
+  console.warn(`[cp063] A1 NOT RUN — ${why}`);
+}
 
 /** Base64 of the raw Float32 bytes — the oracle's convention, so comparison is bitwise. */
 const b64 = (v: Float32Array): string => Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('base64');
@@ -158,14 +167,6 @@ beforeAll(() => {
 
 describe('CP-063 A1 — attribution preconditions', () => {
   test('ANNOUNCES why A1 did not run — an unrun blocking case, never a silent skip', () => {
-    if (!RUNNABLE) {
-      const why = A1_BLOCKED_BY_SPAWN
-        ? 'Bun.spawn does not return inside the CP-064 supervised test process (evidence §11). '
-          + 'A1 has NEVER reached a parity verdict and falsifies nothing about F1.'
-        : `modelCache=${MODEL_CACHE_AVAILABLE} refs=${REFS_PRESENT}`;
-      // eslint-disable-next-line no-console
-      console.warn(`[cp063] A1 NOT RUN — ${why}`);
-    }
     // Assert the guard LOGIC, so this arm stays honest whichever way the flag is set and a
     // reader can see from the assertion record why A1 did or did not run.
     expect(RUNNABLE).toBe(MODEL_CACHE_AVAILABLE && REFS_PRESENT && !A1_BLOCKED_BY_SPAWN);

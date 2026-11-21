@@ -2,6 +2,8 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { SystemInstructionHandler } from '../../../src/plugin/system-instructions.js';
 import { CONFIG_DEFAULTS } from '../../../src/plugin/config.js';
 import { samsControl, skipWithout } from '../../fixtures/external-material.js';
@@ -24,8 +26,8 @@ if (!noOracle) {
     throw new Error('N2 instruction oracle requires the exact clean N+2.1 control');
 }
 const BuildNInstructions = noOracle ? null
-  : (await import(`file:///${buildN}/src/plugin/system-instructions.ts`)).SystemInstructionHandler;
-const BUILD_N_DEFAULTS = noOracle ? CONFIG_DEFAULTS : (await import(`file:///${buildN}/src/plugin/config.ts`)).CONFIG_DEFAULTS;
+  : (await import(pathToFileURL(join(buildN, 'src/plugin/system-instructions.ts')).href)).SystemInstructionHandler;
+const BUILD_N_DEFAULTS = noOracle ? CONFIG_DEFAULTS : (await import(pathToFileURL(join(buildN, 'src/plugin/config.ts')).href)).CONFIG_DEFAULTS;
 
 // Independent literals protect the fact wording, delimiters, and block order.
 const PENDING = '\n\n## Pending compact_summary Generation\n\n'
@@ -113,7 +115,8 @@ describe('P2-T9 instruction composition and retained N+2.1 oracle', () => {
       const stable = split.getStableInstructions(fixture.agent, fixture.subagent, SESSION_ID);
       const facts = split.getSessionStartFacts(fixture.agent, SESSION_ID);
       if (fixture.name === 'excluded') {
-        expect(stable).toBeNull(); expect(facts).toBeNull();
+        // With or without the oracle, an excluded agent gets no instructions from any getter.
+        expect(combined).toBeNull(); expect(stable).toBeNull(); expect(facts).toBeNull();
         return;
       }
       const managerFacts = fixture.name === 'manager';

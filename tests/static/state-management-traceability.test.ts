@@ -1903,7 +1903,7 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     expect(validateFinalizationEvidence(concrete, fixture.rows, malformedArtifact)).toContain('invalid-artifact-json:artifact-t14-closeout-rehearsal');
   });
 
-  test.skipIf(noParent)('binds immutable PreSync sources through an RFC8785 projection digest and rejects continuity mutation', () => {
+  test('binds immutable PreSync sources through an RFC8785 projection digest and rejects continuity mutation', () => {
     expect(buildPreSyncProjection(fixture)).toEqual(fixture.preSyncProjection);
     expect(fixture.preSyncProjectionContract).toMatchObject({
       projectionField: 'preSyncProjection',
@@ -1926,10 +1926,13 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     const storedReceiptDigest = canonicalSha256(fixture.preSyncProjection);
     expect(storedReceiptDigest).toBe('804b1f2fb077b754996c40e875cf532167f9d2449a491a383949c8be6e45673b');
     expect(JSON.stringify(fixture.preSyncProjection)).not.toContain('acceptedPartitionCommitBoundaries');
-    const receiptBytes = readFileSync(localQualifiedPath(fixture.preSyncEvidenceContract.path));
-    expect(createHash('sha256').update(receiptBytes).digest('hex')).toBe('02a69cf627b65d58ceda5f497f92f449dae53bbc7553b1279fca067b1b4af2c4');
-    const receipt = JSON.parse(receiptBytes.toString('utf8')) as { immutableProjectionSha256: string };
-    expect(receipt.immutableProjectionSha256).toBe(storedReceiptDigest);
+    // The stored PreSync receipt is evidence in the private parent; only this comparison needs it.
+    if (!noParent) {
+      const receiptBytes = readFileSync(localQualifiedPath(fixture.preSyncEvidenceContract.path));
+      expect(createHash('sha256').update(receiptBytes).digest('hex')).toBe('02a69cf627b65d58ceda5f497f92f449dae53bbc7553b1279fca067b1b4af2c4');
+      const receipt = JSON.parse(receiptBytes.toString('utf8')) as { immutableProjectionSha256: string };
+      expect(receipt.immutableProjectionSha256).toBe(storedReceiptDigest);
+    }
     expect((fixture.preSyncProjection.activeSurfaceScannerBinding as Record<string, unknown>)).toEqual(buildActiveSurfaceScannerBinding(fixture));
     expect((fixture.preSyncProjection.activeSurfaceScannerBinding as Record<string, unknown>).surfaceCount).toBe(117);
     expect((fixture.preSyncProjection.authority as Record<string, unknown>).cpLifecycle).toEqual(fixture.authoritative.cpLifecycle);

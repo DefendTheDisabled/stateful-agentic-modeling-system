@@ -2,6 +2,7 @@ import { afterEach, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { setup } from '../../../src/host/v2/server.js';
 import { configuredModelAbsence } from '../../../src/host/v2/model-availability.js';
 import * as production from '../../../src/embedding/broker/production.js';
@@ -333,7 +334,7 @@ test.skipIf(skipWithout(CONTROL, import.meta.path, 'the N+2.1 field-build federa
   const head = Bun.spawnSync(['git', '-C', buildN, 'rev-parse', 'HEAD'], { stdout: 'pipe', stderr: 'pipe' });
   expect(head.exitCode).toBe(0); expect(head.stdout.toString().trim()).toBe('47085defa304d9b8f5637343e95e0b2be3f41728');
   expect(Bun.spawnSync(['git', '-C', buildN, 'diff', '--quiet', 'HEAD', '--'], { stdout: 'pipe', stderr: 'pipe' }).exitCode).toBe(0);
-  const source = new URL(`file:///${buildN}/src/core/federation.ts`).href;
+  const source = pathToFileURL(join(buildN, 'src/core/federation.ts')).href;
   const newer = await import(source);
   const f = fixture('packet-b-build-n-federation'), db: Database = newer.openFederation(f.root);
   newer.registerProject(db, 'fixture-project', f.directory, 'fixture-project');

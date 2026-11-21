@@ -1,7 +1,7 @@
 /** Author: Partner-GPT 2026-11-05T07:10:08-06:00 — S2: preserve available v1 instructions; do not advertise absent packet resources. */
 import { expect, spyOn, test } from 'bun:test';
 import * as fs from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { createTestDb, seedProjectMeta } from '../../fixtures/test-helpers.js';
 import { samsControl, skipWithout } from '../../fixtures/external-material.js';
@@ -15,7 +15,7 @@ const field = CONTROL.root?.replaceAll('\\', '/') ?? '';
 if (!skip && (Bun.spawnSync(['git', '-C', field, 'rev-parse', 'HEAD']).stdout.toString().trim() !== '47085defa304d9b8f5637343e95e0b2be3f41728'
   || Bun.spawnSync(['git', '-C', field, 'diff', '--quiet', 'HEAD', '--']).exitCode !== 0))
   throw new Error('S2 preservation requires the independent clean 47085def field control');
-const control = skip ? null : await import(`file:///${field}/src/read/embedding-status.ts`);
+const control = skip ? null : await import(pathToFileURL(join(field, 'src/read/embedding-status.ts')).href);
 
 test('packet-f2 S2: present resources retain output; absent resources emit no audit command or guide path', () => {
   const audit = fileURLToPath(new URL('../../../scripts/vector-audit.ts', import.meta.url));
