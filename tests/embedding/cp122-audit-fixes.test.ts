@@ -92,8 +92,9 @@ test('R2-S1 a slightly future live claim is not stolen; beyond 5000 ms forward s
     expect(contenders.filter(Boolean)).toHaveLength(ahead <= 5000 ? 0 : 1);
   }
 });
-test('R2-C3 Linux remembered capability uses enabled AND admitted tiers: below 9836 with absent files is ineligible', async () => {
-  for (const totalMiB of [2330, 6274, 8192, 9835, 9836]) {
+// Release item B (CP-122 D4) admits the Linux 4B and 0.6B, so the smallest enabled-and-admitted need is now 2,330 MiB.
+test('R2-C3 Linux remembered capability uses enabled AND admitted tiers: below 2330 with absent files is ineligible', async () => {
+  for (const totalMiB of [1024, 2329, 2330, 6274, 9836]) {
     const r = rig(); unlinkSync(join(r.modelsRoot, 'backend'));
     const facts = { ...r.facts, platform: 'linux', record: { state: 'ok', value: {
       schema: GPU_DETECTION_SCHEMA, machineId: MACHINE, measuredAtMs: 1, measuredBootId: NEXT, measuredBuild: 'b11811',
@@ -101,7 +102,7 @@ test('R2-C3 Linux remembered capability uses enabled AND admitted tiers: below 9
     } } };
     expect(await measureCudaGpu({ ...r.options, platform: 'linux', facts,
       probe: async () => { throw new Error('absent artifacts must never reach a probe'); } }))
-      .toMatchObject({ outcome: totalMiB < 9836 ? 'ineligible' : 'failed', cause: 'artifact' });
+      .toMatchObject({ outcome: totalMiB < 2330 ? 'ineligible' : 'failed', cause: 'artifact' });
   }
 });
 test('R2-C4 CUDA 4B qualification distinguishes Vulkan delivery from Gate 1 CUDA fidelity and per-card sentinels', () => {

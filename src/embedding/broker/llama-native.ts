@@ -4,9 +4,10 @@
  */
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
-import { mkdtemp, mkdir, rm, lstat } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, lstat, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { llamaBuildFor, llamaServerExecutable, llamaModelBundleArtifacts, modelArtifactReceiptPath, QWEN3_8B_GGUF, verifyModelArtifacts } from '../../core/model-artifacts.js';
+import { bundleDirectoryHoldsOnlyPinned, llamaBuildFor, llamaServerExecutable, llamaModelBundleArtifacts, modelArtifactReceiptPath,
+  QWEN3_8B_GGUF, verifyModelArtifacts } from '../../core/model-artifacts.js';
 import { llamaModel, llamaModelEnabled } from '../llama-models.js';
 import { isLlamaComparedCore, type LlamaComparedCore, type LlamaUnitItems } from './llama-profile.js';
 import { GpuStderrClassifier, type GpuIncidentCause, type LlamaFailureKind, type LlamaSetupCause } from './gpu-incidents.js';
@@ -278,6 +279,43 @@ export async function checkLlamaSystemConfig(path = '/etc/llama.cpp/config.ini')
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; }
   throw new LlamaFailure('model_setup_refused', 'system_config');
 }
+/** Release item B (state-model:1456 #9). Under WSL2 the GPU is shared with Windows through /dev/dxg, and
+ * llama-server's CUDA free figure is the Linux VM's view: it omits Windows-side use. The Windows NVIDIA driver's
+ * WSL nvidia-smi reads the whole GPU through NVML. Native Linux (no /dev/dxg) keeps the incumbent llama-server
+ * figure, believed device-wide but untested. Windows never reaches this code.
+ */
+export const WSL_GPU_DEVICE = '/dev/dxg';
+export const WSL_NVIDIA_SMI = '/usr/lib/wsl/lib/nvidia-smi';
+export const WSL_NVIDIA_SMI_ARGUMENTS: readonly string[] = Object.freeze(['--query-gpu=name,memory.total,memory.free', '--format=csv,noheader,nounits']);
+/** 'shared': /dev/dxg exists (WSL GPU paravirtualization); 'native': it does not; null: cannot be determined. */
+export async function linuxGpuSharing(path = WSL_GPU_DEVICE): Promise<'shared' | 'native' | null> {
+  try { await lstat(path); return 'shared'; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'native' : null; }
+}
+/** The least free MiB among nvidia-smi rows naming the device (CUDA and NVML order need not agree, so rows are
+ * matched by name and identical boards give the least figure). A row's name is everything before its last two
+ * comma-separated fields (names may contain commas), trimmed and unquoted; rows naming other devices are ignored.
+ * Every row naming the device must read `total, free` as integers with 0 <= free <= total and total > 0, and any
+ * other line that begins with the device's name is an unidentifiable row; either makes the whole reading unknown
+ * (null), as does no matching row. Lines that neither name the device nor parse as rows (warnings) are ignored. */
+export function wslSharedFreeMiB(text: string, deviceName: string): number | null {
+  const unquote = (value: string) => value.trim().replace(/^"(.*)"$/, '$1').trim();
+  let least: number | null = null;
+  for (const line of text.split(/\r?\n/)) {
+    const row = /^(.*),([^,]*),([^,]*)$/.exec(line);
+    if (!row) {
+      if (unquote(line).startsWith(deviceName)) return null;
+      continue;
+    }
+    if (unquote(row[1]!) !== deviceName) continue;
+    const [total, free] = [row[2]!.trim(), row[3]!.trim()];
+    if (!/^\d+$/.test(total) || !/^\d+$/.test(free)) return null;
+    const [t, f] = [Number(total), Number(free)];
+    if (!Number.isSafeInteger(t) || !Number.isSafeInteger(f) || t <= 0 || f > t) return null;
+    least = Math.min(least ?? f, f);
+  }
+  return least;
+}
 export function requireLlamaBinding(profile: LlamaComparedCore): void {
   // The wire label intentionally stays Windows-compatible; it is NOT admission.
   const model = llamaModel(profile.modelArtifactManifest);
@@ -295,9 +333,9 @@ async function drain(stream: ReadableStream<Uint8Array>, onBytes: (bytes: Uint8A
 }
 /** Same model-free probe used by start. Linux commits locally, never invoking
  * serverGuarded. This stays private; qualification uses a test-source loader. */
-async function probeLlamaProcess(exe: string, flag: '--help' | '--list-devices', cwd: string,
+async function probeLlamaProcess(exe: string, args: readonly string[], cwd: string,
   env: Record<string, string>, linux?: LinuxLlamaLaunch, harness?: LlamaNativeHarness): Promise<string> {
-  const p = await launchLlamaProcess(exe, [flag], cwd, env, linux, true, harness);
+  const p = await launchLlamaProcess(exe, args, cwd, env, linux, true, harness);
   let text = '', stderr = '', overflow = false;
   const consume = (bytes: Uint8Array, errorStream = false) => {
     if (text.length + stderr.length + bytes.byteLength > 1_048_576) { overflow = true; return; }
@@ -335,12 +373,15 @@ export interface LlamaNativeHarness {
   readonly onProcess: (child: NativeChild, argv: readonly string[], role: 'probe' | 'server') => void;
   readonly observe: (event: { readonly stage: 'device' | 'sentinel' | 'ready'; readonly totalMiB?: number; readonly needMiB?: number;
     readonly kind?: string; readonly chars?: number; readonly cosine?: number; readonly passed?: boolean;
-    readonly selectedDevice?: boolean; readonly fullOffload?: boolean; readonly freeMiB?: number | null; readonly freeMemoryCheck?: string }) => void;
+    readonly selectedDevice?: boolean; readonly fullOffload?: boolean; readonly freeMiB?: number | null; readonly freeMemoryCheck?: string;
+    readonly sharedFreeMiB?: number }) => void;
 }
 /** scratchRoot: the worker's own safe working directory (R/<safe subdir>); the broker gives no ambient temp root. */
 export interface LlamaNativeOptions { readonly modelsRoot: string; readonly profile: LlamaComparedCore; readonly receiptPath?: string;
   readonly scratchRoot: string; readonly linux?: LinuxLlamaLaunch; readonly systemConfigPath?: string; readonly selection?: LlamaLaunchSelection;
-  readonly gpuTimingRoot?: string; readonly harness?: LlamaNativeHarness }
+  readonly gpuTimingRoot?: string; readonly harness?: LlamaNativeHarness;
+  /** Test seams for the WSL shared-GPU check, like systemConfigPath; production uses the fixed paths. */
+  readonly wslGpuDevicePath?: string; readonly wslNvidiaSmiPath?: string }
 export interface LlamaNative {
   embed(kind: 'query' | 'document' | 'document_batch', texts: readonly string[], budgetMs: number): Promise<readonly Float32Array[] | 'input_refused'>;
   close(): Promise<void>;
@@ -365,12 +406,14 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
   const modelInfo = llamaModel(options.profile.modelArtifactManifest)!;
   const provider = options.profile.executionProvider;
   if (linux) await checkLlamaSystemConfig(options.systemConfigPath);
+  const artifacts = llamaModelBundleArtifacts(modelInfo.artifact.sha256, process.platform, provider);
   const verified = await verifyModelArtifacts(options.modelsRoot, {
-    receiptPath: options.receiptPath ?? modelArtifactReceiptPath(options.modelsRoot, modelInfo.artifact.sha256, provider),
-    artifacts: llamaModelBundleArtifacts(modelInfo.artifact.sha256, process.platform, provider) });
+    receiptPath: options.receiptPath ?? modelArtifactReceiptPath(options.modelsRoot, modelInfo.artifact.sha256, provider), artifacts });
   if (!verified.ok) throw new LlamaFailure('model_setup_refused', 'artifact');
   const profile = options.profile, cwd = linux ? options.scratchRoot : join(options.modelsRoot, llamaBuildFor(process.platform, provider).directory),
     exe = llamaServerExecutable(options.modelsRoot, process.platform, provider);
+  // Release item B (#3): a stray library beside the server would load; refuse it like a wrong pinned byte.
+  if (linux && !await bundleDirectoryHoldsOnlyPinned(options.modelsRoot, artifacts, exe)) throw new LlamaFailure('model_setup_refused', 'artifact');
   const model = join(options.modelsRoot, modelInfo.artifact.path);
   const configRoot = await mkdtemp(join(options.scratchRoot, 'llama-config-'));
   await mkdir(join(configRoot, 'llama.cpp'));
@@ -383,7 +426,7 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
     await Promise.allSettled(drains);
     await rm(configRoot, { recursive: true, force: true });
   };
-  const probe = (flag: '--help' | '--list-devices') => probeLlamaProcess(exe, flag, cwd, env, options.linux, harness);
+  const probe = (flag: '--help' | '--list-devices') => probeLlamaProcess(exe, [flag], cwd, env, options.linux, harness);
   try {
     if (!hasLlamaFlags(await probe('--help'))) throw new LlamaFailure('model_setup_refused', 'missing_flag');
     const deviceListing = await probe('--list-devices');
@@ -391,11 +434,42 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
     const needMiB = requiredLlamaTotalMiB(profile.unitItems, process.platform, modelInfo.artifact.sha256);
     if (totalMiB < needMiB) throw new LlamaFailure('insufficient_gpu_memory', 'none', { totalMiB, needMiB });
     if (harness) observe({ stage: 'device', totalMiB, needMiB, passed: true });
+    // Release item B (#9): under WSL the whole GPU is shared with Windows, so before each model-owning launch the
+    // same guarded, model-free probe path runs the Windows driver's nvidia-smi with an empty environment. Shared
+    // free memory must cover the tier's whole need (its addition plus SAMS's 1,024 MiB margin), so a co-resident
+    // Windows workload keeps headroom; a shortfall is the incumbent startup gpu_out_of_memory (retried later, never
+    // a CPU or smaller-model fallback); an unknown reading refuses rather than guess. A point-in-time read, not a
+    // reservation. Native Linux (no /dev/dxg) keeps the incumbent llama-server figure.
+    let wslDeviceName: string | null = null;
+    if (linux && provider === 'llamacpp-cuda') {
+      const sharing = await linuxGpuSharing(options.wslGpuDevicePath);
+      if (sharing === null) throw new LlamaFailure('model_setup_refused', 'device');
+      if (sharing === 'shared') {
+        wslDeviceName = cudaListedDevices(deviceListing)?.find(d => d.index === (options.selection?.deviceIndex ?? 0))?.name ?? null;
+        if (!wslDeviceName || !(await stat(options.wslNvidiaSmiPath ?? WSL_NVIDIA_SMI).catch(() => null))?.isFile()) {
+          throw new LlamaFailure('model_setup_refused', 'device');
+        }
+      }
+    }
+    const wslSharedGuard = async (deviceName: string): Promise<void> => {
+      let listing: string;
+      try { listing = await probeLlamaProcess(options.wslNvidiaSmiPath ?? WSL_NVIDIA_SMI, WSL_NVIDIA_SMI_ARGUMENTS, cwd, {}, options.linux, harness); }
+      catch (error) {
+        // A refused exec of the driver's tool is a device fact, not a SAMS artifact; transient failures keep their class.
+        throw error instanceof LlamaFailure && error.kind === 'model_setup_refused' ? new LlamaFailure('model_setup_refused', 'device') : error;
+      }
+      const sharedFreeMiB = wslSharedFreeMiB(listing, deviceName);
+      if (sharedFreeMiB === null) throw new LlamaFailure('model_setup_refused', 'device');
+      if (harness) observe({ stage: 'device', sharedFreeMiB, passed: sharedFreeMiB >= needMiB });
+      if (sharedFreeMiB < needMiB) throw new LlamaFailure('gpu_incident', 'gpu_out_of_memory');
+    };
     const sentinels = modelInfo.calibration!.sentinels;
     if (sentinels.length !== 8 || sentinels.filter(s => s.kind === 'query').length !== 4
       || sentinels.some(s => s.vector.length !== 1024)) throw new LlamaFailure('model_setup_refused', 'sentinel');
 
     for (let attempt = 0; attempt < 5; attempt++) {
+      // WSL only: fresh before every launch attempt, including a port-collision retry. Windows and native Linux skip it.
+      if (wslDeviceName !== null) await wslSharedGuard(wslDeviceName);
       output = new ServerOutput(profile.unitItems, process.platform, modelInfo.artifact.sha256, options.selection);
       const port = await freshPort(), alias = `sams-${randomBytes(16).toString('hex')}`;
       child = await launchLlamaProcess(exe, llamaServerArguments(model, alias, port, profile, options.selection), cwd, env, options.linux, false, harness);

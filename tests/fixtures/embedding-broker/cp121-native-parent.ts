@@ -32,9 +32,10 @@ const linux: LinuxLlamaLaunch = { workerGeneration: 'c'.repeat(32), worker, scop
 try {
   if (mode === 'probe' || mode === 'library') {
     const exe = join(bundle!, 'llama-server'), env = llamaEnvironment(root!, 'public-key');
-    const help = await probeLlamaProcess(exe, '--help', root!, env, linux);
+    // Release item B: the private probe takes an argument list (it also runs WSL's nvidia-smi).
+    const help = await probeLlamaProcess(exe, ['--help'], root!, env, linux);
     if (!hasLlamaFlags(help)) throw new Error('fixture_missing_flags');
-    const devices = await probeLlamaProcess(exe, '--list-devices', root!, env, linux);
+    const devices = await probeLlamaProcess(exe, ['--list-devices'], root!, env, linux);
     requireLlamaDevice(devices);
     throw new Error('CPU bundle must have no CUDA0');
   }
