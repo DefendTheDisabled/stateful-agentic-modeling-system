@@ -43,13 +43,14 @@
  */
 
 import { describe, expect, test } from 'bun:test';
-import { writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
+import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../isolation/harness.js';
 import { platformDefaultEmbeddingMode } from '../../src/embedding/mode.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+import { MODEL_CACHE_AVAILABLE } from '../fixtures/embedding-broker/worker-fixture.js';
 
 const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const HOST_MODULE = join(PACKAGE_ROOT, 'src', 'write', 'embedding.ts');
@@ -64,6 +65,21 @@ interface CensusResult {
   readonly modules: string[];
   readonly note?: string;
   readonly error?: string;
+}
+
+/**
+ * Every census child gets these. The in-process provider downloads a missing model on first use, into this run's
+ * shared cache, where later files then find it (release item C). A census needs the core's modules, which load
+ * before any download, not the model. Both proxies name a closed local port, so the download fails at once.
+ */
+const NO_NETWORK = { HTTPS_PROXY: 'http://127.0.0.1:9', HTTP_PROXY: 'http://127.0.0.1:9', NO_PROXY: '' };
+
+/** No model arrived in the run's shared cache. A supplied public model copy stages only the CPU file there
+ *  (worker-fixture's stageModelCache), so the GPU file can come only from a download, and without a copy neither can. */
+function expectNoModelDownloaded(): void {
+  const onnx = join(getCurrentIsolationLayout().xdgCacheHome, 'sams', 'models', 'nomic-ai', 'nomic-embed-text-v1.5', 'onnx');
+  expect(existsSync(join(onnx, 'model_fp16.onnx'))).toBe(false);
+  if (!MODEL_CACHE_AVAILABLE) expect(existsSync(join(onnx, 'model_quantized.onnx'))).toBe(false);
 }
 
 /**
@@ -90,7 +106,7 @@ async function census(body: string): Promise<CensusResult> {
 
   const child = Bun.spawn([process.execPath, script], {
     cwd: PACKAGE_ROOT,
-    env: buildCurrentIsolatedChildEnvironment({ SAMS_DEBUG: '' }),
+    env: buildCurrentIsolatedChildEnvironment({ SAMS_DEBUG: '', ...NO_NETWORK }),
     stdout: 'pipe',
     stderr: 'pipe',
   });
@@ -184,6 +200,7 @@ describe('CP-063 Phase D — runtime module census of the plugin host', () => {
     // The child really did take the in-process branch, self-reported rather than inferred.
     expect(result.note).toBe('InProcessEmbeddingProvider');
     expect(loadedCore(result.modules)).toBe(true);
+    expectNoModelDownloaded();
   }, 180_000);
 
   test('DD-09 — ENABLED but uncomposable loads NO core and NO governed package', async () => {
@@ -222,5 +239,6 @@ describe('CP-063 Phase D — runtime module census of the plugin host', () => {
     expect({ ok: enabled.ok, error: enabled.error }).toEqual({ ok: true, error: undefined });
     expect({ disabled: loadedCore(disabled.modules), enabled: loadedCore(enabled.modules) })
       .toEqual({ disabled: true, enabled: false });
+    expectNoModelDownloaded();
   }, 240_000);
 });
