@@ -1,0 +1,190 @@
+/**
+ * Release item L, K-02 (design review 66ec0f37f; design fad2a8beb, session 2's answer ISC 20347):
+ * the file index refuses to read a source over file_index_max_bytes and records it as omitted.
+ * The old chunks of an omitted file are hidden (layout_version=0), not deleted: they reach neither search arm,
+ * no embedding claim and no coverage count, and a re-admission reuses them.
+ * New symbols are imported dynamically so a base run fails per assertion, not at module link time.
+ */
+import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { processFile, backfillFileEmbeddings } from '../../src/files/indexer.js';
+import { FileScope } from '../../src/files/scope.js';
+import { attachFileProducer, publishFileSourceScan, publishFileSourceReady, fileSourceState, type FileProducerToken } from '../../src/files/source-state.js';
+import { fileSourceReadContext } from '../../src/files/source-read.js';
+import { planFileSourceReconciliation } from '../../src/files/reconcile.js';
+import { executeFileSearchAsync } from '../../src/files/search.js';
+import { consumerRowsSql } from '../../src/embedding/space-families.js';
+import { embeddingDrainWork } from '../../src/lifecycle/embedding-recovery.js';
+import { resolveConfigDetailed } from '../../src/plugin/config.js';
+import { AttributedMockEmbeddingProvider, attestTestVectors } from '../fixtures/cp106-vectors.js';
+import { createTestDb, cleanupDb } from '../fixtures/test-helpers.js';
+import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+
+const LIMIT = 128 * 1024; // small fixtures; LIMIT - 16 KiB stays above the 64 KiB clamp
+const big = (marker: string, bytes = LIMIT + 4096) => {
+  const line = `${marker} filler line for an over-limit source file.\n`;
+  return `# Big\n${line.repeat(Math.ceil(bytes / line.length))}`;
+};
+const QUERY = 'unshared vocabulary';
+function unitVector(cosine: number): Float32Array {
+  const vector = new Float32Array(768);
+  vector[0] = cosine; vector[1] = Math.sqrt(1 - cosine * cosine);
+  return vector;
+}
+
+let db: Database, root: string, scope: FileScope, token: FileProducerToken, vecAvailable: boolean;
+const run = (name: string, options: Parameters<typeof processFile>[7] = {}, useScope = scope) => processFile(db, root, name,
+  useScope.config.file_category_suffixes, useScope.config.file_authority_patterns, [], null, { scope: useScope, producer: token, ...options });
+const manifest = (path: string) => db.query<{ id: number; index_status: string; error_message: string | null; layout_version: number;
+  source_revision: number; scope_generation: number }, [string]>('SELECT * FROM project_file_manifest WHERE file_path=?').get(path);
+const chunkIds = (path: string) => db.query<{ id: number }, [string]>(`SELECT f.id FROM project_files f JOIN project_file_manifest m
+  ON m.id=f.file_id WHERE m.file_path=? ORDER BY f.id`).all(path).map(row => row.id);
+function ready() {
+  publishFileSourceScan(db, token, { unresolved: [], excluded_files_observed: {}, pruned_dirs: {} });
+  expect(publishFileSourceReady(db, token)).toBeTrue();
+}
+
+beforeEach(() => {
+  ({ db, vecAvailable } = createTestDb());
+  root = createIsolatedTestDir('k02-size-');
+  scope = new FileScope({ file_index_max_bytes: LIMIT });
+  token = attachFileProducer(db, scope, { startup: true });
+});
+afterEach(() => { cleanupDb(db); });
+
+describe('K-02 source-size admission', () => {
+  test('an over-limit file is recorded as omitted before any read, as a size omission rather than an exception', () => {
+    writeFileSync(join(root, 'small.md'), '# Small\nunder the limit\n');
+    writeFileSync(join(root, 'big.md'), big('alpha'));
+    let reads = 0;
+    expect(run('small.md').outcome).toBe('indexed');
+    expect(run('big.md', { readBytes: (path: string) => { reads++; return readFileSync(path); } }).outcome).toBe('error');
+    expect(reads).toBe(0); // gated on the stat, before the read and before the unchanged shortcut
+    expect(chunkIds('big.md')).toEqual([]);
+    const row = manifest('big.md')!;
+    expect(row.layout_version).toBe(0);
+    const error = JSON.parse(row.error_message!);
+    expect(error).toMatchObject({ v: 1, kind: 'size', code: 'source_too_large', limit: LIMIT, revision: row.source_revision,
+      stat: [statSync(join(root, 'big.md')).mtimeMs, statSync(join(root, 'big.md')).size], hash: null });
+    ready();
+    const state = fileSourceState(db);
+    expect(state).toMatchObject({ state: 'ready', exception_files: 0, oversize_files: 1, unclassified_errors: 0,
+      legacy_files: 0, exception_bound_ok: true });
+    expect(fileSourceReadContext(db).qualification).toMatchObject({ phase: 'ready', incomplete_source: true, oversize_files: 1,
+      exception_files: 0, note: expect.stringContaining('larger than the file index\'s size limit') });
+  });
+
+  test('a repeated look at an unchanged omitted file writes nothing', () => {
+    writeFileSync(join(root, 'big.md'), big('alpha'));
+    expect(run('big.md').outcome).toBe('error');
+    const first = manifest('big.md')!;
+    expect(run('big.md').outcome).toBe('error');
+    expect(manifest('big.md')!.source_revision).toBe(first.source_revision);
+  });
+
+  test('a file that grows past the limit after its stat is omitted from the bounded read', async () => {
+    const { readSourceBytes } = await import('../../src/files/indexer.js') as Record<string, any>;
+    expect(typeof readSourceBytes).toBe('function');
+    writeFileSync(join(root, 'grows.md'), '# Grows\nsmall at stat time\n');
+    let seen = -1;
+    const outcome = run('grows.md', { readBytes: (path: string, max: number) => {
+      appendFileSync(path, big('omega')); // the writer outruns the indexer between stat and read
+      const bytes = readSourceBytes(path, max); seen = bytes.length; return bytes;
+    } }).outcome;
+    expect(seen).toBe(LIMIT + 1); // never more than one limit's worth in memory
+    expect(outcome).toBe('error');
+    expect(JSON.parse(manifest('grows.md')!.error_message!)).toMatchObject({ kind: 'size', stat: [expect.any(Number), statSync(join(root, 'grows.md')).size] });
+    expect(chunkIds('grows.md')).toEqual([]);
+  });
+
+  test('old chunks of a file that grows over the limit are hidden, not deleted: no search arm, claim or coverage', async () => {
+    if (!vecAvailable) throw new Error('K-02 hidden-chunk test requires sqlite-vec');
+    const { claimablePendingFileCount } = await import('../../src/core/file-layout-schema.js') as Record<string, any>;
+    expect(typeof claimablePendingFileCount).toBe('function');
+    writeFileSync(join(root, 'big.md'), '# Big\nalpha quagga\n');
+    writeFileSync(join(root, 'other.md'), '# Other\nbeta quagga\n');
+    expect(run('big.md').outcome).toBe('indexed');
+    expect(run('other.md').outcome).toBe('indexed');
+    ready();
+    const [bigChunk] = chunkIds('big.md'), [otherChunk] = chunkIds('other.md');
+    for (const [id, cosine] of [[bigChunk!, 0.99], [otherChunk!, 0.5]] as const) {
+      db.query('INSERT INTO vec_project_files(rowid, chunk_embedding) VALUES (?, ?)').run(id, unitVector(cosine));
+      db.query("UPDATE project_files SET embedding_status='complete' WHERE id=?").run(id);
+    }
+    attestTestVectors(db, 'vec_project_files', [bigChunk!, otherChunk!]);
+    const provider = new AttributedMockEmbeddingProvider();
+    provider.registerQueryEmbedding(QUERY, unitVector(1));
+    const search = async (query: string) => (await executeFileSearchAsync(db, { query }, provider, 'k02')).results.map(row => row.file_path);
+    // Positive controls before the growth: the keyword arm and the meaning arm both reach big.md.
+    expect(await search('quagga')).toContain('big.md');
+    expect((await search(QUERY))[0]).toBe('big.md');
+    const coverage = () => new Set(db.query<{ rowid: number }, []>(consumerRowsSql('files', false)).all().map(row => row.rowid));
+    expect(coverage().has(bigChunk!)).toBeTrue();
+
+    writeFileSync(join(root, 'big.md'), big('quagga')); // grows past the limit; its new text matches too
+    expect(run('big.md').outcome).toBe('error');
+    expect(chunkIds('big.md')).toEqual([bigChunk!]); // retained, not deleted
+    expect(db.query('SELECT rowid FROM vec_project_files WHERE rowid=?').get(bigChunk!)).toEqual({ rowid: bigChunk! });
+    expect(await search('quagga')).toEqual(['other.md']); // keyword arm
+    expect(await search(QUERY)).toEqual(['other.md']); // meaning arm
+    expect(coverage().has(bigChunk!)).toBeFalse();
+    expect(coverage().has(otherChunk!)).toBeTrue();
+    // Claims: a hidden pending row is neither claimed nor counted; a current pending row is both (control).
+    db.query("UPDATE project_files SET embedding_status='pending' WHERE id IN (?, ?)").run(bigChunk!, otherChunk!);
+    expect(claimablePendingFileCount(db)).toBe(1);
+    expect(embeddingDrainWork(db, provider).files).toBe(1);
+    await backfillFileEmbeddings(db, provider);
+    const status = (id: number) => db.query<{ s: string }, [number]>('SELECT embedding_status AS s FROM project_files WHERE id=?').get(id)!.s;
+    expect(status(bigChunk!)).toBe('pending');
+    expect(status(otherChunk!)).not.toBe('pending');
+    expect(embeddingDrainWork(db, provider).files).toBe(0);
+    expect(fileSourceState(db)).toMatchObject({ state: 'ready', oversize_files: 1, exception_files: 0, exception_bound_ok: true });
+  });
+
+  test('a file that shrinks back under the limit is re-admitted and reuses its old chunks', () => {
+    const original = '# Big\nalpha quagga\n';
+    writeFileSync(join(root, 'big.md'), original);
+    expect(run('big.md').outcome).toBe('indexed');
+    const before = chunkIds('big.md');
+    writeFileSync(join(root, 'big.md'), big('alpha'));
+    expect(run('big.md').outcome).toBe('error');
+    writeFileSync(join(root, 'big.md'), original);
+    const again = run('big.md');
+    expect(again).toMatchObject({ outcome: 'indexed', inserted: 0, reused: before.length, deleted: 0 });
+    expect(chunkIds('big.md')).toEqual(before);
+    expect(manifest('big.md')).toMatchObject({ index_status: 'indexed', error_message: null, layout_version: 2 });
+  });
+
+  test('the planner keeps an unchanged omission terminal, re-admits it under a raised limit, and re-checks an indexed file under a lowered one', async () => {
+    writeFileSync(join(root, 'big.md'), big('alpha'));
+    writeFileSync(join(root, 'mid.md'), big('mid', LIMIT - 8192)); // under the test limit
+    expect(run('big.md').outcome).toBe('error');
+    expect(run('mid.md').outcome).toBe('indexed');
+    ready();
+    expect((await planFileSourceReconciliation(db, root, scope)).paths).toEqual([]);
+    const raised = new FileScope({ file_index_max_bytes: 1024 * 1024 });
+    expect(raised.fingerprint).toBe(scope.fingerprint); // the limit is not part of the scope fingerprint: no re-plan
+    expect((await planFileSourceReconciliation(db, root, raised)).paths).toEqual(['big.md']);
+    expect(run('big.md', {}, raised).outcome).toBe('indexed');
+    const lowered = new FileScope({ file_index_max_bytes: LIMIT });
+    const tighter = new FileScope({ file_index_max_bytes: LIMIT - 16384 });
+    expect((await planFileSourceReconciliation(db, root, lowered)).paths).toEqual(['big.md']);
+    expect((await planFileSourceReconciliation(db, root, tighter)).paths).toEqual(['big.md', 'mid.md']);
+  });
+
+  test('file_index_max_bytes defaults to 4 MiB, is clamped, and is home-owned when the home contains its projects', () => {
+    const home = createIsolatedTestDir('k02-home-'), project = createIsolatedTestDir('k02-project-');
+    mkdirSync(join(home, 'opencode'), { recursive: true });
+    const env = { XDG_CONFIG_HOME: home, OPENCODE_CONFIG_DIR: join(home, 'opencode') } as NodeJS.ProcessEnv;
+    const resolve = (homeOnlyPaths: boolean) => resolveConfigDetailed(project, env, 'win32', { persist: false, homeOnlyPaths, sources: [], ignoredKeys: [] }).config;
+    expect(resolve(false).file_index_max_bytes).toBe(4 * 1024 * 1024);
+    writeFileSync(join(home, 'opencode', 'sams.json'), JSON.stringify({ file_index_max_bytes: 1024 * 1024 }));
+    writeFileSync(join(project, 'sams.json'), JSON.stringify({ file_index_max_bytes: 10 ** 12 }));
+    expect(resolve(false).file_index_max_bytes).toBe(512 * 1024 * 1024); // project layer applies, clamped
+    expect(resolve(true).file_index_max_bytes).toBe(1024 * 1024); // contained: the project cannot raise it
+    writeFileSync(join(home, 'opencode', 'sams.json'), JSON.stringify({ file_index_max_bytes: 10 }));
+    expect(resolve(true).file_index_max_bytes).toBe(64 * 1024);
+  });
+});

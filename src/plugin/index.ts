@@ -915,6 +915,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
         file_category_suffixes: resolvedConfig.file_category_suffixes,
         file_authority_patterns: resolvedConfig.file_authority_patterns,
         file_index_code_extensions: resolvedConfig.file_index_code_extensions,
+        file_index_max_bytes: resolvedConfig.file_index_max_bytes,
       },
       embeddingProvider: backgroundEmbeddingProvider,
       vecAvailable: vecLoaded,

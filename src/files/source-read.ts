@@ -32,11 +32,18 @@ export function fileSourceReadContext(db: Database, config?: Partial<FileScopeCo
   // mutation; missing/changed guards disable current reads. Re-reading trailing
   // span columns for every eligible row adds no warrant and loses covering scans.
   const spanSql = '1';
+  const oversize = state.oversize_files ?? 0;
+  const notes = [
+    ...(!state.first_reconciled ? ['Legacy rows have not been rebuilt: scope rules are not yet applied, line ranges are approximate, and meaning may cover only a long chunk\'s first 2,048 UTF-16 units.'] : []),
+    // K-02: an over-limit file is omitted, so a search cannot find anything in it.
+    ...(oversize > 0 ? [`${oversize} selected file${oversize === 1 ? ' is' : 's are'} larger than the file index's size limit and ${oversize === 1 ? 'is' : 'are'} not searched.`] : []),
+  ];
   const qualification: FileIndexQualification = { phase: !columns ? 'legacy_layout' : state.state,
     ...(!state.first_reconciled ? { legacy_layout: true as const } : {}),
-    ...(state.state !== 'ready' || state.exception_files !== 0 || state.unresolved_scopes > 0
+    ...(state.state !== 'ready' || state.exception_files !== 0 || state.unresolved_scopes > 0 || oversize > 0
       ? { incomplete_source: true as const } : {}), exception_files: state.exception_files, unresolved_scopes: state.unresolved_scopes,
-    ...(!state.first_reconciled ? { note: 'Legacy rows have not been rebuilt: scope rules are not yet applied, line ranges are approximate, and meaning may cover only a long chunk\'s first 2,048 UTF-16 units.' } : {}) };
+    ...(oversize > 0 ? { oversize_files: oversize } : {}),
+    ...(notes.length ? { note: notes.join(' ') } : {}) };
   return { state, columns, manifestSql, spanSql, params, qualification,
     current: (manifest: FileReadManifest) => columns && state.schema_available && manifest.layout_version === FILE_INDEX_LAYOUT_VERSION
       && manifest.scope_generation === state.scope_generation };

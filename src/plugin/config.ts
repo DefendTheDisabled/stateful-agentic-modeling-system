@@ -32,6 +32,9 @@ import {
   DEFAULT_FILE_CATEGORY_SUFFIXES,
   DEFAULT_FILE_AUTHORITY_PATTERNS,
   DEFAULT_FILE_INDEX_CODE_EXTENSIONS,
+  DEFAULT_FILE_INDEX_MAX_BYTES,
+  FILE_INDEX_MAX_BYTES_MIN,
+  FILE_INDEX_MAX_BYTES_MAX,
   ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
   SESSION_SEARCH_MAX_RESULTS,
   READ_OUTPUT_MAX_BYTES_DEFAULT,
@@ -125,6 +128,12 @@ export interface SamsConfig {
   file_authority_patterns: Record<string, string[]>;
   /** Code file extensions to index (default: []) */
   file_index_code_extensions: string[];
+  /**
+   * Release item L (K-02): largest source file the file index reads, in bytes (default 4 MiB, clamped to 64 KiB-512 MiB).
+   * A larger file is recorded as omitted and disclosed in file_search coverage; its earlier chunks are hidden, not deleted.
+   * Home-owned when the home contains its projects: indexing one file runs on the shared service thread.
+   */
+  file_index_max_bytes: number;
   /** Agents excluded from all SAMS functionality (default: []) */
   sams_excluded_agents: string[];
   /**
@@ -241,6 +250,7 @@ const CONFIG_DEFAULTS: SamsConfig = {
   file_category_suffixes: { ...DEFAULT_FILE_CATEGORY_SUFFIXES },
   file_authority_patterns: { ...DEFAULT_FILE_AUTHORITY_PATTERNS },
   file_index_code_extensions: [...DEFAULT_FILE_INDEX_CODE_EXTENSIONS],
+  file_index_max_bytes: DEFAULT_FILE_INDEX_MAX_BYTES,
   sams_excluded_agents: [],
   model_predecessors: {},
   state_update_agents: ['state-manager'],
@@ -632,6 +642,8 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     file_category_suffixes: mergeStringRecord(config.file_category_suffixes, overrides.file_category_suffixes),
     file_authority_patterns: mergeStringArrayRecord(config.file_authority_patterns, overrides.file_authority_patterns),
     file_index_code_extensions: mergeStringArray(config.file_index_code_extensions, overrides.file_index_code_extensions),
+    file_index_max_bytes: Math.floor(mergeNumber(config.file_index_max_bytes, overrides.file_index_max_bytes,
+      FILE_INDEX_MAX_BYTES_MIN, FILE_INDEX_MAX_BYTES_MAX)),
     sams_excluded_agents: mergeStringArray(config.sams_excluded_agents, overrides.sams_excluded_agents),
     model_predecessors: mergeModelPredecessors(config.model_predecessors, overrides.model_predecessors),
     state_update_agents: mergeAgentList(config.state_update_agents, overrides.state_update_agents),
@@ -703,9 +715,10 @@ export interface ConfigSource {
   state: 'absent' | 'unreadable' | 'read'; missing_keys?: string[];
 }
 
-/** Retained contained-home keys. New file_scope_* globs only select within the admitted physical project; they keep ordinary layer precedence. */
+/** Retained contained-home keys. New file_scope_* globs only select within the admitted physical project; they keep ordinary layer precedence.
+ * file_index_max_bytes (release item L, K-02) bounds work on the shared service thread, so one project cannot raise it for every window. */
 export const HOME_PATH_CONFIG_KEYS = ['federation_root', 'backup_path', 'file_include_patterns',
-  'file_exclude_patterns', 'file_authority_patterns'] as const satisfies readonly (keyof SamsConfig)[];
+  'file_exclude_patterns', 'file_authority_patterns', 'file_index_max_bytes'] as const satisfies readonly (keyof SamsConfig)[];
 
 export interface ConfigResolveOptions {
   persist?: boolean; sources?: ConfigSource[]; homeOnlyPaths?: boolean; ignoredKeys?: string[];

@@ -34,6 +34,7 @@ import { listDirectoryCandidates } from './manifest.js';
 import { processFile, backfillFileEmbeddings, removeIndexedFile, type FileSourceFamilyOps, type FileManifestSnapshot } from './indexer.js';
 import { FileScope } from './scope.js';
 import { readFileSourceReceipt, attachFileProducer } from './source-state.js';
+import { claimablePendingFileCount } from '../core/file-layout-schema.js';
 
 /** Optional host watcher; the default remains the standalone/v1 recursive fs.watch. */
 export type FileWatchFactory = (projectPath: string, scope: FileScope, events: {
@@ -332,12 +333,9 @@ export class FileWatcher {
     catch { return true; }
   }
 
-  /** Count chunks awaiting embedding (CP-049 C-05, DD-6). Uses idx_files_embedding_status. */
+  /** Count chunks awaiting embedding that a drain can claim (CP-049 C-05, DD-6; release item L, K-02). */
   private pendingFileEmbeddings(): number {
-    const row = this.db.prepare(
-      "SELECT COUNT(*) AS c FROM project_files WHERE embedding_status = 'pending'"
-    ).get() as { c: number };
-    return row.c;
+    return claimablePendingFileCount(this.db);
   }
 
   /**

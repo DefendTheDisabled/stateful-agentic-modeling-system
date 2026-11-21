@@ -126,6 +126,8 @@ export async function planFileSourceReconciliation(db: Database, projectPath: st
     }
     if (++units % 64 === 0 || now() - lastYield >= LEGACY_LOOP_YIELD_BUDGET_MS) { await yieldTurn(); stopped(); lastYield = now(); }
   }
+  // K-02: the size limit is applied per file here, not through the fingerprint, so changing it re-plans no project.
+  const limit = scope.config.file_index_max_bytes;
   for (const path of [...selected].sort()) {
     if (++units % 64 === 0) { await yieldTurn(); stopped(); }
     stopped(); if (unresolvedFile(path)) continue;
@@ -133,18 +135,20 @@ export async function planFileSourceReconciliation(db: Database, projectPath: st
     let terminal = false;
     if (current?.index_status === 'error' && current.error_message) {
       try { const error = JSON.parse(current.error_message);
-        terminal = error.v === 1 && ['decode','processing'].includes(error.kind) && error.policy === scope.fingerprint
+        terminal = error.v === 1 && ['decode','processing','size'].includes(error.kind) && error.policy === scope.fingerprint
           && error.revision === current.source_revision && Array.isArray(error.stat);
         if (terminal) {
           const stat = statSync(join(projectPath, path));
-          terminal = error.stat[0] === stat.mtimeMs && error.stat[1] === stat.size;
+          // An omitted file is re-admitted once it changes or the limit rises above its size.
+          terminal = error.stat[0] === stat.mtimeMs && error.stat[1] === stat.size && (error.kind !== 'size' || stat.size > limit);
         }
       } catch { terminal = false; }
     }
     if (!terminal && current?.layout_version === FILE_INDEX_LAYOUT_VERSION && current.scope_generation === producer.scope_generation
       && current.index_status === 'indexed') {
       try { const stat = statSync(join(projectPath, path));
-        terminal = current.file_mtime === stat.mtimeMs / 1000 && current.file_size === stat.size;
+        // A file indexed under a higher limit goes to processFile, which records its omission.
+        terminal = current.file_mtime === stat.mtimeMs / 1000 && current.file_size === stat.size && stat.size <= limit;
       } catch { /* processing records a classified source error */ }
     }
     if (!terminal) plan.paths.push(path);

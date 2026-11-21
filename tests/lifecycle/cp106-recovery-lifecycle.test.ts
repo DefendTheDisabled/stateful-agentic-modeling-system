@@ -39,7 +39,9 @@ test('eligible work matches active/current state, file, certified-own session cl
   const db = fresh(), provider = new WriterProvider();
   seedState(db); const retired = seedState(db).id;
   db.query("UPDATE state_entries SET invalid_at=datetime('now') WHERE id=?").run(retired);
-  seedFile(db); seedSession(db, 'owned', 0, 'owned'); seedSession(db, 'uncertified', 0, 'uncertified');
+  // Release item L (K-02): the file count is the claim predicate. The ready producer's chunk counts; seedFile's
+  // SQL-written legacy row is never claimed (fixture docs) and so no longer counts as phantom work.
+  seedReadyFile(db); seedFile(db); seedSession(db, 'owned', 0, 'owned'); seedSession(db, 'uncertified', 0, 'uncertified');
   db.query("UPDATE session_index_directories SET directory_key=NULL WHERE session_id='uncertified'").run();
   expect(embeddingDrainWork(db, provider)).toEqual({ entries: 1, files: 1, sessions: 1, job: 0, total: 3 });
   db.query("UPDATE vector_table_spaces SET legacy_label='nomic-embed-text-v1.5/q8/tp1' WHERE vec_table='vec_project_files'").run();

@@ -13,7 +13,7 @@ export function fileIndexStatus(db: Database, ownConfig?: Partial<FileScopeConfi
       "SELECT file_path,error_message FROM project_file_manifest WHERE index_status='error' ORDER BY file_path LIMIT 10")) {
       let kind = 'unclassified', code = 'unclassified';
       try { const error = JSON.parse(row.error_message ?? ''); if (error.v === 1) {
-        kind = ['decode', 'access', 'processing', 'integrity'].includes(error.kind) ? error.kind : 'unclassified';
+        kind = ['decode', 'access', 'processing', 'integrity', 'size'].includes(error.kind) ? error.kind : 'unclassified';
         code = typeof error.code === 'string' && /^[A-Za-z0-9_:-]{1,80}$/.test(error.code) ? error.code : 'unclassified';
       } } catch { /* legacy messages are never copied into status */ }
       examples.push({ path: row.file_path, kind, code });
@@ -41,6 +41,10 @@ export function fileIndexStatus(db: Database, ownConfig?: Partial<FileScopeConfi
         : 'older_or_different; reopen this window to resume file production' } : {}),
     selected_files_known: state.selected_files, indexed_files: state.indexed_files, blank_files: state.blank_files,
     pending_source_files: state.pending_files, exception_files: state.exception_files, current_chunks: state.current_chunks,
+    // K-02: files omitted by the size limit (kind 'size' in examples); not exceptions, so they never defer a switch.
+    // Present only when there are any, so a status without omissions keeps its earlier bytes.
+    ...((state.oversize_files ?? 0) > 0 ? { oversize_files: state.oversize_files,
+      ...(policy && ownConfig?.file_include_patterns ? { max_source_bytes: policy.config.file_index_max_bytes } : {}) } : {}),
     legacy_or_unconverted_files: state.legacy_files, invalid_or_legacy_spans: state.invalid_spans,
     oversized_chunks: state.invalid_spans === 0 ? 0 : 'unknown (legacy UTF-16 sizes are not read on a status call)',
     decode_lossy_files: state.decode_lossy_files, unresolved_scopes: state.unresolved_scopes,

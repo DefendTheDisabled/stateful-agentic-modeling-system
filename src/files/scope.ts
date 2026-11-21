@@ -7,6 +7,7 @@ import {
   DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS, DEFAULT_FILE_SCOPE_ALLOW_PATTERNS,
   DEFAULT_FILE_CATEGORY_SUFFIXES, DEFAULT_FILE_AUTHORITY_PATTERNS,
   FILE_INDEX_LAYOUT_VERSION, FILE_INDEX_RECIPE,
+  DEFAULT_FILE_INDEX_MAX_BYTES, FILE_INDEX_MAX_BYTES_MIN, FILE_INDEX_MAX_BYTES_MAX,
 } from '../constants.js';
 
 export interface FileScopeConfig {
@@ -17,6 +18,8 @@ export interface FileScopeConfig {
   file_index_code_extensions: string[];
   file_category_suffixes: Record<string, string>;
   file_authority_patterns: Record<string, string[]>;
+  /** Release item L (K-02): per-file admission bound, applied by the planner and processFile; never in the fingerprint. */
+  file_index_max_bytes?: number;
 }
 
 export type FileExclusionReason = 'unsafe_path' | 'secret_name' | 'database_name' | 'hard_exclusion'
@@ -56,6 +59,9 @@ export class FileScope {
       file_category_suffixes: { ...(config.file_category_suffixes ?? DEFAULT_FILE_CATEGORY_SUFFIXES) },
       file_authority_patterns: Object.fromEntries(Object.entries(config.file_authority_patterns ?? DEFAULT_FILE_AUTHORITY_PATTERNS)
         .map(([key, values]) => [key, [...values]])),
+      file_index_max_bytes: typeof config.file_index_max_bytes === 'number' && Number.isFinite(config.file_index_max_bytes)
+        ? Math.min(FILE_INDEX_MAX_BYTES_MAX, Math.max(FILE_INDEX_MAX_BYTES_MIN, Math.floor(config.file_index_max_bytes)))
+        : DEFAULT_FILE_INDEX_MAX_BYTES,
     };
     for (const values of Object.values(this.config.file_authority_patterns)) Object.freeze(values);
     Object.freeze(this.config.file_category_suffixes);
@@ -69,6 +75,7 @@ export class FileScope {
       allow: this.config.file_scope_allow_patterns.map(pattern => new Bun.Glob(pattern)),
     };
     // Sets have no priority; ordered maps DO (the first category/authority match wins).
+    // file_index_max_bytes is deliberately absent: a limit change re-admits or omits single files, not the whole scope.
     const sets = ['file_include_patterns', 'file_exclude_patterns', 'file_scope_exclude_patterns',
       'file_scope_allow_patterns', 'file_index_code_extensions'] as const;
     this.fingerprint = createHash('sha256').update(JSON.stringify({

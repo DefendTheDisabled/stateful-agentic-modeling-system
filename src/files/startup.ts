@@ -27,6 +27,7 @@ import { FileScope } from './scope.js';
 import { planFileSourceReconciliation } from './reconcile.js';
 import { publishFileSourceReady, readFileSourceReceipt, fileSourceState } from './source-state.js';
 import { isSqliteBusy } from '../core/short-busy.js';
+import { claimablePendingFileCount } from '../core/file-layout-schema.js';
 
 export type FileIndexYieldPoint = 'after_scan' | 'after_watcher_start' | 'after_flush';
 
@@ -40,6 +41,8 @@ export interface FileIndexStartupConfig {
   file_index_code_extensions: string[];
   file_scope_exclude_patterns?: string[];
   file_scope_allow_patterns?: string[];
+  /** Release item L (K-02); absent → DEFAULT_FILE_INDEX_MAX_BYTES. */
+  file_index_max_bytes?: number;
 }
 
 export interface FileIndexStartupDeps {
@@ -255,10 +258,8 @@ async function runStartupFileBackfill(db: Database, embed: EmbeddingProvider, si
       if (signal.aborted) return;
 
       if (embedded === 0) {
-        // Check if there are actually pending items left
-        const pendingCount = db.prepare(
-          "SELECT COUNT(*) as c FROM project_files WHERE embedding_status = 'pending'"
-        ).get() as { c: number };
+        // Check if there are actually claimable pending items left (release item L, K-02)
+        const pendingCount = { c: claimablePendingFileCount(db) };
 
         if (pendingCount.c === 0) {
           // Genuinely done — no more pending items
@@ -309,9 +310,7 @@ async function runStartupFileBackfill(db: Database, embed: EmbeddingProvider, si
     if (signal.aborted) return;
 
     // Always log final status
-    const finalPending = db.prepare(
-      "SELECT COUNT(*) as c FROM project_files WHERE embedding_status = 'pending'"
-    ).get() as { c: number };
+    const finalPending = { c: claimablePendingFileCount(db) };
     samsDebug.info('files', 'Startup embedding backfill complete', {
       totalEmbedded,
       batchesCompleted: batchCount,

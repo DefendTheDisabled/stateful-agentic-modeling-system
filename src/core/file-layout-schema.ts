@@ -93,6 +93,24 @@ export const FILE_VALID_SPAN_SQL = `(source_start_utf16 IS NOT NULL AND source_e
   AND source_start_utf16>=0 AND source_end_utf16>source_start_utf16
   AND source_end_utf16-source_start_utf16<=2048)`;
 
+/**
+ * Release item L (K-02, session 2 Q3): pending file chunks a drain can actually claim, the backfill claim's row
+ * predicate (current manifest layout and scope generation, valid span). Rows of a hidden manifest (an omitted
+ * over-limit file, a stale generation) stay 'pending' but are never claimed, so counting them would make every
+ * resume spend its no-progress passes and park phantom work. A database without the layout columns keeps the
+ * old unfiltered count (no claim is possible there either way).
+ */
+export const FILE_CLAIMABLE_PENDING_COUNT_SQL = `SELECT count(*) AS n FROM project_files WHERE embedding_status='pending'
+  AND ${FILE_VALID_SPAN_SQL} AND file_id IN (SELECT id FROM project_file_manifest WHERE layout_version=${FILE_INDEX_LAYOUT_VERSION}
+    AND scope_generation=(SELECT json_extract(value,'$.scope_generation') FROM project_meta WHERE key='${FILE_SOURCE_STATE_KEY}'))`;
+export function claimablePendingFileCount(db: Database): number {
+  try { return (db.query(FILE_CLAIMABLE_PENDING_COUNT_SQL).get() as { n: number } | null)?.n ?? 0; }
+  catch (error) {
+    if (!/no such column|no such table/i.test(String(error))) throw error;
+    return (db.query("SELECT count(*) AS n FROM project_files WHERE embedding_status='pending'").get() as { n: number } | null)?.n ?? 0;
+  }
+}
+
 function stamp(db: Database, version: number): { name: string } | null {
   const tables = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'");
   try { if (!tables.get()) return null; } finally { tables.finalize(); }

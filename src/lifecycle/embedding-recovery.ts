@@ -5,6 +5,7 @@ import { ENTRY_TYPES } from '../types.js';
 import { canStoreInto, spaceFromAttribution } from '../embedding/vector-space.js';
 import { vectorCurrencyJobWork } from './vector-currency.js';
 import type { EmbeddingDrainResult } from './embedding-drains.js';
+import { claimablePendingFileCount } from '../core/file-layout-schema.js';
 
 export const EMBEDDING_DRAINS_PARKED_KEY = 'embedding_drains_parked';
 const ACTIVE_TYPES = ENTRY_TYPES.map(type => `'${type}'`).join(',');
@@ -22,8 +23,8 @@ export function embeddingDrainWork(db: Database, provider: EmbeddingProvider | n
   const count = (sql: string) => db.query<{ n: number }, []>(sql).get()?.n ?? 0;
   if (canStoreInto(db, 'vec_state_entries', mode).allowed) work.entries = count(`SELECT count(*) AS n
     FROM state_entries WHERE embedding_status='pending' AND invalid_at IS NULL AND type IN (${ACTIVE_TYPES})`);
-  if (canStoreInto(db, 'vec_project_files', mode).allowed) work.files = count(`SELECT count(*) AS n
-    FROM project_files WHERE embedding_status='pending'`);
+  // Release item L (K-02): the files claim predicate, not every pending row (hidden manifests are never claimed).
+  if (canStoreInto(db, 'vec_project_files', mode).allowed) work.files = claimablePendingFileCount(db);
   if (canStoreInto(db, 'vec_session_messages', mode).allowed) work.sessions = count(`SELECT count(*) AS n
     FROM session_message_embeddings WHERE embedding_status='pending'
       AND session_id IN (SELECT session_id FROM session_index_directories WHERE directory_key IS NOT NULL)`);

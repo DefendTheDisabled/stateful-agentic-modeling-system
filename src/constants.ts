@@ -832,6 +832,16 @@ export const DEFAULT_FILE_INDEX_CODE_EXTENSIONS: string[] = [];
 /** CP-stm-111: model-free file recipe, separate from state-entry chunker versions. */
 export const FILE_INDEX_LAYOUT_VERSION = 2;
 
+/**
+ * Release item L (K-02): the largest source file the file index reads. One file is read, chunked and published
+ * in one synchronous step on the service thread, at about 120-200 ms per MB, so 4 MiB bounds that step near
+ * 0.5-0.8 s. A larger file is recorded as omitted (error kind 'size'), never read, and its earlier chunks are
+ * hidden from reads and claims without being deleted. Not part of the scope fingerprint: it applies per file.
+ */
+export const DEFAULT_FILE_INDEX_MAX_BYTES = 4 * 1024 * 1024;
+export const FILE_INDEX_MAX_BYTES_MIN = 64 * 1024;
+export const FILE_INDEX_MAX_BYTES_MAX = 512 * 1024 * 1024;
+
 /** CP-stm-113: independent file-observation retention; active days are UTC dates with a SAMS session. */
 export const FILE_SEARCH_OBSERVATION_ACTIVE_DAYS = 180;
 export const FILE_SEARCH_OBSERVATION_MIN_ROWS = 500;
