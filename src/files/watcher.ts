@@ -33,14 +33,20 @@ import type { OwnedRun } from '../host/v2/activation.js';
 import { listDirectoryCandidates } from './manifest.js';
 import { processFile, backfillFileEmbeddings, removeIndexedFile, type FileSourceFamilyOps, type FileManifestSnapshot } from './indexer.js';
 import { FileScope } from './scope.js';
-import { readFileSourceReceipt, attachFileProducer } from './source-state.js';
+import { readFileSourceReceipt, attachFileProducer, markFileWatchLost, clearFileWatchLost } from './source-state.js';
 import { claimablePendingFileCount } from '../core/file-layout-schema.js';
 
 /** Optional host watcher; the default remains the standalone/v1 recursive fs.watch. */
 export type FileWatchFactory = (projectPath: string, scope: FileScope, events: {
   changed(filename: string, eventType?: string): void;
   removedDirectory(prefix: string): void;
+  /** Release item L (K-13): part or all of the watch stopped on an error; edits there go unseen until restart. */
+  lost?(reason: string): void;
 }) => FSWatcher;
+
+/** K-13: bounded retries of the small receipt write when the database is busy at the moment of loss. */
+const WATCH_RECEIPT_RETRY_MS = 1000;
+const WATCH_RECEIPT_RETRIES = 30;
 
 /** Per-tick time budget for starting directory reconciles (CP-stm-092 P3); a started directory completes. */
 export const RENAME_RECONCILE_BUDGET_MS = 25;
@@ -86,6 +92,9 @@ export class FileWatcher {
   private readonly onSourceSettled?: () => void;
   private processing = false;
   private stalePolicy = false;
+  /** K-13: why live updates stopped, once they have; null while the watch is live. */
+  private lostReason: string | null = null;
+  private receiptRetry: ReturnType<typeof setTimeout> | null = null;
 
   constructor(opts: {
     db: Database;
@@ -142,11 +151,14 @@ export class FileWatcher {
       this.watcher = this.watchFiles ? this.watchFiles(this.projectPath, this.scope, {
         changed: (filename, eventType) => this.handleEvent(filename, eventType),
         removedDirectory: prefix => this.removedDirectories.set(prefix, Date.now()),
+        lost: reason => this.watchLost(reason),
       }) : watch(this.projectPath, { recursive: true },
         (eventType, filename) => {
           if (!filename) return;
           this.handleEvent(filename, eventType);
         });
+      // K-13: a standalone recursive watch that errors delivers no further events.
+      if (!this.watchFiles) this.watcher.on('error', () => this.watchLost('watch_error'));
 
       // Periodic check: process files past their quiet period
       this.checkInterval = setInterval(
@@ -155,13 +167,48 @@ export class FileWatcher {
       );
     } catch (err) {
       samsDebug.warn('watcher', 'File watcher failed to start', { error: err instanceof Error ? err.message : String(err) });
-      // Watcher is supplementary — startup scan + maintenance are correctness anchors
+      // Watcher is supplementary — startup scan + maintenance are correctness anchors. K-13: but coverage must say so.
+      this.watchLost('watch_start_failed');
+      return;
+    }
+    // K-13: this start follows the startup reconcile, so an earlier run's recorded loss is caught up.
+    if (!this.lostReason) this.writeWatchReceipt('clear');
+  }
+
+  /** K-13: true once live updates stopped (test/diagnostic observability). */
+  get watchLostReason(): string | null { return this.lostReason; }
+
+  /**
+   * K-13: live updates stopped. Coverage is disclosed through the file-source receipt (file_search's
+   * incomplete_source and watch_lost); readiness is unchanged and nothing re-arms until the next start.
+   */
+  private watchLost(reason: string): void {
+    if (this.stopped || this.lostReason) return;
+    this.lostReason = reason;
+    samsDebug.warn('watcher', 'File watch lost; edits are not indexed until the next start', { reason });
+    this.writeWatchReceipt('lost');
+  }
+
+  private writeWatchReceipt(kind: 'lost' | 'clear', attempt = 0): void {
+    if (this.receiptRetry) { clearTimeout(this.receiptRetry); this.receiptRetry = null; }
+    if (this.stopped) return;
+    try {
+      if (kind === 'lost') markFileWatchLost(this.db, this.lostReason ?? 'unknown');
+      else clearFileWatchLost(this.db);
+    } catch (error) {
+      if (!isSqliteBusy(error) || attempt >= WATCH_RECEIPT_RETRIES) {
+        samsDebug.warn('watcher', 'File watch receipt not written', { kind, code: isSqliteBusy(error) ? 'SQLITE_BUSY' : 'source_receipt_error' });
+        return;
+      }
+      this.receiptRetry = setTimeout(() => { this.receiptRetry = null; this.writeWatchReceipt(kind, attempt + 1); }, WATCH_RECEIPT_RETRY_MS);
+      (this.receiptRetry as { unref?: () => void }).unref?.();
     }
   }
 
   /** Stop the watcher and clear timers */
   stop(): void {
     this.stopped = true;   // CP-049 Phase 5 — block any in-flight/future drain from touching the DB
+    if (this.receiptRetry) { clearTimeout(this.receiptRetry); this.receiptRetry = null; }
     this.abort.abort();
     this.detachAbort?.(); this.detachAbort = null;
     if (this.watcher) {

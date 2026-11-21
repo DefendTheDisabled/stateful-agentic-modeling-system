@@ -33,7 +33,14 @@ export interface FileSourceReceipt extends FileProducerToken {
   vector_cleanup_pending: boolean;
   selected_files_observed: number | null;
   reason?: string;
+  /**
+   * Release item L (K-13): set when this project's file watch was lost (a root or child watch closed on error, a
+   * child failed to arm, or the watcher failed to start). Edits after `since` may be unindexed until the next
+   * startup reconcile; the next successful watcher start clears it. Absent while the watch is live or unknown.
+   */
+  watch?: FileWatchLoss;
 }
+export interface FileWatchLoss { state: 'lost'; since: string; reason: string }
 export interface FileSourceState extends FileSourceReceipt {
   selected_files: number | null;
   indexed_files: number | null;
@@ -271,6 +278,31 @@ export function failFileSourceRun(db: Database, token: FileProducerToken, reason
     if (!sameToken(previous, token)) return false;
     saveReceipt(db, { ...previous!, state: 'error', reason });
     return true;
+  });
+}
+
+/**
+ * K-13: record that live file updates stopped. Keeps the first loss's time; readiness and generations are untouched
+ * (a 'pending' reset would make the next writer start a new generation). False when there is no receipt yet.
+ */
+export function markFileWatchLost(db: Database, reason: string): boolean {
+  return fileWrite(db, () => {
+    const previous = readFileSourceReceipt(db);
+    if (!previous) return false;
+    if (previous.watch?.state === 'lost') return true;
+    saveReceipt(db, { ...previous, watch: { state: 'lost', since: new Date().toISOString(), reason } });
+    return true;
+  });
+}
+
+/** K-13: a live watcher started after the startup reconcile; reads nothing else and writes only when a loss is recorded. */
+export function clearFileWatchLost(db: Database): void {
+  if (!readFileSourceReceipt(db)?.watch) return;
+  fileWrite(db, () => {
+    const previous = readFileSourceReceipt(db);
+    if (!previous?.watch) return;
+    const { watch: _cleared, ...rest } = previous;
+    saveReceipt(db, rest);
   });
 }
 

@@ -56,6 +56,8 @@ export function fileIndexStatus(db: Database, ownConfig?: Partial<FileScopeConfi
       : (state.unclassified_errors ?? 0) > 0 ? { switch_deferral: 'Unclassified source failures need inspection or a successful retry before an automatic switch.' }
       : state.exception_files !== null && state.exception_bound !== null && state.exception_files > state.exception_bound
         ? { switch_deferral: 'Source exceptions exceed the automatic-switch bound; restore access or deliberately exclude affected sources after inspecting the examples.' } : {}),
+    // K-13: present only while a lost file watch is recorded (cleared by the next successful start).
+    ...(state.watch ? { watch: state.watch } : {}),
     examples, vector_cleanup_pending: state.vector_cleanup_pending,
     vector_progress: 'See vector_provenance for per-space file coverage; source readiness does not establish inference completion.',
     // CP-stm-111 v0.5.1: pieces the model cannot read (refused before inference); still found by words.

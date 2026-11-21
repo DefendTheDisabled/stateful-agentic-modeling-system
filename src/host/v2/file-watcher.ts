@@ -65,10 +65,14 @@ export function watchProjectFiles(project: string, scope: FileScope, events: Par
       children.set(name, { watcher, dev: stat.dev, ino: stat.ino });
       watcher.on('error', error => {
         failed(name, error);
-        if (children.get(name)?.watcher === watcher) { closeChild(name); events.removedDirectory(name); }
+        if (children.get(name)?.watcher === watcher) {
+          closeChild(name); events.removedDirectory(name);
+          // Release item L (K-13): nothing re-arms this subtree until a root event for it or the next start.
+          if (!stopped) events.lost?.('child_watch_error');
+        }
       });
       if (catchExisting) void catchUp(name).catch(error => failed(name, error));
-    } catch (error) { failed(name, error); }
+    } catch (error) { failed(name, error); if (!stopped) events.lost?.('child_watch_failed'); }
   };
   const scanTopLevel = (catchExisting: boolean) => {
     for (const entry of readdirSync(project, { withFileTypes: true })) {
@@ -95,7 +99,8 @@ export function watchProjectFiles(project: string, scope: FileScope, events: Par
   };
   // Preserve the real root FSWatcher/EventEmitter used by the co-tenancy probe.
   root.close = close;
-  root.on('error', error => { failed(project, error); close(); });
+  // K-13: a root error closes every watch; coverage must not stay marked complete.
+  root.on('error', error => { failed(project, error); if (!stopped) events.lost?.('root_watch_error'); close(); });
   try { scanTopLevel(false); } catch (error) { close(); throw error; }
   return root;
 }
