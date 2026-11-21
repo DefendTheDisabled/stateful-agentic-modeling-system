@@ -489,12 +489,15 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     // P7's class choice has two hops: the root fills the state field from the background
     // member; the native receiver selects that field at these exact drain/guard sites. A
     // `const x = state.<field>` alias (f719c602 names the pending drain's provider once) is
-    // followed within its block, so the guard and drain that use it stay pinned.
+    // followed within its block, so the guard and drain that use it stay pinned. A `let`/`var`
+    // alias, or a later declaration of the same name inside that block (a shadow), is recorded as
+    // such, so it cannot stand in for the alias the census pins.
     const handoffs = (text: string): string[] => {
       const source = ts.createSourceFile('handoff.ts', text, ts.ScriptTarget.Latest, true);
       const callee = (node: ts.Node): string => ts.isCallExpression(node) && ts.isIdentifier(node.expression) ? node.expression.text : '?';
       const out: string[] = [];
       const aliases = new Map<string, ts.Node>(); // alias name -> the block it is declared in
+      const aliasNames = new Set<ts.Node>(); // the identifiers that declare a tracked alias
       const within = (node: ts.Node, scope: ts.Node): boolean => node.pos >= scope.pos && node.end <= scope.end;
       const siteOf = (node: ts.Node): string => {
         const p = node.parent;
@@ -512,12 +515,16 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
             let scope: ts.Node = p;
             while (scope.parent && !ts.isBlock(scope) && !ts.isSourceFile(scope)) scope = scope.parent;
             aliases.set(p.name.text, scope);
-            out.push(`${node.getText(source)}@alias:${p.name.text}`);
+            aliasNames.add(p.name);
+            const constant = (ts.getCombinedNodeFlags(p) & ts.NodeFlags.Const) !== 0;
+            out.push(`${node.getText(source)}@alias${constant ? '' : '-mutable'}:${p.name.text}`);
           } else out.push(`${node.getText(source)}@${siteOf(node)}`);
         } else if (ts.isIdentifier(node) && aliases.has(node.text) && within(node, aliases.get(node.text)!)
-          && !(ts.isVariableDeclaration(node.parent) && node.parent.name === node)
           && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
-          out.push(`${node.text}@${siteOf(node)}`);
+          const declares = (ts.isVariableDeclaration(node.parent) || ts.isParameter(node.parent) || ts.isBindingElement(node.parent))
+            && node.parent.name === node;
+          if (!declares) out.push(`${node.text}@${siteOf(node)}`);
+          else if (!aliasNames.has(node)) out.push(`${node.text}@shadow`);
         } else if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && node.text === 'backgroundEmbeddingProvider'
           && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) out.push('other');
         ts.forEachChild(node, visit);
@@ -545,6 +552,14 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
       expect(crossed).not.toBe(p7);
       expect(handoffs(crossed)).not.toEqual(expected);
     }
+    // A same-name shadow inside the alias's block, or a reassignable alias, does not read as the pinned alias.
+    const aliased = 'const provider = state.backgroundEmbeddingProvider; if (!provider) return; embedPendingChunks(db, provider, n);';
+    const genuine = handoffs(aliased);
+    expect(genuine).toEqual(['state.backgroundEmbeddingProvider@alias:provider', 'provider@guard', 'provider@arg:embedPendingChunks']);
+    expect(handoffs(aliased.replace('if (!provider) return; embedPendingChunks(db, provider, n);',
+      '{ const provider = substitute; if (!provider) return; embedPendingChunks(db, provider, n); }'))).not.toEqual(genuine);
+    expect(handoffs(aliased.replace('const provider', 'let provider'))).not.toEqual(genuine);
+    expect(handoffs(aliased.replace('if (!provider) return;', 'if (!provider) return; provider = substitute;'))).not.toEqual(genuine);
     // The pre-alias form still reads as the same four sites.
     expect(handoffs('if (!state.backgroundEmbeddingProvider) return; embedPendingChunks(db, state.backgroundEmbeddingProvider!, n);'))
       .toEqual(['state.backgroundEmbeddingProvider@guard', 'state.backgroundEmbeddingProvider@arg:embedPendingChunks']);

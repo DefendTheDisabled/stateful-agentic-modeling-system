@@ -8,9 +8,10 @@
  * alone, and until then Windows refuses to rename the file (EBUSY). A POSIX rename succeeds on an open file, so the
  * rename checks run on Windows; the finalization checks run everywhere.
  *
- * Bun 1.4.x (measured on 1.4.2 and 1.4.4, 2026-11-20): close() finalizes every cached query() text, however many, so
- * the 21-text pair no longer discriminates there and its plain half is expected to release the file; a prepare()
- * statement still stays open until garbage collection, so the prepare() pair remains the discriminating control.
+ * Bun 1.4.2 and 1.4.4 (measured 2026-11-20): the query cache still holds 20 texts, but close() also finalizes the
+ * query() statements the cache has evicted, so the 21-text pair no longer discriminates there and its plain half is
+ * expected to release the file; a prepare() statement still stays open until garbage collection, so the prepare() pair
+ * remains the discriminating control. The version test below is calibrated on those three Buns only.
  */
 import { describe, expect, test } from 'bun:test';
 import { Database, type Statement } from 'bun:sqlite';
@@ -21,8 +22,9 @@ import { SearchLeaseDatabase } from '../../src/core/search-scope.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 const WINDOWS = process.platform === 'win32';
-/** Bun 1.3's close() finalizes only its first 20 cached query() texts; later Buns finalize them all (see header). */
-const QUERY_CACHE_CAPPED_AT_20 = Bun.version.startsWith('1.3.');
+/** Bun 1.3's close() leaves the query() statements its 20-text cache evicted to garbage collection; 1.4.2 and 1.4.4
+ * finalize them too (see header). */
+const CLOSE_LEAVES_EVICTED_QUERIES = Bun.version.startsWith('1.3.');
 
 function renameNow(file: string): string {
   try { renameSync(file, `${file}.moved`); renameSync(`${file}.moved`, file); return 'renamed'; }
@@ -83,7 +85,7 @@ describe('control pairs: the same statements, a plain Database versus a Finalizi
     const plainFile = freshFile(), plain = new Database(plainFile);
     const plainKept = exercise(plain, 21, 0);
     plain.close();
-    expect(renameNow(plainFile)).toBe(QUERY_CACHE_CAPPED_AT_20 ? 'EBUSY' : 'renamed');
+    expect(renameNow(plainFile)).toBe(CLOSE_LEAVES_EVICTED_QUERIES ? 'EBUSY' : 'renamed');
 
     const finFile = freshFile(), fin = new FinalizingDatabase(finFile);
     const finKept = exercise(fin, 21, 0);

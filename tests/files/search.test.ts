@@ -340,7 +340,7 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
   /** An empty page that was actually searched: CP-stm-111 adds the file_index qualification, and this block's SQL-written manifests are legacy-layout rows. */
   const searchedEmptyPage = () => ({ results: [], total_matches: 0, truncated: false, file_index: expect.objectContaining({ legacy_layout: true }) });
 
-  /** Wraps vdb's statement constructors so a matched statement's ll is recorded once, whichever
+  /** Wraps vdb's statement constructors so a matched statement's .all is recorded once, whichever
    *  one SAMS reaches: on Bun 1.3.14 query builds its statement through prepare; on Bun 1.4 it
    *  does not, so a prepare-only spy sees nothing there. */
   function recordStatements(match: (sql: string) => boolean, record: (sql: string, args: any[]) => void) {
