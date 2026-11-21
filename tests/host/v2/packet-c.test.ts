@@ -147,7 +147,9 @@ test('packet c home pins all path settings and reports ignored custom/project ke
   const escaped = { federation_root: 'C:/ai-work/DTD', backup_path: join(f.root, 'outside-backups'),
     file_include_patterns: ['../outside/**'], file_exclude_patterns: ['../outside/**'], file_authority_patterns: { user_authored: ['../outside/**'] },
     // Release item L (K-02): a project cannot raise the shared service's per-file read bound.
-    file_index_max_bytes: 512 * 1024 * 1024 };
+    file_index_max_bytes: 512 * 1024 * 1024,
+    // Release item L (K-06): nor enable the workspace-root registry pseudo-project.
+    dev_registry: true };
   json(join(f.config, 'sams.json'), { ...escaped, backup_enabled: false }); json(join(f.directory, 'sams.json'), escaped);
   const beforeGlobal = tree(join(f.root, 'config')), beforeCustom = tree(f.config);
   const original = admission.admitStoredSchemas;
@@ -158,8 +160,10 @@ test('packet c home pins all path settings and reports ignored custom/project ke
   try {
     const { h, state } = await start(f, f.directory, { projectRoots: [f.directory], federationRoot: false });
     expect(state?.federationDb).toBeNull(); expect(h.tools.size).toBe(18); /* CP-stm-126 adds sams_assessment; CP-stm-128 sams_links */
-    expect(HOME_PATH_CONFIG_KEYS.slice().sort()).toEqual(['backup_path', 'federation_root', 'file_authority_patterns', 'file_exclude_patterns', 'file_include_patterns', 'file_index_max_bytes']);
+    expect(HOME_PATH_CONFIG_KEYS.slice().sort()).toEqual(['backup_path', 'dev_registry', 'federation_root', 'file_authority_patterns',
+      'file_exclude_patterns', 'file_include_patterns', 'file_index_max_bytes']);
     expect(state!.resolvedConfig.file_index_max_bytes).toBe(4 * 1024 * 1024);
+    expect(state!.resolvedConfig.dev_registry).toBe(false);
     for (const key of HOME_PATH_CONFIG_KEYS) expect(state!.resolvedConfig[key]).toEqual(expectedHome[key]);
     const report = (await invoke(h, 'sams_status', {})).projects[0];
     expect(report.configuration.ignored_keys).toEqual(HOME_PATH_CONFIG_KEYS.slice().sort());
@@ -355,6 +359,8 @@ test('C3 a project .state junction into the explicitly granted federation folder
 
 test('C3 the registry project remains subject to project roots even when the federation endpoint is granted', async () => {
   const f = home('cutover-registry-roots'), registry = join(f.root, '_dev-registry'); mkdirSync(registry);
+  // Release item L (K-06): the registry pseudo-project exists only where the home enables it, as DTD's does.
+  json(f.global, { ...CONFIG_DEFAULTS, federation_root: false, backup_enabled: false, file_include_patterns: ['**/__none__'], dev_registry: true });
   const before = tree(registry), { h, state } = await start(f, f.directory,
     { projectRoots: [f.directory], federationRoot: f.root });
   expect(state).toBeUndefined(); expect(h.tools.size).toBe(0);

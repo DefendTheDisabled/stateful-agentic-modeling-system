@@ -98,13 +98,12 @@ describe('discoverWorkspaceRoot', () => {
     expect(result).toContain('sams-test-env-ws');
   });
 
-  test('discovers from deprecated SAMS_DTD_ROOT env var', () => {
+  test('no longer reads the retired SAMS_DTD_ROOT env var (release item L, K-06)', () => {
     tempDir = createTempDir('env-dtd');
     const result = discoverWorkspaceRoot(undefined, '/some/other/path', {
       SAMS_DTD_ROOT: tempDir,
     });
-    expect(result).toBeTruthy();
-    expect(result).toContain('sams-test-env-dtd');
+    expect(result).toBeNull();
   });
 
   test('discovers by walking parent dirs for .sams/federation.db', () => {

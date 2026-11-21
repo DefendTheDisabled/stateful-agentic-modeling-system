@@ -207,7 +207,7 @@ export function getPluginState(): SAMSPluginState | null {
  * Discover workspace root directory for federation: the selected root, or null.
  * Precedence per §2.7 / CP-028, implemented once in `federation-selection.ts` (CP-stm-094 A):
  * 1. Config-provided federation_root (already merged: project > custom > installation sams.json)
- * 2. SAMS_WORKSPACE_ROOT ?? SAMS_DTD_ROOT (an empty chosen value is no selection)
+ * 2. SAMS_WORKSPACE_ROOT (an empty value is no selection)
  * 3. One walk from startDir: `.sams/federation.db`, then `.sams` at the same level, nearest first
  * 4. null (single-project mode, no federation)
  * An explicit (config/environment) selection whose directory is unavailable returns null here
@@ -542,7 +542,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     try {
       // CP-stm-094 D8: recognize the reserved/fixed identity BEFORE any UUID generation or
       // default metadata, so the reserved folder never receives a random UUID, even transiently.
-      const localIdentity = inspectLocalProjectIdentity(db, projectPath, workspaceRoot);
+      const localIdentity = inspectLocalProjectIdentity(db, projectPath, resolvedConfig.dev_registry ? workspaceRoot : null);
       if (localIdentity.kind === 'fixed') {
         if (localIdentity.fresh) writeFixedRegistryIdentity(db);
         projectUuid = DEV_REGISTRY_PROJECT_ID;
@@ -591,8 +591,9 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
 
     // ─── _dev-registry Pseudo-Project Registration (§8.6.6, §2.7 step 3) ─
     // Optional: its failure never disables a good ordinary connection.
+    // Release item L (K-06): only when the home enables it (dev_registry); off by default.
     try {
-      registerDevRegistryPseudoProject(federationDb, workspaceRoot);
+      if (resolvedConfig.dev_registry) registerDevRegistryPseudoProject(federationDb, workspaceRoot);
     } catch (err) {
       samsDebug.warn('plugin', 'Dev-registry pseudo-project registration failed (non-fatal)', { error: err instanceof Error ? err.message : String(err) });
     }
@@ -809,7 +810,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // ─── Ensure project_meta has required keys ─────
   // CP-stm-094 D8: identity recognition precedes the defaults and UUID generation. A fixed
   // registry identity, or conflicting fixed/legacy metadata, never receives a random UUID.
-  const localIdentity = inspectLocalProjectIdentity(db, projectPath, workspaceRoot);
+  const localIdentity = inspectLocalProjectIdentity(db, projectPath, resolvedConfig.dev_registry ? workspaceRoot : null);
   if (localIdentity.kind === 'fixed' && localIdentity.fresh) writeFixedRegistryIdentity(db);
   ensureProjectMeta(db, projectPath);
 

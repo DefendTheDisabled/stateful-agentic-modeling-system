@@ -26,7 +26,7 @@ export interface BootstrapOptions {
   projectId?: string;
   projectName?: string;
   embeddingProvider?: EmbeddingProvider | null;
-  /** Override workspace root for federation registration. If not set, uses env SAMS_WORKSPACE_ROOT / SAMS_DTD_ROOT. */
+  /** Override workspace root for federation registration. If not set, uses env SAMS_WORKSPACE_ROOT. */
   workspaceRoot?: string;
   /** Explicit environment for deterministic tests; production defaults to process.env. */
   environment?: NodeJS.ProcessEnv;
@@ -137,7 +137,7 @@ export async function bootstrapProject(
   // 4. Register in federation DB
   let federationRegistered = false;
   const environment = options.environment ?? process.env;
-  const workspaceRoot = options.workspaceRoot ?? environment.SAMS_WORKSPACE_ROOT ?? environment.SAMS_DTD_ROOT;
+  const workspaceRoot = options.workspaceRoot ?? environment.SAMS_WORKSPACE_ROOT;
   if (workspaceRoot) {
     // CP-stm-094 A4: this exported library helper keeps its explicit option/environment root
     // contract, and receives the opener's guard: a missing workspace is not created (intentional

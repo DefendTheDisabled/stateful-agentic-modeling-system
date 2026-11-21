@@ -94,15 +94,16 @@ describe('G-A selection precedence (one walk, explicit selections terminal)', ()
     expect(selection.kind).toBe('disabled');
   });
 
-  test('config beats environment; primary environment beats the alias; an empty primary masks the alias', () => {
+  test('config beats environment; the old DTD alias is no longer read; an empty variable is no selection', () => {
     const project = dir('p'); const [a, b, c] = [dir('a'), dir('b'), dir('c')];
     expect(selectFederationRoot({ configRoot: a, startDir: project, environment: { SAMS_WORKSPACE_ROOT: b } }))
       .toMatchObject({ kind: 'selected', root: a, source: { kind: 'config' } });
     expect(selectFederationRoot({ configRoot: undefined, startDir: project, environment: { SAMS_WORKSPACE_ROOT: b, SAMS_DTD_ROOT: c } }))
       .toMatchObject({ kind: 'selected', root: b, source: { kind: 'environment', variable: 'SAMS_WORKSPACE_ROOT' } });
+    // Release item L (K-06): SAMS_DTD_ROOT alone selects nothing; with no marker the project is unconfigured.
     expect(selectFederationRoot({ configRoot: undefined, startDir: project, environment: { SAMS_DTD_ROOT: c } }))
-      .toMatchObject({ kind: 'selected', root: c, source: { kind: 'environment', variable: 'SAMS_DTD_ROOT' } });
-    // Empty primary: no environment selection, the alias stays masked, the walk decides.
+      .toEqual({ kind: 'unconfigured' });
+    // Empty variable: no environment selection, the walk decides.
     mkdirSync(join(project, '.sams'));
     expect(selectFederationRoot({ configRoot: undefined, startDir: project, environment: { SAMS_WORKSPACE_ROOT: '', SAMS_DTD_ROOT: c } }))
       .toMatchObject({ kind: 'selected', root: project, source: { kind: 'marker', marker: '.sams' } });

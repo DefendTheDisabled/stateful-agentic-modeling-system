@@ -569,6 +569,8 @@ describe('G-D reserved identity is recognized before UUID generation', () => {
   let state: SAMSPluginState | null = null;
   afterEach(() => { if (state) shutdownPlugin(state); state = null; });
   const start = (projectPath: string, ws: string) => {
+    // Release item L (K-06): the reserved registry folder is recognised only where the configuration enables it.
+    writeFileSync(join(projectPath, 'sams.json'), JSON.stringify({ dev_registry: true }));
     state = initializePlugin({
       projectPath, embeddingProvider: new MockEmbeddingProvider(),
       environment: { ...buildCurrentIsolatedChildEnvironment(), SAMS_WORKSPACE_ROOT: ws },
