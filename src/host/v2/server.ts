@@ -193,6 +193,11 @@ export async function setup(context: Context, options: SetupOptions = {}) {
         // Round 6 (review R5-01): upgraded, but its backup changed during the upgrade; it is not offered as a rollback.
         sink('premigration-backup-withdrawn', { reason: outcome.withdrawn, ...outcome.step, applied: outcome.applied,
           version: outcome.version });
+        // Without debug too: the one service-log line per key this module writes (as for SAMS being off).
+        logSamsOffOnce(logFile, `backup-withdrawn\0${paths.project}`, `SAMS upgraded ${projectDb} from schema `
+          + `${outcome.step.fromVersion} to ${outcome.version}, but its pre-migration backup changed during the upgrade and `
+          + `is not offered for restore (${outcome.withdrawn}); an earlier approved backup, if any, is listed by `
+          + 'scripts/restore-backup.ts --list');
       } else if (outcome.upgraded) {
         sink('premigration-backup', { path: outcome.path, sizeBytes: outcome.sizeBytes, sha256: outcome.sha256,
           ...outcome.step, applied: outcome.applied, version: outcome.version });
