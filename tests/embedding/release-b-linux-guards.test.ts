@@ -38,8 +38,15 @@ test('WSL free reader: least free among rows naming the device; any unknown matc
   expect(wslSharedFreeMiB(`${name}, 9000\n`, name)).toBeNull(); // wrong column count
   expect(wslSharedFreeMiB(`${name}, 16311, 16312\n`, name)).toBeNull(); // free above total
   expect(wslSharedFreeMiB(`${name}, 0, 0\n`, name)).toBeNull(); // no memory
-  // Names containing a comma still match exactly; a near name or none at all is unknown.
+  // Names containing a comma still match exactly, and a longer name sharing the prefix is another device.
   expect(wslSharedFreeMiB('Card, Rev B, 8192, 5000\n', 'Card, Rev B')).toBe(5000);
+  expect(wslSharedFreeMiB('Card, Rev B, 16311, 1000\nCard, 8192, 5000\n', 'Card')).toBe(5000);
+  expect(wslSharedFreeMiB('Card, 8192, 5000\nCard, Rev B, 16311, 1000\n', 'Card, Rev B')).toBe(1000);
+  // Padding and quotes identify the same device; its unknown figure is never skipped.
+  expect(wslSharedFreeMiB(' "Card" , 8192 , 5000 \n', 'Card')).toBe(5000);
+  expect(wslSharedFreeMiB('Card, 8192, 5000\n"Card", 8192, [N/A]\n', 'Card')).toBeNull();
+  expect(wslSharedFreeMiB('Card, 8192, 5000\n  Card, [N/A]\n', 'Card')).toBeNull(); // an unidentifiable row naming it
+  // A near name or none at all is unknown.
   expect(wslSharedFreeMiB(`${name}x, 16311, 9000\n`, name)).toBeNull();
   expect(wslSharedFreeMiB('other card, 24576, 9000\n', name)).toBeNull();
   expect(wslSharedFreeMiB('', name)).toBeNull();

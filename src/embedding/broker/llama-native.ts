@@ -293,18 +293,26 @@ export async function linuxGpuSharing(path = WSL_GPU_DEVICE): Promise<'shared' |
   catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'native' : null; }
 }
 /** The least free MiB among nvidia-smi rows naming the device (CUDA and NVML order need not agree, so rows are
- * matched by name and identical boards give the least figure). Every row naming the device must read
- * `name, total, free` with 0 <= free <= total and total > 0; one that does not ([N/A], malformed) makes the
- * whole reading unknown (null), as does no matching row. Lines naming other devices are ignored. */
+ * matched by name and identical boards give the least figure). A row's name is everything before its last two
+ * comma-separated fields (names may contain commas), trimmed and unquoted; rows naming other devices are ignored.
+ * Every row naming the device must read `total, free` as integers with 0 <= free <= total and total > 0, and any
+ * other line that begins with the device's name is an unidentifiable row; either makes the whole reading unknown
+ * (null), as does no matching row. Lines that neither name the device nor parse as rows (warnings) are ignored. */
 export function wslSharedFreeMiB(text: string, deviceName: string): number | null {
+  const unquote = (value: string) => value.trim().replace(/^"(.*)"$/, '$1').trim();
   let least: number | null = null;
   for (const line of text.split(/\r?\n/)) {
-    if (!line.startsWith(`${deviceName},`)) continue;
-    const match = /^(.*),[ \t]*(\d+)[ \t]*,[ \t]*(\d+)[ \t]*$/.exec(line);
-    if (!match || match[1]!.trim() !== deviceName) return null;
-    const total = Number(match[2]), free = Number(match[3]);
-    if (!Number.isSafeInteger(total) || !Number.isSafeInteger(free) || total <= 0 || free > total) return null;
-    least = Math.min(least ?? free, free);
+    const row = /^(.*),([^,]*),([^,]*)$/.exec(line);
+    if (!row) {
+      if (unquote(line).startsWith(deviceName)) return null;
+      continue;
+    }
+    if (unquote(row[1]!) !== deviceName) continue;
+    const [total, free] = [row[2]!.trim(), row[3]!.trim()];
+    if (!/^\d+$/.test(total) || !/^\d+$/.test(free)) return null;
+    const [t, f] = [Number(total), Number(free)];
+    if (!Number.isSafeInteger(t) || !Number.isSafeInteger(f) || t <= 0 || f > t) return null;
+    least = Math.min(least ?? f, f);
   }
   return least;
 }
@@ -443,15 +451,14 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
         }
       }
     }
-    const wslSharedGuard = async (): Promise<void> => {
-      if (wslDeviceName === null) return;
+    const wslSharedGuard = async (deviceName: string): Promise<void> => {
       let listing: string;
       try { listing = await probeLlamaProcess(options.wslNvidiaSmiPath ?? WSL_NVIDIA_SMI, WSL_NVIDIA_SMI_ARGUMENTS, cwd, {}, options.linux, harness); }
       catch (error) {
         // A refused exec of the driver's tool is a device fact, not a SAMS artifact; transient failures keep their class.
         throw error instanceof LlamaFailure && error.kind === 'model_setup_refused' ? new LlamaFailure('model_setup_refused', 'device') : error;
       }
-      const sharedFreeMiB = wslSharedFreeMiB(listing, wslDeviceName);
+      const sharedFreeMiB = wslSharedFreeMiB(listing, deviceName);
       if (sharedFreeMiB === null) throw new LlamaFailure('model_setup_refused', 'device');
       if (harness) observe({ stage: 'device', sharedFreeMiB, passed: sharedFreeMiB >= needMiB });
       if (sharedFreeMiB < needMiB) throw new LlamaFailure('gpu_incident', 'gpu_out_of_memory');
@@ -461,7 +468,8 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
       || sentinels.some(s => s.vector.length !== 1024)) throw new LlamaFailure('model_setup_refused', 'sentinel');
 
     for (let attempt = 0; attempt < 5; attempt++) {
-      await wslSharedGuard(); // fresh before every launch attempt, including a port-collision retry
+      // WSL only: fresh before every launch attempt, including a port-collision retry. Windows and native Linux skip it.
+      if (wslDeviceName !== null) await wslSharedGuard(wslDeviceName);
       output = new ServerOutput(profile.unitItems, process.platform, modelInfo.artifact.sha256, options.selection);
       const port = await freshPort(), alias = `sams-${randomBytes(16).toString('hex')}`;
       child = await launchLlamaProcess(exe, llamaServerArguments(model, alias, port, profile, options.selection), cwd, env, options.linux, false, harness);
