@@ -24,19 +24,21 @@ RESULTS-TABLE
 - D12 verifier rejects root package/tsconfig even when a manifest declares their bytes
 - D12 verifier rejects same-size content drift rather than trusting size or name
 - D12 verifier rejects unexpected empty directories, including nested ones
-- On Bun 1.4.2 only: D12 standalone CLI reads an external envelope, uses no build-tree imports and enforces pinned Bun. (On other Buns the verifier refuses to run before it needs PowerShell, which is what that test expects there.)
+- On Bun 1.4.2 only: D12 standalone CLI reads an external envelope, uses no build-tree imports and enforces pinned Bun. (On other Buns the verifier refuses to run before it needs PowerShell, which is what that test expects there.) This test also needs the exact Bun 1.4.2 executable the packet tools pin (SHA-256 `15277C59CCD6C6C20F8DC9716C2B59C1776320D606B6A8658F70BE8799519CA4`); the verifier refuses any other build of 1.4.2, while the test expects success from any 1.4.2.
 
 Cause: the verifier starts PowerShell 7 (`pwsh`) to inspect the copied files. Windows includes only Windows PowerShell 5.1; PowerShell 7 is a separate install, and without it on PATH the start fails (ENOENT). These are the authors' own packet tools; they leave the repository before publication (*Before publication*, below).
 
 ## Tests that can fail when the machine is heavily loaded
 
-These pass when run alone. Under heavy load (several test suites, installs or model runs at once) they can exceed their time limits. If one fails in a full run, run its file alone (`bun run test -- <file>`); a pass there means the failure was the load.
+Each of these has a time limit or a timing bound that heavy load (several test suites, installs or model runs at once) can exceed, and each failed that way in a full run and passed when run alone. If one fails in a full run, first check that the error is the one listed; then run the test alone (`bun run test -- <file> -t "<test name>"`). A pass there means the failure did not reproduce in isolation. Load is the likely cause, but state left behind by an earlier file also disappears when a file runs alone, so report a failure whose error differs from the one listed, or one that also fails alone.
 
-| File and test | Alone |
-|---|---|
-| `tests/integration/agent-identity-cli.test.ts` (several tests) | Pass; the file takes about 7 minutes |
-| `tests/integration/embedding-broker-lifecycle-process.test.ts`, "served frames are COUNTED" | Pass (40 of 40), about 105 seconds |
-| `tests/migration/cp107-boot-indexes-cli.test.ts`, "real readonly CIM inspection returns structured evidence, never command line fields" | Pass, about 1.4 seconds; it allows its Windows process query 15 seconds |
+| File and test | Error under load | Alone |
+|---|---|---|
+| `tests/integration/agent-identity-cli.test.ts` (several tests) | test timeout | Pass; the file takes about 7 minutes |
+| `tests/integration/embedding-broker-lifecycle-process.test.ts`, "served frames are COUNTED" | test timeout | Pass (40 of 40), about 105 seconds |
+| `tests/integration/embedding-broker-lifecycle-process.test.ts`, "CENSUS: a live supervisor at its cap survives 20 repair-capable clients > DECISIVE" | ENOENT reading a client's result file: one of the 20 client processes had not finished | Pass, about 10 seconds |
+| `tests/session/cp086-busy-writes.test.ts`, "Opus recheck M1: a give-up at the default pass size releases its claims in one statement" | the measured event-loop gap exceeds its 300 ms bound (483 ms seen; the defect it guards took about 7,300 ms) | Pass |
+| `tests/migration/cp107-boot-indexes-cli.test.ts`, "real readonly CIM inspection returns structured evidence, never command line fields" | `inspectBootServices` not ok: its Windows process query has 15 seconds | Pass, about 1.4 seconds |
 
 ## Internal-only tests that fail when their private material is supplied
 
