@@ -263,6 +263,10 @@ describe('placement seams', () => {
       planDigest: planDigest({ option, platform: 'win32', modelsRoot: ctx.M, runtimeRoot: ctx.runtimeRoot! }), bytesDone: 0, bytesTotal: 0, startedAtMs: 1, updatedAtMs: 2,
       owner: { platform: 'win32', host: 'h', pid: 1 } });
     expect((await gatherMachine(ctx)).staged.get(`${option.id}:reclaim`)).toBe(3500);
+    // A staged file with another name (an engine member already linked into M) frees nothing (final delta recheck).
+    const { linkSync } = await import('node:fs');
+    linkSync(join(stage, 'root', 'llama.cpp', 'x', 'a.dll'), join(ctx.M, 'placed-a.dll'));
+    expect((await gatherMachine(ctx)).staged.get(`${option.id}:reclaim`)).toBe(500);
   });
   test('the CLI prints the broker root it resolves, also without --runtime-root (R2-11)', async () => {
     const { main } = await import('../../../src/cli/model-setup.js');

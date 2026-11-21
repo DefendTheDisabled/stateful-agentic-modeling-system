@@ -60,13 +60,14 @@ export const setupRoots = (ctx: SetupContext): Roots => roots(ctx);
 /** Bytes already staged that an install of each option from this source would not obtain again. Mirrors install.ts:
  * the ONE predecessor adoptStaging would take (the newest settled job of the identical plan digest, source and folder
  * included), credited by stagedCredit's rule (audit M08, R2-02). Keyed `<option>:<published name>`. */
-/** Bytes of the regular files under a folder (0 when absent); links count nothing. */
+/** Bytes that removing a folder would free (0 when absent): regular files with no other name; links, and files
+ * hard-linked elsewhere (an engine member already placed in M), count nothing (final delta recheck, R2-02). */
 async function treeBytes(dir: string): Promise<number> {
   let total = 0;
   for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) total += await treeBytes(path);
-    else if (entry.isFile()) total += (await stat(path).catch(() => null))?.size ?? 0;
+    else if (entry.isFile()) { const info = await stat(path).catch(() => null); if (info && info.nlink === 1) total += info.size; }
   }
   return total;
 }

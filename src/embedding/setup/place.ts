@@ -113,6 +113,7 @@ export async function assembleWindowsEngine(engine: SetupEngine, archivePaths: r
  * cannot keep writing after the job's claim is superseded (audit D2-01). */
 async function extractInChild(archive: string, out: string, members: readonly string[], signal?: AbortSignal): Promise<void> {
   const script = fileURLToPath(new URL('./extract-child.ts', import.meta.url));
+  signal?.throwIfAborted(); // a cancel during the folder's creation starts no child (final delta recheck)
   const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', script, archive, out,
     Buffer.from(JSON.stringify(members)).toString('base64url')],
     { cwd: out, env: { PATH: process.env.PATH ?? '/usr/bin:/bin' }, stdin: 'pipe', stdout: 'ignore', stderr: 'ignore' });
