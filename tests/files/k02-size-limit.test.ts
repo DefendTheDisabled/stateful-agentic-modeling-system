@@ -134,13 +134,26 @@ describe('K-02 source-size admission', () => {
     // Claims: a hidden pending row is neither claimed nor counted; a current pending row is both (control).
     db.query("UPDATE project_files SET embedding_status='pending' WHERE id IN (?, ?)").run(bigChunk!, otherChunk!);
     expect(claimablePendingFileCount(db)).toBe(1);
+    // Oracle: the backfill claim's own row predicate, written as the direct join the cheap form replaces.
+    const direct = () => db.query<{ n: number }, []>(`SELECT count(*) AS n FROM project_files WHERE embedding_status='pending'
+      AND source_start_utf16 IS NOT NULL AND source_end_utf16 IS NOT NULL AND file_id IN (SELECT id FROM project_file_manifest
+      WHERE layout_version=2 AND scope_generation=(SELECT json_extract(value,'$.scope_generation') FROM project_meta
+      WHERE key='file_index_source_state'))`).get()!.n;
+    expect(claimablePendingFileCount(db)).toBe(direct());
     expect(embeddingDrainWork(db, provider).files).toBe(1);
     await backfillFileEmbeddings(db, provider);
     const status = (id: number) => db.query<{ s: string }, [number]>('SELECT embedding_status AS s FROM project_files WHERE id=?').get(id)!.s;
     expect(status(bigChunk!)).toBe('pending');
     expect(status(otherChunk!)).not.toBe('pending');
     expect(embeddingDrainWork(db, provider).files).toBe(0);
+    expect(claimablePendingFileCount(db)).toBe(direct());
     expect(fileSourceState(db)).toMatchObject({ state: 'ready', oversize_files: 1, exception_files: 0, exception_bound_ok: true });
+    // Without a source receipt nothing is claimable, and nothing is counted.
+    db.query("UPDATE project_files SET embedding_status='pending' WHERE id=?").run(otherChunk!);
+    expect(claimablePendingFileCount(db)).toBe(1);
+    db.query("DELETE FROM project_meta WHERE key='file_index_source_state'").run();
+    expect(claimablePendingFileCount(db)).toBe(0);
+    expect(direct()).toBe(0);
   });
 
   test('a file that shrinks back under the limit is re-admitted and reuses its old chunks', () => {

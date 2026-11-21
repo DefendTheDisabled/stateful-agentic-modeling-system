@@ -99,10 +99,22 @@ export const FILE_VALID_SPAN_SQL = `(source_start_utf16 IS NOT NULL AND source_e
  * over-limit file, a stale generation) stay 'pending' but are never claimed, so counting them would make every
  * resume spend its no-progress passes and park phantom work. A database without the layout columns keeps the
  * old unfiltered count (no claim is possible there either way).
+ *
+ * Cost (session 2's Q3 condition): the direct join form read every pending row's table page and measured 324 ms
+ * cold / 13.6 ms warm on state-model's 3.33 GB copy, against 0.3 ms for the old index-only count. This form is
+ * index-only: the pending total from the status index, minus the pending rows of non-current manifests, found as
+ * the rowids of those manifests' chunks (file_id index, which carries the rowid) that are also pending rowids
+ * (status index; the unary + keeps the planner from turning that membership into table lookups). With no
+ * hidden manifest (the usual case) the second count reads nothing; a hidden 33k-chunk index measured ~1 ms warm.
+ * The span predicate is implied for current manifests: the producer certifies spans at publication, and any
+ * chunk write outside it downgrades the manifest (FILE_LAYOUT_GUARD_TRIGGERS), so it is subtracted here.
+ * `IS` makes a missing receipt mark every manifest non-current (nothing is claimable then either).
  */
-export const FILE_CLAIMABLE_PENDING_COUNT_SQL = `SELECT count(*) AS n FROM project_files WHERE embedding_status='pending'
-  AND ${FILE_VALID_SPAN_SQL} AND file_id IN (SELECT id FROM project_file_manifest WHERE layout_version=${FILE_INDEX_LAYOUT_VERSION}
-    AND scope_generation=(SELECT json_extract(value,'$.scope_generation') FROM project_meta WHERE key='${FILE_SOURCE_STATE_KEY}'))`;
+const FILE_SCOPE_RECEIPT_SQL = `(SELECT json_extract(value,'$.scope_generation') FROM project_meta WHERE key='${FILE_SOURCE_STATE_KEY}')`;
+export const FILE_CLAIMABLE_PENDING_COUNT_SQL = `SELECT (SELECT count(*) FROM project_files WHERE embedding_status='pending')
+  - (SELECT count(*) FROM project_files WHERE file_id IN (SELECT id FROM project_file_manifest
+      WHERE NOT (layout_version=${FILE_INDEX_LAYOUT_VERSION} AND scope_generation IS ${FILE_SCOPE_RECEIPT_SQL}))
+    AND +id IN (SELECT id FROM project_files WHERE embedding_status='pending')) AS n`;
 export function claimablePendingFileCount(db: Database): number {
   try { return (db.query(FILE_CLAIMABLE_PENDING_COUNT_SQL).get() as { n: number } | null)?.n ?? 0; }
   catch (error) {
