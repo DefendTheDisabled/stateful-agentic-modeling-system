@@ -309,6 +309,40 @@ async function recordLoss(db: ReturnType<typeof createTestDb>['db'], project: st
   expect(readFileSourceReceipt(db)!.watch).toMatchObject({ reason: 'root_watch_error' });
 }
 
+// L/M composition: a recorded loss must not turn M's file-index off switch into a hidden watch arm.
+test('L/M: an empty include list arms no recovery watch after a loss; re-enabling still catches up and clears it', async () => {
+  const project = createIsolatedTestDir('lm-off-after-loss-'), { db } = createTestDb();
+  const text = '# A\nretained through the off switch\n';
+  fs.writeFileSync(join(project, 'a.md'), text);
+  await recordLoss(db, project);
+  const manifests = () => (db.query('SELECT COUNT(*) AS n FROM project_file_manifest').get() as { n: number }).n;
+  expect(manifests()).toBeGreaterThan(0);
+  const loss = readFileSourceReceipt(db)!.watch;
+  let offArms = 0;
+  const off = startup(db, project, () => { offArms++; return fakeRoot(); },
+    { config: { ...CONFIG_DEFAULTS, file_include_patterns: [] } });
+  try {
+    expect(await off.done).toBe('completed');
+    expect(offArms).toBe(0);
+    expect(off.watcher()).toBeNull();
+    expect(manifests()).toBe(0);
+    expect(readFileSourceReceipt(db)!.state).toBe('ready');
+    expect(readFileSourceReceipt(db)!.watch).toEqual(loss); // no armed reconciliation claimed to clear it
+    expect(fs.readFileSync(join(project, 'a.md'), 'utf8')).toBe(text);
+  } finally { off.stop(); }
+  const watch = armedWatch();
+  let armedAtScan = false;
+  const on = startup(db, project, watch.factory, { yieldTurn: async point => {
+    if (point === 'after_scan') armedAtScan = watch.armed();
+  } });
+  try {
+    expect(await on.done).toBe('completed');
+    expect(armedAtScan).toBeTrue(); // confusable control: enabled recovery still arms before the plan
+    expect(manifests()).toBeGreaterThan(0);
+    expect(readFileSourceReceipt(db)!.watch).toBeUndefined();
+  } finally { on.stop(); db.close(); }
+});
+
 // Re-review rounds 2 and 3, MUST 3: on the recovery path the watch is armed BEFORE the one full reconciliation, so a
 // change made after the plan's walk (a new file, a deleted subtree) is reported and processed before the warning
 // clears. A loss during that reconciliation keeps the warning.

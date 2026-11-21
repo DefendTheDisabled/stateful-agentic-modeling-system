@@ -15,7 +15,7 @@ export function fixture(label: string, debug = false) {
   mkdirSync(directory, { recursive: true });
   mkdirSync(config, { recursive: true });
   const environment = { ...buildCurrentIsolatedChildEnvironment(), HOME: root, OPENCODE_CONFIG_DIR: config };
-  writeFileSync(join(directory, 'sams.json'), JSON.stringify({ federation_root: false, debug, file_include_patterns: [] }));
+  writeFileSync(join(directory, 'sams.json'), JSON.stringify({ federation_root: false, debug }));
   return { root, directory, config, environment };
 }
 

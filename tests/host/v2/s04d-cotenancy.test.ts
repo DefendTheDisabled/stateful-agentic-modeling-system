@@ -52,7 +52,7 @@ test('S04d actual clients and slots survive reloads; replacement, duplicate, rep
       tagSpaceProvider(providers.foreground,'s04d-space');spaceHealth('s04d-space');
     }
     const f=fixture('s04d-state');mkdirSync(join(f.root,'project-b'));
-    writeFileSync(join(f.root,'project-b','sams.json'),JSON.stringify({federation_root:false,file_include_patterns:[]}));
+    writeFileSync(join(f.root,'project-b','sams.json'),JSON.stringify({federation_root:false}));
     const a=start(f),b=start({...f,directory:join(f.root,'project-b')});activations.push(a,b);
     registerCotenancyProbe(a.activation,a.state,f.root);registerCotenancyProbe(b.activation,b.state,f.root);
     record('no-request-is-not-proof',await result(a),'UNESTABLISHED');

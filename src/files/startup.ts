@@ -23,7 +23,7 @@ import { onSingleFlightRelease, tryAcquireSingleFlight } from '../core/single-fl
 import { FileWatcher, type FileWatchFactory } from './watcher.js';
 import type { OwnedRun } from '../host/v2/activation.js';
 import { backfillFileEmbeddings, cleanupFileSourceFamilies, type FileSourceFamilyOps } from './indexer.js';
-import { FileScope } from './scope.js';
+import { FileScope, fileIndexingOff } from './scope.js';
 import { planFileSourceReconciliation, type FileSourcePlan } from './reconcile.js';
 import { publishFileSourceReady, readFileSourceReceipt, fileSourceState } from './source-state.js';
 import { isSqliteBusy } from '../core/short-busy.js';
@@ -116,7 +116,8 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttemp
     // after the plan's walk goes unseen. A loss recorded later stays until the next start. Ordinary starts keep the
     // plan-then-arm order.
     const priorLoss = readFileSourceReceipt(db)?.watch;
-    const recovering = !!priorLoss;
+    // M's off switch also forbids L's pre-reconciliation recovery arm.
+    const recovering = !!priorLoss && !fileIndexingOff(scope.config);
     let plan: FileSourcePlan | null = null;
     const createWatcher = () => new FileWatcher({
       db,
@@ -159,6 +160,16 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttemp
 
     await yieldTurn('after_scan');
     if (signal.aborted) return 'disposed';
+
+    // Release item M (K-03 c): file indexing is off. The plan walked nothing and removed any
+    // earlier index; publish the empty index as ready, and arm no watcher and no backfill.
+    if (fileIndexingOff(scope.config)) {
+      cleanupFileSourceFamilies(db, deps.familyOps);
+      if (readFileSourceReceipt(db)?.state === 'reconciling') publishFileSourceReady(db, plan.producer);
+      samsDebug.info('files', 'File indexing is off (empty file_include_patterns): no scan or watcher', { projectPath });
+      completed = true;
+      return 'completed';
+    }
 
     // Create the file watcher (already armed on the recovery path)
     watcher ??= createWatcher();

@@ -54,7 +54,9 @@ export function fakeHost(directory: string, canonical = directory) {
   const host = {
     location: { directory, project: { id: 'fixture-project', directory: canonical, canonical } },
     app: { name: 'opencode', version: '8408fe5178', channel: 'test' },
-    options: {}, generationCalls: 0, subscriptions: 0,
+    // Release item M (K-03): SAMS is opt-in, so the fixture home names its Location as a root by
+    // default. Tests of the off-everywhere default set `options = {}` explicitly.
+    options: { projectRoots: [directory] } as Record<string, unknown>, generationCalls: 0, subscriptions: 0,
     rpcRoutes, rpcEvents,
     rpc: { register: async (definition, handlers) => {
       const stack = rpcStacks.get(definition.id) ?? [];

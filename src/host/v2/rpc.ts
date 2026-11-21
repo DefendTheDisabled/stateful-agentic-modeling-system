@@ -41,7 +41,12 @@ export const TOASTS = Object.freeze({
   } as const),
   'disabled:outside_project_roots': Object.freeze({
     title: 'SAMS: off for this folder',
-    message: 'SAMS is not enabled for this folder in this OpenCode home, so it is off here and has changed nothing.',
+    message: "SAMS is off here and has changed nothing. To use it here, add this folder or one above it to projectRoots in the SAMS plugin options of your OpenCode config, keep it out of projectRootsExclude, then restart OpenCode.",
+    variant: 'info', duration: 8000,
+  } as const),
+  'disabled:unsafe_project_location': Object.freeze({
+    title: 'SAMS: off for this folder',
+    message: "SAMS doesn't run in a home folder or at the top of a drive, so it is off here and has changed nothing. Open OpenCode in a project folder to use SAMS.",
     variant: 'info', duration: 8000,
   } as const),
   'disabled:invalid_options': Object.freeze({

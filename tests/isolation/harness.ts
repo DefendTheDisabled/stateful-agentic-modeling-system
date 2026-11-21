@@ -53,6 +53,8 @@ const SAFE_INHERITED_ENV_KEYS = [
   'SAMS_TEST_COMPILED_OPENCODE',
   // CP121: owning Linux runner's public CPU-only bundle, never a GPU or user cache.
   'SAMS_TEST_LLAMA_LINUX_CPU_BUNDLE',
+  // Release item M: the DTD daily service config that release-m.test.ts reads, read-only. Unset, those checks skip.
+  'SAMS_TEST_DTD_SERVICE_CONFIG',
   // CP-063 Stage B. The opt-in marker for the VRAM-gated real-chain GPU arm
   // (`embedding-broker-end-to-end`). It must be INHERITED rather than set per run: the child
   // that evaluates `test.skipIf` is the isolated test process, and a marker that stops at the

@@ -8,6 +8,9 @@
 /** Tools restricted to state-manager agent role (§2.5).
  *  The config hook injects top-level permission denials for these tools,
  *  then adds allow overrides for state-manager agent(s). */
+/** Release item M (K-03 a): the rule file SAMS writes inside the `.state/` folder it owns, never the user's .gitignore. */
+export const STATE_DIR_GITIGNORE = '# Created by SAMS. This folder holds SAMS\'s database and backups; keep all of it out of Git.\n*\n';
+
 export const SAMS_WRITE_TOOLS = [
   'sams_write',
   'sams_update',
@@ -20,6 +23,8 @@ export const SAMS_WRITE_TOOLS = [
   'sams_citers',
   // CP-stm-126 C3: assessment rows (session_agents), with the served model; ordinary sams_sql writes no longer reach the table.
   'sams_assessment',
+  // Release item M (K-11): fresh adoption (not_started → adopted) for a project with no earlier state.
+  'sams_adopt',
 ] as const;
 
 /** Permission key for the sams_sql maintenance sub-mode (§5.1, CP-052 redesign, DD-2b; CP-stm-098).

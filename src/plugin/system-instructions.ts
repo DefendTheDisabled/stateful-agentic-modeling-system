@@ -348,7 +348,12 @@ function buildLifecycleSafeGuidance(migrationStatus: string | null | undefined):
     : migrationStatus === 'in_progress'
       ? 'A migration is in progress. Continue only the already-approved migration path through state-manager.'
       : migrationStatus === 'not_started'
-        ? 'Adoption has not started. Inventory all legacy/session sources and obtain an explicit fresh-or-migrate classification.'
+        ? 'Adoption has not started. SAMS is not yet this project\'s state authority, and the user decides how it starts. '
+          + 'With the user, account for every source of earlier project state (state or notes files from ACF or another system, other stores, and OpenCode sessions in this project before this one whose content should carry into SAMS), then ask whether to start SAMS empty or bring that state in. '
+          + 'If the user chooses to start empty with nothing to bring in, task state-manager to run `sams_adopt` with classification `fresh-no-legacy`, giving the user\'s decision as its reason. '
+          + 'If there is state to bring in, adoption goes through state-manager and the `/state-migration` skill. Until the user has answered, leave the lifecycle as it is. '
+          + 'A subagent not directed to settle this returns the question to its caller; state-manager runs `sams_adopt` itself when its caller relays the user\'s decision. '
+          + 'Once `sams_adopt` reports adoption, the withholding above and the diagnostic-only rule below no longer apply: SAMS state is authoritative from the next request, although this session keeps these instructions; new sessions start with the normal ones.'
         : migrationStatus === 'verified'
           ? 'The stale verified status is not adoption. Diagnose and complete the current adoption checks before authority changes.'
           : 'Lifecycle status is missing or malformed. Diagnose it; do not guess a backend or repair metadata implicitly.';
@@ -358,7 +363,7 @@ function buildLifecycleSafeGuidance(migrationStatus: string | null | undefined):
     `${statusSpecific}\n\n` +
     `- Treat explicit SAMS reads as migration/diagnostic evidence only, not authoritative project state.\n` +
     `- Do not create markdown state without established \`markdown_legacy\`, \`markdown_emergency\`, or caller-explicit \`explicit_dual_write\` authority; infer neither legacy authority from file presence nor freshness from file absence.\n` +
-    `- Do not set adopted until the approved migration checks and exclusive neutral-hold closeout are complete.\n` +
+    `- A migrated project is set adopted only after the approved migration checks and the exclusive neutral-hold closeout in \`/state-migration\` are complete; \`sams_adopt\` is the one-step route only for a project starting empty.\n` +
     `- Route any approved lifecycle or state operation through state-manager.`;
 }
 

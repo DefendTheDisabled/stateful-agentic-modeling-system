@@ -9,9 +9,9 @@ import { fixture, deferred } from './p1-fixtures.js';
 import { fakeHost } from './fake-host.js';
 import { world, call, text } from './p2-fixtures.js';
 
-test('P2-T1: all eighteen direct definitions (the N+2.1 sixteen, CP-stm-126 sams_assessment, CP-stm-128 sams_links) share schemas/descriptions and round-trip text', async () => {
+test('P2-T1: all nineteen direct definitions (the N+2.1 sixteen, CP-stm-126 sams_assessment, CP-stm-128 sams_links, release item M sams_adopt) share schemas/descriptions and round-trip text', async () => {
   const { host, definitions, activation } = await world();
-  expect(host.directTools()).toHaveLength(18);
+  expect(host.directTools()).toHaveLength(19);
   expect(host.tools.has('sams_assessment')).toBe(true);
   expect(host.tools.has('sams_links')).toBe(true);
   expect(host.tools.has('sams_citers')).toBe(true);
@@ -144,7 +144,7 @@ test('P2-T8: setup exposes only the native eighteen tools and never constructs M
   const host = fakeHost(f.directory);
   const cleanup = await setup(host, { environment: f.environment, embeddingProvider: null });
   try {
-    expect(host.directTools()).toHaveLength(18); // N+2.1's sixteen, CP-stm-126's sams_assessment and CP-stm-128's sams_links
+    expect(host.directTools()).toHaveLength(19); // N+2.1's sixteen, CP-stm-126's sams_assessment and CP-stm-128's sams_links and release item M's sams_adopt
     expect(host.tools.has('sams_get_context')).toBe(false);
     const root = new URL('../../../src/host/v2/', import.meta.url);
     for (const file of readdirSync(root).filter(name => name.endsWith('.ts'))) {

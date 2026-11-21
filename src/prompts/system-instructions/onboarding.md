@@ -1,4 +1,4 @@
-<!-- Edited by: Partner-GPT 2026-11-18T19:30-06:00 — Refer to the native setup choices without making a model override a migration gate. -->
+<!-- Edited by: Partner-Opus 2026-11-20T18:43-06:00 — Release item M (K-11): a project starting empty adopts through sams_adopt. -->
 ## SAMS Project Lifecycle Setup
 
 This project is not currently authorized for normal SAMS state payloads. Diagnose its lifecycle before persistent state work. Exact `migration_status='adopted'` is the only positive authority value.
@@ -7,7 +7,7 @@ This project is not currently authorized for normal SAMS state payloads. Diagnos
 
 Absence of one markdown file does not prove the project is fresh. Inventory every possible legacy source, including `project-state.md`, `project-state-archive.md`, `agent-state.md`, `working-model.md`, other framework state/memory files, and OpenCode session history. Confirm the inventory and user intent before classifying the project.
 
-- **Explicitly fresh / no legacy state**: requires an affirmative, source-complete classification. Do not create markdown state for an explicitly fresh project. Use the explicit `fresh-no-legacy` bootstrap path.
+- **Explicitly fresh / no legacy state**: requires an affirmative, source-complete classification and the user's choice to start SAMS empty. Do not create markdown state for an explicitly fresh project. Task state-manager to run `sams_adopt` with classification `fresh-no-legacy`, giving the user's decision as its reason: that one step is the whole adoption, and SAMS treats the project as adopted from the next request. It refuses, changing nothing, where the lifecycle, the database or known state files show earlier state; those checks do not replace the inventory.
 - **Legacy files or session history exist**: preserve them and use `/state-migration`; do not collapse file migration and session bootstrap into “fresh.”
 - **Opted out, malformed, unknown, or unavailable lifecycle**: diagnose without inventing authority. Explicit reads are non-authoritative until lifecycle is resolved.
 
@@ -19,7 +19,7 @@ Offer opt-out explicitly. With user approval, set project `hook_enabled:false`; 
 
 ### Migration and adoption closeout
 
-State-manager performs migration. It may set exact adopted only after all ten verification checks in `/state-migration` pass.
+State-manager performs migration. For a migrated project it may set exact adopted only after all ten verification checks in `/state-migration` pass.
 
 1. Preserve the prior non-adopted status, legacy directive, and commit evidence.
 2. Complete all ten verification checks.

@@ -131,7 +131,7 @@ export function resolveSearchScope(
 }
 
 /** Identity for a project that could not be searched; never an absence claim. */
-export function searchProjectFailure(project: SearchProject, reason: 'unavailable' | 'error'): SearchNotSearched {
+export function searchProjectFailure(project: SearchProject, reason: 'unavailable' | 'error' | 'file_indexing_off'): SearchNotSearched {
   return { given: project.given, project_id: project.id, project: project.name, reason };
 }
 

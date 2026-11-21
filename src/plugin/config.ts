@@ -436,6 +436,16 @@ function mergeStringArray(base: string[], override: unknown): string[] {
 }
 
 /**
+ * Release item M (K-03 c): like mergeStringArray, except that an explicitly empty array is kept.
+ * `file_include_patterns: []` is the file-indexing off switch, not a request for the defaults.
+ * An array with no string members is still invalid and keeps the base.
+ */
+function mergeIncludePatterns(base: string[], override: unknown): string[] {
+  if (Array.isArray(override) && override.length === 0) return [];
+  return mergeStringArray(base, override);
+}
+
+/**
  * Additive merge for the exclude safety-set (CP-049, DD-1) and, since CP-stm-111 §2.3, the soft
  * file_scope_exclude_patterns set.
  * Unlike mergeStringArray (REPLACE), this UNIONS the override onto the base, so the built-in
@@ -643,7 +653,7 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     tier1_budget_cap: mergeNumber(config.tier1_budget_cap, overrides.tier1_budget_cap, 0, 100000),
     index_token_budget: mergeNumber(config.index_token_budget, overrides.index_token_budget, 0, 50000),
     activation_notification_budget: mergeNumber(config.activation_notification_budget, overrides.activation_notification_budget, 100, 5000),
-    file_include_patterns: mergeStringArray(config.file_include_patterns, overrides.file_include_patterns),
+    file_include_patterns: mergeIncludePatterns(config.file_include_patterns, overrides.file_include_patterns),
     file_exclude_patterns: mergeExcludePatterns(config.file_exclude_patterns, overrides.file_exclude_patterns),
     file_scope_exclude_patterns: mergeExcludePatterns(config.file_scope_exclude_patterns, overrides.file_scope_exclude_patterns),
     file_scope_allow_patterns: mergeAllowPatterns(config.file_scope_allow_patterns, overrides.file_scope_allow_patterns),

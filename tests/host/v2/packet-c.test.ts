@@ -55,7 +55,7 @@ async function invoke(host: ReturnType<typeof fakeHost>, name: string, args: obj
   return JSON.parse(result.content[0].text);
 }
 async function start(f: ReturnType<typeof home>, directory: string, options: object) {
-  const h = fakeHost(directory); h.options = options;
+  const h = fakeHost(directory); h.options = options as Record<string, unknown>;
   let state: SAMSPluginState | undefined;
   cleanups.push(await setup(h, { environment: f.environment, embeddingProvider: null, observe(_a, value) { state = value; } }));
   return { h, state };
@@ -63,7 +63,7 @@ async function start(f: ReturnType<typeof home>, directory: string, options: obj
 
 test('packet c inside root activates canonical templates and all tools', async () => {
   const f = home('packet-c-inside'), { h, state } = await start(f, f.directory, { projectRoots: [f.directory] });
-  expect(state?.db).toBeDefined(); expect(h.tools.size).toBe(18); /* CP-stm-126 adds sams_assessment; CP-stm-128 sams_links */
+  expect(state?.db).toBeDefined(); expect(h.tools.size).toBe(19); /* CP-stm-126 adds sams_assessment; CP-stm-128 sams_links; release item M sams_adopt */
   expect(h.registeredAgents.has('state-manager')).toBe(true); expect(h.registeredSkills.size).toBe(6);
   expect(h.rpcEvents).toEqual([]);
 });
@@ -78,7 +78,7 @@ for (const sibling of [false, true]) test(`packet c outside ${sibling ? 'segment
     expect(existsSync(join(directory, '.state'))).toBe(false); expect(existsSync(join(directory, '.gitignore'))).toBe(false);
     expect(h.rpcEvents.map(event => event.selector)).toEqual(['disabled:outside_project_roots']);
     expect(TOASTS[h.rpcEvents[0].selector]).toEqual({ title: 'SAMS: off for this folder',
-      message: 'SAMS is not enabled for this folder in this OpenCode home, so it is off here and has changed nothing.', variant: 'info', duration: 8000 });
+      message: "SAMS is off here and has changed nothing. To use it here, add this folder or one above it to projectRoots in the SAMS plugin options of your OpenCode config, keep it out of projectRootsExclude, then restart OpenCode.", variant: 'info', duration: 8000 });
   } finally { resolve.mockRestore(); }
 });
 
@@ -94,7 +94,7 @@ test('packet c planted outside database bytes and adjacent files stay exact', as
 test('packet c case-variant inside root activates and nonexistent-prefix matching folds Windows case', async () => {
   const f = home('packet-c-case');
   const directory = process.platform === 'win32' ? f.directory.toUpperCase() : f.directory;
-  const { h } = await start(f, directory, { projectRoots: [f.directory] }); expect(h.tools.size).toBe(18); /* CP-stm-126 adds sams_assessment; CP-stm-128 sams_links */
+  const { h } = await start(f, directory, { projectRoots: [f.directory] }); expect(h.tools.size).toBe(19); /* CP-stm-126 adds sams_assessment; CP-stm-128 sams_links; release item M sams_adopt */
   if (process.platform === 'win32') {
     const future = join(f.root, 'FutureRoot');
     expect(projectRootsPolicy({ projectRoots: [future.toLowerCase()] }).allows(join(future.toUpperCase(), 'child'))).toBe(true);
@@ -114,9 +114,18 @@ test('packet c empty roots are a valid off-everywhere choice with the info carri
   const f = home('packet-c-empty'), { h } = await start(f, f.directory, { projectRoots: [] });
   expect(h.tools.size).toBe(0); expect(h.rpcEvents.map(event => event.selector)).toEqual(['disabled:outside_project_roots']);
 });
-test('packet c absent option preserves unrestricted native activation', async () => {
-  const f = home('packet-c-default'), { h, state } = await start(f, f.directory, {});
-  expect(state?.db).toBeDefined(); expect(h.tools.size).toBe(18); /* CP-stm-126 adds sams_assessment; CP-stm-128 sams_links */ expect(h.rpcEvents).toEqual([]);
+// Release item M (K-03, publication lead's decision (b)): SAMS is opt-in. With no projectRoots, or
+// with exclusions alone, it is off everywhere, before any config read or write, and says so once.
+for (const options of [{}, { projectRootsExclude: [] as string[] }]) test(`packet c without projectRoots SAMS is off everywhere and says so: ${JSON.stringify(options)}`, async () => {
+  const f = home('packet-c-default'), resolve = spyOn(configModule, 'resolveConfig');
+  try {
+    const { h, state } = await start(f, f.directory, options);
+    expect(resolve).not.toHaveBeenCalled(); expect(state).toBeUndefined();
+    expect(h.tools.size).toBe(0); expect(h.hooks.size).toBe(0); expect(h.registeredAgents.size).toBe(0);
+    expect(existsSync(join(f.directory, '.state'))).toBe(false); expect(existsSync(join(f.directory, '.gitignore'))).toBe(false);
+    expect(h.rpcEvents.map(event => event.selector)).toEqual(['disabled:outside_project_roots']);
+    expect(outageToast(h.rpcEvents[0]).message).toContain('projectRoots');
+  } finally { resolve.mockRestore(); }
 });
 
 test('packet c database junction escaping an allowed folder is refused before SQLite opens it', async () => {
@@ -159,7 +168,7 @@ test('packet c home pins all path settings and reports ignored custom/project ke
   });
   try {
     const { h, state } = await start(f, f.directory, { projectRoots: [f.directory], federationRoot: false });
-    expect(state?.federationDb).toBeNull(); expect(h.tools.size).toBe(18); /* CP-stm-126 adds sams_assessment; CP-stm-128 sams_links */
+    expect(state?.federationDb).toBeNull(); expect(h.tools.size).toBe(19); /* CP-stm-126 adds sams_assessment; CP-stm-128 sams_links; release item M sams_adopt */
     expect(HOME_PATH_CONFIG_KEYS.slice().sort()).toEqual(['backup_path', 'dev_registry', 'federation_root', 'file_authority_patterns',
       'file_exclude_patterns', 'file_include_patterns', 'file_index_max_bytes']);
     expect(state!.resolvedConfig.file_index_max_bytes).toBe(4 * 1024 * 1024);
@@ -191,7 +200,7 @@ test('packet c home state-manager overrides preserve canonical body, mode and de
 
 test('packet c home model without a variant clears bundled profiles and inherits no profile variant', async () => {
   const f = home('packet-c-agent-model-only');
-  const { h } = await start(f, f.directory, { stateManager: { model: 'openai/gpt-6.1-sol' } });
+  const { h } = await start(f, f.directory, { projectRoots: [f.directory], stateManager: { model: 'openai/gpt-6.1-sol' } });
   const agent = h.registeredAgents.get('state-manager')!;
   expect(agent.modelProfiles).toBeUndefined();
   expect(agent.model).toEqual({ providerID: 'openai', id: 'gpt-6.1-sol' });
@@ -201,7 +210,7 @@ test('packet c permissions-only home preserves both bundled profiles and appends
   const f = home('packet-c-agent-permissions-only'), permissions: PermissionRule[] = [
     { action: 'subagent', resource: '*', effect: 'deny' },
   ];
-  const { h } = await start(f, f.directory, { stateManager: { permissions } });
+  const { h } = await start(f, f.directory, { projectRoots: [f.directory], stateManager: { permissions } });
   const agent = h.registeredAgents.get('state-manager')!;
   expect(agent.modelProfiles).toEqual([
     { alias: 'gpt-6.1-sol', model: { providerID: 'openai', id: 'gpt-6.1-sol', variant: 'xhigh' } },
@@ -275,7 +284,7 @@ for (const path of ['new-sibling-project', '_agent-worktrees/repo/task/worktree'
 test(`C3 parent coverage activates ${path} with the separately pinned federation`, async () => {
   const f = home('cutover-parent-project'), directory = join(f.root, path); mkdirSync(directory, { recursive: true });
   const { h, state } = await start(f, directory, cutoverOptions(f.root));
-  expect(state?.db).toBeDefined(); expect(h.tools.size).toBe(18); /* CP-stm-128 adds sams_links */
+  expect(state?.db).toBeDefined(); expect(h.tools.size).toBe(19); /* CP-stm-128 adds sams_links; release item M sams_adopt */
   expect(h.registeredAgents.has('state-manager')).toBe(true); expect(h.registeredSkills.size).toBe(6);
   expect(state!.federationDb?.filename).toBe(join(f.root, '.sams/federation.db')); expect(h.rpcEvents).toEqual([]);
 });
@@ -287,16 +296,18 @@ test('C3 exclusion wins over explicit inclusion, folds case, and matches whole r
   expect(policy.allows(excluded)).toBe(false); expect(policy.allows(join(excluded, 'child/.state/sams.db'))).toBe(false);
   expect(policy.allows(excluded + '2')).toBe(true); expect(policy.allows(f.directory)).toBe(true);
   if (process.platform === 'win32') expect(policy.allows(join(excluded.toUpperCase(), 'child'))).toBe(false);
+  // Release item M (K-03): opt-in, so exclusions alone admit nothing.
   const alone = projectRootsPolicy({ projectRootsExclude: [excluded] });
-  expect(alone.contained).toBe(true); expect(alone.allows(excluded)).toBe(false); expect(alone.allows(f.directory)).toBe(true);
+  expect(alone.contained).toBe(true); expect(alone.allows(excluded)).toBe(false); expect(alone.allows(f.directory)).toBe(false);
   expect(projectRootsPolicy({ projectRoots: [], projectRootsExclude: [] }).allows(f.directory)).toBe(false);
   expect(projectRootsPolicy({ projectRoots: [f.root], projectRootsExclude: [] }).allows(f.directory)).toBe(true);
 });
-test('C3 unrestricted and empty-include decisions need no target realpath probe', () => {
+test('C3 absent and empty-include decisions (off everywhere) need no target realpath probe', () => {
   const probe = spyOn(realpathSync, 'native').mockImplementation(() => { throw new Error('No target probe needed'); });
   try {
-    expect(projectRootsPolicy().allows('unprobed')).toBe(true);
-    expect(projectRootsPolicy({ projectRootsExclude: [] }).allows('unprobed')).toBe(true);
+    // Release item M (K-03): no projectRoots means off everywhere, decided without probing the target.
+    expect(projectRootsPolicy().allows('unprobed')).toBe(false);
+    expect(projectRootsPolicy({ projectRootsExclude: [] }).allows('unprobed')).toBe(false);
     expect(projectRootsPolicy({ projectRoots: [] }).allows('unprobed')).toBe(false);
     expect(probe).not.toHaveBeenCalled();
   } finally { probe.mockRestore(); }
@@ -335,7 +346,7 @@ for (const exists of [true, false]) test(`C3 explicit sibling federation is its 
   const f = home('cutover-federation-sibling'), root = join(f.root, 'federation');
   if (exists) mkdirSync(root);
   const { h, state } = await start(f, f.directory, { projectRoots: [f.directory], federationRoot: root });
-  expect(state?.db).toBeDefined(); expect(h.tools.size).toBe(18); /* CP-stm-128 adds sams_links */
+  expect(state?.db).toBeDefined(); expect(h.tools.size).toBe(19); /* CP-stm-128 adds sams_links; release item M sams_adopt */
   expect(state!.resolvedConfig.federation_root).toBe(root);
   if (exists) {
     expect(state!.federationDb?.filename).toBe(join(root, '.sams', 'federation.db'));

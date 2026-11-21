@@ -44,7 +44,7 @@ import { presentSpaceFamilyLeads, spaceFamilyOrphans } from '../embedding/space-
 import { missingProvenanceTriggers, vectorProvenanceSlotConflict, VECTOR_PROVENANCE_MIGRATION_NAME,
   VECTOR_PROVENANCE_MIGRATION_VERSION } from '../core/schema.js';
 import { localOffsetTime } from '../embedding/visibility.js';
-import { resumeEmbeddingDrains } from './embedding-recovery.js';
+import { getEmbeddingRecovery, resumeEmbeddingDrains } from './embedding-recovery.js';
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
@@ -178,6 +178,9 @@ export async function runProgrammaticMaintenance(
   function checkBudget(): boolean {
     return (performance.now() - startTime) >= budget;
   }
+  // Release item M (K-04): with a bound drain coordinator (CP-stm-106), Tasks 4 and 6b keep their
+  // reconcile but leave inference to it. Without one they embed in-line, as before.
+  const coordinated = getEmbeddingRecovery(db) !== null;
 
   // ─── Task 1: Co-activation TTL pruning ────────────────────
   if (!checkBudget()) {
@@ -250,7 +253,11 @@ export async function runProgrammaticMaintenance(
       reconcileStateEntryEmbeddingStatus(db, 'maintenance');
       const embeddingProvider = options?.embeddingProvider ?? null;
 
-      if (!embeddingProvider) {
+      if (coordinated) {
+        // Release item M (K-04): the bound drain coordinator embeds pending entries in the
+        // background (resumed below); awaiting inference here only delays this session's start.
+        tasksRun.push('embedding_backfill:coordinator');
+      } else if (!embeddingProvider) {
         tasksRun.push('embedding_backfill:skipped_no_provider');
       } else if (options?.vecAvailable !== true) {
         // CP-stm-080 Part C (audit C-2): no vec0 on this connection means no vector can be
@@ -386,7 +393,10 @@ export async function runProgrammaticMaintenance(
   // ⚠ Only runs when embedding provider is available
   if (!checkBudget()) {
     const embeddingProvider = options?.embeddingProvider ?? null;
-    if (embeddingProvider) {
+    if (coordinated) {
+      // Release item M (K-04): the coordinator's file drain covers these rows, off this request.
+      tasksRun.push('file_embedding_backfill:coordinator');
+    } else if (embeddingProvider) {
       try {
         const fileEmbedded = await backfillFileEmbeddings(db, embeddingProvider, 16);
         tasksRun.push(`file_embedding_backfill:${fileEmbedded}`);

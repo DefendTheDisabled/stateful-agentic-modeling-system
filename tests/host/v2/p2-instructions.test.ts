@@ -59,6 +59,17 @@ test('N2 CP119 Maintenance is the field-exact fact suffix, not stable rules; its
   }
 });
 
+// Release item M (K-11): the two not_started guidance passages that changed, as retired and as shipped.
+const RETIRED_NOT_STARTED = 'Adoption has not started. Inventory all legacy/session sources and obtain an explicit fresh-or-migrate classification.';
+const ITEM_M_NOT_STARTED = 'Adoption has not started. SAMS is not yet this project\'s state authority, and the user decides how it starts. '
+  + 'With the user, account for every source of earlier project state (state or notes files from ACF or another system, other stores, and OpenCode sessions in this project before this one whose content should carry into SAMS), then ask whether to start SAMS empty or bring that state in. '
+  + 'If the user chooses to start empty with nothing to bring in, task state-manager to run `sams_adopt` with classification `fresh-no-legacy`, giving the user\'s decision as its reason. '
+  + 'If there is state to bring in, adoption goes through state-manager and the `/state-migration` skill. Until the user has answered, leave the lifecycle as it is. '
+  + 'A subagent not directed to settle this returns the question to its caller; state-manager runs `sams_adopt` itself when its caller relays the user\'s decision. '
+  + 'Once `sams_adopt` reports adoption, the withholding above and the diagnostic-only rule below no longer apply: SAMS state is authoritative from the next request, although this session keeps these instructions; new sessions start with the normal ones.';
+const RETIRED_ADOPTED_BULLET = '- Do not set adopted until the approved migration checks and exclusive neutral-hold closeout are complete.';
+const ITEM_M_ADOPTED_BULLET = '- A migrated project is set adopted only after the approved migration checks and the exclusive neutral-hold closeout in `/state-migration` are complete; `sams_adopt` is the one-step route only for a project starting empty.';
+
 describe('P2-T9 instruction composition and retained N+2.1 oracle', () => {
   for (const fixture of instructionCases) for (const pending of [false, true]) for (const fit of [false, true]) {
     test(`${fixture.name}/pending=${pending}/fit=${fit}`, () => {
@@ -70,8 +81,15 @@ describe('P2-T9 instruction composition and retained N+2.1 oracle', () => {
           loadBaseInstructions(), loadSamsCheckInstructions(), loadSetupInstructions(), `Your session ID: ${SESSION_ID}`,
         ].join('\n\n'));
       } else {
-        const expected = new BuildNInstructions(db, { ...BUILD_N_DEFAULTS, state_update_agents: [...fixture.agents] })
+        let expected = new BuildNInstructions(db, { ...BUILD_N_DEFAULTS, state_update_agents: [...fixture.agents] })
           .getInstructions(fixture.agent, fixture.subagent, SESSION_ID);
+        // Release item M (K-11): the not_started lifecycle guidance now names sams_adopt's one-step route for a
+        // new project. Exactly these two passages changed; the rest of the retained oracle must still match.
+        if (expected !== null && expected.includes(RETIRED_NOT_STARTED)) {
+          const replaced = expected.replace(RETIRED_NOT_STARTED, ITEM_M_NOT_STARTED).replace(RETIRED_ADOPTED_BULLET, ITEM_M_ADOPTED_BULLET);
+          expect(replaced).not.toContain(RETIRED_ADOPTED_BULLET);
+          expected = replaced;
+        }
         console.log('BN_INSTRUCTION_ORACLE', JSON.stringify({ case: fixture.name, pending, fit,
           sha256: expected === null ? null : createHash('sha256').update(expected).digest('hex'),
           bytes: expected === null ? 0 : Buffer.byteLength(expected) }));

@@ -2,7 +2,7 @@
 import type { Database } from 'bun:sqlite';
 import { readdirSync, statSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
-import { FileScope } from './scope.js';
+import { FileScope, fileIndexingOff } from './scope.js';
 import { fileRows, fileRow, fileRun, fileWrite } from './db.js';
 import { assignFileCategory, assignWriteAuthority, inferParserType } from './manifest.js';
 import { processFile, removeIndexedFileWithCounts, sourceErrorRecord, terminalSourceError, type FileManifestSnapshot, type FileSourceFamilyOps, type ProcessFileResult } from './indexer.js';
@@ -40,7 +40,9 @@ export async function planFileSourceReconciliation(db: Database, projectPath: st
     repair: before.first_reconciled && before.state === 'pending' });
   const plan: FileSourcePlan = { scope, producer, paths: [], selected_files: 0, unresolved: [], root_failed: false,
     excluded_files_observed: {}, pruned_dirs: {}, removed_from_index: { manifests: 0, chunks: 0, by_reason: {} } };
-  const selected = new Set<string>(), dirs = [''];
+  // Release item M (K-03 c): with file indexing off nothing can be selected, so do not walk the
+  // tree at all; the loop over existing manifests below still removes every indexed file.
+  const selected = new Set<string>(), dirs = fileIndexingOff(scope.config) ? [] : [''];
   const yieldTurn = options.yieldTurn ?? turn;
   let units = 0;
   const stopped = () => { if (options.signal?.aborted) throw new Error('CP111_DISPOSED'); };

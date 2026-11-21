@@ -851,7 +851,8 @@ describe('buildInstructions', () => {
         const at = lines.indexOf(QUALIFIED_MARKDOWN_LINE);
         expect(at).toBeGreaterThan(0);
         expect(lines[at - 1]).toBe('- Treat explicit SAMS reads as migration/diagnostic evidence only, not authoritative project state.');
-        expect(lines[at + 1]).toBe('- Do not set adopted until the approved migration checks and exclusive neutral-hold closeout are complete.');
+        // Release item M (K-11): the neighbouring bullet now names sams_adopt's one-step route for a new project.
+        expect(lines[at + 1]).toBe('- A migrated project is set adopted only after the approved migration checks and the exclusive neutral-hold closeout in `/state-migration` are complete; `sams_adopt` is the one-step route only for a project starting empty.');
         expect(lines[at + 2]).toBe('- Route any approved lifecycle or state operation through state-manager.');
       }
     }

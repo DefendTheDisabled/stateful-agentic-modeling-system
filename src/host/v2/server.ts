@@ -1,4 +1,5 @@
 import type { Context, Plugin } from '@sams/opencode-v2';
+import { join } from 'node:path';
 import type { EmbeddingProvider } from '../../types.js';
 import { initializePlugin, shutdownPlugin, type SAMSPluginState } from '../../plugin/index.js';
 import { Activation } from './activation.js';
@@ -20,7 +21,8 @@ import { registerTemplates, validateStateManagerOverrides } from './templates.js
 import { registerCompaction } from './compaction.js';
 import { registerOutage } from './outage.js';
 import { SAMSError } from '../../errors.js';
-import { projectRootsPolicy, containedFederationRoot } from './project-roots.js';
+import { projectRootsPolicy, containedFederationRoot, isUnsafeProjectLocation, accountHomes, storageAdmission } from './project-roots.js';
+import { SAMS_OFF_LOG, coreLogDirectory, logSamsOffOnce, serviceLogFile } from './service-log.js';
 import { bindDatabaseAdmission } from '../../core/remote-admission.js';
 import { FROZEN_TOAST_PAYLOADS } from '../../core/embedding-health.js';
 import type { PluginOptionName } from './rpc.js';
@@ -60,24 +62,48 @@ export async function setup(context: Context, options: SetupOptions = {}) {
       } catch { invalidOptions.push('federationRoot'); }
     }
     try { validateStateManagerOverrides(pluginOptions.stateManager); } catch { invalidOptions.push('stateManager'); }
+    // Release item M (K-03): each K-03 refusal (options, roots, home/drive root, storage) also leaves one line
+    // in the service's own log, for headless runs. The newer-database refusal stays toast-only.
+    const logFile = serviceLogFile(coreLogDirectory(options.environment ?? process.env), context.app?.channel);
+    const logOff = (reason: keyof typeof SAMS_OFF_LOG, message: string) => logSamsOffOnce(logFile, `${reason}\0${paths.project}`, message);
     if (invalidOptions.length) {
       outage.disable('disabled:invalid_options', invalidOptions.sort());
+      logOff('invalid', SAMS_OFF_LOG.invalid(paths.project, invalidOptions));
       return activation.cleanup;
     }
-    if (!roots.allows(paths.project)) {
+    const refusal = roots.refusal(paths.project);
+    if (refusal !== null) {
       outage.disable('disabled:outside_project_roots');
+      const reason = refusal === 'invalid' ? 'outside' : refusal;
+      logOff(reason, SAMS_OFF_LOG[reason](paths.project));
       return activation.cleanup;
     }
+    // Release item M (K-03): never a home folder or a drive/filesystem root, even inside a
+    // named root. Like the root check, this precedes every SAMS config read and write.
+    const homes = [...new Set([paths.home, ...accountHomes(options.environment ?? process.env)])];
+    if (isUnsafeProjectLocation(paths.project, homes)) {
+      outage.disable('disabled:unsafe_project_location');
+      logOff('unsafe', SAMS_OFF_LOG.unsafe(paths.project));
+      return activation.cleanup;
+    }
+    // The same rule for every database or backup SAMS opens by path, registered federation peers included.
+    const admitStorage = storageAdmission(roots, homes);
     const sources: ConfigSource[] = [];
     const ignoredKeys: string[] = [];
     host.resolvedConfig = resolveConfig(paths.project, paths.environment, { persist: false, sources,
       homeOnlyPaths: roots.contained, ignoredKeys });
     if (roots.contained) host.resolvedConfig.federation_root = federationRoot;
-    try { admitStoredSchemas(paths.project, host.resolvedConfig, paths.environment, roots.contained ? roots.admit : undefined); }
+    try {
+      // Release item M: SAMS writes .state/.gitignore beside the database, so the folder itself is admitted first.
+      // Here rather than in admitStoredSchemas, whose source the rollback packets pin.
+      if (roots.contained) admitStorage(join(paths.project, '.state'));
+      admitStoredSchemas(paths.project, host.resolvedConfig, paths.environment, roots.contained ? admitStorage : undefined);
+    }
     catch (error) {
       if (!(error instanceof SAMSError)) throw error;
       if (error.code === 'NEWER_SAMS_DATABASE') outage.refuseNewerDatabase();
-      else if (error.code === 'OUTSIDE_PROJECT_ROOTS') outage.disable('disabled:outside_project_roots');
+      else if (error.code === 'OUTSIDE_PROJECT_ROOTS') { outage.disable('disabled:outside_project_roots'); logOff('storageOutside', SAMS_OFF_LOG.storageOutside(paths.project)); }
+      else if (error.code === 'UNSAFE_PROJECT_LOCATION') { outage.disable('disabled:unsafe_project_location'); logOff('storageUnsafe', SAMS_OFF_LOG.storageUnsafe(paths.project)); }
       else throw error;
       // Keep only the warning carrier alive for late/reconnecting TUI clients.
       // No initializer, provider, tools, work handlers or project writes run.
@@ -109,7 +135,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     activation.own(`runtime:${state.dbPath}`, () => shutdownPlugin(state));
     const indexer=createSessionIndexer(state,activation,()=>bulk.get()); Object.assign(nativeRunner!,indexer);
     if (roots.contained) for (const db of [state.db, state.readDb, state.internalDb, state.federationDb, state.federationReadDb]) {
-      if (db) bindDatabaseAdmission(db, roots.admit);
+      if (db) bindDatabaseAdmission(db, admitStorage);
     }
     // Stop the live watcher before draining any handler that may be using its DB.
     activation.register(() => state.fileWatcher?.stop());
