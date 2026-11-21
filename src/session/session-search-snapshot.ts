@@ -126,6 +126,10 @@ export interface SessionIndexScope {
   pending_sessions: number | null;
 }
 
+export type SessionSnapshotReply = ReturnType<typeof sessionSearchSnapshot> & Pick<QueryVectorResult, 'meaning_skipped'> & {
+  scope?: Parameters<NonNullable<SessionSearchReadScope['onScope']>>[0];
+};
+
 /** Every indexed session of this database is own-certified (one read; same snapshot as the query). */
 function proveAllOwn(samsDb: Database): boolean {
   const row = getOnce<{ mixed: number }>(samsDb, `

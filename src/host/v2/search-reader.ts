@@ -1,7 +1,7 @@
 import { samsDebug } from '../../core/debug.js';
 import type { Activation } from './activation.js';
 import { SEARCH_READER_CLOSURE } from './search-reader-identity.js';
-import type { SearchReaderJob, SearchReaderOutput, SearchReaderReply, SearchReaderRequest } from './search-reader-worker.js';
+import type { ReaderOutputFor, SearchReaderJob, SearchReaderReply, SearchReaderRequest } from './search-reader-worker.js';
 
 export class SearchReaderError extends Error {
   constructor(readonly code: string, detail: string) { super(`${code}: ${detail}`); }
@@ -16,22 +16,29 @@ type Custody = (held: boolean) => void;
 export interface SearchReaderBinding {
   status(): SearchReaderStatus;
   check(): void;
-  read(job: SearchReaderJob, signal: AbortSignal, check: Check, custody?: Custody): Promise<SearchReaderOutput>;
+  read<Job extends SearchReaderJob>(job: Job, signal: AbortSignal, check: Check, custody?: Custody): Promise<ReaderOutputFor<Job>>;
 }
 interface Pending {
   activation: Activation; job: SearchReaderJob; signal: AbortSignal; check: Check; custody?: Custody;
-  resolve: (value: SearchReaderOutput) => void; reject: (error: unknown) => void; abort: () => void;
+  resolve: (value: ReaderOutputFor<SearchReaderJob>) => void; reject: (error: unknown) => void; abort: () => void;
 }
 type WorkerPeer = Pick<Worker, 'addEventListener' | 'postMessage'>;
 const makeWorker = (): WorkerPeer => new Worker(new URL('./search-reader-worker.ts', import.meta.url).href, { ref: false });
 
 /** Validate the envelope before treating any message as evidence that a handle closed. */
-function validReply(value: unknown, id: number): value is SearchReaderReply {
+function validReply(value: unknown, id: number, kind: SearchReaderJob['kind']): value is SearchReaderReply {
   const row = value as SearchReaderReply | null;
   if (!row || row.id !== id) return false;
   if (row.ok === false) return typeof row.code === 'string' && typeof row.message === 'string';
   if (row.ok !== true || !Number.isFinite(row.ms) || row.ms < 0) return false;
-  const result = row.output?.result, outcomes = row.output?.outcomes;
+  const out = row.output;
+  if (!out || typeof out !== 'object') return false;
+  if (kind === 'session-home') return 'results' in out && Array.isArray(out.results)
+    && (out.indexScope === null || out.indexScope?.state === 'partial')
+    && out.results.every(winner => winner && typeof winner.session_id === 'string' && Number.isSafeInteger(winner.message_index)
+      && typeof winner.content_excerpt === 'string' && Number.isFinite(winner.score));
+  if (!('result' in out)) return false;
+  const { result, outcomes } = out;
   return !!result && Array.isArray(result.results) && Number.isSafeInteger(result.total_matches) && typeof result.truncated === 'boolean'
     && result.results.every(winner => winner && typeof winner.file_path === 'string' && typeof winner.project_id === 'string'
       && typeof winner.chunk_content === 'string' && Number.isFinite(winner.score))
@@ -64,7 +71,7 @@ export class SearchReader {
     if (this.queue.length >= 16) throw new SearchReaderError('SEARCH_READER_BUSY', '16 searches are already waiting (limit 16); retry shortly');
   }
 
-  submit(activation: Activation, job: SearchReaderJob, signal: AbortSignal, check: Check, custody?: Custody): Promise<SearchReaderOutput> {
+  submit(activation: Activation, job: SearchReaderJob, signal: AbortSignal, check: Check, custody?: Custody): Promise<ReaderOutputFor<SearchReaderJob>> {
     return new Promise((resolve, reject) => {
       this.check(activation);
       signal.throwIfAborted();
@@ -159,7 +166,7 @@ export class SearchReader {
       this.#state = 'ready';
     } else {
       const running = this.running;
-      if (!running || !validReply(value, running.id)) { this.#quarantine('invalid search reader reply'); return; }
+      if (!running || !validReply(value, running.id, running.pending.job.kind)) { this.#quarantine('invalid search reader reply'); return; }
       clearTimeout(this.#timer);
       this.running = undefined;
       this.#state = 'ready'; this.#refusal = undefined;
@@ -193,5 +200,7 @@ export function bindSearchReader(activation: Activation, reader?: SearchReader, 
     return { status: () => ({ state: 'incompatible', reason: error.message }), check: () => { throw error; }, read: async () => { throw error; } };
   }
   return { status: () => slot.status(), check: () => slot.check(activation),
-    read: (job, signal, check, custody) => slot.submit(activation, job, signal, check, custody) };
+    // The reply validator checks the running job's kind before resolving this promise.
+    read: <Job extends SearchReaderJob>(job: Job, signal: AbortSignal, check: Check, custody?: Custody) =>
+      slot.submit(activation, job, signal, check, custody) as Promise<ReaderOutputFor<Job>> };
 }

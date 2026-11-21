@@ -24,9 +24,8 @@ import { samsDebug } from '../../core/debug.js';
 
 import { P7_KEY, readIndexProgress, type IndexProgress } from '../../session/session-index-progress.js';
 
-export function indexProgress(db: Database): IndexProgress | null {
+export function indexProgress(db: Database, p = readIndexProgress(db)): IndexProgress | null {
   try {
-    const p = readIndexProgress(db);
     if (!p) return null;
     // An address is not a generation. This witnesses other-store writers only;
     // same-path fallback needs the runbook reset.

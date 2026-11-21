@@ -160,7 +160,7 @@ export function listSessions(db: Database, params: SessionListParams, scope: Ses
 }
 
 export function sessionOperations(context: Context, state: SAMSPluginState, getDatabase: () => Database,
-  admitting?: () => boolean): SessionOperations {
+  admitting?: () => boolean, reader?: import('./search-reader.js').SearchReaderBinding): SessionOperations {
   const source = new S9Source(context.session);
   const meta = () => {
     const rows = state.readDb!.query<{ key: string; value: string }, []>("SELECT key, value FROM project_meta WHERE key IN ('project_name', 'project_uuid')").all();
@@ -203,9 +203,17 @@ export function sessionOperations(context: Context, state: SAMSPluginState, getD
         indexing_reason: project ? (progress?.excluded?.[session.id] ?? (progress?.state === 'reconciled' ? 'Native v2 text-only index' : 'not yet reconciled on v2')) : 'Index state unknown for this session home',
         synthetic_marking: 'Native synthetics are marked; v1-migrated assistant text has no recoverable part-level synthetic flag (SAMS-11)' };
     }),
-    search: params => guarded(async () => {
-      try { return await searchIndexedSessions(state,getDatabase(),params,admitting); }
-      catch(error) { if (error instanceof IndexNotReady) return {unavailable:true,error:'session index unavailable',reason:error.message}; throw error; }
+    search: (params, signal) => guarded(async () => {
+      try { return await searchIndexedSessions(state, getDatabase, params, admitting,
+        reader ? { reader, signal: signal ?? new AbortController().signal } : undefined); }
+      catch (error) {
+        if (error instanceof IndexNotReady) return { unavailable: true, error: 'session index unavailable', reason: error.message };
+        const code = (error as { code?: unknown })?.code;
+        if (error instanceof Error && code === 'SEARCH_REQUEST_UNSUPPORTED') return { error: error.message };
+        if (error instanceof Error && typeof code === 'string' && code.startsWith('SEARCH_READER_'))
+          return { unavailable: true, error: 'session search reader unavailable', reason: error.message };
+        throw error;
+      }
     }),
     async homeHint(sessionID) {
       try {

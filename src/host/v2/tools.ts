@@ -68,14 +68,15 @@ export async function registerTools(context: Context, activation: Activation, st
   suppliedBulk?: ReturnType<typeof sessionDatabase>, modelSetup?: ModelSetupHost): Promise<void> {
   const bulk = suppliedBulk ?? sessionDatabase(context.app.channel, environment);
   if (!suppliedBulk) activation.own('session-bulk-reader', () => bulk.close());
+  const reader = state.host?.searchReader ?? missingSearchReader();
   await adaptTools(context, activation, createOpenCodeTools({
     db: state.db!, readDb: state.readDb!, embeddingProvider: state.embeddingProvider,
     sessionManager: state.sessionManager, federationDb: state.federationDb, federationReadDb: state.federationReadDb,
     federation: state.federation,
     projectPath: state.projectPath, sessionDb: state.sessionDb, vecAvailable: state.vecAvailable,
     resolvedConfig: state.resolvedConfig, sessionPipeline: state.sessionPipeline, statusHostView,
-    fileSearchReader: state.host?.searchReader ?? missingSearchReader(),
-    sessionOperations: sessionOperations(context, state, () => bulk.get(), () => activation.admitting),
+    fileSearchReader: reader,
+    sessionOperations: sessionOperations(context, state, () => bulk.get(), () => activation.admitting, reader),
     observationHost: observationHost(() => bulk.get()),
     funnelHost: () => funnelReader(bulk.get()),
     hostSessionParent: async id => {

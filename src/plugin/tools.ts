@@ -158,7 +158,7 @@ import { samsDebug } from '../core/debug.js';
 export interface SessionOperations {
   list(params: SessionListParams): object | Promise<object>;
   read(params: SessionReadParams): object | Promise<object>;
-  search(params: SessionSearchParams): object | Promise<object>;
+  search(params: SessionSearchParams, signal?: AbortSignal): object | Promise<object>;
   info(params: SessionInfoParams): object | null | Promise<object | null>;
   homeHint(sessionId: string): string | undefined | Promise<string | undefined>;
 }
@@ -1842,19 +1842,21 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
   };
 
   tools.session_search = {
-    description: "Search for content within OpenCode session messages: by words and, when available, meaning in this project's sessions; by words only in other projects' sessions. Times are UTC.",
+    description: "Search for content within OpenCode session messages: by words and, when available, meaning in this project's sessions; by words only in other projects' sessions. Times are UTC."
+      + (deps.fileSearchReader ? ' On v2, limit is an integer from 0 to 200 and offset + limit must not exceed 500.' : ''),
     args: {
       query: z.string().describe('Search query string'),
       session_id: z.string().optional().describe('Search within specific session only'),
-      limit: z.number().optional().describe('Maximum results (default from sams.json session_search_max_results; 20 if unset)'),
+      limit: z.number().optional().describe('Maximum results (default from sams.json session_search_max_results; 20 if unset)'
+        + (deps.fileSearchReader ? '; integer 0–200, with offset + limit at most 500' : '')),
       project: z.string().optional().describe("Project filter: name, path, UUID, or 'all'. Routes to that project's session indexes."),
       offset: z.number().optional(),
     },
-    execute: async (args) => {
+    execute: async (args, ctx) => {
       try {
         if (deps.sessionOperations) {
           const params = args as unknown as SessionSearchParams;
-          const results = await deps.sessionOperations.search(params);
+          const results = await deps.sessionOperations.search(params, ctx.abort);
           const hits = Array.isArray(results) ? results : 'results' in results ? results.results : undefined;
           let notice: string | undefined;
           if (params.session_id && Array.isArray(hits) && hits.length === 0 && sessionSearchOffset(params) === 0) {

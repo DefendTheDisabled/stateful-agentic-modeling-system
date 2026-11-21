@@ -7,6 +7,9 @@ import type { FileScopeConfig } from '../../files/scope.js';
 import type { FileSearchParams, FileSearchOutput } from '../../types.js';
 import type { VectorSpace } from '../../embedding/vector-space.js';
 import type { RequestSpace } from '../../embedding/space-readers.js';
+import { readIndexProgress } from '../../session/session-index-progress.js';
+import { sessionSearchSnapshot, type SessionSnapshotReply, type SessionScopeVariant } from '../../session/session-search-snapshot.js';
+import type { QueryVectorResult } from '../../embedding/query.js';
 import { SEARCH_READER_CLOSURE } from './search-reader-identity.js';
 
 export type FileHomeInput = {
@@ -17,10 +20,18 @@ export type FileHomeInput = {
   sourceRoot?: string; requestSpace?: RequestSpace; collect: boolean;
 };
 export type FileHomeJob = { kind: 'file-home'; db: { path: string; route: 'file-own' | 'file-peer' }; input: FileHomeInput };
-export type SearchReaderJob = FileHomeJob | { kind: 'test-hold' | 'test-crash'; db: FileHomeJob['db']; input: { projectId: string; ms: number } };
+export type SessionHomeJob = { kind: 'session-home'; db: { path: string; route: 'session-own' | 'session-peer' }; input:
+  Pick<QueryVectorResult, 'vector' | 'space' | 'meaning_skipped'> & {
+    projectId: string; query: string; session_id?: string; limit: number; offset: number; vecLoaded: boolean;
+    requestSpace?: RequestSpace; excludedSessionIds: readonly string[]; allOwnVariant?: SessionScopeVariant;
+    fence: { source: string; epoch: string; publishedKeys: readonly string[] };
+  } };
+export type SearchReaderJob = FileHomeJob | SessionHomeJob
+  | { kind: 'test-hold' | 'test-crash'; db: FileHomeJob['db']; input: { projectId: string; ms: number } };
 export type SearchReaderRequest = SearchReaderJob & { id: number; protocol: 1; debug: { enabled: boolean; verbose: boolean } };
 export type SearchReaderOutput = { result: FileSearchOutput; outcomes?: Array<[FileList, boolean]> };
-export type SearchReaderReply = { id: number; ok: true; output: SearchReaderOutput; ms: number }
+export type ReaderOutputFor<Job extends SearchReaderJob> = Job extends SessionHomeJob ? SessionSnapshotReply : SearchReaderOutput;
+export type SearchReaderReply = { id: number; ok: true; output: ReaderOutputFor<SearchReaderJob>; ms: number }
   | { id: number; ok: false; code: string; message: string };
 
 class SearchReaderDatabase extends FinalizingDatabase {
@@ -51,13 +62,32 @@ function validSpace(value: unknown): boolean {
     && value.kind === 'produced' && vectorSpaceStrings.every(key => typeof value[key] === 'string')
     && Number.isSafeInteger(value.dimensions) && (value.dimensions as number) > 0);
 }
+const validRequestSpace = (value: unknown) => value === undefined || value === 'nomic' || value === 'qwen3-8b'
+  || (typeof value === 'string' && /^Qwen3-Embedding-[\s\S]*\/q8_0\/tq1@[\s\S]*$/.test(value));
+function validSessionInput(input: unknown): boolean {
+  if (!shape(input, ['projectId', 'query', 'limit', 'offset', 'vecLoaded', 'vector', 'space', 'excludedSessionIds', 'fence'],
+    ['session_id', 'meaning_skipped', 'requestSpace', 'allOwnVariant'])) return false;
+  const { limit, offset, fence, meaning_skipped: loss } = input;
+  return typeof input.projectId === 'string' && typeof input.query === 'string' && optionalString(input.session_id)
+    && typeof limit === 'number' && Number.isInteger(limit) && limit >= 0
+    && typeof offset === 'number' && Number.isInteger(offset) && offset >= 0 && limit + offset <= 500
+    && typeof input.vecLoaded === 'boolean' && (input.vector === null || input.vector instanceof Float32Array)
+    && input.space !== undefined && validSpace(input.space) && validRequestSpace(input.requestSpace)
+    && (input.allOwnVariant === undefined || ['filter', 'boundary', 'overfetch'].includes(input.allOwnVariant as string))
+    && strings(input.excludedSessionIds) && shape(fence, ['source', 'epoch', 'publishedKeys'])
+    && typeof fence.source === 'string' && typeof fence.epoch === 'string' && strings(fence.publishedKeys)
+    && (loss === undefined || (shape(loss, ['reason'], ['scope', 'partial', 'detail']) && typeof loss.reason === 'string'
+      && optionalString(loss.scope) && optionalBoolean(loss.partial) && optionalString(loss.detail)));
+}
 function validRequest(value: unknown): value is SearchReaderRequest {
   if (!shape(value, ['id', 'protocol', 'kind', 'db', 'debug', 'input']) || value.protocol !== 1
     || !Number.isSafeInteger(value.id) || (value.id as number) < 0
     || !shape(value.db, ['path', 'route']) || typeof value.db.path !== 'string' || !isAbsolute(value.db.path)
-    || (value.db.route !== 'file-own' && value.db.route !== 'file-peer')
     || !shape(value.debug, ['enabled', 'verbose']) || typeof value.debug.enabled !== 'boolean'
     || typeof value.debug.verbose !== 'boolean') return false;
+  if (value.kind === 'session-home') return (value.db.route === 'session-own' || value.db.route === 'session-peer')
+    && validSessionInput(value.input);
+  if (value.db.route !== 'file-own' && value.db.route !== 'file-peer') return false;
   if (value.kind === 'test-hold' || value.kind === 'test-crash') {
     return shape(value.input, ['projectId', 'ms']) && typeof value.input.projectId === 'string'
       && typeof value.input.ms === 'number' && Number.isFinite(value.input.ms) && value.input.ms >= 0 && value.input.ms <= 300_000;
@@ -79,8 +109,7 @@ function validRequest(value: unknown): value is SearchReaderRequest {
     || !arrays.every(key => config[key] === undefined || strings(config[key]))
     || (config.file_category_suffixes !== undefined && !valuesAre(config.file_category_suffixes, item => typeof item === 'string'))
     || (config.file_authority_patterns !== undefined && !valuesAre(config.file_authority_patterns, strings)))) return false;
-  return input.requestSpace === undefined || input.requestSpace === 'nomic' || input.requestSpace === 'qwen3-8b'
-    || (typeof input.requestSpace === 'string' && /^Qwen3-Embedding-[\s\S]*\/q8_0\/tq1@[\s\S]*$/.test(input.requestSpace));
+  return validRequestSpace(input.requestSpace);
 }
 
 /** Estimate clone size using UTF-16 string units and a fixed cost per field; never truncate. */
@@ -108,37 +137,60 @@ function postReply(reply: SearchReaderReply, project: string): void {
 }
 const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error);
 
+function sessionHome(db: SearchReaderDatabase, { input }: SessionHomeJob, id: number): SearchReaderReply {
+  const { fence, query, session_id, limit, offset, vector, space, meaning_skipped, requestSpace, excludedSessionIds, allOwnVariant } = input;
+  const embedding = { vector, space, meaning_skipped };
+  let scope: SessionSnapshotReply['scope'];
+  db.exec('BEGIN');
+  try {
+    const p = readIndexProgress(db);
+    const keys = new Set(fence.publishedKeys);
+    if (p?.state !== 'reconciled' || p.source !== fence.source || p.epoch !== fence.epoch
+      || keys.size !== fence.publishedKeys.length || Object.keys(p.excluded).length !== keys.size
+      || !fence.publishedKeys.every(key => Object.hasOwn(p.excluded, key))) {
+      return { id, ok: false, code: 'SEARCH_READER_INDEX_CHANGED', message: 'index changed; retry' };
+    }
+    const result = sessionSearchSnapshot(db, { query, session_id }, offset, limit, embedding, requestSpace,
+      { excludedSessionIds, allOwnVariant, onScope: value => { scope = value; } });
+    return { id, ok: true, output: { ...result, meaning_skipped: embedding.meaning_skipped, scope }, ms: 0 };
+  } finally { if (db.inTransaction) db.exec('COMMIT'); }
+}
+
 globalThis.addEventListener('message', (event: MessageEvent) => {
   const value: unknown = event.data;
   if (!value || typeof value !== 'object' || !Object.hasOwn(value, 'id')) throw new Error('SEARCH_READER_PROTOCOL: invalid message ID');
   const id = (value as { id: unknown }).id;
   if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0) throw new Error('SEARCH_READER_PROTOCOL: invalid message ID');
   if (!validRequest(value)) { post({ id, ok: false, code: 'SEARCH_READER_PROTOCOL', message: 'invalid request' }); return; }
-  if (value.kind !== 'file-home' && process.env.SAMS_TEST_PROCESS !== '1') {
+  if ((value.kind === 'test-hold' || value.kind === 'test-crash') && process.env.SAMS_TEST_PROCESS !== '1') {
     post({ id, ok: false, code: 'SEARCH_READER_PROTOCOL', message: 'test job is disabled' }); return;
   }
   if (value.kind === 'test-crash') process.exit(86); // Deliberately outside job handling and cleanup.
   const started = performance.now();
   samsDebug.configure({ debug: value.debug.enabled, debug_verbose: value.debug.verbose });
   let db: SearchReaderDatabase;
-  try { db = new SearchReaderDatabase(value.db.path, { readonly: true, strict: false }); }
+  try { db = new SearchReaderDatabase(value.db.path, { readonly: true, strict: value.db.route === 'session-peer' }); }
   catch (error) { postReply({ id, ok: false, code: 'SEARCH_READER_UNAVAILABLE', message: `could not open database: ${messageOf(error)}` }, value.input.projectId); return; }
   let reply: SearchReaderReply;
   let code = 'SEARCH_READER_UNAVAILABLE';
   try {
     try {
-      if (value.db.route === 'file-own') {
+      if (value.db.route === 'file-own' || value.db.route === 'session-own') {
         for (const pragma of [`busy_timeout = ${BUSY_TIMEOUT}`, `cache_size = ${CACHE_SIZE}`, 'temp_store = MEMORY',
-          'foreign_keys = ON', `mmap_size = ${MMAP_SIZE}`, 'trusted_schema = OFF', 'recursive_triggers = OFF']) db.exec(`PRAGMA ${pragma}`);
+          'foreign_keys = ON', `mmap_size = ${MMAP_SIZE}`, 'trusted_schema = OFF']) db.exec(`PRAGMA ${pragma}`);
+        if (value.db.route === 'file-own') db.exec('PRAGMA recursive_triggers = OFF');
       } else {
         db.exec('PRAGMA busy_timeout = 2000');
-        db.exec('PRAGMA cache_size = -16000');
+        if (value.db.route === 'file-peer') db.exec('PRAGMA cache_size = -16000');
       }
       db.exec('PRAGMA query_only = ON');
-      if (value.kind === 'file-home' && value.input.vecLoaded && !loadExtensions(db).vecLoaded) {
+      if ((value.kind === 'file-home' || value.kind === 'session-home') && value.input.vecLoaded && !loadExtensions(db).vecLoaded) {
         reply = { id, ok: false, code: 'SEARCH_READER_UNAVAILABLE', message: 'vec0 failed to load in the search reader' };
+      } else if (value.kind === 'session-home') {
+        code = 'SEARCH_SNAPSHOT_ERROR';
+        reply = sessionHome(db, value, id);
       } else {
-        code = 'FILE_SEARCH_ERROR';
+        code = 'SEARCH_SNAPSHOT_ERROR';
         let output: SearchReaderOutput;
         if (value.kind === 'file-home') {
           const input = value.input, outcomes = input.collect ? new Map<FileList, boolean>() : undefined;
@@ -160,7 +212,7 @@ globalThis.addEventListener('message', (event: MessageEvent) => {
       }
     } catch (error) {
       const sqliteCode = (error as { code?: unknown })?.code;
-      if (code === 'FILE_SEARCH_ERROR') code = typeof sqliteCode === 'string' && /^SQLITE_[A-Z_0-9]+$/.test(sqliteCode)
+      if (code === 'SEARCH_SNAPSHOT_ERROR') code = typeof sqliteCode === 'string' && /^SQLITE_[A-Z_0-9]+$/.test(sqliteCode)
         ? sqliteCode : (error instanceof Error ? error.name : 'unknown');
       reply = { id, ok: false, code, message: messageOf(error) };
     }

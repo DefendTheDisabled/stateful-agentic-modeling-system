@@ -45,7 +45,7 @@ import { admitDatabaseFrom, admitRemoteDatabase } from '../core/remote-admission
 import { anyNomicFamily, requestSpaceFor,
   type ReaderSpaceResolver, type RequestSpace } from '../embedding/space-readers.js';
 import { defaultReaderSpaceResolver } from '../embedding/space-query.js';
-import { readIndexScope, sessionSearchSnapshot, type SessionIndexScope, type SessionSearchReadScope } from './session-search-snapshot.js';
+import { readIndexScope, sessionSearchSnapshot, type SessionIndexScope, type SessionSearchReadScope, type SessionSnapshotReply } from './session-search-snapshot.js';
 
 /**
  * Resolve the filesystem path to OpenCode's session DB.
@@ -758,6 +758,7 @@ export async function sessionSearch(
 export interface SessionSearchScopeOptions extends SessionSearchReadScope {
   /** CP-stm-108: test seam for the 8B query provider (production: providerForSpace on the call's provider). */
   spaceResolver?: ReaderSpaceResolver;
+  readSnapshot?: (query: Pick<QueryVectorResult, 'vector' | 'space' | 'meaning_skipped'>, space?: RequestSpace) => Promise<SessionSnapshotReply>;
 }
 
 /**
@@ -822,6 +823,13 @@ export async function sessionSearchDetailed(
     // The query embedding is computed BEFORE the read snapshot: no proof is reused across an await.
     const request = embeddingProvider ? await embedSessionRequest(samsDb, embeddingProvider, params.query, options?.spaceResolver) : null;
     const queryResult: QueryVectorResult = request?.result ?? { vector: null, space: null };
+    if (options?.readSnapshot) {
+      const { vector, space, meaning_skipped } = queryResult;
+      const result = await options.readSnapshot({ vector, space, meaning_skipped }, request?.space);
+      if (result.scope) options.onScope?.(result.scope);
+      return { results: result.results, indexScope: result.indexScope,
+        ...queryLossFields({ ...queryResult, meaning_skipped: result.meaning_skipped }) };
+    }
     const result = sessionSearchSnapshot(samsDb, params, offset, limit, queryResult, request?.space, options);
     return { ...result, ...queryLossFields(queryResult) };
   } catch (err) {
