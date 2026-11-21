@@ -25,9 +25,10 @@
 
 import { Database } from 'bun:sqlite';
 import {
-  closeSync, copyFileSync, existsSync, fsyncSync, openSync, readSync, renameSync, statSync, unlinkSync,
+  closeSync, constants as fsConstants, copyFileSync, existsSync, fsyncSync, openSync, readSync, renameSync, statSync, unlinkSync,
 } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { basename, dirname, join, resolve } from 'node:path';
 
 /** The files SQLite keeps beside a database, which belong to it. */
 export const SIDECAR_SUFFIXES = ['-wal', '-shm', '-journal'] as const;
@@ -49,7 +50,10 @@ export const consoleReporter: RestoreReporter = {
 export interface RestorePlan {
   /** The live database path (it may not exist). */
   dbPath: string;
-  /** The decompressed backup to install; already integrity-checked by the caller. */
+  /**
+   * The backup to install, already checked by the caller. The script stages it at `restoreStagingPath(dbPath)` and
+   * checks that file, which is then installed as it is; a source elsewhere is copied there first.
+   */
   sourcePath: string;
   /** Where the pre-restore safety copy is written. */
   backupDir: string;
@@ -234,11 +238,32 @@ export function checkBeforePublication(dbPath: string): { ok: true } | { ok: fal
   return { ok: true };
 }
 
-/** Copy the backup beside the live path and flush it to disk (step 6). */
+/**
+ * Where a restore stages the backup it installs: beside the live path, so one rename publishes it. The script writes
+ * the selected backup's exact bytes here first, checks this file, and installs this file (release item D, review
+ * round 3): what is checked is what is installed, whatever happens to the selected backup meanwhile.
+ */
+export function restoreStagingPath(dbPath: string): string {
+  return `${dbPath}.restore-tmp`;
+}
+
+/**
+ * The replacement beside the live path, flushed to disk (step 6). A source already staged there (the script's) is
+ * installed as it is; any other is copied there first.
+ */
 function prepareReplacement(sourcePath: string, tmpPath: string): void {
-  copyFileSync(sourcePath, tmpPath);
+  if (resolve(sourcePath) !== resolve(tmpPath)) copyFileSync(sourcePath, tmpPath);
+  else if (!existsSync(tmpPath)) throw new Error(`the staged backup ${tmpPath} is gone`);
   const fd = openSync(tmpPath, 'r+');
   try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+/**
+ * A pre-restore safety copy's name: to the millisecond, with a random part, so it never names an existing file — the
+ * backup being restored included (a same-second undo restores the previous restore's safety copy).
+ */
+function safetyCopyName(): string {
+  return `sams-pre-restore-${new Date().toISOString().replace(/[-:.]/g, '')}-${randomBytes(3).toString('hex')}.db`;
 }
 
 function removeQuietly(path: string): void {
@@ -252,7 +277,7 @@ function removeQuietly(path: string): void {
  */
 export function prepareRestore(plan: RestorePlan, out: RestoreReporter = consoleReporter): PreparedRestore | null {
   const { dbPath } = plan;
-  const tmpPath = `${dbPath}.restore-tmp`;
+  const tmpPath = restoreStagingPath(dbPath);
   let safetyCopy: string | null = null;
 
   if (!existsSync(dbPath)) {
@@ -291,9 +316,14 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
 
     if (!plan.noSafetyCopy) {
       out.info('Step 3: Creating pre-restore safety copy...');
-      const ts = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
-      const safetyFilename = `sams-pre-restore-${ts}.db`;
+      // Create-only (review round 3): a name no file has; VACUUM INTO refuses an existing file, and so does the raw
+      // fallback below, so a safety copy never overwrites anything, the backup being restored included.
+      const safetyFilename = safetyCopyName();
       const safetyPath = join(plan.backupDir, safetyFilename);
+      if (presentSidecars(safetyPath).length > 0 || existsSync(safetyPath)) {
+        out.error(`  ⚠ Safety copy failed: ${safetyPath} already exists. Nothing was changed.`);
+        return null;
+      }
       try {
         // Through the gate: a second connection would be blocked by the gate's lock, and on POSIX
         // closing one would drop the gate's own lock.
@@ -308,9 +338,11 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
         out.warn(`  ⚠ VACUUM INTO failed (DB may be corrupt): ${messageOf(vacuumError)}`);
         out.warn('  Falling back to raw file copy for safety...');
         try {
-          copyFileSync(dbPath, safetyPath);
+          // A file at the name now is the failed VACUUM INTO's partial output (the name was free just before).
+          removeQuietly(safetyPath);
+          copyFileSync(dbPath, safetyPath, fsConstants.COPYFILE_EXCL);
           for (const suffix of SIDECAR_SUFFIXES) {
-            if (existsSync(dbPath + suffix)) copyFileSync(dbPath + suffix, safetyPath + suffix);
+            if (existsSync(dbPath + suffix)) copyFileSync(dbPath + suffix, safetyPath + suffix, fsConstants.COPYFILE_EXCL);
           }
         } catch (copyError) {
           out.error(`  ⚠ Safety copy failed: ${messageOf(copyError)}`);

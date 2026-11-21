@@ -9,14 +9,15 @@ import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { brotliDecompressSync } from 'node:zlib';
-import { getMigrationManifest, initializeProjectDatabase, pendingMigrationStep } from '../../src/core/migrations.js';
+import { getMigrationManifest, initializeProjectDatabase } from '../../src/core/migrations.js';
+import { grantMigration, migrationPlan, storedMigrationPlan } from '../../src/core/migration-gate.js';
 import { openTargetDb } from '../../src/core/federation.js';
 import { admitDatabase } from '../../src/host/v2/admission.js';
 import { attachOutageRoute } from '../../src/host/v2/outage.js';
 import type { Outage } from '../../src/host/v2/rpc.js';
 import { enforceRotation, performBackup, readBackupLocation, setFreeSpaceProbeForTests } from '../../src/lifecycle/backup.js';
 import type { BackupWorkerLike } from '../../src/lifecycle/backup-launcher.js';
-import { backupBeforeMigration, migrationStepFrom, premigrationBackupConfig, prunePremigrationBackups }
+import { backupBeforeMigration, premigrationBackupConfig, prunePremigrationBackups }
   from '../../src/lifecycle/premigration-backup.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
@@ -126,7 +127,7 @@ describe('performBackup with the premigration option', () => {
   });
 });
 
-describe('a database with content but no stamps is not treated as new (review D-01)', () => {
+describe('a database with content but no stamps is neither new nor upgraded (review D-01, round 3)', () => {
   function unstamped(label: string, withContent: boolean): string {
     const project = createIsolatedTestDir(label);
     mkdirSync(join(project, '.state'), { recursive: true });
@@ -138,20 +139,18 @@ describe('a database with content but no stamps is not treated as new (review D-
     return path;
   }
 
-  test('admission reports it at 0, so setup backs it up before migrating from 1; an empty file stays new', () => {
-    expect(admitDatabase(unstamped('pmb-unstamped', true))).toBe(0);
-    expect(migrationStepFrom(0)).toEqual({ fromVersion: 0, toVersion: tip });
-    expect(admitDatabase(unstamped('pmb-unstamped-empty', false))).toBeUndefined();
+  test('admission (which remote reads use too) admits it; the host\'s plan refuses it, so it is never backed up', () => {
+    const path = unstamped('pmb-unstamped', true);
+    expect(() => admitDatabase(path)).not.toThrow();
+    expect(() => storedMigrationPlan(path)).toThrow(/UNSTAMPED_SAMS_DATABASE/);
+    expect(storedMigrationPlan(unstamped('pmb-unstamped-empty', false))).toEqual({ kind: 'create' });
   });
 
-  test('pendingMigrationStep: the operator CLI counts it as a step from 0; the cross-project path keeps the default', () => {
-    const db = new Database(unstamped('pmb-unstamped-step', true)); cleanups.push(() => db.close());
-    expect(pendingMigrationStep(db, { unstamped: 'step' })).toEqual({ fromVersion: 0, toVersion: tip });
-    // Residual, by decision (item D report): SAMS stamps every database it opens, so an unstamped target is not one
-    // it made, and tests build targets from applySchema without stamps.
-    expect(pendingMigrationStep(db)).toBeNull();
-    const empty = new Database(unstamped('pmb-unstamped-empty-step', false)); cleanups.push(() => empty.close());
-    expect(pendingMigrationStep(empty, { unstamped: 'step' })).toBeNull();
+  test('the gate\'s plan refuses it; an empty stamp table alone is a creation', () => {
+    const db = new Database(unstamped('pmb-unstamped-plan', true)); cleanups.push(() => db.close());
+    expect(() => migrationPlan(db)).toThrow(/UNSTAMPED_SAMS_DATABASE: SAMS will not open .*no record of the SAMS version/);
+    const empty = new Database(unstamped('pmb-unstamped-empty-plan', false)); cleanups.push(() => empty.close());
+    expect(migrationPlan(empty)).toEqual({ kind: 'create' });
   });
 });
 
@@ -248,6 +247,21 @@ describe('backupBeforeMigration', () => {
     expect(await later).toMatchObject({ ok: true });
   });
 
+  test('a request for another step of the same database queues its own job, not the first one (review round 3)', async () => {
+    const { started, factory } = controlledWorkers();
+    const a = join(createIsolatedTestDir('pmb-step-key'), 'a', '.state', 'sams.db');
+    const from22 = backupBeforeMigration(request(a, factory));
+    const from21 = backupBeforeMigration({ ...request(a, factory), step: { fromVersion: 21, toVersion: tip } });
+    expect(from21).not.toBe(from22);
+    await tick();
+    started[0]!.finish();
+    await from22;
+    await tick();
+    expect(started.map(job => job.input.project.premigration.fromVersion)).toEqual([22, 21]);
+    started[1]!.finish();
+    expect(await from21).toMatchObject({ ok: true });
+  });
+
   test('a Worker that cannot start says why', async () => {
     const root = createIsolatedTestDir('pmb-no-worker');
     const outcome = await backupBeforeMigration(request(join(root, 'a', '.state', 'sams.db'), () => { throw new Error('no threads left'); }));
@@ -255,19 +269,46 @@ describe('backupBeforeMigration', () => {
   });
 });
 
-test('prunePremigrationBackups keeps the newest three and touches nothing else, nor a name it cannot date', async () => {
-  const dir = createIsolatedTestDir('pmb-prune');
+describe('prunePremigrationBackups', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const later = () => Date.now() + 2 * DAY; // every file written now is then two days old
   const names = ['20260101T000000000Z-v20-v21', '20260201T000000000Z-v21-v22', '20260301T000000000Z-v22-v23',
     '20260401T000000000Z-v23-v24', '20260501T000000000Z-v24-v25'].map(stem => `sams-premigration-${stem}-abc123.db.br`);
-  const others = ['sams-backup-000001-20260101.db', 'notes.txt', 'sams-premigration-copied-by-hand.db'];
-  for (const name of [...names, ...others]) writeFileSync(join(dir, name), '');
-  expect(await prunePremigrationBackups(dir)).toEqual(names.slice(0, 2));
-  expect(readdirSync(dir).sort()).toEqual([...names.slice(2), ...others].sort());
-  // The backup this start took is never removed, even when its name sorts oldest (a clock set back; review R2-05).
-  const early = 'sams-premigration-20250101T000000000Z-v25-v26-zzzzzz.db';
-  writeFileSync(join(dir, early), '');
-  expect(await prunePremigrationBackups(dir, 3, join(dir, early))).toEqual([]);
-  expect(existsSync(join(dir, early))).toBe(true);
+
+  test('keeps the newest three and touches nothing else, nor a name it cannot date', async () => {
+    const dir = createIsolatedTestDir('pmb-prune');
+    const others = ['sams-backup-000001-20260101.db', 'notes.txt', 'sams-premigration-copied-by-hand.db'];
+    for (const name of [...names, ...others]) writeFileSync(join(dir, name), '');
+    expect(await prunePremigrationBackups(dir, 3, undefined, later())).toEqual(names.slice(0, 2));
+    expect(readdirSync(dir).sort()).toEqual([...names.slice(2), ...others].sort());
+    // The backup this start took is never removed, even when its name sorts oldest (a clock set back; review R2-05).
+    const early = 'sams-premigration-20250101T000000000Z-v25-v26-zzzzzz.db';
+    writeFileSync(join(dir, early), '');
+    expect(await prunePremigrationBackups(dir, 3, join(dir, early), later())).toEqual([]);
+    expect(existsSync(join(dir, early))).toBe(true);
+  });
+
+  test('never removes a backup an outstanding receipt names, until that receipt ends (review round 3)', async () => {
+    const dir = createIsolatedTestDir('pmb-prune-receipt');
+    for (const name of names) writeFileSync(join(dir, name), '');
+    // Another activation's migration, not yet run, relies on the oldest one.
+    const release = grantMigration({ dbPath: join(dir, 'other.db'), fromVersion: 20, toVersion: 21,
+      backupPath: join(dir, names[0]!), sizeBytes: 0 });
+    try {
+      expect(await prunePremigrationBackups(dir, 3, undefined, later())).toEqual([names[1]]);
+      expect(existsSync(join(dir, names[0]!))).toBe(true);
+    } finally { release(); }
+    // Confusable negative: the same file once its receipt has ended is pruned as usual.
+    expect(await prunePremigrationBackups(dir, 3, undefined, later())).toEqual([names[0]]);
+  });
+
+  test('never removes one written in the last day, which another process may rely on; an older one goes', async () => {
+    const dir = createIsolatedTestDir('pmb-prune-recent');
+    for (const name of names) writeFileSync(join(dir, name), '');
+    expect(await prunePremigrationBackups(dir)).toEqual([]);
+    expect(readdirSync(dir).filter(name => name.startsWith('sams-premigration-'))).toHaveLength(5);
+    expect(await prunePremigrationBackups(dir, 3, undefined, later())).toEqual(names.slice(0, 2));
+  });
 });
 
 test('a backup refusal with a changed cause is shown again; an identical one is not (review D-11)', async () => {
@@ -282,11 +323,13 @@ test('a backup refusal with a changed cause is shown again; an identical one is 
   expect(events.every(event => event.selector === 'disabled:backup_failed')).toBe(true);
 });
 
-test('migrationStepFrom: a database below this build is due, an unstamped one with content included (0)', () => {
-  expect(migrationStepFrom(undefined)).toBeNull();
-  expect(migrationStepFrom(0)).toEqual({ fromVersion: 0, toVersion: tip });
-  expect(migrationStepFrom(tip)).toBeNull();
-  expect(migrationStepFrom(22)).toEqual({ fromVersion: 22, toVersion: tip });
+test('storedMigrationPlan: a stamped database below this build is an upgrade; none, or one at this build, is not', () => {
+  const root = createIsolatedTestDir('pmb-plan');
+  expect(storedMigrationPlan(join(root, 'absent.db'))).toBeNull();
+  const current = join(root, 'current.db');
+  const fresh = new Database(current); initializeProjectDatabase(fresh); fresh.close();
+  expect(storedMigrationPlan(current)).toEqual({ kind: 'current' });
+  expect(storedMigrationPlan(projectAt22('pmb-plan-22').dbPath)).toEqual({ kind: 'upgrade', step: { fromVersion: 22, toVersion: tip } });
 });
 
 test('a cross-project write refuses a target below this build, leaving it unmigrated; a current target opens', () => {

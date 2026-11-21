@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 import { getMigrationManifest } from '../../src/core/migrations.js';
+import { FEDERATION_DDL, ensureFederationProjectsShape } from '../../src/core/federation.js';
 
 const HOLDER = resolve(import.meta.dir, 'restore-holder.ts');
 
@@ -65,9 +66,9 @@ export function waitForFileSync(path: string, timeoutMs = 20_000): string {
 }
 
 /**
- * A database whose g1_probe table holds `values`, in the given journal mode. It also has the empty tables that tell
- * restore-backup.ts which kind of SAMS database it is (release item D checks the kind): `project_meta` and
- * `state_entries` for a project, `projects` and `user_preferences` for a federation.
+ * A database holding `values`, in the given journal mode, of the kind restore-backup.ts checks for (release item D):
+ * a project database (empty `project_meta` and `state_entries`, this build's stamps, the values in g1_probe), or a
+ * federation database of exactly this build's shape (the values in user_preferences).
  */
 export function makeProbeDb(path: string, mode: 'wal' | 'delete', values: string[],
   kind: 'project' | 'federation' = 'project'): string {
@@ -75,16 +76,22 @@ export function makeProbeDb(path: string, mode: 'wal' | 'delete', values: string
   const db = new Database(path, { create: true });
   try {
     db.exec(`PRAGMA journal_mode = ${mode}`);
-    db.exec('CREATE TABLE g1_probe(x TEXT)');
-    db.exec(kind === 'project'
-      ? 'CREATE TABLE project_meta(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE state_entries(entry_id TEXT PRIMARY KEY, invalid_at TEXT)'
-      : 'CREATE TABLE projects(id TEXT PRIMARY KEY); CREATE TABLE user_preferences(key TEXT PRIMARY KEY, value TEXT)');
-    if (kind === 'project') {
-      // This build's stamps, as every project database SAMS has opened carries (restore refuses one without).
-      db.exec('CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL)');
-      const stamp = db.prepare('INSERT INTO schema_migrations(version, name) VALUES (?, ?)');
-      try { for (const m of getMigrationManifest()) stamp.run(m.version, m.name); } finally { stamp.finalize(); }
+    if (kind === 'federation') {
+      // Exactly this build's federation shape: restore checks a federation backup by startup admission's rule
+      // (release item D, review round 3), which refuses any other table. The values go in user_preferences.
+      db.exec(FEDERATION_DDL);
+      ensureFederationProjectsShape(db);
+      const insert = db.prepare('INSERT INTO user_preferences(key, value) VALUES (?, ?)');
+      try { values.forEach((value, i) => insert.run(`g1_probe:${String(i).padStart(4, '0')}`, value)); } finally { insert.finalize(); }
+      if (mode === 'wal') db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      return path;
     }
+    db.exec('CREATE TABLE g1_probe(x TEXT)');
+    db.exec('CREATE TABLE project_meta(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE state_entries(entry_id TEXT PRIMARY KEY, invalid_at TEXT)');
+    // This build's stamps, as every project database SAMS has opened carries (restore refuses one without).
+    db.exec('CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL)');
+    const stamp = db.prepare('INSERT INTO schema_migrations(version, name) VALUES (?, ?)');
+    try { for (const m of getMigrationManifest()) stamp.run(m.version, m.name); } finally { stamp.finalize(); }
     const insert = db.prepare('INSERT INTO g1_probe VALUES (?)');
     try { for (const value of values) insert.run(value); } finally { insert.finalize(); }
     if (mode === 'wal') db.exec('PRAGMA wal_checkpoint(TRUNCATE)');

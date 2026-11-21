@@ -3,6 +3,7 @@ import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setup } from '../../../src/host/v2/server.js';
+import { getMigrationManifest } from '../../../src/core/migrations.js';
 import * as admission from '../../../src/host/v2/admission.js';
 import * as configModule from '../../../src/plugin/config.js';
 import { CONFIG_DEFAULTS, HOME_PATH_CONFIG_KEYS, resolveConfig } from '../../../src/plugin/config.js';
@@ -372,7 +373,7 @@ test('C3 explicit sibling federation still requires the known schema before a wr
 });
 
 for (const excluded of [false, true]) test(`packet c caller-bound remote reads and writes cannot escape, including cached targets; excluded=${excluded}`, async () => {
-  const f = home('packet-c-remote'), foreign = federationFixture(), outside = foreign.project('outside', OTHER);
+  const f = home('packet-c-remote'), foreign = federationFixture(), outside = foreign.project('outside', OTHER, { stamped: false });
   const id = seed(outside.db, 1, { entry_id: `${OTHER}:1`, title: 'ROOTCBOUNDARY', content: 'ROOTCBOUNDARY evidence' });
   writeFileSync(join(outside.path, 'remote.md'), '# ROOTCBOUNDARY\n\nOwned searchable evidence');
   processFile(outside.db, outside.path, 'remote.md', {}, {}, [], null);
@@ -381,6 +382,9 @@ for (const excluded of [false, true]) test(`packet c caller-bound remote reads a
     const result = JSON.parse(await reference[name].execute({ query: 'ROOTCBOUNDARY' }, sharedContext));
     expect(result.results).toHaveLength(1); // a denied zero is not an unindexed-corpus zero
   }
+  // Release item D: stamped as a SAMS-made database is (the fixture's applySchema adds none). The migration gate refuses
+  // a write target with tables but no stamps; this test's subject is the project-roots boundary.
+  for (const m of getMigrationManifest()) outside.db.query('INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (?, ?)').run(m.version, m.name);
   outside.db.close(); foreign.close();
   const ledger = openFederation(f.root); registerProject(ledger, OTHER, outside.path, 'outside'); ledger.close();
   const { h, state } = await start(f, f.directory, { projectRoots: [f.directory, ...(excluded ? [foreign.root] : [])],

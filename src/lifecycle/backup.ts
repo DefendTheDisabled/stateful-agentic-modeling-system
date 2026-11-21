@@ -26,7 +26,8 @@
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, readdirSync, unlinkSync, statSync, statfsSync, renameSync, readFileSync, writeFileSync,
   openSync, writeSync, fsyncSync, closeSync } from 'node:fs';
-import { stampManifestProblem } from '../core/stamp-check.js';
+import { projectSchemaProblem } from '../core/stamp-check.js';
+import { PREMIGRATION_RECORD_KEY } from '../core/migration-gate.js';
 import { basename, dirname, join, resolve } from 'node:path';
 import * as zlib from 'node:zlib';
 import { createHash } from 'node:crypto';
@@ -255,15 +256,41 @@ function sameFile(a: string, b: string): boolean {
   return norm(a) === norm(b);
 }
 
-/** Flush a folder's entries (a just-renamed file's name) on platforms that support it; Windows journals renames. */
+/**
+ * Flush a folder's entries (a just-renamed file's name) on platforms that support it; Windows journals renames and
+ * cannot open a folder to flush it. A failure fails the backup (review round 3): a backup whose name may not survive
+ * a crash is not one an upgrade can rely on.
+ */
 function syncDirectory(dir: string): void {
-  if (process.platform === 'win32') return;
   try {
+    if (directorySyncForTests) { directorySyncForTests(dir); return; }
+    if (process.platform === 'win32') return;
     const fd = openSync(dir, 'r');
     try { fsyncSync(fd); } finally { closeSync(fd); }
   } catch (err) {
-    samsDebug.warn('backup', 'Backup folder could not be flushed', { dir, error: err instanceof Error ? err.message : String(err) });
+    throw new Error(`the backup folder ${dir} could not be flushed to disk (${err instanceof Error ? err.message : String(err)})`);
   }
+}
+
+let directorySyncForTests: ((dir: string) => void) | null = null;
+/** Tests only: stand in for the folder flush (which Windows skips), to make it fail or record what it flushes. */
+export function setDirectorySyncForTests(sync: ((dir: string) => void) | null): void {
+  directorySyncForTests = sync;
+}
+
+/**
+ * Create the backup folder and any missing parents. Returns the folders whose entries must be flushed for the new
+ * ones to survive a crash: each created folder's parent, oldest first (empty when nothing was created).
+ */
+function makeBackupDir(dir: string): string[] {
+  const first = mkdirSync(dir, { recursive: true });
+  if (!first) return [];
+  const created: string[] = [];
+  for (let at = resolve(dir); ; at = dirname(at)) {
+    created.unshift(at);
+    if (sameFile(at, first) || dirname(at) === at) break;
+  }
+  return created.map(path => dirname(path));
 }
 
 /** Write a file and flush it to the disk before returning, so a published backup survives a crash after it. */
@@ -277,18 +304,15 @@ function writeDurably(path: string, data: Uint8Array): void {
 }
 
 /**
- * A pre-migration backup's copy must carry exactly the stamps of the schema the migration starts from: this build's
- * migrations 1..fromVersion, names included (none at all for a database with content but no stamps).
+ * A pre-migration backup's copy must be one the restore command accepts (core/stamp-check.ts projectSchemaProblem,
+ * the rule both apply; review round 3), at exactly the schema the migration starts from.
  */
 function assertPremigrationStamps(copy: Database, step: PremigrationStep): void {
-  const table = copy.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").get();
-  const stamps = table ? copy.query<{ version: number; name: string }, []>(
-    'SELECT version, name FROM schema_migrations ORDER BY version').all() : [];
-  const highest = stamps.at(-1)?.version ?? 0;
-  const problem = stamps.length ? stampManifestProblem(stamps) : null;
-  if (problem || highest !== step.fromVersion) {
+  const { problem, highest } = projectSchemaProblem(copy);
+  if (problem) throw new Error(`the copy is not one SAMS could restore (${problem})`);
+  if (highest !== step.fromVersion) {
     throw new Error(`the database changed while it was being backed up: expected schema ${step.fromVersion}, the copy `
-      + `holds ${problem ?? `schema ${highest}`}`);
+      + `holds schema ${highest}`);
   }
 }
 
@@ -726,10 +750,8 @@ export async function performBackup(
   try { projectUuid = getMetaValue(db, 'project_uuid'); } catch { /* no project_meta: the root-path digest names it */ }
   const backupDir = resolveBackupDir(config, projectRoot, projectUuid);
 
-  // Ensure backup directory exists
-  if (!existsSync(backupDir)) {
-    mkdirSync(backupDir, { recursive: true });
-  }
+  // Ensure backup directory exists. The folders a new one was created in are flushed with the backup's own entry.
+  const createdIn = existsSync(backupDir) ? [] : makeBackupDir(backupDir);
 
   const jobId = options.jobId ?? String(process.pid);
   const now = options.now?.() ?? Date.now();
@@ -914,25 +936,29 @@ export async function performBackup(
     // 4. Get backup file size
     const stat = statSync(finalPath);
     const sizeBytes = stat.size;
-    // The new name must survive a crash too: flush its folder entry where the platform allows (review R2-05).
+    // The new name must survive a crash too: flush its folder entry where the platform allows (review R2-05), and the
+    // entries of any folder created for it (review round 3). A failed flush fails the backup.
     syncDirectory(backupDir);
+    for (const parent of createdIn) syncDirectory(parent);
     // Release item D (K-12): say where this project's backups are, inside the project, so the restore script finds
     // them without repeating the configuration lookup, and still finds them if the database itself is lost. Only for
     // the project's own database: a backup of some other file (the operator CLI's) must not repoint it (R2-03).
     if (sameFile(db.filename, join(projectRoot, '.state', 'sams.db'))) recordBackupLocation(projectRoot, backupDir);
 
     if (premigration) {
-      // The file is the protection; this record only lets sams_sql and an agent find it. The periodic metadata, its
-      // change counter and rotation are left as they were: this copy is not part of that schedule.
+      // The record binds the backup to this database (review round 3): the migration gate upgrades the file at this
+      // path only if it still carries it, so a database replaced or restored there afterwards is refused. Without
+      // it the backup cannot serve, so a failed write fails the job (the file stays, and is listed for a restore).
+      // The periodic metadata, its change counter and rotation are left as they were: this copy is not part of
+      // that schedule.
       try {
-        setMetaValue(db, 'last_premigration_backup', JSON.stringify({
+        setMetaValue(db, PREMIGRATION_RECORD_KEY, JSON.stringify({
           path: finalPath, from_version: premigration.fromVersion, to_version: premigration.toVersion,
           created_at: new Date(now).toISOString(), size_bytes: sizeBytes,
         }));
       } catch (err) {
-        samsDebug.warn('backup', 'Pre-migration backup created; its project_meta record could not be written', {
-          path: finalPath, error: err instanceof Error ? err.message : String(err),
-        });
+        throw new Error(`the backup ${finalPath} was made, but its record could not be written into the database `
+          + `(${err instanceof Error ? err.message : String(err)})`);
       }
       samsDebug.info('backup', 'Pre-migration backup created', {
         path: finalPath, fromVersion: premigration.fromVersion, toVersion: premigration.toVersion, sizeBytes,

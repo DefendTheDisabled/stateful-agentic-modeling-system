@@ -103,7 +103,9 @@ describe('restore-backup.ts on a compressed backup made by performBackup', () =>
 
     expect(result.err).not.toContain('Decompression failed');
     expect(result.err).not.toContain('Restore failed');
-    expect(result.out).toContain('✓ Decompressed to temporary file');
+    // Release item D, review round 3: decompressed straight to the staged file that is checked and installed.
+    expect(result.out).toContain('Step 0: Decompressing the backup beside the database');
+    expect(result.out).toContain('✓ Staged as sams.db.restore-tmp');
     expect(result.out).toContain('✓ Restored database integrity verified');
     expect(result.out).toContain('✓ Restore complete!');
     expect(result.code).toBe(0);

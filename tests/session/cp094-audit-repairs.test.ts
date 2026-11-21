@@ -77,6 +77,7 @@ import { getCurrentIsolationLayout } from '../isolation/harness.js';
 import type { BusyBackoff, SliceController } from '../../src/session/background-slice.js';
 import { runGoneLegacyCleanup } from '../../scripts/session-scope-legacy.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
+import { allowMigrationForTests } from '../fixtures/migration-receipt.js';
 import { createOpenCodeTestDb, ensureSessionFTS, PROJECT_DIRS, TEST_SOURCE_KEY } from './session-test-helpers.js';
 
 const at = (s: string): number => Date.parse(`${s.replace(' ', 'T')}Z`);
@@ -631,7 +632,9 @@ describe('audit M-E5: a foreign stamp at 16 is refused before B1 drops, deletes 
   test('CONTROLS: E\'s own stamp and an older database without 16 start normally, B1 rebuilding first', () => {
     for (const stamp of [SESSION_INDEX_DIRECTORIES_MIGRATION_NAME, null]) {
       const { projectPath, dbPath } = projectWithSlot(stamp);
-      shutdownPlugin(start(projectPath));
+      // Release item D: the receipt the host's pre-migration backup gives (this test's subject is B1's order).
+      const release = allowMigrationForTests(dbPath);
+      try { shutdownPlugin(start(projectPath)); } finally { release(); }
       const db = new Database(dbPath, { readonly: true });
       try {
         expect(tableSet(db).has('session_content_fts')).toBe(true); // B1 rebuilt the incomplete index

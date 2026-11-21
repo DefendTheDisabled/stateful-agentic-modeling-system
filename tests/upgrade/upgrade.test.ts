@@ -245,6 +245,21 @@ describe('refusals', () => {
     expect(premigrationFiles(w)).toEqual([]);
   });
 
+  test('a database with tables but no stamps is refused before any backup or change (review round 3)', async () => {
+    const w = world('upgrade-unstamped');
+    placeFixture(w, oldest!);
+    const writer = new Database(w.dbPath); writer.exec('DROP TABLE schema_migrations'); writer.close();
+    const bytes = readFileSync(w.dbPath);
+    const { state, error, warnings } = await startAndStop(w);
+    expect(error).toBeUndefined();
+    expect(state).toBeUndefined();
+    expect(warnings.map(event => event.selector)).toEqual(['disabled:backup_failed']);
+    expect(outageToast(warnings[0]!).message).toContain('no record of the SAMS version that made them');
+    // c259f876 backed it up as a step from 0, then committed migrations 1-10 before failing at 11.
+    expect(readFileSync(w.dbPath).equals(bytes)).toBe(true);
+    expect(premigrationFiles(w)).toEqual([]);
+  });
+
   test('when the pre-migration backup cannot be written, the upgrade is refused with its cause and remedy, unmigrated', async () => {
     // backup_path names a file, so the backup folder cannot be created: as a read-only or missing drive would.
     const blocker = join(createIsolatedTestDir('upgrade-blocked-path'), 'not-a-folder');
@@ -261,6 +276,8 @@ describe('refusals', () => {
     expect(message).toContain('The database was not upgraded');
     expect(message).toMatch(/needs about \d+(\.\d)? (MB|GB) free/);
     expect(message).toContain('"backup_path"');
+    // Review R2-10: the exact file this start reads it from (SAMS here is not limited to project roots).
+    expect(message).toContain(`set "backup_path" in ${join(w.project, 'sams.json')} to a folder with room`);
     expect(stampsOf(open(w.dbPath))).toEqual(oldest!.stamps);
   });
 });
@@ -283,14 +300,16 @@ describe('negative controls: the checks fail when they should', () => {
     expect(problems.some(p => p.startsWith('state_history:') && p.includes('gone after the upgrade'))).toBe(true);
   });
 
-  test('an upgrade run without the pre-migration backup (initializePlugin alone) is reported', async () => {
+  test('an upgrade without the pre-migration backup (initializePlugin alone) is refused, and the check reports it', async () => {
     const w = world('upgrade-control-nobackup');
     placeFixture(w, oldest!);
     const before = preservedState(open(w.dbPath));
-    const state = initializePlugin({ projectPath: w.project, environment: w.environment, embeddingProvider: null });
-    await shutdownPlugin(state);
-    expect(stampsOf(open(w.dbPath))).toEqual(manifest); // migrated...
-    expect(premigrationBackupProblems(w, oldest!, before)).toEqual([ // ...and unprotected, which the check reports
+    // Review round 3: the migration gate refuses it where it would migrate (core/migration-gate.ts)...
+    expect(() => initializePlugin({ projectPath: w.project, environment: w.environment, embeddingProvider: null }))
+      .toThrow(/MIGRATION_NOT_BACKED_UP/);
+    expect(stampsOf(open(w.dbPath))).toEqual(oldest!.stamps);
+    // ...and the harness's own backup check, which would have caught an unprotected upgrade, reports the absence.
+    expect(premigrationBackupProblems(w, oldest!, before)).toEqual([
       `expected one pre-migration backup for ${oldest!.schema} -> ${tip}, found []`]);
   });
 });

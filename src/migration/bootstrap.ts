@@ -13,6 +13,7 @@ import { join, basename, resolve } from 'node:path';
 import { openDatabase, openInternal, loadExtensions, setPageSize } from '../core/database.js';
 import { applySchema, applyVecSchema } from '../core/schema.js';
 import { initializeProjectDatabase } from '../core/migrations.js';
+import { assertMigrationAllowed } from '../core/migration-gate.js';
 import { openFederation, registerProject } from '../core/federation.js';
 import { processWritePipeline } from '../write/pipeline.js';
 import type { EmbeddingProvider, WriteInput, WriteOutput, MigrationResult } from '../types.js';
@@ -89,6 +90,15 @@ export async function bootstrapProject(
   // Attempt vec0 loading on internal connection
   const internalDb = openInternal(dbPath);
   const { vecLoaded } = loadExtensions(internalDb);
+
+  // Release item D: the migration gate (core/migration-gate.ts). Bootstrapping creates a database; an existing one
+  // without stamps, or one due an upgrade with no backup taken for it in this process, is refused unchanged.
+  try {
+    assertMigrationAllowed(db, dbPath);
+  } catch (err) {
+    for (const connection of [db, internalDb]) { try { connection.close(); } catch { /* keep the refusal */ } }
+    throw err;
+  }
 
   // Run migrations (sets page_size if fresh, applies schema)
   const { migrationResult } = initializeProjectDatabase(db);

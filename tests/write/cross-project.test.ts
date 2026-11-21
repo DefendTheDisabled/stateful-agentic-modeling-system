@@ -20,7 +20,7 @@ import { writeEntry, mergeEntries } from '../../src/write/tools.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { openFederation, registerProject, resolveTargetProject, createCrossProjectNotification, openTargetDb } from '../../src/core/federation.js';
 import { applySchema } from '../../src/core/schema.js';
-import { getMigrationManifest } from '../../src/core/migrations.js';
+import { getMigrationManifest, initializeProjectDatabase } from '../../src/core/migrations.js';
 import type { SessionContext } from '../../src/types.js';
 
 // ─── Test Helpers ───────────────────────────────────────────
@@ -71,7 +71,8 @@ beforeEach(() => {
   targetDb = new Database(targetDbPath, { create: true });
   targetDb.exec('PRAGMA journal_mode = WAL');
   targetDb.exec('PRAGMA foreign_keys = ON');
-  applySchema(targetDb);
+  // Release item D: made by SAMS's own migrations, stamps included; the migration gate refuses an unstamped target.
+  expect(initializeProjectDatabase(targetDb).migrationResult.success).toBe(true);
   // Seed project_meta for target
   targetDb.exec(`INSERT OR REPLACE INTO project_meta (key, value) VALUES ('project_id', 'target-project')`);
   targetDb.exec(`INSERT OR REPLACE INTO project_meta (key, value) VALUES ('project_name', 'Target Project')`);

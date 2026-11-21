@@ -14,7 +14,8 @@ import { watchStatements } from './slow-statement.js';
 import { existsSync, mkdirSync, opendirSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { applyFederationPragmas, applyConnectionPragmas, loadExtensions, FinalizingDatabase } from './database.js';
-import { pendingMigrationStep, runMigrations } from './migrations.js';
+import { runMigrations } from './migrations.js';
+import { assertMigrationAllowed, migrationPlan } from './migration-gate.js';
 import { admitDatabaseFrom, admitRemoteDatabase } from './remote-admission.js';
 import { referenceTableDefinition, storedTableDefinition } from './table-definition.js';
 import {
@@ -1424,16 +1425,19 @@ export function openTargetDb(dbPath: string, source?: Database | null): Database
     // target below this build's schema is refused, not upgraded: an upgrade is preceded by a backup that runs in a
     // Worker and can take minutes, which this synchronous open on OpenCode's thread cannot wait for. The target
     // backs itself up and upgrades the next time SAMS starts in its project (lifecycle/premigration-backup.ts).
-    const pending = pendingMigrationStep(db);
-    if (pending) {
+    // A target with tables but no stamps (one that lost them) is refused by the gate's plan (core/migration-gate.ts).
+    const plan = migrationPlan(db);
+    if (plan.kind === 'upgrade') {
       throw new SAMSError(
         'TARGET_UPGRADE_PENDING',
-        `Nothing was written. The target project's SAMS database (${dbPath}) is at schema ${pending.fromVersion}; `
-        + `this SAMS uses schema ${pending.toVersion}. SAMS upgrades a database only after backing it up, which `
+        `Nothing was written. The target project's SAMS database (${dbPath}) is at schema ${plan.step.fromVersion}; `
+        + `this SAMS uses schema ${plan.step.toVersion}. SAMS upgrades a database only after backing it up, which `
         + 'happens the next time SAMS starts in that project. Open that project in OpenCode once, then retry this write.',
       );
     }
-    // Still run the runner: with nothing pending it applies no migration and keeps its stamp/slot guards.
+    // The gate every migrating path passes; with nothing to upgrade it allows the runner, which then applies no
+    // migration (or creates an empty target) and keeps its stamp/slot guards.
+    assertMigrationAllowed(db, dbPath);
     const migrationResult = runMigrations(db);
     if (!migrationResult.success) {
       throw new SAMSError(

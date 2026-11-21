@@ -43,14 +43,10 @@ function admitFederationShape(db: Database): void {
   }
 }
 
-/**
- * Read WAL too: immutable=1 would silently miss another window's migration stamps. Returns the highest admitted stamp
- * (0 when there are none, or when a project database has tables but no stamp table), or undefined when the file is
- * absent or holds no tables.
- */
-export function admitDatabase(path: string, federation = false): number | undefined {
+/** Read WAL too: immutable=1 would silently miss another window's migration stamps. */
+export function admitDatabase(path: string, federation = false): void {
   try { statSync(path); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw error;
   }
   const db = new Database(path, { readonly: true });
@@ -60,37 +56,19 @@ export function admitDatabase(path: string, federation = false): number | undefi
     const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'");
     let exists: unknown;
     try { exists = table.get(); } finally { table.finalize(); }
-    if (!exists) {
-      // Release item D (review D-01): tables but no stamp table is an existing database whose stamps are lost or
-      // predate them, not a new one: 0, so it is backed up before the runner applies migrations from 1.
-      if (federation) return undefined;
-      const content = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1");
-      try { return content.get() ? 0 : undefined; } finally { content.finalize(); }
-    }
+    if (!exists) return;
     const statement = db.prepare('SELECT version, name FROM schema_migrations');
-    let highest = 0;
     try {
       for (const row of statement.all() as Array<{ version: number; name: string }>) {
         if (federation || known.get(row.version) !== row.name) {
           refuse();
         }
-        highest = Math.max(highest, row.version);
       }
     } finally { statement.finalize(); }
-    if (highest === 0 && !federation) {
-      // An empty stamp table and nothing else: an initialization that stopped before its first migration.
-      const content = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations' LIMIT 1");
-      try { if (!content.get()) return undefined; } finally { content.finalize(); }
-    }
-    return highest;
   } finally { db.close(); }
 }
 
-/**
- * Admit the project's database, its federation and their related stores. Returns the project database's highest
- * stamp (undefined when it has no stamp table yet), which the host uses to see whether a migration is due.
- */
-export function admitStoredSchemas(project: string, config: SamsConfig, environment: NodeJS.ProcessEnv, admitPath?: (path: string) => void): number | undefined {
+export function admitStoredSchemas(project: string, config: SamsConfig, environment: NodeJS.ProcessEnv, admitPath?: (path: string) => void): void {
   const projectDb = join(project, '.state', 'sams.db');
   const root = discoverWorkspaceRoot(config.federation_root, project, environment);
   admitPath?.(projectDb);
@@ -103,9 +81,8 @@ export function admitStoredSchemas(project: string, config: SamsConfig, environm
     const registry = join(root, '_dev-registry');
     if (existsSync(registry)) admitPath?.(join(registry, '.state', 'sams.db'));
   }
-  const projectVersion = admitDatabase(projectDb);
+  admitDatabase(projectDb);
   if (root) admitDatabase(join(root, '.sams', 'federation.db'), true);
   // Packet policy, not activation state: peer activations retain it after this one disposes.
   setRemoteDatabaseAdmission(admitDatabase);
-  return projectVersion;
 }

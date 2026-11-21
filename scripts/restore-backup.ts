@@ -29,14 +29,14 @@
 import { Database } from 'bun:sqlite';
 import {
   existsSync, readdirSync, statSync, unlinkSync,
-  readFileSync, writeFileSync,
+  readFileSync, writeFileSync, openSync, writeSync, fsyncSync, closeSync, copyFileSync, constants as fsConstants,
 } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as zlib from 'node:zlib';
-import { prepareRestore, publishRestore } from './restore-steps.js';
-import { getMigrationManifest } from '../src/core/migrations.js';
-import { stampManifestProblem } from '../src/core/stamp-check.js';
+import { prepareRestore, publishRestore, restoreStagingPath } from './restore-steps.js';
+import { projectSchemaProblem, storedKind, storedStamps } from '../src/core/stamp-check.js';
+import { admitDatabase } from '../src/host/v2/admission.js';
 import { BACKUP_LOCATION_FILE, readBackupLocation, sortBackupNames } from '../src/lifecycle/backup.js';
 
 // ─── Argument Parsing ───────────────────────────────────────
@@ -241,17 +241,20 @@ function resolveDbPath(projectPath: string): string {
  */
 function decompressIfNeeded(filePath: string): { dbPath: string; tempFile: string | null } {
   if (filePath.endsWith('.db.br')) {
-    const compressed = readFileSync(filePath);
-    // Decoder options only. BROTLI_PARAM_* (e.g. SIZE_HINT) are encoder parameters; passed to
-    // the decoder they make Bun fail initialization, which rejected every .db.br backup.
-    const decompressed = zlib.brotliDecompressSync(compressed, {
-      maxOutputLength: 500 * 1024 * 1024, // 500MB decompression bomb guard
-    });
     const tempPath = join(tmpdir(), `sams-restore-${process.pid}-${Date.now()}.db`);
-    writeFileSync(tempPath, decompressed);
+    writeFileSync(tempPath, decompressBackup(filePath));
     return { dbPath: tempPath, tempFile: tempPath };
   }
   return { dbPath: filePath, tempFile: null };
+}
+
+/** A .db.br backup's database bytes; the one decompression in this script, with its guard. */
+function decompressBackup(filePath: string): Buffer {
+  // Decoder options only. BROTLI_PARAM_* (e.g. SIZE_HINT) are encoder parameters; passed to
+  // the decoder they make Bun fail initialization, which rejected every .db.br backup.
+  return zlib.brotliDecompressSync(readFileSync(filePath), {
+    maxOutputLength: 500 * 1024 * 1024, // 500MB decompression bomb guard
+  });
 }
 
 // ─── List Backups ───────────────────────────────────────────
@@ -306,34 +309,28 @@ function listBackups(backupDir: string, federation: boolean): void {
  * database, after the live one was already replaced. A federation database carries no stamps, as SAMS admits it.
  * Returns null when the backup fits, or the problem.
  */
-function schemaProblem(db: Database, federation: boolean): { problem: string | null; version: string } {
-  // Finalized statements: an unfinalized one keeps the file open after the connection closes.
-  const all = <T>(sql: string): T[] => {
-    const statement = db.prepare(sql);
-    try { return statement.all() as T[]; } finally { statement.finalize(); }
-  };
-  const tables = new Set(all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'").map(row => row.name));
-  // The right kind of database first (review D-06): a federation backup, or any other SQLite file, is not a project
-  // backup, and the reverse.
-  const kind = tables.has('state_entries') && tables.has('project_meta') ? 'project'
-    : tables.has('projects') && tables.has('user_preferences') && !tables.has('state_entries') ? 'federation' : 'other';
-  const wanted = federation ? 'federation' : 'project';
-  if (kind !== wanted) {
-    return { problem: `this is not a SAMS ${wanted} database (${kind === 'other' ? 'it has neither kind\'s tables' : `it is a ${kind} database`})`,
+function schemaProblem(db: Database, path: string, federation: boolean): { problem: string | null; version: string } {
+  // A project backup: the rule the pre-migration backup approves its copy by (core/stamp-check.ts), so no backup SAMS
+  // approved is refused here. The right kind first (review D-06), then stamps: none (not one SAMS made), or not an
+  // unbroken run of this build's manifest from 1 (newer, foreign, skipped).
+  if (!federation) {
+    const { problem, version } = projectSchemaProblem(db);
+    return { problem, version };
+  }
+  // A federation backup: then startup admission's own check of a federation database (host/v2/admission.ts; review
+  // round 3), so a federation a restore accepts is one SAMS then opens.
+  const kind = storedKind(db);
+  if (kind !== 'federation') {
+    return { problem: `this is not a SAMS federation database (${kind === 'other' ? 'it has neither kind\'s tables' : 'it is a project database'})`,
       version: 'N/A' };
   }
-  const stamps = tables.has('schema_migrations')
-    ? all<{ version: number; name: string }>('SELECT version, name FROM schema_migrations ORDER BY version') : [];
-  if (federation) {
-    return stamps.length === 0 ? { problem: null, version: 'none (federation)' }
-      : { problem: `a federation database carries no migration stamps, and this one has ${stamps.length}`, version: 'N/A' };
+  const stamps = storedStamps(db);
+  if (stamps.length) return { problem: `a federation database carries no migration stamps, and this one has ${stamps.length}`, version: 'N/A' };
+  try { admitDatabase(path, true); } catch (err) {
+    return { problem: 'its tables, columns or indexes are not the ones this SAMS build makes, so SAMS would refuse it at '
+      + `startup (${(err as Error).message})`, version: 'N/A' };
   }
-  // Every project database SAMS has opened carries stamps, so does every backup it made. One without them did not
-  // come from SAMS's own backups, and a cross-project write would migrate it unprotected (review R2-01): refused.
-  const top = stamps.at(-1);
-  if (!top) return { problem: 'this project database has no migration stamps, so it is not a backup SAMS made', version: 'none' };
-  const version = `${top.version} (${top.name}); this SAMS build: ${getMigrationManifest().at(-1)!.version}`;
-  return { problem: stampManifestProblem(stamps), version };
+  return { problem: null, version: 'none (federation)' };
 }
 
 // ─── Verify Backup ──────────────────────────────────────────
@@ -385,7 +382,7 @@ function verifyBackup(backupDir: string, filename: string, federation: boolean):
         console.log(`  Active state entries: ${entries?.c ?? 'N/A'}`);
       } catch { /* table may not exist */ }
 
-      const schema = schemaProblem(db, federation);
+      const schema = schemaProblem(db, dbPath, federation);
       console.log(`  Schema version: ${schema.version}`);
       if (schema.problem) {
         console.error(`  ✗ This SAMS build could not open this backup once restored: ${schema.problem}`);
@@ -445,25 +442,24 @@ function restoreBackup(
   }
   console.log('');
 
-  // CP-027 Rev 5: Decompress .db.br files to temp before restore
-  let sourcePath = backupPath;
-  let decompTempFile: string | null = null;
+  // Release item D (review round 3): the selected backup's exact bytes (decompressed, for a .db.br) are staged beside
+  // the live database first; that staged file is what is checked and what is installed, by one rename. Whatever
+  // happens to the selected backup meanwhile (a safety copy, another process) cannot change what is installed.
+  const sourcePath = restoreStagingPath(dbPath);
+  let installed = false;
 
   try {
-    if (filename.endsWith('.db.br')) {
-      console.log('Step 0: Decompressing Brotli backup...');
-      try {
-        const result = decompressIfNeeded(backupPath);
-        sourcePath = result.dbPath;
-        decompTempFile = result.tempFile;
-        console.log('  ✓ Decompressed to temporary file');
-      } catch (err) {
-        console.error(`  ✗ Decompression failed: ${(err as Error).message}`);
-        return false;
-      }
+    console.log(filename.endsWith('.db.br') ? 'Step 0: Decompressing the backup beside the database...'
+      : 'Step 0: Copying the backup beside the database...');
+    try {
+      stageBackup(backupPath, sourcePath);
+      console.log(`  ✓ Staged as ${basename(sourcePath)}`);
+    } catch (err) {
+      console.error(`  ✗ Could not stage the backup: ${(err as Error).message}. Nothing was changed.`);
+      return false;
     }
 
-    // 2. Verify backup integrity (on decompressed file if .db.br)
+    // 2. Verify the staged backup: integrity, then whether this build can open it
     console.log('Step 1: Verifying backup integrity...');
     try {
       const db = new Database(sourcePath, { readonly: true });
@@ -476,7 +472,7 @@ function restoreBackup(
         console.log('  ✓ Backup integrity verified');
         // Before anything touches the live database: a backup this build cannot open is refused here, not after
         // the live database has been replaced.
-        const schema = schemaProblem(db, options.federation);
+        const schema = schemaProblem(db, sourcePath, options.federation);
         if (schema.problem) {
           console.error(`  ✗ Refused: this SAMS build could not open this backup once restored: ${schema.problem}. `
             + 'Nothing was changed. Restore it with the SAMS build that made it, or choose another backup.');
@@ -498,6 +494,7 @@ function restoreBackup(
       noSafetyCopy: options.noSafetyCopy, confirmClosed: options.confirmClosed,
     });
     if (prepared === null || !publishRestore(prepared)) return false;
+    installed = true;
 
     // 8. Success
     console.log('\n✓ Restore complete!');
@@ -510,11 +507,32 @@ function restoreBackup(
 
     return true;
   } finally {
-    // Clean up decompressed temp file
-    if (decompTempFile) {
-      try { unlinkSync(decompTempFile); } catch { /* ignore */ }
+    // A staged copy that was not installed is removed (an installed one was renamed into place).
+    if (!installed) {
+      try { unlinkSync(sourcePath); } catch { /* absent */ }
     }
   }
+}
+
+/**
+ * Write the backup's exact bytes at `staged`, create-only, and flush them: a raw backup copied, a .db.br decompressed
+ * (with the 500 MB decompression guard). A staging file left by an interrupted restore is removed first.
+ */
+function stageBackup(backupPath: string, staged: string): void {
+  try { unlinkSync(staged); } catch (err) { if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err; }
+  if (backupPath.endsWith('.db.br')) {
+    const bytes = decompressBackup(backupPath);
+    const fd = openSync(staged, 'wx');
+    try {
+      let written = 0;
+      while (written < bytes.length) written += writeSync(fd, bytes, written, bytes.length - written);
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    return;
+  }
+  copyFileSync(backupPath, staged, fsConstants.COPYFILE_EXCL);
+  const fd = openSync(staged, 'r+');
+  try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
 // ─── Main ───────────────────────────────────────────────────

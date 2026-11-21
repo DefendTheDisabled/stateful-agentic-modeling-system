@@ -30,7 +30,8 @@ function withRemote(run: (w: ReturnType<typeof world>) => unknown | Promise<unkn
   });
 }
 function world() {
-  const local = fixture().db, fed = federationFixture(), remote = fed.project('other', OTHER);
+  // Reads only, files included: unstamped, as before release item D (tests/fixtures/cp084.ts).
+  const local = fixture().db, fed = federationFixture(), remote = fed.project('other', OTHER, { stamped: false });
   meta(remote.db, 'session_counter', '100');
   return { local, fed, remote };
 }

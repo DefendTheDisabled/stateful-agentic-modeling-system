@@ -32,6 +32,7 @@ import { applySchema } from '../../src/core/schema.js';
 import { closeCachedTargetDbs } from '../../src/core/federation.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 import type { SessionContext } from '../../src/types.js';
+import { stampAsWriteTarget } from '../fixtures/migration-receipt.js';
 
 let base: string;
 const roots: string[] = [];
@@ -312,6 +313,7 @@ describe('G-A ledger-fact binding', () => {
     const targetSeed = new Database(join(targetPath, '.state', 'sams.db'), { create: true });
     targetSeed.exec('PRAGMA journal_mode = WAL'); targetSeed.exec('PRAGMA foreign_keys = ON');
     applySchema(targetSeed);
+    stampAsWriteTarget(targetSeed); // release item D: the gate refuses an unstamped target
     for (const [key, value] of [['project_id', 'target'], ['project_name', 'Target'], ['entry_sequence', '0'], ['session_counter', '0']]) {
       targetSeed.prepare('INSERT OR REPLACE INTO project_meta (key, value) VALUES (?, ?)').run(key, value);
     }

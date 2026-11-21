@@ -6,14 +6,16 @@
  *   on the existing backup Worker (`backup-launcher.ts`, `backup-job.ts`, `performBackup` with its `premigration`
  *   option). OpenCode's thread only waits: the free-space checks, the copy, its stamp check and its read-back all run
  *   in the Worker. If the backup fails, nothing is migrated: SAMS stays off in that project, with the refusal
- *   (`premigrationRefusal`: cause, space needed, remedy) as its warning.
+ *   (`premigrationRefusal`: cause, space needed, remedy) as its warning. A successful backup gives the host a receipt
+ *   (`receiptFor`), which the migration gate (core/migration-gate.ts) checks on the connection that migrates.
  * - A cross-project write (`openTargetDb`) refuses a target below this build's schema instead of migrating it: that
  *   project backs itself up and upgrades the next time SAMS starts there (federation.ts).
  * - The operator CLI `scripts/apply-migrations.ts` takes the same backup in its own process before it migrates.
  *
- * - Only when a migration is due: the host reads the stamps once, at admission (`admitStoredSchemas`); no file, or
- *   one with no tables, holds nothing to protect, and one at this build's last migration needs nothing. An existing
- *   database with no stamps is a step from 0 and is backed up.
+ * - Only when a migration is due: the host reads the stamps once, after admission (the migration gate's
+ *   `storedMigrationPlan`); no file, or one with no tables, holds nothing to protect, and one at this build's last
+ *   migration needs nothing. A database with tables but no stamps is refused there, never backed up and upgraded
+ *   (review round 3).
  * - One backup at a time in the process, across every activation and packet copy: after an update restart several
  *   projects activate together, and parallel copies of large databases would saturate the disk. Each waits its turn.
  *   Measured on a 3.3 GB project database (warm cache, Bun 1.4.2): about 19 s, to a 277 MB copy.
@@ -25,8 +27,8 @@
  */
 
 import { readdir, stat, unlink } from 'node:fs/promises';
-import { basename, join, resolve } from 'node:path';
-import { getMigrationManifest } from '../core/migrations.js';
+import { join } from 'node:path';
+import { databaseKey, outstandingBackups, type MigrationReceipt } from '../core/migration-gate.js';
 import { samsDebug } from '../core/debug.js';
 import { SAMSError } from '../errors.js';
 import { backupSpaceNeededFor, describeSize, getDefaultBackupConfig, PREMIGRATION_BACKUP_PREFIX, sortBackupNames,
@@ -36,14 +38,10 @@ import { launchBackupJob, type BackupLaunchRequest } from './backup-launcher.js'
 /** Pre-migration backups kept in a folder after a successful migration: the latest few upgrades. */
 export const PREMIGRATION_BACKUPS_KEPT = 3;
 
-/**
- * The step a migration run would take from a database whose highest stamp is `version` (the runner applies every
- * manifest migration above it), or null: none is due, or there is no database to protect (`undefined`: no file, or
- * one with no tables). Version 0 is an existing database without stamps (admission.ts); it is backed up too.
- */
-export function migrationStepFrom(version: number | undefined): PremigrationStep | null {
-  const tip = getMigrationManifest().at(-1)!.version;
-  return version !== undefined && version < tip ? { fromVersion: version, toVersion: tip } : null;
+/** The receipt a successful pre-migration backup gives the migration gate (core/migration-gate.ts). */
+export function receiptFor(request: { dbPath: string; step: PremigrationStep },
+  backup: { path: string; sizeBytes: number }): MigrationReceipt {
+  return { dbPath: request.dbPath, ...request.step, backupPath: backup.path, sizeBytes: backup.sizeBytes };
 }
 
 /** The project's own backup folder setting, with the shipped defaults for the rest. */
@@ -102,20 +100,21 @@ function realm(): PremigrationRealm {
 /** A fresh object each time: each caller owns the outcome it receives. */
 const shuttingDown = (): PremigrationBackupOutcome => ({ ok: false, reason: 'SAMS was shutting down before the backup finished' });
 
-function pathKey(path: string): string {
-  const normalized = resolve(path).replace(/[\\/]+/g, '/');
-  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+/** One job per file and step: a request for another step of the same file queues its own (review round 3). */
+function jobKey(request: PremigrationBackupRequest): string {
+  return `${databaseKey(request.dbPath)}|${request.step.fromVersion}-${request.step.toVersion}`;
 }
 
 /**
  * Take the pre-migration backup in the backup Worker and wait for it, after any earlier one in this process has
- * finished. A second request for a database already waiting or running joins that job. Each caller's own disposal
- * ends only its own wait (with a shutting-down outcome); the job is cancelled once every caller waiting on it has
- * gone (review D-09). Never throws.
+ * finished. A second request for the same database and step, already waiting or running, joins that job. Each
+ * caller's own disposal ends only its own wait (with a shutting-down outcome); the job is cancelled once every caller
+ * waiting on it has gone (review D-09). Never throws. The caller grants the migration its receipt (`receiptFor`,
+ * `grantMigration`); the gate checks it on the connection that migrates.
  */
 export function backupBeforeMigration(request: PremigrationBackupRequest): Promise<PremigrationBackupOutcome> {
   const shared = realm();
-  const key = pathKey(request.dbPath);
+  const key = jobKey(request);
   let entry = shared.waiting.get(key);
   // A job whose callers have all gone is cancelled: a new caller queues its own behind it (review R2-08).
   if (!entry || entry.controller.signal.aborted) {
@@ -177,22 +176,33 @@ async function runBackup(request: PremigrationBackupRequest): Promise<Premigrati
 }
 
 /**
+ * A pre-migration backup younger than this is never pruned: it may be the copy an upgrade in another process (another
+ * OpenCode service, the operator CLI) is about to rely on, which this process's receipts cannot see.
+ */
+export const PREMIGRATION_PRUNE_MIN_AGE_MS = 24 * 60 * 60 * 1000;
+
+/**
  * After a successful migration, keep the newest `keep` pre-migration backups in the folder and remove older ones.
  * Never call it before the migration has completed. Asynchronous file operations only. Resolves to the removed
- * names; a failed listing or removal is logged and the file kept.
+ * names; a failed listing or removal is logged and the file kept. Never removed (review round 3): the backup this
+ * start took (`protect`), any backup an outstanding receipt in this process names (a migration not yet run relies on
+ * it), and any written in the last day (one another process may rely on).
  */
 export async function prunePremigrationBackups(backupDir: string, keep: number = PREMIGRATION_BACKUPS_KEPT,
-  protect?: string): Promise<string[]> {
+  protect?: string, now: number = Date.now()): Promise<string[]> {
   if (keep <= 0) return [];
   let names: string[];
   try { names = await readdir(backupDir); } catch { return []; }
   // Oldest first by the time in the name; a name this build cannot date is never removed (review D-10), nor the
   // backup this start just took, whatever its name dates it to (a clock set back; review R2-05).
-  const kept = protect ? basename(protect) : null;
+  const kept = new Set([...(protect ? [protect] : []), ...outstandingBackups()].map(path => databaseKey(path)));
   const backups = sortBackupNames(names.filter(name => name.startsWith(PREMIGRATION_BACKUP_PREFIX)));
   const removed: string[] = [];
-  for (const name of backups.slice(0, Math.max(0, backups.length - keep)).filter(name => name !== kept)) {
-    try { await unlink(join(backupDir, name)); removed.push(name); } catch (err) {
+  for (const name of backups.slice(0, Math.max(0, backups.length - keep))) {
+    const path = join(backupDir, name);
+    if (kept.has(databaseKey(path))) continue;
+    try { if (now - (await stat(path)).mtimeMs < PREMIGRATION_PRUNE_MIN_AGE_MS) continue; } catch { continue; }
+    try { await unlink(path); removed.push(name); } catch (err) {
       samsDebug.warn('backup', 'Old pre-migration backup could not be removed', {
         file: name, error: err instanceof Error ? err.message : String(err),
       });
@@ -202,24 +212,29 @@ export async function prunePremigrationBackups(backupDir: string, keep: number =
   return removed;
 }
 
+/**
+ * Where to set "backup_path" for this project, named exactly (review R2-10): with SAMS limited to project roots only
+ * the home's own sams.json counts, and the folder must be inside a root; otherwise the project's sams.json does.
+ */
+export interface BackupPathSetting { file: string; insideRoots: boolean }
+
 /** The migration was refused because its backup could not be taken; the database is unchanged. */
 export class PremigrationBackupError extends SAMSError {
   constructor(readonly dbPath: string, readonly step: PremigrationStep, readonly backupDir: string, readonly reason: string,
-    readonly neededBytes: number) {
+    readonly neededBytes: number, readonly setting: BackupPathSetting) {
     super('MIGRATION_BACKUP_FAILED', `SAMS did not upgrade ${dbPath} from schema ${step.fromVersion} to ${step.toVersion}. `
       + `SAMS backs a database up before it upgrades it, and that backup failed: ${reason}. The database was not `
       + `upgraded. To start, the backup needs about ${describeSize(neededBytes)} free in ${backupDir} `
-      + '(the finished file is smaller). Free that space, or point "backup_path" at a folder with room, in the '
-      + 'sams.json of your OpenCode configuration folder (where SAMS is limited to project roots, only that home '
-      + 'file counts, and the folder must be inside a root), then restart OpenCode.');
+      + `(the finished file is smaller). Free that space, or set "backup_path" in ${setting.file} to a folder with `
+      + `room${setting.insideRoots ? ' inside one of the project roots SAMS is limited to' : ''}, then restart OpenCode.`);
     this.name = 'PremigrationBackupError';
   }
 }
 
 /** The refusal for a failed pre-migration backup, sized with asynchronous file reads (setup's thread only waits). */
 export async function premigrationRefusal(dbPath: string, step: PremigrationStep, backupDir: string,
-  reason: string): Promise<PremigrationBackupError> {
+  reason: string, setting: BackupPathSetting): Promise<PremigrationBackupError> {
   let bytes = 0;
   for (const path of [dbPath, `${dbPath}-wal`]) { try { bytes += (await stat(path)).size; } catch { /* absent */ } }
-  return new PremigrationBackupError(dbPath, step, backupDir, reason, backupSpaceNeededFor(bytes));
+  return new PremigrationBackupError(dbPath, step, backupDir, reason, backupSpaceNeededFor(bytes), setting);
 }
