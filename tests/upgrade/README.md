@@ -24,7 +24,11 @@ bun --no-env-file tests/isolation/supervisor.ts tests/upgrade/upgrade.test.ts
 - **Refusals**:
   - a database stamped newer than this build is refused and left untouched;
   - when the pre-migration backup cannot be written, the upgrade is refused and the database is left at its old
-    schema.
+    schema; SAMS stays off in that project and its warning names the cause and remedy.
+- **Recovery**: the oldest fixture's pre-migration backup, restored with `scripts/restore-backup.ts` over another
+  database, upgrades again to the same state. (Startup's restore repair re-creates the session and file index
+  tables with its own DDL, so those tables are compared by name only; everything else must equal a fresh install.)
+- **First start**: a fresh install has `project_files`' query indexes straight away, not only after a second start.
 - **Negative controls**: the same checks must report a failure when links are lost, when a history row is lost, and
   when the upgrade runs without its backup.
 

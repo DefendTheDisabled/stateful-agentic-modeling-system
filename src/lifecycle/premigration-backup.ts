@@ -4,17 +4,20 @@
  * Where migrations run, and how each is protected:
  * - Activation (`initializePlugin`, from the v2 host's setup): the host first awaits `backupBeforeMigration`, one job
  *   on the existing backup Worker (`backup-launcher.ts`, `backup-job.ts`, `performBackup` with its `premigration`
- *   option). OpenCode's thread only waits: the free-space check, the copy and its read-back all run in the Worker.
- *   If the backup fails, setup refuses with `PremigrationBackupError` and nothing is migrated.
+ *   option). OpenCode's thread only waits: the free-space checks, the copy, its stamp check and its read-back all run
+ *   in the Worker. If the backup fails, nothing is migrated: SAMS stays off in that project, with the refusal
+ *   (`premigrationRefusal`: cause, space needed, remedy) as its warning.
  * - A cross-project write (`openTargetDb`) refuses a target below this build's schema instead of migrating it: that
  *   project backs itself up and upgrades the next time SAMS starts there (federation.ts).
  * - The operator CLI `scripts/apply-migrations.ts` takes the same backup in its own process before it migrates.
  *
- * - Only when a migration is due: the host reads the stamps once, at admission (`admitStoredSchemas`); a missing or
- *   unstamped database holds nothing to protect, and one at this build's last migration needs nothing.
+ * - Only when a migration is due: the host reads the stamps once, at admission (`admitStoredSchemas`); no file, or
+ *   one with no tables, holds nothing to protect, and one at this build's last migration needs nothing. An existing
+ *   database with no stamps is a step from 0 and is backed up.
  * - One backup at a time in the process, across every activation and packet copy: after an update restart several
  *   projects activate together, and parallel copies of large databases would saturate the disk. Each waits its turn.
- * - The file is `sams-premigration-<UTC time>-v<from>-v<to>.db[.br]` in the project's backup folder. The periodic
+ *   Measured on a 3.3 GB project database (warm cache, Bun 1.4.2): about 19 s, to a 277 MB copy.
+ * - The file is `sams-premigration-<UTC time>-v<from>-v<to>-<random>.db[.br]` in the project's backup folder. The periodic
  *   rotation (prefix `sams-backup-`) never touches it. `prunePremigrationBackups` keeps the newest few and runs only
  *   after the migration succeeded, so a failing multi-step upgrade never rotates away the copy from before it began.
  * - The copy is the periodic backup's format (unique state; regenerable indexes dropped), restored with
