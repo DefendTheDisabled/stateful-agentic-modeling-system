@@ -134,11 +134,14 @@ test('M2b T1/T5: local, named and all native tools match the service-thread cont
 test('M2b T1: a ranked peer failure keeps the exact SQLite error and other homes', async () => {
   const w = await world();
   const peer = new Database(join(w.root, 'alpha', '.state', 'sams.db'));
-  try { peer.exec('DROP TABLE session_content_fts'); } finally { peer.close(); }
+  // A missing FTS table degrades within its arm. Keep ranking and the P7 census working,
+  // but force an actual SQLite error in the required metadata read after ranking.
+  try { peer.exec('ALTER TABLE session_message_embeddings RENAME COLUMN content_preview TO unavailable_preview'); }
+  finally { peer.close(); }
   const params = { query: QUERY, project: 'all' }, baseline = await w.invoke(params, w.baseline);
   const out = JSON.parse(baseline);
-  expect(out.partial_failures.find((f: { project: string }) => f.project === 'alpha').error)
-    .toMatch(/^SQLiteError: .*session_content_fts/);
+  expect(out.partial_failures.find((f: { project: string }) => f.project === 'alpha')?.error)
+    .toMatch(/^SQLiteError: .*content_preview/);
   expect(out.words_only_projects).toEqual(['zeta']);
   expect(out.results.some((row: { project_name?: string }) => row.project_name === 'zeta')).toBe(true);
   expect(await w.invoke(params)).toBe(baseline); // Removing the Worker error name changes these bytes.
