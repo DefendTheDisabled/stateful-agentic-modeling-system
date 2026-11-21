@@ -43,13 +43,16 @@
 
 import { Database } from 'bun:sqlite';
 import { statSync } from 'node:fs';
-import { isAbsolute, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import {
   openExistingDatabase,
   applyConnectionPragmas,
   loadExtensions,
 } from '../src/core/database.js';
 import { runMigrations, getMigrationManifest } from '../src/core/migrations.js';
+import { assertMigrationAllowed, grantMigration, migrationPlan, type MigrationPlan } from '../src/core/migration-gate.js';
+import { performBackup } from '../src/lifecycle/backup.js';
+import { premigrationBackupConfig, receiptFor } from '../src/lifecycle/premigration-backup.js';
 import { runCoverageAction, type CoverageAction } from '../src/lifecycle/coverage-maintenance-job.js';
 import { SEARCH_RANKING_FAMILY, SEARCH_COVERAGE_DEFAULT_MAX_ROWS } from '../src/constants.js';
 
@@ -300,13 +303,39 @@ try {
 
   // Step 5 — only now may anything mutate.
   applyConnectionPragmas(db);
+
+  // Step 6 — release item D: when a migration is due, back the database up first, in the shared format
+  // (lifecycle/premigration-backup.ts; its only write to the database is the record of that file).
+  // This process is the operator's, so the copy runs here. A failed backup migrates nothing. A database with
+  // tables but no stamps is refused unchanged (the migration gate's plan, core/migration-gate.ts).
+  let plan: MigrationPlan;
+  try { plan = migrationPlan(db); } catch (err) { fail(err instanceof Error ? err.message : String(err)); }
+  if (plan.kind === 'upgrade') {
+    // A project database (<project>/.state/sams.db) uses its project's own backup folder, as SAMS does; any other
+    // file uses a backups/ folder beside it (with the per-project subfolder resolveBackupDir adds there).
+    const inProject = basename(dirname(target)) === '.state';
+    const config = premigrationBackupConfig(inProject ? null : join(dirname(target), 'backups'));
+    try {
+      const backup = await performBackup(db, 0, config, dirname(dirname(target)), vecLoaded, true, { premigration: plan.step });
+      if (!backup) throw new Error('the backup step returned no file');
+      grantMigration(receiptFor({ dbPath: target, step: plan.step }, backup));
+      console.log(`pre-migration backup: ${backup.path}`);
+    } catch (err) {
+      fail(`pre-migration backup failed; nothing was migrated: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // The gate every migrating path passes, immediately before the runner: the receipt above, for this file and step.
+  try { assertMigrationAllowed(db, target); } catch (err) {
+    fail(`nothing was migrated: ${err instanceof Error ? err.message : String(err)}`);
+  }
   const result = runMigrations(db);
 
   // NOTE: PRAGMA foreign_keys returns a column literally named `foreign_keys`.
   const fkRow = db.query<{ foreign_keys: number }, []>('PRAGMA foreign_keys').get();
   const fkOn = (fkRow?.foreign_keys ?? 0) === 1;
 
-  // Step 6 — report. A FAILURE still names the ordered versions that committed during
+  // Step 7 — report. A FAILURE still names the ordered versions that committed during
   // this invocation and the DB-derived current version, because runMigrations commits
   // one transaction per migration and a multi-version catch-up can commit a prefix
   // before a later migration fails.

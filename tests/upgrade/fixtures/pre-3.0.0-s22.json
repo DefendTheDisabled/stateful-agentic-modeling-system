@@ -1,0 +1,201 @@
+{
+  "label": "pre-3.0.0",
+  "schema": 22,
+  "stamps": [
+    {
+      "version": 1,
+      "name": "initial_schema"
+    },
+    {
+      "version": 2,
+      "name": "cp025_embedding_in_progress_status"
+    },
+    {
+      "version": 3,
+      "name": "project_files_fts_update_content_only"
+    },
+    {
+      "version": 4,
+      "name": "state_entries_embedding_status"
+    },
+    {
+      "version": 5,
+      "name": "state_entries_embedding_status_check"
+    },
+    {
+      "version": 6,
+      "name": "cp042_utility_decay_twu_twem"
+    },
+    {
+      "version": 7,
+      "name": "cp042_audit_modified_at_trigger_columns"
+    },
+    {
+      "version": 8,
+      "name": "cp050_effective_config_snapshot"
+    },
+    {
+      "version": 9,
+      "name": "cp052_fts_update_trigger_column_scope"
+    },
+    {
+      "version": 10,
+      "name": "cp053_rename_executor_director_session"
+    },
+    {
+      "version": 11,
+      "name": "cp068_session_agents_partner_role"
+    },
+    {
+      "version": 12,
+      "name": "cp063_vector_attribution"
+    },
+    {
+      "version": 13,
+      "name": "cp078_injection_log_carriers"
+    },
+    {
+      "version": 14,
+      "name": "cp087_search_observations"
+    },
+    {
+      "version": 15,
+      "name": "cp087_search_coverage"
+    },
+    {
+      "version": 16,
+      "name": "cp094_session_index_directories"
+    },
+    {
+      "version": 17,
+      "name": "cp104_history_write_id"
+    },
+    {
+      "version": 18,
+      "name": "cp106_vector_provenance"
+    },
+    {
+      "version": 19,
+      "name": "cp111_file_layout_scope"
+    },
+    {
+      "version": 20,
+      "name": "cp113_file_search_observations"
+    },
+    {
+      "version": 21,
+      "name": "cp108_vector_space_switch"
+    },
+    {
+      "version": 22,
+      "name": "cp126_served_model_attribution"
+    }
+  ],
+  "generated_from": "c5cb9206a1d7b95d1ae6703faee79b52b52ab704",
+  "bun": "1.4.2",
+  "generated_at": "2026-11-20T22:30:02.950Z",
+  "file": "pre-3.0.0-s22.db.br",
+  "sha256": "7e8eda4938f87f44328170455bdb96566bac2e03606c3538a35e861822b6bbbc",
+  "database_sha256": "efa10a6cf37bef6459164d9b85c220bcdd9415f372ed8321a036019cd9bbb52b",
+  "database_bytes": 3883008,
+  "seed": {
+    "entries": [
+      "6c015586-06d4-4c9b-b419-5afc0a3c14ab:1",
+      "6c015586-06d4-4c9b-b419-5afc0a3c14ab:2",
+      "6c015586-06d4-4c9b-b419-5afc0a3c14ab:3",
+      "6c015586-06d4-4c9b-b419-5afc0a3c14ab:4",
+      "6c015586-06d4-4c9b-b419-5afc0a3c14ab:5",
+      "6c015586-06d4-4c9b-b419-5afc0a3c14ab:6",
+      "6c015586-06d4-4c9b-b419-5afc0a3c14ab:7",
+      "6c015586-06d4-4c9b-b419-5afc0a3c14ab:8",
+      "6c015586-06d4-4c9b-b419-5afc0a3c14ab:9",
+      "6c015586-06d4-4c9b-b419-5afc0a3c14ab:10"
+    ],
+    "updated": [
+      "6c015586-06d4-4c9b-b419-5afc0a3c14ab:3",
+      "6c015586-06d4-4c9b-b419-5afc0a3c14ab:6"
+    ],
+    "superseded": {
+      "old": "6c015586-06d4-4c9b-b419-5afc0a3c14ab:10",
+      "successor": "6c015586-06d4-4c9b-b419-5afc0a3c14ab:11"
+    },
+    "rated": [
+      "6c015586-06d4-4c9b-b419-5afc0a3c14ab:2",
+      "6c015586-06d4-4c9b-b419-5afc0a3c14ab:4",
+      "6c015586-06d4-4c9b-b419-5afc0a3c14ab:5"
+    ],
+    "links": false
+  },
+  "tables": {
+    "coactivation_pairs": 3,
+    "delegation_events": 0,
+    "effective_config_snapshot": 53,
+    "file_search_observation_days": 0,
+    "file_search_observation_meta": 1,
+    "file_search_observations": 0,
+    "injection_log": 0,
+    "project_file_manifest": 0,
+    "project_files": 0,
+    "project_files_fts_config": 1,
+    "project_files_fts_data": 2,
+    "project_files_fts_docsize": 0,
+    "project_files_fts_idx": 0,
+    "project_meta": 10,
+    "retrieval_feedback": 3,
+    "schema_migrations": 22,
+    "search_cov_dirty": 0,
+    "search_cov_posting": 175,
+    "search_cov_state": 1,
+    "search_cov_term": 117,
+    "search_observation_meta": 1,
+    "search_observations": 0,
+    "session_agents": 1,
+    "session_content_fts_config": 1,
+    "session_content_fts_content": 0,
+    "session_content_fts_data": 2,
+    "session_content_fts_docsize": 0,
+    "session_content_fts_idx": 0,
+    "session_index_directories": 0,
+    "session_message_embeddings": 0,
+    "sessions": 1,
+    "sqlite_sequence": 6,
+    "state_edges": 0,
+    "state_entries": 11,
+    "state_entries_fts_config": 1,
+    "state_entries_fts_data": 15,
+    "state_entries_fts_docsize": 11,
+    "state_entries_fts_idx": 13,
+    "state_history": 20,
+    "state_lineage": 1,
+    "state_nodes": 0,
+    "tool_write_log": 0,
+    "transition_counts": 0,
+    "validation_findings": 0,
+    "vec_project_files_chunks": 0,
+    "vec_project_files_info": 4,
+    "vec_project_files_rowids": 0,
+    "vec_project_files_vector_chunks00": 0,
+    "vec_session_messages_chunks": 0,
+    "vec_session_messages_info": 4,
+    "vec_session_messages_rowids": 0,
+    "vec_session_messages_vector_chunks00": 0,
+    "vec_state_entries_chunks": 1,
+    "vec_state_entries_info": 4,
+    "vec_state_entries_rowids": 11,
+    "vec_state_entries_vector_chunks00": 1,
+    "vec_state_nodes_chunks": 0,
+    "vec_state_nodes_info": 4,
+    "vec_state_nodes_rowids": 0,
+    "vec_state_nodes_vector_chunks00": 0,
+    "vector_attribution": 0,
+    "vector_consumers": 3,
+    "vector_coverage_log": 46,
+    "vector_family_work": 0,
+    "vector_legacy_provisional": 0,
+    "vector_legacy_verdicts": 0,
+    "vector_provenance": 11,
+    "vector_spaces": 4,
+    "vector_table_spaces": 3,
+    "write_audit_log": 14
+  }
+}

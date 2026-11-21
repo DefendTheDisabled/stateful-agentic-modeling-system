@@ -64,7 +64,7 @@ function backupThenDiverge(): { filename: string; entries: unknown; history: unk
   expect(child.code).toBe(0);
   const fixture = JSON.parse(child.out.trim().split('\n').pop()!) as { filename: string; entries: unknown[]; history: unknown[] };
   // The defect lives on the compressed path only; a raw .db here would make these tests vacuous.
-  expect(fixture.filename).toMatch(/^sams-backup-000025-\d{8}\.db\.br$/);
+  expect(fixture.filename).toMatch(/^sams-backup-\d{8}T\d{9}Z-s25-[a-z0-9]+\.db\.br$/);
   const bytes = readFileSync(join(projectDir, '.state', 'backups', fixture.filename));
   expect(bytes.subarray(0, 15).toString()).not.toBe('SQLite format 3');
   expect(fixture.entries).toHaveLength(2);
@@ -103,7 +103,9 @@ describe('restore-backup.ts on a compressed backup made by performBackup', () =>
 
     expect(result.err).not.toContain('Decompression failed');
     expect(result.err).not.toContain('Restore failed');
-    expect(result.out).toContain('✓ Decompressed to temporary file');
+    // Release item D, review round 3: decompressed straight to the staged file that is checked and installed.
+    expect(result.out).toContain('Step 0: Decompressing the backup beside the database');
+    expect(result.out).toContain('✓ Staged as sams.db.restore-tmp');
     expect(result.out).toContain('✓ Restored database integrity verified');
     expect(result.out).toContain('✓ Restore complete!');
     expect(result.code).toBe(0);
@@ -196,7 +198,8 @@ function liveDb(): string {
 
 /** An uncompressed backup in .state/backups holding g1_probe = ['restored']. */
 function plainBackup(dir = join(projectDir, '.state', 'backups'), name = BACKUP_NAME): string {
-  makeProbeDb(join(dir, name), 'delete', ['restored']);
+  // Release item D: restore checks the kind of database, so a federation backup carries the federation's tables.
+  makeProbeDb(join(dir, name), 'delete', ['restored'], name.startsWith('federation-backup-') ? 'federation' : 'project');
   return name;
 }
 

@@ -30,6 +30,7 @@ import { searchFileProject } from '../../src/files/search.js';
 import { ProvenanceMockEmbeddingProvider as MockEmbeddingProvider } from '../fixtures/cp106-writer-fixture.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { createTestDb, cleanupDb } from '../fixtures/test-helpers.js';
+import { allowMigrationForTests } from '../fixtures/migration-receipt.js';
 import { createOpenCodeTestDb, seedOpenCodeData, PROJECT_DIRS, PROJECT_IDS, SESSION_IDS, testOwnership } from '../session/session-test-helpers.js';
 
 const VEC_AVAILABLE = (() => {
@@ -215,6 +216,8 @@ describe('CP-stm-086 B1 — restore, then startup', () => {
     }
     for (const table of INDEX_TABLES) shape.exec(`DROP TABLE ${table}`);
     shape.close();
+    // Release item D: the receipt the host's pre-migration backup gives (this test's subject is the startup order).
+    const release = allowMigrationForTests(join(projectPath, '.state', 'sams.db'));
     const state = start(projectPath, null); // throws MIGRATION_FAILED if the check ran after migrations
     try {
       const names = tableNames(state.db!);
@@ -223,6 +226,7 @@ describe('CP-stm-086 B1 — restore, then startup', () => {
       expect(count(state.db!, 'SELECT MAX(version) AS c FROM schema_migrations')).toBe(latest);
     } finally {
       shutdownPlugin(state);
+      release();
     }
   });
 
@@ -249,6 +253,8 @@ describe('CP-stm-086 B1 — restore, then startup', () => {
     shape.prepare('INSERT INTO vec_session_messages (rowid, content_embedding) VALUES (1, ?)').run(stale);
     for (const table of INDEX_TABLES) shape.exec(`DROP TABLE ${table}`);
     shape.close();
+    // Release item D: the receipt the host's pre-migration backup gives (this test's subject is the startup order).
+    const release = allowMigrationForTests(dbPath);
 
     // A window where sqlite-vec does not load (every loadExtension call fails).
     const proto = Database.prototype as unknown as { loadExtension: (...args: unknown[]) => unknown };
@@ -294,6 +300,7 @@ describe('CP-stm-086 B1 — restore, then startup', () => {
       expect(count(db, 'SELECT COUNT(*) AS c FROM vec_session_messages_rowids')).toBe(0);
     } finally {
       shutdownPlugin(state);
+      release();
     }
   });
 

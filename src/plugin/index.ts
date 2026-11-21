@@ -27,6 +27,7 @@ import {
 import { isSqliteBusy, withShortBusyWait } from '../core/short-busy.js';
 import { applySchema, applyVecSchema, ensureIndexTables } from '../core/schema.js';
 import { initializeProjectDatabase } from '../core/migrations.js';
+import { assertMigrationAllowed } from '../core/migration-gate.js';
 import {
   openFederation, openFederationReadonly, registerProject, deactivateStaleProjects, closeCachedTargetDbs, federationPathKey,
   bindFederationGuard, ownFederationBinding, readProjectIdentity,
@@ -391,6 +392,18 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   }
   samsDebug.info('plugin', 'Extensions loaded', { vecAvailable: vecLoaded });
 
+  // ─── Release item D: the migration gate, before the first change below ───
+  // A database with tables but no stamps is refused; one due an upgrade needs the receipt of the backup taken for it
+  // (core/migration-gate.ts). Checked here, on the connection that migrates, so a database replaced or put at the
+  // path after the host's backup is refused, not upgraded. An ordinary start reads its stamps and goes on.
+  try {
+    assertMigrationAllowed(db, dbPath);
+  } catch (err) {
+    samsDebug.error('plugin', 'Migration refused', { error: err instanceof Error ? err.message : String(err), dbPath });
+    for (const connection of [db, readDb, internalDb]) { try { connection.close(); } catch { /* keep the refusal */ } }
+    throw err;
+  }
+
   // ─── CP-stm-086 B1: re-create index tables a restored database lacks ───
   // A backup copy drops the session- and file-index tables, and only migration 1 creates them; an
   // older backup (stamps 1-2) even fails migration 3, which names project_files. So this runs
@@ -443,6 +456,14 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     );
   } else {
     samsDebug.debug('plugin', 'Migrations applied', { version: migrationResult.current_version, applied: migrationResult.applied });
+  }
+  // Release item D: a run that applied migration 2 (every new database's does) leaves project_files without its three
+  // query indexes: migration 1 creates them and migration 2 rebuilds the table without them. The check above ran
+  // before the migrations, so run it once more now; with only those indexes missing it adds them and changes nothing
+  // else. Without this a new project lacked them until its second start (found by the upgrade tests, tests/upgrade).
+  if (migrationResult.applied.includes(2)) {
+    const after = ensureIndexTables(db, { vecLoaded: dbVecLoaded });
+    if (after.outcome === 'failed') samsDebug.warn('plugin', 'project_files indexes not added after the migrations', { error: after.error });
   }
 
   // CP-stm-106: full invalidation DEFINITIONS, not names. Repair and checking flags commit
@@ -1907,6 +1928,9 @@ export function registerDevRegistryPseudoProject(fed: Database, workspaceRoot: s
       }
       const devDb = openDatabase(devDbPath);
       try {
+        // Release item D: an existing registry database without an identity is not upgraded here unbacked; the
+        // gate refuses it (logged below, not registered). A new one is created.
+        assertMigrationAllowed(devDb, devDbPath);
         initializeProjectDatabase(devDb);
         writeFixedRegistryIdentity(devDb);
         devDb.query(

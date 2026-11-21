@@ -39,6 +39,11 @@ export const TOASTS = Object.freeze({
     message: "This project's SAMS database was migrated by a newer SAMS version, so SAMS is off here and has changed nothing.",
     variant: 'warning', duration: 16000,
   } as const),
+  'disabled:backup_failed': Object.freeze({
+    title: 'SAMS: off for this project',
+    message: "This SAMS version needs to upgrade this project's database and backs it up first. The backup could not be made, so SAMS is off here and has changed nothing.",
+    variant: 'warning', duration: 30000,
+  } as const),
   'disabled:outside_project_roots': Object.freeze({
     title: 'SAMS: off for this folder',
     message: "SAMS is off here and has changed nothing. To use it here, add this folder or one above it to projectRoots in the SAMS plugin options of your OpenCode config, keep it out of projectRootsExclude, then restart OpenCode.",
@@ -70,7 +75,9 @@ export type Outage = {
 };
 export function outageToast(event: Outage): Toast {
   const toast = TOASTS[event.selector];
-  if (event.selector === 'entered:operator_change' && event.setupAction) return { ...toast, message: event.setupAction };
+  if ((event.selector === 'entered:operator_change' || event.selector === 'disabled:backup_failed') && event.setupAction) {
+    return { ...toast, message: event.setupAction };
+  }
   return event.selector === 'disabled:invalid_options'
     ? { ...toast, message: toast.message.replace('<option names>', event.invalidOptions!.join(', ')) } : toast;
 }

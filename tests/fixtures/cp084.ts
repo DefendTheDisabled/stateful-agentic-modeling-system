@@ -13,6 +13,7 @@ import { loadExtensions } from '../../src/core/database.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
 import { TEST_VECTOR_ATTRIBUTION, attestTestVectors } from './cp106-vectors.js';
+import { stampAsWriteTarget } from './migration-receipt.js';
 
 export const UUID = '11111111-1111-4111-8111-111111111111';
 export const OTHER = '22222222-2222-4222-8222-222222222222';
@@ -84,11 +85,17 @@ export function attestedVectorFor(db: Database, id: string, v = vector()) {
 export function federationFixture() {
   const root = mkdtempSync(join(tmpdir(), 'cp084-'));
   const fed = openFederation(root);
-  function project(name: string, uuid: string) {
+  /**
+   * Release item D: stamped as every SAMS database is, since the migration gate refuses a write target with tables but no
+   * stamps. A project whose files a test indexes asks for `stamped: false`: stamps over applySchema claim a file-layout
+   * migration whose receipt it never wrote (tests/fixtures/migration-receipt.ts).
+   */
+  function project(name: string, uuid: string, options: { stamped?: boolean } = {}) {
     const path = join(root, name); mkdirSync(join(path, '.state'), { recursive: true });
     const dbPath = join(path, '.state', 'sams.db');
     const db = new Database(dbPath, { create: true });
     applySchema(db); if (loadExtensions(db).vecLoaded) applyVecSchema(db);
+    if (options.stamped !== false) stampAsWriteTarget(db);
     installProvenanceTriggers(db); // CP-stm-106 G1: as every migrated project database has (§2.4.2)
     seedProjectMeta(db, name); meta(db, 'project_name', name); meta(db, 'project_uuid', uuid);
     registerProject(fed, uuid, path, name);

@@ -29,12 +29,15 @@
 import { Database } from 'bun:sqlite';
 import {
   existsSync, readdirSync, statSync, unlinkSync,
-  readFileSync, writeFileSync,
+  readFileSync, writeFileSync, openSync, writeSync, fsyncSync, closeSync, copyFileSync, constants as fsConstants,
 } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as zlib from 'node:zlib';
-import { prepareRestore, publishRestore } from './restore-steps.js';
+import { prepareRestore, publishRestore, restoreStagingPath } from './restore-steps.js';
+import { projectSchemaProblem, storedKind, storedStamps } from '../src/core/stamp-check.js';
+import { admitDatabase } from '../src/host/v2/admission.js';
+import { BACKUP_LOCATION_FILE, readBackupLocation, sortBackupNames } from '../src/lifecycle/backup.js';
 
 // ─── Argument Parsing ───────────────────────────────────────
 
@@ -50,6 +53,8 @@ interface Args {
   verifyFilename: string | null;
   noSafetyCopy: boolean;
   confirmClosed: boolean;
+  /** Release item D (K-12): the folder holding this project's backups, when it is not where SAMS would look. */
+  backupDir: string | null;
   help: boolean;
 }
 
@@ -65,6 +70,7 @@ function parseArgs(): Args {
     verifyFilename: null,
     noSafetyCopy: false,
     confirmClosed: false,
+    backupDir: null,
     help: false,
   };
 
@@ -95,6 +101,9 @@ function parseArgs(): Args {
       case '--confirm-closed':
         result.confirmClosed = true;
         break;
+      case '--backup-dir':
+        result.backupDir = args[++i] ?? '';
+        break;
       case '--help':
       case '-h':
         result.help = true;
@@ -122,7 +131,10 @@ Options:
                        workspace whose .sams/federation.db is the target and whose
                        .sams/backups holds the backups. No walk; no fallback to --project,
                        the current directory, installation config or another marker.
-  --backup <filename>  Backup file to restore (in .state/backups/ or .sams/backups/)
+  --backup <filename>  Backup file to restore (in the project's backup folder, or .sams/backups/)
+  --backup-dir <folder>
+                       The folder holding this project's backups, when it is not the one SAMS uses
+                       (.state/backups, or this project's folder under a configured backup_path)
   --list               List available backups with metadata
   --verify <filename>  Verify backup integrity without restoring
   --no-safety-copy     Skip creating pre-restore safety copy (not recommended)
@@ -137,8 +149,8 @@ of the workspace.
 
 Examples:
   bun run sams/scripts/restore-backup.ts --list
-  bun run sams/scripts/restore-backup.ts --backup sams-backup-000142-20260418.db.br
-  bun run sams/scripts/restore-backup.ts --verify sams-backup-000142-20260418.db.br
+  bun run sams/scripts/restore-backup.ts --backup sams-backup-20260418T153012345Z-s142-k3x9qa.db.br
+  bun run sams/scripts/restore-backup.ts --verify sams-backup-20260418T153012345Z-s142-k3x9qa.db.br
   bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --backup federation-backup-20260418.db.br
   bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --list
   bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --verify federation-backup-20260418.db.br
@@ -187,8 +199,33 @@ function assertBackupFileName(name: string, backupDir: string): void {
   }
 }
 
-function resolveBackupDir(projectPath: string): string {
-  return join(projectPath, '.state', 'backups');
+/**
+ * The folder SAMS writes this project's backups to (release item D, design review K-12): `--backup-dir` when given;
+ * else the folder SAMS recorded in `.state/backup-location.json` when it last made a backup (it records it every
+ * time, so a configured `backup_path` and this project's subfolder under it are found without reading the
+ * configuration again, and without the database); else `<project>/.state/backups`.
+ */
+function resolveBackupDir(projectPath: string, explicit: string | null): { dir: string; note: string } {
+  if (explicit) return { dir: resolve(explicit), note: 'from --backup-dir' };
+  const recorded = readBackupLocation(projectPath);
+  if (recorded?.current) {
+    return { dir: recorded.folder, note: `recorded in .state/${BACKUP_LOCATION_FILE} by SAMS's last backup; if `
+      + 'backup_path changed since, older backups are in the earlier folder (pass --backup-dir)' };
+  }
+  const fallback = join(projectPath, '.state', 'backups');
+  if (recorded) {
+    // A copied or moved project brought this record along (review R2-03): its folder may hold another project's
+    // backups, so it is named, never used unasked.
+    return { dir: fallback, note: `the project's own backup folder. .state/${BACKUP_LOCATION_FILE} names `
+      + `${recorded.folder}, written for ${recorded.writtenFor}, not this folder; to use it, pass --backup-dir` };
+  }
+  return { dir: fallback, note: "the project's own backup folder; if SAMS was set to back up elsewhere, pass --backup-dir" };
+}
+
+/** A raw backup with a non-empty `-wal` file beside it (a `.db.br` is self-contained). */
+function hasSidecar(backupPath: string): boolean {
+  if (backupPath.endsWith('.br')) return false;
+  try { return statSync(`${backupPath}-wal`).size > 0; } catch { return false; }
 }
 
 function resolveDbPath(projectPath: string): string {
@@ -204,17 +241,20 @@ function resolveDbPath(projectPath: string): string {
  */
 function decompressIfNeeded(filePath: string): { dbPath: string; tempFile: string | null } {
   if (filePath.endsWith('.db.br')) {
-    const compressed = readFileSync(filePath);
-    // Decoder options only. BROTLI_PARAM_* (e.g. SIZE_HINT) are encoder parameters; passed to
-    // the decoder they make Bun fail initialization, which rejected every .db.br backup.
-    const decompressed = zlib.brotliDecompressSync(compressed, {
-      maxOutputLength: 500 * 1024 * 1024, // 500MB decompression bomb guard
-    });
     const tempPath = join(tmpdir(), `sams-restore-${process.pid}-${Date.now()}.db`);
-    writeFileSync(tempPath, decompressed);
+    writeFileSync(tempPath, decompressBackup(filePath));
     return { dbPath: tempPath, tempFile: tempPath };
   }
   return { dbPath: filePath, tempFile: null };
+}
+
+/** A .db.br backup's database bytes; the one decompression in this script, with its guard. */
+function decompressBackup(filePath: string): Buffer {
+  // Decoder options only. BROTLI_PARAM_* (e.g. SIZE_HINT) are encoder parameters; passed to
+  // the decoder they make Bun fail initialization, which rejected every .db.br backup.
+  return zlib.brotliDecompressSync(readFileSync(filePath), {
+    maxOutputLength: 500 * 1024 * 1024, // 500MB decompression bomb guard
+  });
 }
 
 // ─── List Backups ───────────────────────────────────────────
@@ -225,10 +265,14 @@ function listBackups(backupDir: string, federation: boolean): void {
     return;
   }
 
-  const prefix = federation ? 'federation-backup-' : 'sams-backup-';
-  const files = readdirSync(backupDir)
-    .filter(f => f.startsWith(prefix) && (f.endsWith('.db.br') || f.endsWith('.db')))
-    .sort();
+  // Project backups: the periodic ones and those taken before a migration (sams-premigration-<time>-v<from>-v<to>).
+  const prefixes = federation ? ['federation-backup-'] : ['sams-backup-', 'sams-premigration-'];
+  const names = readdirSync(backupDir)
+    .filter(f => prefixes.some(prefix => f.startsWith(prefix)) && (f.endsWith('.db.br') || f.endsWith('.db')));
+  // Oldest first, by when each was made (K-01): a project's names do not sort that way as text. Names this build
+  // cannot date follow, by name.
+  const dated = federation ? [] : sortBackupNames(names);
+  const files = [...dated, ...names.filter(name => !dated.includes(name)).sort()];
 
   if (files.length === 0) {
     console.log('No backup files found.');
@@ -236,9 +280,9 @@ function listBackups(backupDir: string, federation: boolean): void {
   }
 
   console.log(`\nAvailable backups (${files.length} files):`);
-  console.log('─'.repeat(80));
-  console.log(`${'Filename'.padEnd(48)} ${'Format'.padStart(8)} ${'Size'.padStart(10)} ${'Modified'.padStart(12)}`);
-  console.log('─'.repeat(80));
+  console.log('─'.repeat(88));
+  console.log(`${'Filename'.padEnd(56)} ${'Format'.padStart(8)} ${'Size'.padStart(10)} ${'Modified'.padStart(12)}`);
+  console.log('─'.repeat(88));
 
   for (const file of files) {
     const fullPath = join(backupDir, file);
@@ -247,18 +291,51 @@ function listBackups(backupDir: string, federation: boolean): void {
       const sizeKB = (stat.size / 1024).toFixed(1) + ' KB';
       const modified = stat.mtime.toISOString().slice(0, 10);
       const format = file.endsWith('.db.br') ? '[brotli]' : '[raw]';
-      console.log(`${file.padEnd(48)} ${format.padStart(8)} ${sizeKB.padStart(10)} ${modified.padStart(12)}`);
+      console.log(`${file.padEnd(56)} ${format.padStart(8)} ${sizeKB.padStart(10)} ${modified.padStart(12)}`);
     } catch {
-      console.log(`${file.padEnd(48)} ${'[error]'.padStart(8)} ${'N/A'.padStart(10)} ${'N/A'.padStart(12)}`);
+      console.log(`${file.padEnd(56)} ${'[error]'.padStart(8)} ${'N/A'.padStart(10)} ${'N/A'.padStart(12)}`);
     }
   }
 
-  console.log('─'.repeat(80));
+  console.log('─'.repeat(88));
+}
+
+// ─── Schema Check ───────────────────────────────────────────
+
+/**
+ * Whether this SAMS build can open the backup once restored (release item D): a project backup's migration stamps
+ * must be an unbroken run of this build's manifest from version 1, names included. An older run is fine (SAMS backs
+ * it up and migrates it at its next start); a newer, foreign or skipped stamp would leave SAMS refusing the restored
+ * database, after the live one was already replaced. A federation database carries no stamps, as SAMS admits it.
+ * Returns null when the backup fits, or the problem.
+ */
+function schemaProblem(db: Database, path: string, federation: boolean): { problem: string | null; version: string } {
+  // A project backup: the rule the pre-migration backup approves its copy by (core/stamp-check.ts), so no backup SAMS
+  // approved is refused here. The right kind first (review D-06), then stamps: none (not one SAMS made), or not an
+  // unbroken run of this build's manifest from 1 (newer, foreign, skipped).
+  if (!federation) {
+    const { problem, version } = projectSchemaProblem(db);
+    return { problem, version };
+  }
+  // A federation backup: then startup admission's own check of a federation database (host/v2/admission.ts; review
+  // round 3), so a federation a restore accepts is one SAMS then opens.
+  const kind = storedKind(db);
+  if (kind !== 'federation') {
+    return { problem: `this is not a SAMS federation database (${kind === 'other' ? 'it has neither kind\'s tables' : 'it is a project database'})`,
+      version: 'N/A' };
+  }
+  const stamps = storedStamps(db);
+  if (stamps.length) return { problem: `a federation database carries no migration stamps, and this one has ${stamps.length}`, version: 'N/A' };
+  try { admitDatabase(path, true); } catch (err) {
+    return { problem: 'its tables, columns or indexes are not the ones this SAMS build makes, so SAMS would refuse it at '
+      + `startup (${(err as Error).message})`, version: 'N/A' };
+  }
+  return { problem: null, version: 'none (federation)' };
 }
 
 // ─── Verify Backup ──────────────────────────────────────────
 
-function verifyBackup(backupDir: string, filename: string): boolean {
+function verifyBackup(backupDir: string, filename: string, federation: boolean): boolean {
   const fullPath = join(backupDir, filename);
   if (!existsSync(fullPath)) {
     console.error(`Backup file not found: ${fullPath}`);
@@ -266,6 +343,10 @@ function verifyBackup(backupDir: string, filename: string): boolean {
   }
 
   console.log(`Verifying: ${filename}`);
+  if (hasSidecar(fullPath)) {
+    console.error('  ✗ A -wal file is beside this backup; SAMS\'s own backups never have one, and a restore refuses it');
+    return false;
+  }
 
   // CP-027 Rev 5: Decompress .db.br files before verification
   let decompTempFile: string | null = null;
@@ -301,12 +382,13 @@ function verifyBackup(backupDir: string, filename: string): boolean {
         console.log(`  Active state entries: ${entries?.c ?? 'N/A'}`);
       } catch { /* table may not exist */ }
 
-      try {
-        const schemaRow = db.query<{ value: string }, []>(
-          "SELECT value FROM project_meta WHERE key = 'schema_version'"
-        ).get();
-        console.log(`  Schema version: ${schemaRow?.value ?? 'N/A'}`);
-      } catch { /* table may not exist */ }
+      const schema = schemaProblem(db, dbPath, federation);
+      console.log(`  Schema version: ${schema.version}`);
+      if (schema.problem) {
+        console.error(`  ✗ This SAMS build could not open this backup once restored: ${schema.problem}`);
+        return false;
+      }
+      console.log('  ✓ Schema fits this SAMS build');
 
       const stat = statSync(fullPath);
       const format = filename.endsWith('.db.br') ? 'Brotli compressed' : 'uncompressed';
@@ -343,6 +425,15 @@ function restoreBackup(
     return false;
   }
 
+  // SAMS's backups are closed single files. One with a write-ahead log beside it may hold changes this script would
+  // not check and would not copy (review D-06).
+  if (hasSidecar(backupPath)) {
+    console.error(`Refused: ${backupPath} has a -wal file beside it, which SAMS's own backups never have; it may hold `
+      + 'changes this restore would neither check nor copy. Nothing was changed. Open and close that database once '
+      + 'with SQLite (which folds the -wal into it), or choose another backup.');
+    return false;
+  }
+
   console.log(`\nRestore plan:`);
   console.log(`  Backup: ${filename}`);
   console.log(`  Target: ${dbPath}`);
@@ -351,25 +442,24 @@ function restoreBackup(
   }
   console.log('');
 
-  // CP-027 Rev 5: Decompress .db.br files to temp before restore
-  let sourcePath = backupPath;
-  let decompTempFile: string | null = null;
+  // Release item D (review round 3): the selected backup's exact bytes (decompressed, for a .db.br) are staged beside
+  // the live database first; that staged file is what is checked and what is installed, by one rename. Whatever
+  // happens to the selected backup meanwhile (a safety copy, another process) cannot change what is installed.
+  const sourcePath = restoreStagingPath(dbPath);
+  let installed = false;
 
   try {
-    if (filename.endsWith('.db.br')) {
-      console.log('Step 0: Decompressing Brotli backup...');
-      try {
-        const result = decompressIfNeeded(backupPath);
-        sourcePath = result.dbPath;
-        decompTempFile = result.tempFile;
-        console.log('  ✓ Decompressed to temporary file');
-      } catch (err) {
-        console.error(`  ✗ Decompression failed: ${(err as Error).message}`);
-        return false;
-      }
+    console.log(filename.endsWith('.db.br') ? 'Step 0: Decompressing the backup beside the database...'
+      : 'Step 0: Copying the backup beside the database...');
+    try {
+      stageBackup(backupPath, sourcePath);
+      console.log(`  ✓ Staged as ${basename(sourcePath)}`);
+    } catch (err) {
+      console.error(`  ✗ Could not stage the backup: ${(err as Error).message}. Nothing was changed.`);
+      return false;
     }
 
-    // 2. Verify backup integrity (on decompressed file if .db.br)
+    // 2. Verify the staged backup: integrity, then whether this build can open it
     console.log('Step 1: Verifying backup integrity...');
     try {
       const db = new Database(sourcePath, { readonly: true });
@@ -380,6 +470,15 @@ function restoreBackup(
           return false;
         }
         console.log('  ✓ Backup integrity verified');
+        // Before anything touches the live database: a backup this build cannot open is refused here, not after
+        // the live database has been replaced.
+        const schema = schemaProblem(db, sourcePath, options.federation);
+        if (schema.problem) {
+          console.error(`  ✗ Refused: this SAMS build could not open this backup once restored: ${schema.problem}. `
+            + 'Nothing was changed. Restore it with the SAMS build that made it, or choose another backup.');
+          return false;
+        }
+        console.log(`  ✓ Schema fits this SAMS build (version ${schema.version})`);
       } finally {
         db.close();
       }
@@ -395,6 +494,7 @@ function restoreBackup(
       noSafetyCopy: options.noSafetyCopy, confirmClosed: options.confirmClosed,
     });
     if (prepared === null || !publishRestore(prepared)) return false;
+    installed = true;
 
     // 8. Success
     console.log('\n✓ Restore complete!');
@@ -407,11 +507,32 @@ function restoreBackup(
 
     return true;
   } finally {
-    // Clean up decompressed temp file
-    if (decompTempFile) {
-      try { unlinkSync(decompTempFile); } catch { /* ignore */ }
+    // A staged copy that was not installed is removed (an installed one was renamed into place).
+    if (!installed) {
+      try { unlinkSync(sourcePath); } catch { /* absent */ }
     }
   }
+}
+
+/**
+ * Write the backup's exact bytes at `staged`, create-only, and flush them: a raw backup copied, a .db.br decompressed
+ * (with the 500 MB decompression guard). A staging file left by an interrupted restore is removed first.
+ */
+function stageBackup(backupPath: string, staged: string): void {
+  try { unlinkSync(staged); } catch (err) { if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err; }
+  if (backupPath.endsWith('.db.br')) {
+    const bytes = decompressBackup(backupPath);
+    const fd = openSync(staged, 'wx');
+    try {
+      let written = 0;
+      while (written < bytes.length) written += writeSync(fd, bytes, written, bytes.length - written);
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    return;
+  }
+  copyFileSync(backupPath, staged, fsConstants.COPYFILE_EXCL);
+  const fd = openSync(staged, 'r+');
+  try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
 // ─── Main ───────────────────────────────────────────────────
@@ -425,6 +546,9 @@ if (args.help) {
 
 if (args.federationRoot !== null && !args.federation) {
   fail('--federation-root is only valid with --federation.');
+}
+if (args.backupDir !== null && (args.federation || args.backupDir.length === 0)) {
+  fail(args.federation ? '--backup-dir is not valid with --federation.' : '--backup-dir needs a folder.');
 }
 
 // CP-stm-094 C: one resolution, before any target access. A federation operation uses only the
@@ -441,7 +565,9 @@ if (args.federation) {
     if (name !== null) assertBackupFileName(name, backupDir);
   }
 } else {
-  backupDir = resolveBackupDir(args.projectPath);
+  const resolved = resolveBackupDir(args.projectPath, args.backupDir);
+  backupDir = resolved.dir;
+  console.log(`Backup folder: ${backupDir} (${resolved.note})`);
   dbPath = resolveDbPath(args.projectPath);
 }
 
@@ -451,7 +577,7 @@ if (args.list) {
 }
 
 if (args.verifyFilename) {
-  const ok = verifyBackup(backupDir, args.verifyFilename);
+  const ok = verifyBackup(backupDir, args.verifyFilename, args.federation);
   process.exit(ok ? 0 : 1);
 }
 

@@ -41,8 +41,12 @@ export const defaultBackupWorkerFactory: BackupWorkerFactory = () =>
   new Worker(new URL('./backup-worker.ts', import.meta.url).href) as unknown as BackupWorkerLike;
 
 export interface BackupLaunchRequest {
-  /** Main connection: used only for the project part's marker claim (one short write). */
-  db: Database;
+  /**
+   * Main connection: used only for the periodic project part's marker claim (one short write). A pre-migration
+   * part claims no marker (the database is about to be migrated and the periodic schedule is not involved) and
+   * needs no connection.
+   */
+  db?: Database | null;
   /** Owner token of the launching plugin instance (D14). */
   owner: string;
   /** The instance's disposal signal; abort terminates the Worker. */
@@ -86,6 +90,8 @@ export interface BackupLaunch {
   parts: { project: BackupPartLaunch; federation: BackupPartLaunch };
   /** Resolves when the job settles (null when none started). Nothing in the plugin awaits it. */
   done: Promise<BackupJobOutcome | null>;
+  /** Why the Worker could not start (`worker_start_failed`). */
+  error?: string;
 }
 
 /** Job ids of backup jobs running in this module copy (their temps are never swept). */
@@ -130,7 +136,9 @@ export function launchBackupJob(request: BackupLaunchRequest): BackupLaunch {
       } else {
         let admission: string;
         try {
-          admission = claimBackupMarker(request.db, jobId, now);
+          if (request.project.premigration) admission = 'admitted';
+          else if (!request.db) throw new Error('no connection for the periodic backup marker');
+          else admission = claimBackupMarker(request.db, jobId, now);
         } catch (err) {
           samsDebug.warn('backup', 'Backup marker write failed — project backup not started', { error: errorText(err) });
           admission = 'marker_write_failed';
@@ -171,6 +179,7 @@ export function launchBackupJob(request: BackupLaunchRequest): BackupLaunch {
       force: request.project.force,
       projectRoot: request.project.projectRoot,
       vecAvailable: request.project.vecAvailable,
+      ...(request.project.premigration ? { premigration: request.project.premigration } : {}),
     } : null,
     federation: federationLease ? request.federation ?? null : null,
     testExitAfterStep: request.testExitAfterStep ?? null,
@@ -185,7 +194,7 @@ export function launchBackupJob(request: BackupLaunchRequest): BackupLaunch {
     projectLease?.release();
     federationLease?.release();
     samsDebug.error('backup', 'Backup Worker could not start — backup skipped', { jobId, error: errorText(err) });
-    return { status: 'worker_start_failed', jobId, parts, done: Promise.resolve(null) };
+    return { status: 'worker_start_failed', jobId, parts, done: Promise.resolve(null), error: errorText(err) };
   }
 
   activeJobIds.add(jobId);

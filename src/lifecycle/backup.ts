@@ -24,9 +24,13 @@
  */
 
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, readdirSync, unlinkSync, statSync, renameSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, unlinkSync, statSync, statfsSync, renameSync, readFileSync, writeFileSync,
+  openSync, writeSync, fsyncSync, closeSync } from 'node:fs';
+import { projectSchemaProblem } from '../core/stamp-check.js';
+import { PREMIGRATION_RECORD_KEY } from '../core/migration-gate.js';
+import { basename, dirname, join, resolve } from 'node:path';
 import * as zlib from 'node:zlib';
+import { createHash } from 'node:crypto';
 import { samsDebug } from '../core/debug.js';
 import {
   BACKUP_SESSION_INTERVAL,
@@ -75,6 +79,72 @@ export interface BackupJobOptions {
   now?: () => number;
   /** CP-stm-106 fault seam: runs inside the copy's per-table drop savepoint. */
   onVectorTableDropped?: (table: string) => void;
+  /**
+   * The backup taken immediately before migrations change an existing database (premigration-backup.ts). It has its
+   * own file name, so the periodic rotation never removes it; it skips the change gate and duplicate guard, records
+   * itself in `last_premigration_backup` rather than the periodic metadata, and its published file is read back.
+   */
+  premigration?: PremigrationStep;
+}
+
+/** The schema versions a pre-migration backup protects: the stamped version and this build's last migration. */
+export interface PremigrationStep {
+  fromVersion: number;
+  toVersion: number;
+}
+
+/** File-name prefixes: periodic backups, and the backups taken before a migration. */
+export const BACKUP_FILE_PREFIX = 'sams-backup-';
+export const PREMIGRATION_BACKUP_PREFIX = 'sams-premigration-';
+
+/**
+ * `sams-premigration-<UTC time to the millisecond>-v<from>-v<to>-<random>.db`: the time first, so names sort in the
+ * order they were taken; the versions, so a user can see which upgrade the file precedes; a random part, so two jobs
+ * never publish to one name.
+ */
+export function premigrationBackupFileName(step: PremigrationStep, at: number): string {
+  return `${PREMIGRATION_BACKUP_PREFIX}${fileTime(at)}-v${step.fromVersion}-v${step.toVersion}-${nonce()}.db`;
+}
+
+/** Bytes as a reader would say them. */
+export function describeSize(bytes: number): string {
+  return bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.max(1, Math.ceil(bytes / 1024 ** 2))} MB`;
+}
+
+/**
+ * Free space a backup needs in its folder before it starts (design review K-05): the first step, VACUUM INTO, copies
+ * every live page of the database and its write-ahead log, so their size plus a small margin. The later steps check
+ * again for what they need (performBackup): the cleaned copy's own VACUUM and the compressed file are skipped, not
+ * started, when the folder is short of room for them. Not counted: SQLite's temporary files in the system temporary
+ * folder, and growth of the live write-ahead log while the copy holds its read snapshot.
+ */
+export function backupSpaceNeeded(dbPath: string): number {
+  let bytes = 0;
+  for (const path of [dbPath, `${dbPath}-wal`]) { try { bytes += statSync(path).size; } catch { /* absent */ } }
+  return backupSpaceNeededFor(bytes);
+}
+
+/** {@link backupSpaceNeeded} for a database and log of this many bytes together. */
+export function backupSpaceNeededFor(bytes: number): number {
+  return bytes + spaceMargin(bytes);
+}
+
+function spaceMargin(bytes: number): number {
+  return Math.max(32 * 1024 ** 2, Math.ceil(bytes * 0.05));
+}
+
+/** Free bytes in `dir`, or null when they cannot be read (the step then goes ahead and fails on its own if full). */
+function readFree(dir: string): number | null {
+  try { return freeBytes(dir); } catch (err) {
+    samsDebug.warn('backup', 'Free space could not be read', { dir, error: err instanceof Error ? err.message : String(err) });
+    return null;
+  }
+}
+
+/** Test seam: the free bytes a folder reports. */
+let freeBytes = (dir: string): number => { const s = statfsSync(dir); return Number(s.bavail) * Number(s.bsize); };
+export function setFreeSpaceProbeForTests(probe: ((dir: string) => number) | null): void {
+  freeBytes = probe ?? ((dir: string) => { const s = statfsSync(dir); return Number(s.bavail) * Number(s.bsize); });
 }
 
 // ─── Configuration ──────────────────────────────────────────
@@ -115,9 +185,183 @@ function formatDateCompact(): string {
   return new Date().toISOString().slice(0, 10).replace(/-/g, '');
 }
 
-/** Resolve backup directory from config and project root */
-function resolveBackupDir(config: BackupConfig, projectRoot: string): string {
-  return config.backupPath ?? join(projectRoot, '.state', 'backups');
+/**
+ * The folder a project's backups go to (release item D, design review K-12). By default the project's own
+ * `.state/backups`. A configured `backup_path` may be shared by several projects, so each project gets its own
+ * folder under it, named by its project UUID (or, lacking one, a digest of its root path): one project's backups can
+ * never replace or rotate away another's. `scripts/restore-backup.ts` resolves the same folder.
+ */
+export function resolveBackupDir(config: BackupConfig, projectRoot: string, projectUuid?: string | null): string {
+  if (!config.backupPath) return join(projectRoot, '.state', 'backups');
+  return join(config.backupPath, backupNamespace(projectRoot, projectUuid));
+}
+
+/**
+ * The per-project folder name under a configured `backup_path`: the project UUID and a digest of the project's
+ * folder path. The UUID alone is not enough (review D-04): a project folder copied with its `.state` keeps the UUID,
+ * and the two copies would then rotate away each other's backups. A moved project starts a new folder; its earlier
+ * one is kept as it was (`restore-backup.ts --backup-dir` lists it).
+ */
+export function backupNamespace(projectRoot: string, projectUuid?: string | null): string {
+  const key = resolve(projectRoot).replace(/[\\/]+/g, '/');
+  const digest = createHash('sha256').update(process.platform === 'win32' ? key.toLowerCase() : key).digest('hex');
+  if (projectUuid && /^[A-Za-z0-9-]{8,64}$/.test(projectUuid)) return `${projectUuid}-${digest.slice(0, 8)}`;
+  return `project-${digest.slice(0, 16)}`;
+}
+
+/** Inside `.state`: the folder this project's backups were last written to (restore-backup.ts reads it). */
+export const BACKUP_LOCATION_FILE = 'backup-location.json';
+
+/**
+ * Record `backupDir` as this project's backup folder, with the project folder it was written for (a copied project
+ * carries the file along; the reader checks it). Best effort: the backup itself is what matters.
+ */
+export function recordBackupLocation(projectRoot: string, backupDir: string): void {
+  const stateDir = join(projectRoot, '.state');
+  if (!existsSync(stateDir)) return;
+  const target = join(stateDir, BACKUP_LOCATION_FILE);
+  const temp = `${target}.${process.pid}.tmp`;
+  try {
+    writeFileSync(temp, JSON.stringify({ folder: resolve(backupDir), project: resolve(projectRoot),
+      written_at: new Date().toISOString() }, null, 2) + '\n');
+    renameWithRetry(temp, target);
+  } catch (err) {
+    unlinkQuiet(temp);
+    samsDebug.warn('backup', 'Backup folder record could not be written', {
+      file: target, error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+/**
+ * The folder `recordBackupLocation` last recorded for this project: `current` when it was written for this project
+ * folder; `other` (with the folder it was written for) when it came with a copied or moved project, which is only a
+ * candidate; null when there is none.
+ */
+export function readBackupLocation(projectRoot: string):
+  { folder: string; current: true } | { folder: string; current: false; writtenFor: string } | null {
+  try {
+    const value = JSON.parse(readFileSync(join(projectRoot, '.state', BACKUP_LOCATION_FILE), 'utf8')) as
+      { folder?: unknown; project?: unknown };
+    if (typeof value.folder !== 'string' || value.folder.length === 0) return null;
+    const writtenFor = typeof value.project === 'string' ? value.project : '';
+    return sameFile(writtenFor, projectRoot) ? { folder: value.folder, current: true }
+      : { folder: value.folder, current: false, writtenFor: writtenFor || 'an unrecorded folder' };
+  } catch { return null; }
+}
+
+/** Two paths name the same file or folder (resolved; case-folded on Windows). */
+function sameFile(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const norm = (path: string) => { const full = resolve(path); return process.platform === 'win32' ? full.toLowerCase() : full; };
+  return norm(a) === norm(b);
+}
+
+/**
+ * Flush a folder's entries (a just-renamed file's name) on platforms that support it; Windows journals renames and
+ * cannot open a folder to flush it. A failure fails the backup (review round 3): a backup whose name may not survive
+ * a crash is not one an upgrade can rely on.
+ */
+function syncDirectory(dir: string): void {
+  try {
+    if (directorySyncForTests) { directorySyncForTests(dir); return; }
+    if (process.platform === 'win32') return;
+    const fd = openSync(dir, 'r');
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+  } catch (err) {
+    throw new Error(`the backup folder ${dir} could not be flushed to disk (${err instanceof Error ? err.message : String(err)})`);
+  }
+}
+
+let directorySyncForTests: ((dir: string) => void) | null = null;
+/** Tests only: stand in for the folder flush (which Windows skips), to make it fail or record what it flushes. */
+export function setDirectorySyncForTests(sync: ((dir: string) => void) | null): void {
+  directorySyncForTests = sync;
+}
+
+/**
+ * Create the backup folder and any missing parents. Returns the folders whose entries must be flushed for the new
+ * ones to survive a crash: each created folder's parent, oldest first (empty when nothing was created).
+ */
+function makeBackupDir(dir: string): string[] {
+  const first = mkdirSync(dir, { recursive: true });
+  if (!first) return [];
+  const created: string[] = [];
+  for (let at = resolve(dir); ; at = dirname(at)) {
+    created.unshift(at);
+    if (sameFile(at, first) || dirname(at) === at) break;
+  }
+  return created.map(path => dirname(path));
+}
+
+/** Write a file and flush it to the disk before returning, so a published backup survives a crash after it. */
+function writeDurably(path: string, data: Uint8Array): void {
+  const fd = openSync(path, 'w');
+  try {
+    let written = 0;
+    while (written < data.length) written += writeSync(fd, data, written, data.length - written);
+    fsyncSync(fd);
+  } finally { closeSync(fd); }
+}
+
+/**
+ * A pre-migration backup's copy must be one the restore command accepts (core/stamp-check.ts projectSchemaProblem,
+ * the rule both apply; review round 3), at exactly the schema the migration starts from.
+ */
+function assertPremigrationStamps(copy: Database, step: PremigrationStep): void {
+  const { problem, highest } = projectSchemaProblem(copy);
+  if (problem) throw new Error(`the copy is not one SAMS could restore (${problem})`);
+  if (highest !== step.fromVersion) {
+    throw new Error(`the database changed while it was being backed up: expected schema ${step.fromVersion}, the copy `
+      + `holds schema ${highest}`);
+  }
+}
+
+/** UTC time for a file name: `YYYYMMDDTHHMMSSmmmZ` (milliseconds kept, so names taken the same second differ). */
+function fileTime(at: number): string {
+  return new Date(at).toISOString().replace(/[-:.]/g, '');
+}
+
+/** Six random base-36 characters for a file name (test seam: setBackupNonceForTests). */
+let nonce = (): string => Math.random().toString(36).slice(2, 8).padEnd(6, '0');
+export function setBackupNonceForTests(next: (() => string) | null): void {
+  nonce = next ?? (() => Math.random().toString(36).slice(2, 8).padEnd(6, '0'));
+}
+
+/**
+ * `sams-backup-<UTC time>-s<session index>-<random>.db` (design review K-01). The publication time leads, so the
+ * name orders backups by when they were made; the earlier `sams-backup-<session index>-<date>` form ordered them by a
+ * session index that a resumed session keeps low. The random part keeps two jobs of the same millisecond apart.
+ */
+export function periodicBackupFileName(sessionIndex: number, at: number): string {
+  return `${BACKUP_FILE_PREFIX}${fileTime(at)}-s${sessionIndex}-${nonce()}.db`;
+}
+
+/**
+ * Sort key of a backup file name by when it was made, or null for a name this build cannot date (never rotated).
+ * Current names carry their UTC time. The earlier periodic form carries only a day, ordered here by that day and then
+ * by session index, before any current name of the same day: imperfect for same-day files of a resumed session,
+ * and the best those names allow.
+ */
+export function backupOrderKey(name: string): string | null {
+  if (!/\.db(\.br)?$/.test(name)) return null; // only finished backups (review R2-05): no temp or other file
+  const stem = name.replace(/\.db(\.br)?$/, '');
+  let match = /^sams-backup-(\d{8})T(\d{9})Z-s\d+-[a-z0-9]+$/.exec(stem);
+  if (match) return `${match[1]}T${match[2]}`;
+  match = /^sams-premigration-(\d{8})T(\d{9})Z-v\d+-v\d+-[a-z0-9]+$/.exec(stem);
+  if (match) return `${match[1]}T${match[2]}`;
+  // Legacy periodic names: the index was padded to six digits and can grow past them; order it as a number.
+  match = /^sams-backup-(\d{6,})-(\d{8})$/.exec(stem);
+  if (match) return `${match[2]}L${match[1].padStart(15, '0')}`;
+  return null;
+}
+
+/** Backup file names in the order they were made, oldest first; names this build cannot date are left out. */
+export function sortBackupNames(names: readonly string[]): string[] {
+  return names
+    .map(name => ({ name, key: backupOrderKey(name) }))
+    .filter((item): item is { name: string; key: string } => item.key !== null)
+    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : a.name < b.name ? -1 : 1))
+    .map(item => item.name);
 }
 
 /** Federation backups live under `<federationRoot>/.sams/backups`. */
@@ -482,40 +726,44 @@ export async function performBackup(
   force: boolean = false,
   options: BackupJobOptions = {},
 ): Promise<BackupResult | null> {
-  // CP-027 audit F9: Defensive config.enabled check
-  if (!config.enabled) return null;
+  const premigration = options.premigration;
+  // CP-027 audit F9: Defensive config.enabled check. A pre-migration backup is not part of the periodic schedule
+  // that setting turns off: it is what protects the upgrade, so it runs regardless.
+  if (!config.enabled && !premigration) return null;
 
   // Duplicate guard: skip if already backed up this session (uses global session_index)
-  if (alreadyBackedUpThisSession(db, sessionIndex)) {
+  if (!premigration && alreadyBackedUpThisSession(db, sessionIndex)) {
     samsDebug.debug('backup', 'Skipping backup — already backed up this session', { sessionIndex });
     releaseMarkerOnSkip(db, options);
     return null;
   }
 
   // Change detection: skip if no state changes since last backup (unless force for bootstrap)
-  if (!force && !hasChangesSinceLastBackup(db)) {
+  if (!force && !premigration && !hasChangesSinceLastBackup(db)) {
     samsDebug.debug('backup', 'Skipping backup — no changes since last backup', { sessionIndex });
     releaseMarkerOnSkip(db, options);
     return null;
   }
 
-  const backupDir = resolveBackupDir(config, projectRoot);
+  // K-12: under a configured backup_path, this project's own folder.
+  let projectUuid: string | null = null;
+  try { projectUuid = getMetaValue(db, 'project_uuid'); } catch { /* no project_meta: the root-path digest names it */ }
+  const backupDir = resolveBackupDir(config, projectRoot, projectUuid);
 
-  // Ensure backup directory exists
-  if (!existsSync(backupDir)) {
-    mkdirSync(backupDir, { recursive: true });
-  }
+  // Ensure backup directory exists. The folders a new one was created in are flushed with the backup's own entry.
+  const createdIn = existsSync(backupDir) ? [] : makeBackupDir(backupDir);
 
   const jobId = options.jobId ?? String(process.pid);
   const now = options.now?.() ?? Date.now();
   const step = (name: BackupStep): void => { options.onStep?.(name); };
 
-  // CP-stm-086 D8 step 1: temps older than 24 h, except those of a known-active job.
-  removeAgedBackupTemps(backupDir, 'sams-backup-', protectedJobIdsFor(db, jobId, options, now), now);
+  // CP-stm-086 D8 step 1: temps older than 24 h, except those of a known-active job. Both kinds: a pre-migration
+  // job interrupted mid-copy leaves a temp as large as the database, and the periodic job runs far more often.
+  const protectedIds = protectedJobIdsFor(db, jobId, options, now);
+  removeAgedBackupTemps(backupDir, BACKUP_FILE_PREFIX, protectedIds, now);
+  removeAgedBackupTemps(backupDir, PREMIGRATION_BACKUP_PREFIX, protectedIds, now);
 
-  const paddedIndex = String(sessionIndex).padStart(6, '0');
-  const dateStr = formatDateCompact();
-  const filename = `sams-backup-${paddedIndex}-${dateStr}.db`;
+  const filename = premigration ? premigrationBackupFileName(premigration, now) : periodicBackupFileName(sessionIndex, now);
   const backupPath = join(backupDir, filename);
 
   // Job id in the temp name prevents concurrent-backup races
@@ -527,6 +775,15 @@ export async function performBackup(
   unlinkQuiet(brTmpPath);
 
   try {
+    // Refuse in plain words rather than fill the disk (K-05): every backup first copies the whole database. A
+    // folder whose free space cannot be read is not refused (readFree): the copy then fails on its own if space runs
+    // out, its temp is removed, and a pre-migration backup that fails leaves the database unmigrated.
+    const needed = backupSpaceNeeded(db.filename);
+    const free = readFree(backupDir);
+    if (free !== null && free < needed) {
+      throw new Error(`not enough free space in ${backupDir}: about ${describeSize(needed)} needed, ${describeSize(free)} free`);
+    }
+
     // CP-027 audit F4: Capture change counter BEFORE snapshot to prevent drift
     const snapshotChangeCounter = getMetaValue(db, 'backup_change_counter') ?? '0';
 
@@ -538,6 +795,9 @@ export async function performBackup(
     // 2. Clean backup copy: drop generated tables, reset embedding_status
     const backupDb = new Database(tmpPath);
     try {
+      // A pre-migration backup must hold the schema the migration starts from (review D-02): a database another
+      // process upgraded, or replaced, since the stamps were read is refused rather than published as its backup.
+      if (premigration) assertPremigrationStamps(backupDb, premigration);
       // CP-stm-106: a failed individual drop retains both the vector and its provenance.
       // A retained state table must not undergo the pending flip below: its status trigger
       // would destroy precisely the provenance this branch is required to retain.
@@ -612,13 +872,23 @@ export async function performBackup(
         samsDebug.warn('backup', 'Backup copy kept an unusable word-match index unchanged', { reason: coverage.unchanged });
       }
 
-      // VACUUM the backup to reclaim space from dropped tables (non-fatal if fails)
-      try {
-        backupDb.exec('VACUUM');
-      } catch (err) {
-        samsDebug.warn('backup', 'Backup VACUUM failed (non-fatal)', {
-          error: err instanceof Error ? err.message : String(err),
-        });
+      // VACUUM the backup to reclaim space from dropped tables (non-fatal if fails). It rewrites the copy's live
+      // pages through a journal beside it, so it needs about their size free again; without that room the copy is
+      // kept as it is (larger, equally valid) rather than the disk filled.
+      const live = backupDb.query<{ bytes: number }, []>(
+        'SELECT (page_count - freelist_count) * page_size AS bytes FROM pragma_page_count, pragma_freelist_count, pragma_page_size').get();
+      const roomForVacuum = readFree(backupDir);
+      if (live && roomForVacuum !== null && roomForVacuum < live.bytes + spaceMargin(live.bytes)) {
+        samsDebug.warn('backup', 'Backup copy kept uncompacted: not enough free space to compact it', {
+          dir: backupDir, needed: live.bytes, free: roomForVacuum });
+      } else {
+        try {
+          backupDb.exec('VACUUM');
+        } catch (err) {
+          samsDebug.warn('backup', 'Backup VACUUM failed (non-fatal)', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
 
       // Verify backup integrity
@@ -634,19 +904,28 @@ export async function performBackup(
     // 3. CP-027 Rev 5: Brotli compression
     const rawStats = statSync(tmpPath);
     let finalPath: string;
-    if (rawStats.size <= config.brotliMaxSize) {
+    // The compressed file sits beside the raw copy until it is complete: without room for it, keep the raw copy.
+    const roomForCompressed = readFree(backupDir);
+    const compress = rawStats.size <= config.brotliMaxSize
+      && (roomForCompressed === null || roomForCompressed >= rawStats.size + spaceMargin(rawStats.size));
+    if (compress) {
       const rawData = readFileSync(tmpPath);
       const compressed = zlib.brotliCompressSync(rawData, {
         params: { [zlib.constants.BROTLI_PARAM_QUALITY]: BACKUP_BROTLI_QUALITY },
       });
-      writeFileSync(brTmpPath, compressed);
+      writeDurably(brTmpPath, compressed);
+      // A pre-migration backup is the one copy an upgrade relies on: before it is published, prove that the file on
+      // disk decompresses to the checked bytes (a write or codec fault would otherwise surface only at restore).
+      if (premigration && !zlib.brotliDecompressSync(readFileSync(brTmpPath)).equals(rawData)) {
+        throw new Error('Pre-migration backup read-back failed: the compressed file does not reproduce the checked copy');
+      }
       unlinkWithRetry(tmpPath); // Delete raw only after compressed is fully written
       step('after_compress');
       renameWithRetry(brTmpPath, backupPath + '.br');
       finalPath = backupPath + '.br';
     } else {
-      samsDebug.warn('backup', 'Backup exceeds brotliMaxSize — storing uncompressed', {
-        size: rawStats.size, threshold: config.brotliMaxSize,
+      samsDebug.warn('backup', 'Backup stored uncompressed: larger than brotliMaxSize, or no room to compress it', {
+        size: rawStats.size, threshold: config.brotliMaxSize, free: roomForCompressed,
       });
       step('after_compress');
       renameWithRetry(tmpPath, backupPath);
@@ -657,6 +936,35 @@ export async function performBackup(
     // 4. Get backup file size
     const stat = statSync(finalPath);
     const sizeBytes = stat.size;
+    // The new name must survive a crash too: flush its folder entry where the platform allows (review R2-05), and the
+    // entries of any folder created for it (review round 3). A failed flush fails the backup.
+    syncDirectory(backupDir);
+    for (const parent of createdIn) syncDirectory(parent);
+    // Release item D (K-12): say where this project's backups are, inside the project, so the restore script finds
+    // them without repeating the configuration lookup, and still finds them if the database itself is lost. Only for
+    // the project's own database: a backup of some other file (the operator CLI's) must not repoint it (R2-03).
+    if (sameFile(db.filename, join(projectRoot, '.state', 'sams.db'))) recordBackupLocation(projectRoot, backupDir);
+
+    if (premigration) {
+      // The record binds the backup to this database (review round 3): the migration gate upgrades the file at this
+      // path only if it still carries it, so a database replaced or restored there afterwards is refused. Without
+      // it the backup cannot serve, so a failed write fails the job (the file stays, and is listed for a restore).
+      // The periodic metadata, its change counter and rotation are left as they were: this copy is not part of
+      // that schedule.
+      try {
+        setMetaValue(db, PREMIGRATION_RECORD_KEY, JSON.stringify({
+          path: finalPath, from_version: premigration.fromVersion, to_version: premigration.toVersion,
+          created_at: new Date(now).toISOString(), size_bytes: sizeBytes,
+        }));
+      } catch (err) {
+        throw new Error(`the backup ${finalPath} was made, but its record could not be written into the database `
+          + `(${err instanceof Error ? err.message : String(err)})`);
+      }
+      samsDebug.info('backup', 'Pre-migration backup created', {
+        path: finalPath, fromVersion: premigration.fromVersion, toVersion: premigration.toVersion, sizeBytes,
+      });
+      return { path: finalPath, sessionIndex, sizeBytes };
+    }
 
     // 5. Update metadata in source DB (transactional — CP-027 audit F4). CP-stm-086 D8: the
     // same transaction releases this job's in-flight marker (success releases it at once).
@@ -676,7 +984,7 @@ export async function performBackup(
     step('after_metadata');
 
     // 6. Enforce rotation
-    const deleted = await enforceRotation(backupDir, config.maxCount);
+    const deleted = await enforceRotation(backupDir, config.maxCount, basename(finalPath));
     if (deleted.length > 0) {
       samsDebug.info('backup', 'Rotation enforcement — old backups deleted', { count: deleted.length, files: deleted });
     }
@@ -757,22 +1065,21 @@ export async function checkCalendarCeiling(
 // ─── Rotation ───────────────────────────────────────────────
 
 /**
- * Enforce rotation limit: delete oldest backup files exceeding maxCount.
- * Returns list of deleted filenames.
+ * Enforce rotation limit: delete the oldest periodic backups beyond maxCount, oldest by when each was made
+ * (sortBackupNames; design review K-01), never `justWritten`, and never a file whose name this build cannot date.
+ * Pre-migration backups are not counted (prunePremigrationBackups keeps those). Returns list of deleted filenames.
  */
-export async function enforceRotation(backupDir: string, maxCount: number): Promise<string[]> {
+export async function enforceRotation(backupDir: string, maxCount: number, justWritten?: string): Promise<string[]> {
   // CP-027 audit F10: Clamp invalid maxCount
   if (maxCount <= 0) return [];
   if (!existsSync(backupDir)) return [];
 
-  const files = readdirSync(backupDir);
-  const backupFiles = files
-    .filter(f => f.startsWith('sams-backup-') && (f.endsWith('.db.br') || f.endsWith('.db')))
-    .sort(); // Lexicographic = chronological (6-digit zero-padded session index)
+  const backupFiles = sortBackupNames(readdirSync(backupDir)
+    .filter(f => f.startsWith(BACKUP_FILE_PREFIX) && (f.endsWith('.db.br') || f.endsWith('.db'))));
 
   if (backupFiles.length <= maxCount) return [];
 
-  const toDelete = backupFiles.slice(0, backupFiles.length - maxCount);
+  const toDelete = backupFiles.slice(0, backupFiles.length - maxCount).filter(f => f !== justWritten);
   const deleted: string[] = [];
 
   for (const f of toDelete) {
