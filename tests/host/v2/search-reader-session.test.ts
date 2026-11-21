@@ -131,6 +131,19 @@ test('M2b T1/T5: local, named and all native tools match the service-thread cont
   expect(w.states).toHaveLength(jobs); // Named membership and withheld gates stay on main.
 });
 
+test('M2b T1: a ranked peer failure keeps the exact SQLite error and other homes', async () => {
+  const w = await world();
+  const peer = new Database(join(w.root, 'alpha', '.state', 'sams.db'));
+  try { peer.exec('DROP TABLE session_content_fts'); } finally { peer.close(); }
+  const params = { query: QUERY, project: 'all' }, baseline = await w.invoke(params, w.baseline);
+  const out = JSON.parse(baseline);
+  expect(out.partial_failures.find((f: { project: string }) => f.project === 'alpha').error)
+    .toMatch(/^SQLiteError: .*session_content_fts/);
+  expect(out.words_only_projects).toEqual(['zeta']);
+  expect(out.results.some((row: { project_name?: string }) => row.project_name === 'zeta')).toBe(true);
+  expect(await w.invoke(params)).toBe(baseline); // Removing the Worker error name changes these bytes.
+});
+
 test('M2b T13/T5: tool limits and missing binding refuse before the bulk store, embedding or ranking', async () => {
   const w = await world(), count = observeMainRank();
   const provider = spyOn(w.state.embeddingProvider!, 'embedQueryAttributed'); closes.push(() => provider.mockRestore());
@@ -156,10 +169,14 @@ test('M2b T13/T5: tool limits and missing binding refuse before the bulk store, 
   } finally { w.home.db.exec('ROLLBACK'); }
 });
 
-test('M2b T1m: P7 mutation between dispatch and Worker BEGIN is refused even after restoring it before acceptance', async () => {
+test.each(['epoch', 'published exclusions'] as const)('M2b T1m: changed %s at Worker BEGIN is refused even after restoration', async field => {
   let w!: Awaited<ReturnType<typeof world>>, changed = false;
   w = await world({ sent(job) {
-    if (job.kind === 'session-home') { w.save(w.home.db, 'epoch2', { withheld: 'not admitted' }); changed = true; }
+    if (job.kind === 'session-home') {
+      if (field === 'epoch') w.save(w.home.db, 'epoch2', { withheld: 'not admitted' });
+      else w.save(w.home.db, 'epoch1', { home: 'not admitted' });
+      changed = true;
+    }
   }, replied(data) {
     if (changed && Number.isInteger(data?.id)) { w.save(w.home.db, 'epoch1', { withheld: 'not admitted' }); changed = false; }
   } });

@@ -32,7 +32,7 @@ export type SearchReaderRequest = SearchReaderJob & { id: number; protocol: 1; d
 export type SearchReaderOutput = { result: FileSearchOutput; outcomes?: Array<[FileList, boolean]> };
 export type ReaderOutputFor<Job extends SearchReaderJob> = Job extends SessionHomeJob ? SessionSnapshotReply : SearchReaderOutput;
 export type SearchReaderReply = { id: number; ok: true; output: ReaderOutputFor<SearchReaderJob>; ms: number }
-  | { id: number; ok: false; code: string; message: string };
+  | { id: number; ok: false; code: string; message: string; name?: string };
 
 class SearchReaderDatabase extends FinalizingDatabase {
   protected override statementLabel(): string {
@@ -211,10 +211,13 @@ globalThis.addEventListener('message', (event: MessageEvent) => {
         reply = { id, ok: true, output, ms: performance.now() - started };
       }
     } catch (error) {
+      const snapshotError = code === 'SEARCH_SNAPSHOT_ERROR';
       const sqliteCode = (error as { code?: unknown })?.code;
-      if (code === 'SEARCH_SNAPSHOT_ERROR') code = typeof sqliteCode === 'string' && /^SQLITE_[A-Z_0-9]+$/.test(sqliteCode)
+      if (snapshotError) code = typeof sqliteCode === 'string' && /^SQLITE_[A-Z_0-9]+$/.test(sqliteCode)
         ? sqliteCode : (error instanceof Error ? error.name : 'unknown');
-      reply = { id, ok: false, code, message: messageOf(error) };
+      // All-scope sessions disclose String(error), not just error.message.
+      reply = { id, ok: false, code, message: messageOf(error),
+        ...(snapshotError && value.kind === 'session-home' ? { name: error instanceof Error ? error.name : '' } : {}) };
     }
   } finally {
     // A failed finalize/close cannot prove release: let the Worker error, never post a reply.

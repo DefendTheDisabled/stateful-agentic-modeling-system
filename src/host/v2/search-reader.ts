@@ -29,7 +29,8 @@ const makeWorker = (): WorkerPeer => new Worker(new URL('./search-reader-worker.
 function validReply(value: unknown, id: number, kind: SearchReaderJob['kind']): value is SearchReaderReply {
   const row = value as SearchReaderReply | null;
   if (!row || row.id !== id) return false;
-  if (row.ok === false) return typeof row.code === 'string' && typeof row.message === 'string';
+  if (row.ok === false) return typeof row.code === 'string' && typeof row.message === 'string'
+    && (row.name === undefined || typeof row.name === 'string');
   if (row.ok !== true || !Number.isFinite(row.ms) || row.ms < 0) return false;
   const out = row.output;
   if (!out || typeof out !== 'object') return false;
@@ -185,7 +186,7 @@ export class SearchReader {
         pending.signal.throwIfAborted();
         pending.check();
         if (!value.ok) throw value.code.startsWith('SEARCH_READER_') ? new SearchReaderError(value.code, value.message)
-          : Object.assign(new Error(value.message), { code: value.code });
+          : Object.assign(new Error(value.message), { code: value.code, ...(value.name === undefined ? {} : { name: value.name }) });
         pending.resolve(value.output);
       } catch (error) { pending.reject(error); }
     }

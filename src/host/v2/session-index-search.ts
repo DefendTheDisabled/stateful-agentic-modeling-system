@@ -44,8 +44,8 @@ export async function searchIndexedSessions(state: SAMSPluginState, hostSource: 
     if (!admitting()) throw new SearchReaderError('SEARCH_READER_DISPOSED', 'activation no longer admits search');
     native?.signal.throwIfAborted();
   };
-  const noTransaction = (db?: Database) => {
-    if ([...connections(), db].some(handle => handle?.inTransaction))
+  const noTransaction = (source = local) => {
+    if (local.inTransaction || source.inTransaction)
       throw new SearchReaderError('SEARCH_READER_UNAVAILABLE', 'unexpected open transaction');
   };
   if (native) noTransaction();

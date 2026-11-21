@@ -204,8 +204,11 @@ export function sessionOperations(context: Context, state: SAMSPluginState, getD
         synthetic_marking: 'Native synthetics are marked; v1-migrated assistant text has no recoverable part-level synthetic flag (SAMS-11)' };
     }),
     search: (params, signal) => guarded(async () => {
-      try { return await searchIndexedSessions(state, getDatabase, params, admitting,
-        reader ? { reader, signal: signal ?? new AbortController().signal } : undefined); }
+      try {
+        if (reader && !signal) return { unavailable: true, error: 'session search reader unavailable',
+          reason: 'SEARCH_READER_UNAVAILABLE: native search call signal is missing' };
+        return await searchIndexedSessions(state, getDatabase, params, admitting, reader && signal ? { reader, signal } : undefined);
+      }
       catch (error) {
         if (error instanceof IndexNotReady) return { unavailable: true, error: 'session index unavailable', reason: error.message };
         const code = (error as { code?: unknown })?.code;
