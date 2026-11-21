@@ -146,7 +146,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
       const embeddingLayers: { value?: EmbeddingConfigLayers } = {};
       resolveConfig(paths.project, paths.environment, { persist: false, sources: [], homeOnlyPaths: roots.contained, ignoredKeys: [], embeddingLayers });
       return embeddingLayers.value!;
-    } };
+    }, projectRoots: { include: pluginOptions.projectRoots, exclude: pluginOptions.projectRootsExclude } };
     await registerTools(context, activation, state, paths.environment, statusHostView, bulk, modelSetup);
     await registerShaping(context, activation, state);
     await registerCompaction(context, activation);

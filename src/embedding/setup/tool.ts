@@ -24,6 +24,15 @@ export interface SetupContext {
   readonly nowMs?: () => number;
   /** Test seam passed to the job. */
   readonly install?: Pick<InstallRequest, 'download' | 'detect'>;
+  /** The service's projectRoots and projectRootsExclude plugin options as loaded (release K-03); absent in the CLI. */
+  readonly projectRoots?: { readonly include: unknown; readonly exclude: unknown };
+}
+/** Where SAMS runs in this service, and how a folder is added: the agent edits the entry with its file tools. */
+function projectRootsText(roots: NonNullable<SetupContext['projectRoots']>): string {
+  const list = (value: unknown) => Array.isArray(value) && value.length ? value.map(v => JSON.stringify(v)).join(', ') : 'none';
+  return ['', `Project roots (this service): projectRoots ${list(roots.include)}; projectRootsExclude ${list(roots.exclude)}.`,
+    'To use SAMS in another folder, ask the user, then add that folder or one above it to projectRoots in the options of the SAMS entry '
+      + 'under "plugins" in the OpenCode config (keeping it out of projectRootsExclude), and restart OpenCode.'].join('\n');
 }
 interface Roots { readonly modelsRoot: string; readonly runtimeRoot: string | null; readonly refusal?: PlanMachine['installRefusal'] }
 function roots(ctx: SetupContext): Roots {
@@ -189,7 +198,8 @@ async function jobLine(modelsRoot: string): Promise<string | undefined> {
 export async function checkText(ctx: SetupContext, option?: string): Promise<string> {
   if (option !== undefined && !isSetupOptionId(option)) return `Unknown option "${option}". Run check without an option to list this computer's options.`;
   const plan = await planFor(ctx);
-  return renderPlan(plan, option as SetupOptionId | undefined, plan.machine.modelsRoot !== '(invalid)' ? await jobLine(plan.machine.modelsRoot) : undefined);
+  return renderPlan(plan, option as SetupOptionId | undefined, plan.machine.modelsRoot !== '(invalid)' ? await jobLine(plan.machine.modelsRoot) : undefined)
+    + (option === undefined && ctx.projectRoots ? projectRootsText(ctx.projectRoots) : '');
 }
 
 /** Permission metadata: the plan the user or a rule approves. */

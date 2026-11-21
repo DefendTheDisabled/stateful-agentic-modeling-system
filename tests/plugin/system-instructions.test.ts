@@ -1394,12 +1394,15 @@ describe('CP-stm-094 G-B - installation setup reaches the initial pre-adoption p
   const STATE_UPDATE = loadStateUpdateInstructions();
   const SAMS_CHECK = loadSamsCheckInstructions();
   const LIFECYCLE_HEADING = '## SAMS Lifecycle Setup / Onboarding';
-  const FEDERATION_HEADING = '### Federation — workspace and project roots';
+  const FEDERATION_HEADING = '### Federation — workspace';
   // The whole existing setup, not only the new paragraph: agent choice, model choice, restart.
   const WHOLE_SETUP = [
     '## SAMS Setup Required',
     'Subagents return setup needs to their caller',
+    '### Project roots',
+    'With no roots, SAMS is off.',
     FEDERATION_HEADING,
+    '### Embedding model',
     '### Directors — `state_update_agents`',
     '### State-manager and applying changes',
     'Configuring `state_update_agents` ends this setup layer',

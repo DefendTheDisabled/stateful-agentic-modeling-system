@@ -164,6 +164,17 @@ test('CP-stm-097 B T-PERM-1 (composed): install asserts sams_model_install with 
   } finally { await cleanup(); }
 });
 
+test('CP-stm-097 B / release K-03 (composed): check reports the projectRoots this service loaded', async () => {
+  const f = fixture('cp097b-roots');
+  const host = fakeHost(f.directory);
+  (host as { options: Record<string, unknown> }).options = { projectRoots: [f.directory], projectRootsExclude: [] };
+  const cleanup = await setup(host, { environment: f.environment, embeddingProvider: null });
+  try {
+    const text = (await host.invoke('sams_model_setup', { action: 'check' }, call())).content.map(part => part.text).join('');
+    expect(text).toContain(`Project roots (this service): projectRoots ${JSON.stringify(f.directory)}; projectRootsExclude none.`);
+  } finally { await cleanup(); }
+});
+
 test('P2-T8: setup exposes only the native twenty tools and never constructs MCP bridge', async () => {
   const f = fixture('cp107-p2-tools');
   const host = fakeHost(f.directory);

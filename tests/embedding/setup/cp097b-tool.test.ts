@@ -282,3 +282,29 @@ describe('placement seams', () => {
       'qwen3-4b-vulkan', 'qwen3-0.6b-vulkan', 'vulkan-measure', 'nomic-gpu', 'nomic-cpu']);
   });
 });
+
+describe('Release K-03: first-run entry and project roots, printed rather than written', () => {
+  test('the command line prints the plugin entry at the clone root with opt-in roots, and writes no configuration', async () => {
+    const { firstRunText } = await import('../../../src/cli/model-setup.js');
+    const text = firstRunText();
+    const line = text.split('\n').find(l => l.trim().startsWith('{'))!;
+    const entry = JSON.parse(line.trim()) as { package: string; options: Record<string, unknown> };
+    const root = join(import.meta.dir, '..', '..', '..').replace(/\\/g, '/');
+    expect(entry.package.toLowerCase()).toBe(root.toLowerCase());
+    expect(entry.package).not.toMatch(/server\.ts$/);
+    expect(entry.options).toEqual({ projectRoots: ['<absolute folder holding your projects>'], projectRootsExclude: [] });
+    expect(text).toContain('bun install --frozen-lockfile');
+    expect(text).toContain('SAMS is off until you name your project folders');
+    expect(text).toMatch(/Restart OpenCode once/);
+    expect(firstRunText('C:\\x\\sams')).toContain('{"package":"C:/x/sams",');
+  });
+  test('the tool\'s check reports this service\'s roots and how a folder is added; check <option> and the CLI omit it', async () => {
+    const ctx = context({ projectRoots: { include: ['C:/work'], exclude: ['C:/work/old'] } });
+    const text = await checkText(ctx);
+    expect(text).toContain('Project roots (this service): projectRoots "C:/work"; projectRootsExclude "C:/work/old".');
+    expect(text).toContain('add that folder or one above it to projectRoots');
+    expect(await checkText(ctx, 'nomic-gpu')).not.toContain('Project roots (this service)');
+    expect(await checkText(context())).not.toContain('Project roots (this service)');
+    expect(await checkText(context({ projectRoots: { include: undefined, exclude: undefined } }))).toContain('projectRoots none; projectRootsExclude none.');
+  });
+});

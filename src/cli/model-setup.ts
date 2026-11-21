@@ -3,7 +3,8 @@
  *     [--models-root <absolute path>] [--runtime-root <absolute path>]
  * It runs the same module, claims and job records as the sams_model_setup tool. It cannot see the service's
  * configuration, so outcomes are provision-only; sams_status reports the service's model folder and broker root to match. */
-import { isAbsolute } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { checkText, installJob, jobResultText, setupRoots, type SetupContext } from '../embedding/setup/tool.js';
 import { inspectOption, setupOptions } from '../embedding/setup/catalog.js';
 import { currentJobView, type JobHandle } from '../embedding/setup/install.js';
@@ -22,13 +23,27 @@ function parse(argv: readonly string[]) {
   }
   return { command: positional[0], option: positional[1], flags };
 }
+/** The first-run steps (release K-03): with no SAMS entry or no projectRoots, SAMS is off, so this command, run from the
+ * clone, is where a new user starts. It prints the entry; it writes no OpenCode configuration. */
+export function firstRunText(cloneRoot: string = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')): string {
+  const entry = { package: cloneRoot.replace(/\\/g, '/'), options: { projectRoots: ['<absolute folder holding your projects>'], projectRootsExclude: [] } };
+  return ['', 'Turning SAMS on in OpenCode',
+    'SAMS is off until you name your project folders: it runs only in folders inside the projectRoots you set, never in your home folder or at a drive root.',
+    `1. Before OpenCode first loads SAMS, run \`bun install --frozen-lockfile\` in ${entry.package} with the Bun version SAMS declares.`,
+    '2. Add this entry to the "plugins" array of your OpenCode config file (opencode.json or opencode.jsonc in OpenCode\'s config folder). '
+      + 'Replace the placeholder with the folders that hold your projects; projectRootsExclude lists folders inside them to leave out:',
+    `   ${JSON.stringify(entry)}`,
+    '3. Restart OpenCode once. That restart applies the entry, the roots and a model installed with this command.',
+    'Then, in OpenCode, sams_model_setup check names any configuration change the installed option needs. '
+      + 'The first session in a new project asks whether it has earlier state before adopting it.'].join('\n');
+}
 export async function main(argv: readonly string[], print: (text: string) => void = text => console.log(text)): Promise<number> {
   let parsed;
   try { parsed = parse(argv); } catch (error) { print((error as Error).message); return 2; }
   const { command, option, flags } = parsed;
   const ctx: SetupContext = { platform: process.platform, arch: process.arch, environment: process.env,
     ...(flags['models-root'] ? { modelsRoot: flags['models-root'] } : {}), ...(flags['runtime-root'] ? { runtimeRoot: flags['runtime-root'] } : {}) };
-  if (command === 'check') { print(await checkText(ctx, option)); return 0; }
+  if (command === 'check') { print(await checkText(ctx, option) + (option ? '' : firstRunText())); return 0; }
   if (command === 'status') {
     const r = setupRoots(ctx), root = r.modelsRoot;
     print(`Model folder (M): ${root}`);

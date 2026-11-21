@@ -212,6 +212,8 @@ export interface ModelSetupHost {
   readonly environment: NodeJS.ProcessEnv;
   /** A fresh read of the configuration layers the service resolves the embedding selection from. */
   readonly layers: () => import('../embedding/setup/plan.js').EmbeddingConfigLayers;
+  /** The SAMS entry's projectRoots and projectRootsExclude options as this service loaded them (release K-03). */
+  readonly projectRoots?: { readonly include: unknown; readonly exclude: unknown };
 }
 
 // CP-022.15: ToolContext and ToolDefinition imported from @opencode-ai/plugin
@@ -1444,7 +1446,8 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
         try {
           // Loaded on first call: plugin initialization does no setup work (T-BOOT).
           const setup = await import('../embedding/setup/tool.js');
-          const context = { platform: process.platform, arch: process.arch, environment: host.environment, layers: host.layers };
+          const context = { platform: process.platform, arch: process.arch, environment: host.environment, layers: host.layers,
+            ...(host.projectRoots ? { projectRoots: host.projectRoots } : {}) };
           const option = args.option as string | undefined, job = args.job as string | undefined, from = args.from as string | undefined;
           if (args.action === 'check') return await setup.checkText(context, option);
           if (args.action === 'cancel') return setup.cancelText(context, job);

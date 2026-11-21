@@ -1,6 +1,6 @@
 # SAMS model setup
 <!-- Author: Partner-Opus 2026-11-20T15:18-06:00 - CP-stm-097 Part B operator guide. -->
-<!-- Edited by: Partner-Opus 2026-11-20T17:58-06:00 - audit round 2: cancel during placement, needs_decision partials, record_unwritten. -->
+<!-- Edited by: Partner-Opus 2026-11-20T18:50-06:00 - first-run order and project roots (release K-03). -->
 
 SAMS's semantic search needs an embedding model on the computer; keyword search works without one. Model setup reads
 the computer, lists the options it can use, and installs the one the user chooses. It never runs by itself: an agent
@@ -13,6 +13,13 @@ runs it with the user, or an operator runs the command line.
   `--runtime-root` to match the service's (`sams_status` reports them under `embedding_service.model_setup`). It uses
   the same claims and job records as the tool. It cannot see the service's configuration, so its outcomes are
   "provision-only".
+
+**First run.** With no SAMS entry in the OpenCode config, or no `projectRoots`, SAMS is off and the tool does not
+exist, so a new installation starts with the command line, run from the clone after `bun install --frozen-lockfile`.
+`check` also prints the plugin entry to add to the `plugins` array of the OpenCode config: the clone's root folder with
+`projectRoots` (the folders that hold your projects) and `projectRootsExclude`. Setup writes no OpenCode
+configuration; the user or an agent adds the entry. One OpenCode restart then applies the entry, the roots and a model
+installed by the command line. Later changes go through the tool, whose `check` also shows the service's roots.
 
 Files go to the shared model folder **M** (`SAMS_MODELS_ROOT`, otherwise `<XDG_CACHE_HOME or %LOCALAPPDATA%>/sams/models`).
 Several OpenCode homes can share one M. Setup writes only under `M/.sams-setup/` until a file is verified, then places
