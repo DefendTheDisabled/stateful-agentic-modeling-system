@@ -348,7 +348,7 @@ async function install(ctx: JobContext): Promise<{ state: FinalState; outcome: s
       // An adopted predecessor's extraction output is disposable: cleared before budgeting its replacement, while
       // resumable downloads stay (audit R2-02). The whole engine is reassembled in staging, each regular file once.
       await rm(join(ctx.root, ...engine.directory.split('/')), { recursive: true, force: true });
-      await rm(join(ctx.staging, 'extract'), { recursive: true, force: true });
+      await rm(join(ctx.staging, 'extract'), { recursive: true, force: true, maxRetries: 5 });
       await requireSpace(ctx, await remainingBytes(ctx, archives) + engineRegularBytes(engine));
       const paths = new Map<string, string>();
       let done = 0;
@@ -404,7 +404,7 @@ async function install(ctx: JobContext): Promise<{ state: FinalState; outcome: s
       // The claim settles, but resumable downloads adopted from an earlier job of this plan stay for the next
       // identical install; only disposable extraction output goes (audit R2-08).
       await rm(ctx.root, { recursive: true, force: true });
-      await rm(join(ctx.staging, 'extract'), { recursive: true, force: true });
+      await rm(join(ctx.staging, 'extract'), { recursive: true, force: true, maxRetries: 5 });
       // downloads/ is never removed recursively here: an unlistable folder is kept, and an empty one goes only by
       // non-recursive removals, which fail rather than delete anything that appeared (delta audit, R2-08).
       const kept = await readdir(ctx.downloads).catch(() => null);

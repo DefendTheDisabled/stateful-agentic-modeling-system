@@ -51,7 +51,8 @@ export function firstRunText(cloneRoot: string = resolve(dirname(fileURLToPath(i
   return ['', 'Turning SAMS on in OpenCode',
     'SAMS is off until you name your project folders: it runs only in folders inside the projectRoots you set, never in your home folder or at a drive root.',
     `1. Before OpenCode first loads SAMS, run \`bun install --frozen-lockfile\` in ${entry.package} with the Bun version SAMS declares.`,
-    '2. Add this entry to the "plugins" array of your OpenCode config file (opencode.json or opencode.jsonc in OpenCode\'s config folder). '
+    '2. Add this entry to the "plugins" array of the OpenCode config file your OpenCode loads (opencode.json or opencode.jsonc in OpenCode\'s config folder, '
+      + 'or the file OPENCODE_CONFIG names if your launcher sets it). '
       + 'Replace the placeholder with the folders that hold your projects; projectRootsExclude lists folders inside them to leave out:',
     `   ${JSON.stringify(entry)}`,
     '3. Restart OpenCode once. That restart applies the entry, the roots and a model installed with this command.',

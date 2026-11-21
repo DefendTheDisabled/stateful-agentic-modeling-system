@@ -269,7 +269,8 @@ function sizing(option: SetupOption, machine: PlanMachine, install: OptionInstal
   // The adopted staging's assembled root and extraction are cleared before that budget, so they count as free.
   const reclaim = machine.staged.get(`${option.id}:reclaim`) ?? 0;
   const enginePhase = engineNeeded ? Math.max(0, archives.reduce((n, s) => n + remaining(s), 0) + engineRegularBytes(option.engine!) - reclaim) : 0;
-  const modelPhase = engineBytes + models.reduce((n, s) => n + remaining(s), 0);
+  // The cleared staging stays free through the model phase too (final delta audit, R2-02).
+  const modelPhase = Math.max(0, engineBytes + models.reduce((n, s) => n + remaining(s), 0) - (engineNeeded ? reclaim : 0));
   // Gated on the work the job does, not the final growth: a missing Linux alias adds no bytes but rebuilds the engine.
   return { downloadBytes: machine.from ? 0 : transfer, diskBytes: engineBytes + modelBytes,
     requiredFreeBytes: engineNeeded || models.length ? Math.max(enginePhase, modelPhase) + GIB : 0 };

@@ -155,7 +155,7 @@ update SAMS.
 | `no_safe_placement` | M's file system cannot make hard links. See above. |
 | `detection_failed:<cause>` | Device detection failed after the engine install; the engine is kept. |
 | `needs_decision` | The measured computer will not run the choice. Run check and install the option chosen; partial downloads stay for the same install. |
-| `interrupted` / `cancelled` | A restart or `cancel` stopped the job. Run install again to resume. A cancel during placement stops before the next file; files already placed are verified and stay. Once every file is placed, a cancel is too late and the job reports installed. |
+| `interrupted` / `cancelled` | A restart or `cancel` stopped the job. Run install again to resume. A cancel during placement stops before the next file; files already placed are verified and stay. Once every file is placed, a cancel is too late: the job finishes its receipt and cleanup and reports its result (normally installed). |
 | `receipt_unwritten` | Files are placed but the receipt was not written; the first start hashes once. |
 | `record_unwritten` | The job's final record could not be written, after retries. The CLI exits non-zero; this service reports the result, while other processes see the model folder as busy until this one exits. Run check afterwards. |
 

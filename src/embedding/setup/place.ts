@@ -1,6 +1,7 @@
 /** CP-stm-097 B §5.4 steps 5 and 8, §5.7: engine assembly in staging and no-replace placement in M.
  * Only verified bytes reach M. A file is placed by hard link, which creates its name only if nothing exists there;
  * there is no rename fallback, and nothing outside the job's staging is modified or deleted. */
+import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, readdir, readlink, rename, rm, stat, symlink, unlink, link, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -107,19 +108,24 @@ export async function assembleWindowsEngine(engine: SetupEngine, archivePaths: r
   }
 }
 
-/** One tarball's pinned members into `out`, by a child process (extract-child.ts); a cancel kills it. */
+/** One tarball's pinned members into `out`, by a child process (extract-child.ts); a cancel kills it. Its stdin is a
+ * pipe this process holds: if this process ends without a cancel (killed), the pipe ends and the child exits, so it
+ * cannot keep writing after the job's claim is superseded (audit D2-01). */
 async function extractInChild(archive: string, out: string, members: readonly string[], signal?: AbortSignal): Promise<void> {
   const script = fileURLToPath(new URL('./extract-child.ts', import.meta.url));
   const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', script, archive, out,
     Buffer.from(JSON.stringify(members)).toString('base64url')],
-    { cwd: out, env: { PATH: process.env.PATH ?? '/usr/bin:/bin' }, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
+    { cwd: out, env: { PATH: process.env.PATH ?? '/usr/bin:/bin' }, stdin: 'pipe', stdout: 'ignore', stderr: 'ignore' });
   const onAbort = () => child.kill();
   signal?.addEventListener('abort', onAbort, { once: true });
   try {
     const code = await child.exited;
     signal?.throwIfAborted();
     if (code !== 0) throw new SetupStop('archive_layout', `extracting ${basename(archive)} failed (exit ${code})`);
-  } finally { signal?.removeEventListener('abort', onAbort); }
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    try { child.stdin.end(); } catch { /* already closed */ }
+  }
 }
 /** Test seam: production extracts in a child process. */
 export const extractionOps: { extract: (archive: string, out: string, members: readonly string[], signal?: AbortSignal) => Promise<void> } = { extract: extractInChild };
@@ -132,8 +138,9 @@ export async function assembleLinuxEngine(engine: SetupEngine, archivePaths: Rea
   await mkdir(target, { recursive: true });
   for (const [archive, path] of archivePaths) {
     signal?.throwIfAborted();
-    const out = join(stagingDir, 'extract', basename(archive).replace(/\.tar\.gz$/, ''));
-    await rm(out, { recursive: true, force: true });
+    // A folder of this extraction's own: no other job's extractor, even one still ending, resolves a path in it
+    // (audit D2-01). The whole extract folder is cleared with the staging it belongs to.
+    const out = join(stagingDir, 'extract', `${basename(archive).replace(/\.tar\.gz$/, '')}-${randomUUID()}`);
     await mkdir(out, { recursive: true });
     const members = LINUX_ARCHIVE_MEMBERS.filter(member => member.archive === archive).map(member => member.member);
     // Bun 1.4.2's Bun.Archive cannot read from a Bun.file (ReadError on Linux and Windows); it takes the bytes, so each
@@ -152,7 +159,7 @@ export async function assembleLinuxEngine(engine: SetupEngine, archivePaths: Rea
         await rename(source, join(target, member.name));
       }
     }
-    await rm(out, { recursive: true, force: true });
+    await rm(out, { recursive: true, force: true, maxRetries: 5 });
   }
   // ggml loads every libggml-*.so it finds beside it: the directory must hold exactly the pinned names.
   const names = (await readdir(target)).sort(), pinned = engine.files.map(file => basename(file.path)).sort();

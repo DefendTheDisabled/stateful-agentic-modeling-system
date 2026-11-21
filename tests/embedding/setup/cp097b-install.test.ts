@@ -4,6 +4,7 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { deflateRawSync } from 'node:zlib';
 import { verifyModelArtifacts, type ModelArtifact } from '../../../src/core/model-artifacts.js';
 import type { SetupOption } from '../../../src/embedding/setup/catalog.js';
@@ -484,5 +485,27 @@ describe('Audit round 2 fixes: terminal records, cancel, decisions, admission', 
     const h = harness(), cold = join(h.M, 'not-yet'), controller = new AbortController(); controller.abort();
     await expect(startInstall(h.request({ modelsRoot: cold }), controller.signal)).rejects.toThrow();
     expect(existsSync(cold)).toBe(false);
+  });
+});
+describe('Final delta audit: the Linux extractor cannot outlive its job (D2-01)', () => {
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; } };
+  test('killing the parent ends the extractor it started; while the parent lives, the extractor runs', async () => {
+    const fixture = new URL('../../fixtures/cp097b/extract-parent.ts', import.meta.url);
+    const parent = Bun.spawn([process.execPath, '--no-env-file', '--no-install', fileURLToPath(fixture)],
+      { cwd: mkdtempSync(join(process.env.TEMP ?? '/tmp', 'cp097b-extract-parent-')), stdout: 'pipe', stderr: 'pipe', env: { PATH: process.env.PATH ?? '' } });
+    const reader = parent.stdout.getReader();
+    let text = '';
+    while (!/\d+\s*\n/.test(text)) { const { value, done } = await reader.read(); if (done) break; text += new TextDecoder().decode(value); }
+    const child = Number(text.trim());
+    expect(child).toBeGreaterThan(0);
+    await Bun.sleep(1500);
+    expect(alive(child)).toBe(true); // control: the extractor is held by its live parent, not exiting on its own
+    parent.kill(9);
+    await parent.exited;
+    const deadline = Date.now() + 5000;
+    while (alive(child) && Date.now() < deadline) await Bun.sleep(100);
+    const stillAlive = alive(child);
+    if (stillAlive) process.kill(child);
+    expect(stillAlive).toBe(false);
   });
 });

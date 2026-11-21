@@ -302,7 +302,7 @@ export function cancelText(ctx: SetupContext, job: string | undefined): string {
   const r = roots(ctx);
   if (!job) return 'cancel needs job: the job id that install or check reported.';
   const running = r.modelsRoot === '(invalid)' ? undefined : runningJob(r.modelsRoot);
-  if (running?.id === job && running.late) return `Too late to cancel job ${job}: every file is already placed in the model folder; it is finishing and will report installed.`;
+  if (running?.id === job && running.late) return `Too late to cancel job ${job}: every file is already placed in the model folder; it is finishing its receipt and cleanup, and check shows its result.`;
   const cancelled = r.modelsRoot === '(invalid)' ? null : cancelJob(r.modelsRoot, job);
   return cancelled ? `Cancelling job ${job}; its partial downloads are kept for resuming, and files already placed stay. check shows it as cancelled once its writes and child processes stop.`
     : 'no matching job: no running setup job in this service has that id.';

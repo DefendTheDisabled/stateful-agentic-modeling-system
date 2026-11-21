@@ -94,6 +94,13 @@ describe('T-PLAN-1 floors and capacities', () => {
     expect(planned.requiredFreeBytes).toBe(full + 1024 ** 3);
     const reclaimed = option(buildPlan(machine({ ...base, staged: new Map([['qwen3-8b-cuda:reclaim', 300_000_000]]) }), layers({ platform: 'linux' })), 'qwen3-8b-cuda');
     expect(reclaimed.requiredFreeBytes).toBe(full - 300_000_000 + 1024 ** 3);
+    // When the model phase is the peak, the cleared staging is free there too (final delta audit, R2-02).
+    const gguf = linux.models[0]!.artifact;
+    const withModel = files.map(f => f.path === gguf.path ? { ...f, state: 'missing' as const } : f);
+    const both = new Map([['qwen3-8b-cuda', { state: 'incomplete', files: withModel, missingBytes: gguf.bytes }]]) as PlanMachine['installed'];
+    const peak = option(buildPlan(machine({ ...base, installed: both, staged: new Map([['qwen3-8b-cuda:reclaim', 300_000_000]]) }), layers({ platform: 'linux' })), 'qwen3-8b-cuda');
+    expect(gguf.bytes).toBeGreaterThan(full);
+    expect(peak.requiredFreeBytes).toBe(gguf.bytes - 300_000_000 + 1024 ** 3);
   });
   test('only kept bytes earn credit: a completed file at exactly its pin, a partial no larger than it (delta audit, R2-02)', async () => {
     const { stagedCredit } = await import('../../../src/embedding/setup/catalog.js');
