@@ -1,13 +1,34 @@
 /** CP-stm-097 B §5.8: SAMS model setup in the foreground, without the OpenCode service.
  *   bun <SAMS package>/src/cli/model-setup.ts check [<option>] | install <option> [--from <folder>] | status
  *     [--models-root <absolute path>] [--runtime-root <absolute path>]
- * It runs the same module, claims and job records as the sams_model_setup tool. It cannot see the service's
- * configuration, so outcomes are provision-only; sams_status reports the service's model folder and broker root to match. */
-import { dirname, isAbsolute, resolve } from 'node:path';
+ * It runs the same module, claims and job records as the sams_model_setup tool. Its outcomes use the SAMS settings
+ * this shell resolves, read as the service reads them and writing nothing; a service started with another environment
+ * reads its own, so inside OpenCode the tool's check is authoritative. sams_status reports the service's model folder
+ * and broker root to match. */
+import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveConfig } from '../plugin/config.js';
+import type { EmbeddingConfigLayers } from '../embedding/setup/plan.js';
 import { checkText, installJob, jobResultText, setupRoots, type SetupContext } from '../embedding/setup/tool.js';
 import { inspectOption, setupOptions } from '../embedding/setup/catalog.js';
 import { currentJobView, type JobHandle } from '../embedding/setup/install.js';
+
+/** The embedding-selection layers this shell's environment resolves: the home sams.json (and OPENCODE_CONFIG_DIR's),
+ * read with persist:false, so nothing is created or backfilled. The first run's guidance needs real outcomes and a
+ * recommendation (release K-03 made this command the first step); null if the settings cannot be read. No project
+ * layer: the path given names no folder. */
+export function shellLayers(environment: NodeJS.ProcessEnv = process.env): EmbeddingConfigLayers | null {
+  const embeddingLayers: { value?: EmbeddingConfigLayers } = {};
+  try {
+    resolveConfig(join(tmpdir(), `sams-model-setup-no-project-${randomUUID()}`), environment,
+      { persist: false, sources: [], ignoredKeys: [], embeddingLayers });
+  } catch { return null; }
+  return embeddingLayers.value ?? null;
+}
+export const SHELL_LAYERS_NOTE = 'These outcomes use the SAMS settings this shell resolves; the OpenCode service reads its own, '
+  + 'so inside OpenCode sams_model_setup check is authoritative.';
 
 const USAGE = 'usage: model-setup.ts check [<option>] | install <option> [--from <folder>] | status [--models-root <path>] [--runtime-root <path>]';
 function parse(argv: readonly string[]) {
@@ -42,6 +63,7 @@ export async function main(argv: readonly string[], print: (text: string) => voi
   try { parsed = parse(argv); } catch (error) { print((error as Error).message); return 2; }
   const { command, option, flags } = parsed;
   const ctx: SetupContext = { platform: process.platform, arch: process.arch, environment: process.env,
+    layers: () => shellLayers(process.env), layersNote: SHELL_LAYERS_NOTE,
     ...(flags['models-root'] ? { modelsRoot: flags['models-root'] } : {}), ...(flags['runtime-root'] ? { runtimeRoot: flags['runtime-root'] } : {}) };
   if (command === 'check') { print(await checkText(ctx, option) + (option ? '' : firstRunText())); return 0; }
   if (command === 'status') {

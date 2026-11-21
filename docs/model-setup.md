@@ -1,6 +1,6 @@
 # SAMS model setup
 <!-- Author: Partner-Opus 2026-11-20T15:18-06:00 - CP-stm-097 Part B operator guide. -->
-<!-- Edited by: Partner-Opus 2026-11-20T19:40-06:00 - first-run order and project roots (release K-03); Linux extraction child. -->
+<!-- Edited by: Partner-Opus 2026-11-20T21:05-06:00 - command-line outcomes from the shell's settings (fresh-install finding). -->
 
 SAMS's semantic search needs an embedding model on the computer; keyword search works without one. Model setup reads
 the computer, lists the options it can use, and installs the one the user chooses. It never runs by itself: an agent
@@ -11,8 +11,9 @@ runs it with the user, or an operator runs the command line.
 - **Command line, without the service:** `bun <SAMS package>/src/cli/model-setup.ts check [<option>] | install <option> [--from <folder>] | status`.
   It prints the model folder and broker runtime folder it resolved from its own environment; pass `--models-root` and
   `--runtime-root` to match the service's (`sams_status` reports them under `embedding_service.model_setup`). It uses
-  the same claims and job records as the tool. It cannot see the service's configuration, so its outcomes are
-  "provision-only".
+  the same claims and job records as the tool. Its outcomes and recommendation use the SAMS settings its own shell
+  resolves (the home `sams.json`, read without creating or changing it); a service started with a different
+  environment reads its own, so inside OpenCode the tool's `check` is authoritative.
 
 **First run.** With no SAMS entry in the OpenCode config, or no `projectRoots`, SAMS is off and the tool does not
 exist, so a new installation starts with the command line, run from the clone after `bun install --frozen-lockfile`.

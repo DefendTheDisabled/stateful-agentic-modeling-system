@@ -17,8 +17,11 @@ export interface SetupContext {
   readonly environment: NodeJS.ProcessEnv;
   /** Explicit roots (the CLI's --models-root/--runtime-root, or tests); otherwise the service's resolution. */
   readonly modelsRoot?: string; readonly runtimeRoot?: string;
-  /** The service's configuration layers; absent in the CLI, whose outcomes are provision-only. */
-  readonly layers?: () => EmbeddingConfigLayers;
+  /** The configuration layers outcomes are computed from: the service's own, or the CLI's shell resolution (layersNote
+   * then says so). Without them outcomes are provision-only. */
+  readonly layers?: () => EmbeddingConfigLayers | null;
+  /** Printed after the selection line when the layers are not the service's own (the CLI). */
+  readonly layersNote?: string;
   readonly probe?: ProbeRunner;
   readonly which?: (name: string, path: string) => string | null;
   readonly nowMs?: () => number;
@@ -138,7 +141,7 @@ function licences(option: SetupOption): string {
 function editText(option: PlannedOption): string {
   return option.edits.map(e => e.value === undefined ? `remove ${e.key} from ${e.file}` : `set ${e.key} to "${e.value}" in ${e.file}`).join('; ');
 }
-export function renderPlan(plan: SetupPlan, detail?: SetupOptionId, job?: string): string {
+export function renderPlan(plan: SetupPlan, detail?: SetupOptionId, job?: string, layersNote?: string): string {
   const m = plan.machine, lines: string[] = [];
   lines.push(`SAMS model setup — ${m.platform} ${m.arch}`);
   lines.push(`Model folder (M): ${m.modelsRoot}`);
@@ -155,6 +158,7 @@ export function renderPlan(plan: SetupPlan, detail?: SetupOptionId, job?: string
   if (plan.current) lines.push(`Selection now: ${plan.current.mode === 'cpu_only' ? 'processor mode' : plan.current.gpuSpace}`
     + ` (mode key ${plan.current.modeKey} from ${plan.current.modeSource}, file ${plan.current.modeFile}${plan.current.spaceExplicit ? `; embedding_gpu_space set in ${plan.current.spaceFile}` : ''})`);
   else lines.push('Selection now: not computed (the CLI cannot see the service\'s configuration; outcomes are provision-only).');
+  if (plan.current && layersNote) lines.push(layersNote);
   lines.push(`Free disk: ${m.freeBytes === null ? 'unknown' : gb(m.freeBytes)}`);
   if (job) lines.push(job);
   if (m.installRefusal) lines.push(`Install refused here (${m.installRefusal.cause}): ${m.installRefusal.action}`);
@@ -212,7 +216,7 @@ async function jobLine(modelsRoot: string): Promise<string | undefined> {
 export async function checkText(ctx: SetupContext, option?: string): Promise<string> {
   if (option !== undefined && !isSetupOptionId(option)) return `Unknown option "${option}". Run check without an option to list this computer's options.`;
   const plan = await planFor(ctx);
-  return renderPlan(plan, option as SetupOptionId | undefined, plan.machine.modelsRoot !== '(invalid)' ? await jobLine(plan.machine.modelsRoot) : undefined)
+  return renderPlan(plan, option as SetupOptionId | undefined, plan.machine.modelsRoot !== '(invalid)' ? await jobLine(plan.machine.modelsRoot) : undefined, ctx.layersNote)
     + (option === undefined && ctx.projectRoots ? projectRootsText(ctx.projectRoots) : '');
 }
 

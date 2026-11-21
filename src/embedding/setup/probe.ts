@@ -13,9 +13,17 @@ export interface NvidiaCard {
 export type NvidiaRead = readonly NvidiaCard[] | null;
 
 /** The child environment carries only what locating and running the tool needs: never proxy or credential variables. */
-function probeEnvironment(environment: NodeJS.ProcessEnv, platform: string): Record<string, string> {
-  const keep = platform === 'win32' ? ['PATH', 'Path', 'SystemRoot', 'SYSTEMROOT', 'WINDIR', 'windir'] : ['PATH', 'LANG'];
-  return Object.fromEntries(keep.filter(key => environment[key]).map(key => [key, environment[key]!]));
+// Windows nvidia-smi fails ("Failed to initialize NVML: Unknown Error") without ProgramFiles/ProgramW6432, which it
+// uses to find NVML (measured on this build's target, driver 610.88). Windows names match case-insensitively, once each.
+export function probeEnvironment(environment: NodeJS.ProcessEnv, platform: string): Record<string, string> {
+  if (platform !== 'win32') return Object.fromEntries(['PATH', 'LANG'].filter(key => environment[key]).map(key => [key, environment[key]!]));
+  const names = Object.keys(environment);
+  const out: Record<string, string> = {};
+  for (const wanted of ['PATH', 'SystemRoot', 'WINDIR', 'SystemDrive', 'ProgramFiles', 'ProgramW6432']) {
+    const key = names.find(name => name.toLowerCase() === wanted.toLowerCase() && environment[name]);
+    if (key) out[wanted] = environment[key]!;
+  }
+  return out;
 }
 export function parseNvidiaSmi(text: string): NvidiaRead {
   const cards: NvidiaCard[] = [];

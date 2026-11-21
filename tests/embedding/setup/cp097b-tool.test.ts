@@ -328,3 +328,37 @@ describe('Release K-03: first-run entry and project roots, printed rather than w
     expect(await checkText(context({ projectRoots: { include: undefined, exclude: undefined } }))).toContain('projectRoots none; projectRootsExclude none.');
   });
 });
+
+describe('Windows fresh-install findings (T-E2E-3/4)', () => {
+  const smi = '0, NVIDIA GeForce RTX 5060 Ti, 16311, 610.88, 12.0\r\n';
+  test('nvidia-smi gets the variables NVML needs on Windows, once each, and no proxy or credential variable', async () => {
+    const { readNvidia } = await import('../../../src/embedding/setup/probe.js');
+    let env: Record<string, string> | undefined;
+    const read = await readNvidia({ platform: 'win32', which: () => 'C:\\Windows\\system32\\nvidia-smi.exe',
+      environment: { Path: 'C:\\Windows\\system32', SYSTEMROOT: 'C:\\Windows', windir: 'C:\\Windows', SystemDrive: 'C:',
+        ProgramFiles: 'C:\\Program Files', ProgramW6432: 'C:\\Program Files', HTTPS_PROXY: 'http://u:p@proxy', USERPROFILE: 'C:\\Users\\u' },
+      probe: async (_exe, _args, options) => { env = options.env as Record<string, string>; return { exitCode: 0, text: smi, overflow: false, timedOut: false, aborted: false }; } });
+    expect(Object.keys(env!).sort()).toEqual(['PATH', 'ProgramFiles', 'ProgramW6432', 'SystemDrive', 'SystemRoot', 'WINDIR']);
+    expect(env!.PATH).toBe('C:\\Windows\\system32');
+    expect(read?.[0]).toMatchObject({ name: 'NVIDIA GeForce RTX 5060 Ti', totalMiB: 16311, driverMajor: 610, computeCapability: 12 });
+  });
+  test('the command line computes outcomes from the settings its shell resolves, writes nothing, and says whose they are', async () => {
+    const { shellLayers, SHELL_LAYERS_NOTE } = await import('../../../src/cli/model-setup.js');
+    const xdg = join(base, `xdg-${n++}`);
+    mkdirSync(xdg, { recursive: true });
+    const layers = shellLayers({ XDG_CONFIG_HOME: xdg });
+    expect(layers).not.toBeNull();
+    expect(layers!.globalPath.toLowerCase()).toBe(join(xdg, 'opencode', 'sams.json').toLowerCase());
+    expect(readdirSync(xdg)).toEqual([]); // persist:false: no sams.json is created or backfilled
+    const ctx = context({ layers: () => layers, layersNote: SHELL_LAYERS_NOTE, which: () => 'C:\\Windows\\system32\\nvidia-smi.exe',
+      probe: async () => ({ exitCode: 0, text: smi, overflow: false, timedOut: false, aborted: false }) });
+    const text = await checkText(ctx);
+    expect(text).toContain(SHELL_LAYERS_NOTE);
+    expect(text).not.toContain('provision-only');
+    expect(text).toMatch(/Recommendation: qwen3-8b-cuda/);
+    // A setting in the shell's home file is honoured, as the service would honour it.
+    mkdirSync(join(xdg, 'opencode'), { recursive: true });
+    writeFileSync(join(xdg, 'opencode', 'sams.json'), JSON.stringify({ embedding_mode: 'cpu_only' }));
+    expect(shellLayers({ XDG_CONFIG_HOME: xdg })!.global).toMatchObject({ embedding_mode: 'cpu_only' });
+  });
+});
