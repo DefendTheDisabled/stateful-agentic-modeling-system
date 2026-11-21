@@ -197,3 +197,75 @@ export function modelArtifactReceiptPath(root: string, manifest: string = QWEN3_
   return join(root, dirname(llamaModelArtifacts(manifest)[0]!.path),
     provider === 'llamacpp-vulkan' ? 'sams-artifact-receipt-vulkan.json' : 'sams-artifact-receipt.json');
 }
+
+/* CP-stm-097 Part B: supply pins for explicit model setup. Pure data; setup reads them, the service does not. */
+
+/** Archived CP-stm-108:151 Gate 1 asset manifest; the 4B and 0.6B revisions are above. */
+export const QWEN3_8B_REVISION = '69d0e58a13e463cd99a9b83e3f5fee7c10265fab';
+const QWEN3_REVISIONS: Readonly<Record<string, string>> = Object.freeze({
+  [QWEN3_8B_GGUF.sha256]: QWEN3_8B_REVISION, [QWEN3_4B_GGUF.sha256]: QWEN3_4B_REVISION, [QWEN3_06B_GGUF.sha256]: QWEN3_06B_REVISION,
+});
+/** nomic-embed-text-v1.5 at a fixed revision (re-hashed from this computer's M, 2026-11-20). Paths are relative to M. */
+export const NOMIC_REPOSITORY = 'nomic-ai/nomic-embed-text-v1.5';
+export const NOMIC_REVISION = 'e9b6763023c676ca8431644204f50c2b100d9aab';
+export const NOMIC_ARTIFACTS: readonly ModelArtifact[] = Object.freeze(([
+  ['config.json', 2_538, '9ab00bd92cee80a569f708140b7b6c1661a65891ff3765b1519e181ba2f2c92b'],
+  ['tokenizer.json', 711_396, 'd241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66'],
+  ['tokenizer_config.json', 1_191, 'd7e0000bcc80134debd2222220427e6bf5fa20a669f40a0d0d1409cc18e0a9bc'],
+  ['onnx/model_quantized.onnx', 137_296_292, 'b4342336debaea79de872370664b0aaeb67dea4605513d00ee236ea871a81f27'],
+  ['onnx/model_fp16.onnx', 273_859_028, 'cf5b5a86edb00f895561803cfc04729090a958340b8ca2ad76c143f565f6bb04'],
+] as const).map(([file, bytes, sha256]) => Object.freeze({ path: `${NOMIC_REPOSITORY}/${file}`, bytes, sha256 })));
+
+/** Linux engine archives (GitHub release API digests, 2026-11-20). */
+export const LLAMA_CPP_ARCHIVES_LINUX: readonly ModelArtifact[] = Object.freeze([
+  Object.freeze({ path: 'llama-b11811-bin-ubuntu-cuda-13.4-x64.tar.gz', bytes: 158_780_906,
+    sha256: 'b3aced976c391c6e52a46ad5b0636ae3a9dc426784e072974e157d0155cd4d65' }),
+  Object.freeze({ path: 'cudart-llama-b11811-bin-ubuntu-cuda-13.4-x64.tar.gz', bytes: 440_245_170,
+    sha256: '6935b72edaa0319f97e77dc808fdddea790e07fcbb1b748235a9275857dc623e' }),
+]);
+/** Archive members for the 36 pinned Linux names (retained inventory evidence/cp097/b11811-linux-supply/
+ * inventory-b11811-ubuntu-cuda.txt). Links are relative and their chains end at a pinned regular file. */
+export interface LinuxArchiveMember { readonly archive: string; readonly member: string; readonly name: string; readonly link?: string }
+const LINUX_MAIN = 'llama-b11811', LINUX_RUNTIME = 'cudart-llama-b11811-bin-ubuntu-cuda-13.4-x64';
+const LINUX_LINKS: Readonly<Record<string, string>> = Object.freeze({
+  'libggml-base.so': 'libggml-base.so.0', 'libggml-base.so.0': 'libggml-base.so.0.27.0',
+  'libggml.so': 'libggml.so.0', 'libggml.so.0': 'libggml.so.0.27.0',
+  'libllama-common.so': 'libllama-common.so.0', 'libllama-common.so.0': 'libllama-common.so.0.7.0',
+  'libllama.so': 'libllama.so.0', 'libllama.so.0': 'libllama.so.0.7.0',
+  'libmtmd.so': 'libmtmd.so.0', 'libmtmd.so.0': 'libmtmd.so.0.7.0',
+});
+const LINUX_RUNTIME_NAMES = new Set(['libcublas.so.13', 'libcublasLt.so.13', 'libcudart.so.13']);
+export const LINUX_ARCHIVE_MEMBERS: readonly LinuxArchiveMember[] = Object.freeze(LINUX_FILES.map(([name]) => {
+  const runtime = LINUX_RUNTIME_NAMES.has(name);
+  return Object.freeze({ archive: LLAMA_CPP_ARCHIVES_LINUX[runtime ? 1 : 0]!.path,
+    member: `${runtime ? LINUX_RUNTIME : LINUX_MAIN}/${name}`, name,
+    ...(Object.hasOwn(LINUX_LINKS, name) ? { link: LINUX_LINKS[name] } : {}) });
+}));
+
+/** Upstream sources. The pinned digest, not the host, authenticates the bytes. */
+export function llamaCppReleaseUrl(archive: string): string {
+  return `https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_CPP_BUILD.tag}/${archive}`;
+}
+export function huggingFaceUrl(repository: string, revision: string, file: string): string {
+  return `https://huggingface.co/${repository}/resolve/${revision}/${file}`;
+}
+/** The published URL of a pinned model file (a Qwen GGUF or a nomic file); null for anything else. */
+export function modelFileUrl(artifact: ModelArtifact): string | null {
+  const revision = QWEN3_REVISIONS[artifact.sha256];
+  if (revision) {
+    const [owner, repository, ...file] = artifact.path.split('/');
+    return huggingFaceUrl(`${owner}/${repository}`, revision, file.join('/'));
+  }
+  if (NOMIC_ARTIFACTS.some(file => file.path === artifact.path && file.sha256 === artifact.sha256)) {
+    return huggingFaceUrl(NOMIC_REPOSITORY, NOMIC_REVISION, artifact.path.slice(NOMIC_REPOSITORY.length + 1));
+  }
+  return null;
+}
+
+/** b11811's CUDA 13.4 builds compile ggml's default list without a native build: 75-virtual 80-virtual 86-real
+ * 89-real 90-virtual 120a-real 121a-real (ggml/src/ggml-cuda/CMakeLists.txt:40-67, llama.cpp dfeea520). Below 7.5
+ * there is no code; cards without real code depend on PTX, which NVIDIA says needs a driver of the toolkit's branch. */
+export const LLAMA_CPP_CUDA_FLOORS = Object.freeze({
+  minComputeCapability: 7.5, minDriver: 580, ptxDriver: 615,
+  compiledCapabilities: Object.freeze([8.6, 8.9, 12.0, 12.1]),
+});

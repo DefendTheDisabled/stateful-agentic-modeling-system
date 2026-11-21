@@ -8,7 +8,7 @@ import { samsDebug } from './debug.js';
 import { QWEN3_8B_ARTIFACTS, modelArtifactReceiptPath, type ModelArtifact } from './model-artifact-data.js';
 export * from './model-artifact-data.js';
 
-interface ArtifactStamp extends ModelArtifact { readonly mtimeNs: string }
+export interface ArtifactStamp extends ModelArtifact { readonly mtimeNs: string }
 export interface ModelArtifactReceipt { readonly version: 1; readonly files: readonly ArtifactStamp[] }
 export type ArtifactVerification = {
   readonly ok: true; readonly receipt: ModelArtifactReceipt; readonly rehashed: number;
@@ -75,18 +75,7 @@ async function checkModelArtifacts(root: string, options: ArtifactVerificationOp
   }
   const receipt: ModelArtifactReceipt = { version: 1, files };
   if (full || rehashed || prior?.files.length !== files.length) {
-    const temporary = `${receiptPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    try {
-      await writeFile(temporary, JSON.stringify(receipt) + '\n', { flag: 'wx' });
-      await rename(temporary, receiptPath);
-    } catch {
-      await unlink(temporary).catch(() => {});
-      if (!warnedReceiptWrites.has(receiptPath)) {
-        warnedReceiptWrites.add(receiptPath);
-        samsDebug.warn('model-artifacts', 'Verified artifacts have no new receipt; later starts will rehash', { reason: 'receipt_unwritable' });
-      }
-      return { ok: true, receipt, rehashed, receiptPersisted: false };
-    }
+    if (!await writeModelArtifactReceipt(receiptPath, files)) return { ok: true, receipt, rehashed, receiptPersisted: false };
   }
   return { ok: true, receipt, rehashed, receiptPersisted: true };
 }
@@ -115,6 +104,24 @@ export async function bundleDirectoryHoldsOnlyPinned(root: string, artifacts: re
     }
     return true;
   } catch { return false; }
+}
+
+/** The one receipt writer (CP-stm-097 B factors it out for setup): temporary file, then an atomic rename.
+ * Callers pass stamps from their own verification of the same files; a failure warns once and returns false. */
+export async function writeModelArtifactReceipt(receiptPath: string, stamps: readonly ArtifactStamp[]): Promise<boolean> {
+  const temporary = `${receiptPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, JSON.stringify({ version: 1, files: stamps } satisfies ModelArtifactReceipt) + '\n', { flag: 'wx' });
+    await rename(temporary, receiptPath);
+    return true;
+  } catch {
+    await unlink(temporary).catch(() => {});
+    if (!warnedReceiptWrites.has(receiptPath)) {
+      warnedReceiptWrites.add(receiptPath);
+      samsDebug.warn('model-artifacts', 'Verified artifacts have no new receipt; later starts will rehash', { reason: 'receipt_unwritable' });
+    }
+    return false;
+  }
 }
 
 /** CP-stm-121: check only the bytes a model-free device probe executes. Never publish a

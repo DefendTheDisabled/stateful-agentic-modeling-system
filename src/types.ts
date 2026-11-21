@@ -1872,6 +1872,9 @@ export interface ProjectStatusReport {
     models?: string[];
     /** CP-stm-121: immutable running default, latest check and next-start qualification (Linux only). */
     default_selection?: string;
+    /** CP-stm-097 B §5.10: the model folder, the option this activation's selection needs with its files' states, and
+     * the newest setup job; metadata only, local reports on the v2 host. */
+    model_setup?: import('./embedding/setup/status.js').ModelSetupStatus | { readonly error: string };
   };
   /** CP-stm-106: project data, compared with this process's actually observed space, if any. */
   vector_provenance?: Record<string, unknown>;

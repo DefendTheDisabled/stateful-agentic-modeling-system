@@ -63,6 +63,7 @@ import { parseExecutionProvider, type ExecutionProvider } from '../embedding/bro
 import { resolveEmbeddingMode, platformDefaultEmbeddingMode, shouldReadGpuFacts, type EmbeddingModeResolution } from '../embedding/mode.js';
 import { resolveEmbeddingSpaceSelectionDetail, DEFAULT_EMBEDDING_GPU_SPACE } from '../embedding/space-selection.js';
 import { defaultEmbeddingSelection, readDefaultSelectionFacts, type DefaultSelectionSnapshot } from '../embedding/default-selection.js';
+import type { EmbeddingConfigLayers } from '../embedding/setup/plan.js';
 
 // ─── SamsConfig Interface ────────────────────────────────────
 
@@ -742,6 +743,8 @@ export const HOME_PATH_CONFIG_KEYS = ['federation_root', 'backup_path', 'file_in
 
 export interface ConfigResolveOptions {
   persist?: boolean; sources?: ConfigSource[]; homeOnlyPaths?: boolean; ignoredKeys?: string[];
+  /** CP-stm-097 B: receives the embedding-selection layers this resolution used, for model setup's outcome preview. */
+  embeddingLayers?: { value?: EmbeddingConfigLayers };
 }
 
 export function resolveConfig(
@@ -877,6 +880,7 @@ export function resolveConfigDetailed(
 
   const modeLayers = { global: globalOverrides, custom: customLayer,
     project: projectOverrides, brokerEnabled: config.embedding_broker_enabled, platform };
+  if (options.embeddingLayers) options.embeddingLayers.value = Object.freeze({ ...modeLayers, globalPath, customPath });
   const initialMode = resolveEmbeddingMode(modeLayers);
   const facts = shouldReadGpuFacts(platform, initialMode)
     ? readDefaultSelectionFacts(platform, { environment }) : undefined;
