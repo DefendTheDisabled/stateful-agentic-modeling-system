@@ -1,11 +1,11 @@
 import type { Context, ToolInfo } from '@sams/opencode-v2';
 import type { ToolDefinition, ToolContext } from '@opencode-ai/plugin';
 import { z } from 'zod';
-import { createOpenCodeTools, type SessionOperations } from '../../plugin/tools.js';
+import { createOpenCodeTools, type ModelSetupHost, type SessionOperations } from '../../plugin/tools.js';
 import type { SAMSPluginState } from '../../plugin/index.js';
 import type { ObservationHost } from '../../plugin/search-observations.js';
 import type { Activation } from './activation.js';
-import { maintenanceAsk } from './permission.js';
+import { toolAsk } from './permission.js';
 import { sessionOperations } from './session-tools.js';
 import { sessionDatabase } from './session-db.js';
 import { observationHost } from './observations.js';
@@ -39,7 +39,7 @@ export async function adaptTools(context: Context, activation: Activation, defin
                 sessionID: call.sessionID, agent: call.agent, messageID: call.messageID, id: call.id, signal,
                 abort: signal, directory: context.location.directory, worktree: context.location.directory,
                 metadata: update => { void call.progress(update).catch(() => {}); },
-                ask: maintenanceAsk(context, call, signal),
+                ask: toolAsk(context, call, signal),
               };
               const text = await definition.execute(input as Parameters<ToolDefinition['execute']>[0], normalized);
               // Disposal drains admitted work: do not misreport a committed write as
@@ -64,7 +64,7 @@ export async function adaptTools(context: Context, activation: Activation, defin
 
 export async function registerTools(context: Context, activation: Activation, state: SAMSPluginState,
   environment: NodeJS.ProcessEnv = process.env, statusHostView?: StatusHostView,
-  suppliedBulk?: ReturnType<typeof sessionDatabase>): Promise<void> {
+  suppliedBulk?: ReturnType<typeof sessionDatabase>, modelSetup?: ModelSetupHost): Promise<void> {
   const bulk = suppliedBulk ?? sessionDatabase(context.app.channel, environment);
   if (!suppliedBulk) activation.own('session-bulk-reader', () => bulk.close());
   await adaptTools(context, activation, createOpenCodeTools({
@@ -83,5 +83,6 @@ export async function registerTools(context: Context, activation: Activation, st
     },
     // CP-stm-126 C2 (ledger C10/C11): per-session S9 read of an assessed session's replies; never the bulk handle.
     hostSessionReader: servedModelReader(context.session),
+    ...(modelSetup ? { modelSetup } : {}),
   }));
 }

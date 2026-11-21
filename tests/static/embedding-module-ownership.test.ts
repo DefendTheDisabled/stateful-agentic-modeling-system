@@ -466,6 +466,8 @@ const FROZEN_TOOL_NAMES = [
   'sams_assessment',
   // CP-stm-128 C9 adds the read-only tool that follows recorded links, for every agent, under its own authority.
   'sams_links',
+  // CP-stm-097 B adds explicit embedding-model setup (registered only with the v2 setup host), under its own authority.
+  'sams_model_setup',
   // SAMS release item M (K-11) adds the state-manager-only fresh-adoption tool, under the release plan's authority.
   'sams_adopt',
 ] as const;

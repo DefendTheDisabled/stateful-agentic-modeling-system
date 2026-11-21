@@ -317,8 +317,10 @@ test.skipIf(process.platform !== 'win32')('8B refused or too big: computer-wide 
   expect(report.anomalies).toContain('Qwen3-8B embedding service cannot fit on this GPU (lead agent: see embedding_service.models)');
   resetSpaceHealthForTests(); setSpaceUnservable(Q.spaceId, 'model_setup_refused', { cause: 'artifact', totalMiB: null, needMiB: null });
   report = await status(db, { provider: nomic() });
-  expect(report.embedding_service.models[0]).toContain('The Qwen3-8B embedding service refused to start: its model file differs from its record. Retrying will not fix it; SAMS tries again only after OpenCode restarts or a model file is replaced.');
-  expect(report.embedding_service.models[0]).toContain('Otherwise tell the user this cause (do not edit model files or SAMS configuration)');
+  // CP-stm-097 B §8.2: missing or different files point to model setup, not to a SAMS observation.
+  expect(report.embedding_service.models[0]).toContain("The Qwen3-8B embedding service refused to start: its model or engine files are missing or differ from SAMS's pinned files, or its engine folder holds another entry. Keyword search continues.");
+  expect(report.embedding_service.models[0]).toContain('Run sams_model_setup with check and discuss installing this model with the user; if check reports different files at a pinned path, or another entry in the engine folder, the user decides whether to move them aside.');
+  expect(report.embedding_service.models[0]).not.toContain('Lead agent:');
   // Without a recorded cause (a refusal from before stream A carried one) the text names none.
   resetSpaceHealthForTests(); setSpaceUnservable(Q.spaceId, 'model_setup_refused');
   report = await status(db, { provider: nomic() });

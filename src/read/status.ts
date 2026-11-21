@@ -50,6 +50,8 @@ export interface StatusDeps {
   sessionPipeline?: SessionPipelineState;
   /** CP-stm-104: the host's stored sessions, read by the console's SAMS check funnel; absent → funnel unknown. */
   sessionDb?: Database | null;
+  /** CP-stm-097 B: present on the v2 host, which registers sams_model_setup; enables embedding_service.model_setup. */
+  modelSetup?: { readonly environment: NodeJS.ProcessEnv };
   /** Native host-store reads for the console only; never used by v1 session consumers. */
   funnelHost?: import('../console/funnel.js').FunnelInput['funnelHost'];
   /** CP-stm-104: the console honours the resolved read-output budget and reports the repair_offers switch; CP-stm-119
@@ -644,6 +646,17 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
           : gpuStatusSetupAction(gpu, models ? { model: 'nomic', other: 'Qwen3-8B' } : {});
       }
       if (!report.embedding_service.available && !(health.available && configured)) anomalies.push(`Local embedding service unavailable: ${report.embedding_service.reason}`);
+      // CP-stm-097 B §5.10: on the v2 host, which registers sams_model_setup; loaded here, never at plugin start.
+      if (deps.modelSetup) {
+        const { modelSetupStatus } = await import('../embedding/setup/status.js');
+        report.embedding_service.model_setup = await modelSetupStatus({ platform: process.platform, arch: process.arch,
+          environment: deps.modelSetup.environment, mode: deps.resolvedConfig?.embedding_mode, gpuSpace: deps.resolvedConfig?.embedding_gpu_space,
+          // This activation's captured selection, never one refreshed at read time (audit R2-12).
+          ...(() => { const captured = deps.embeddingProvider.embeddingDefaultSelection
+              ?? (deps.resolvedConfig as { embedding_default_selection?: { selection: { launchSelection?: { provider?: 'llamacpp-cuda' | 'llamacpp-vulkan' } } } } | undefined)?.embedding_default_selection;
+            return { provider: captured?.selection.launchSelection?.provider, selectionCaptured: !!captured }; })(),
+          brokerEnabled: deps.resolvedConfig?.embedding_broker_enabled });
+      }
     }
     if (native) report.configuration = native.configuration;
     report.session_pipeline = native?.sessionPipeline ?? (deps.sessionPipeline ? {
