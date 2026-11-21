@@ -588,6 +588,12 @@ describe('CP-070: getState quarantine and the validation_findings_api plan', () 
 
   // ── validation_findings_api typed plan ──
 
+  /** rows_affected of the audit row a write returned (its write_audit_id is `wlog:<id>`). */
+  function auditedRows(writeAuditId: string | undefined): number | null {
+    const id = Number(String(writeAuditId).replace(/^wlog:/, ''));
+    return qDb.query<{ n: number | null }, [number]>('SELECT rows_affected AS n FROM tool_write_log WHERE id = ?').get(id)?.n ?? null;
+  }
+
   function insertFinding(entryIdSql: string, params: any[], findingId = 'VF-CP070-1') {
     return executeSamsSQL(qDb, qDb, {
       query: `INSERT INTO validation_findings_api (finding_id, entry_id, session_id, finding_type, severity, disposition)
@@ -623,12 +629,12 @@ describe('CP-070: getState quarantine and the validation_findings_api plan', () 
     ).get()!;
 
     const result = insertFinding('?', ['VF-OK', 'active-1', 'ses-cp070', 'factual_error', 'high', 'open']);
-    // row_count reflects the driver's `.changes`, which for a high-severity finding includes the
-    // trg_validation_confidence_reduce write into state_entries (and its own modified_at trigger).
-    // That is pre-existing ordinary-write behavior, unchanged by CP-070; the exactly-once contract
-    // is asserted structurally below.
-    expect(result.row_count).toBeGreaterThanOrEqual(1);
+    // row_count is the logical count: one finding, on every Bun. The confidence reduction's write into
+    // state_entries is not counted (Bun 1.3.14 and 1.4.2's driver count included it; Bun 1.4.4's gives 0
+    // for a view insert). The exactly-once contract is asserted structurally below.
+    expect(result.row_count).toBe(1);
     expect(result.write_audit_id).toMatch(/^wlog:/);
+    expect(auditedRows(result.write_audit_id)).toBe(1);
 
     expect(qDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM validation_findings').get()!.c).toBe(1);
     const after = qDb.query<{ confidence: number; version: number }, []>(
@@ -638,6 +644,40 @@ describe('CP-070: getState quarantine and the validation_findings_api plan', () 
     expect(after.confidence).toBeCloseTo(before.confidence * 0.5, 6);
     expect(after.version).toBe(before.version + 1);
   });
+
+  test('a low-severity finding counts one row in the result and the audit', () => {
+    const result = insertFinding('?', ['VF-LOW', 'active-1', 'ses-cp070', 'factual_error', 'low', 'open']);
+    expect(result.row_count).toBe(1);
+    expect(auditedRows(result.write_audit_id)).toBe(1);
+  });
+
+  test('an ignored duplicate finding counts zero rows', () => {
+    insertFinding('?', ['VF-DUP', 'active-1', 'ses-cp070', 'factual_error', 'low', 'open']);
+    const again = executeSamsSQL(qDb, qDb, {
+      query: `INSERT OR IGNORE INTO validation_findings_api (finding_id, entry_id, session_id, finding_type, severity, disposition)
+              VALUES (?, ?, ?, ?, ?, ?)`,
+      params: ['VF-DUP', 'active-1', 'ses-cp070', 'factual_error', 'low', 'open'],
+      mode: 'write',
+      write_tables: ['validation_findings_api'],
+      reason: 'CP-070 validation-view test',
+    });
+    expect(again.row_count).toBe(0);
+    expect(auditedRows(again.write_audit_id)).toBe(0);
+    expect(qDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM validation_findings').get()!.c).toBe(1);
+  });
+
+  // A finding ID can exceed JavaScript's exact integers (it is a signed 64-bit rowid), and at the largest
+  // rowid SQLite picks an unused one below it: counting rows by ID would miss the new finding in both cases.
+  for (const existing of ['9007199254740995', '9223372036854775807']) {
+    test(`a finding counts one row when an existing finding has ID ${existing}`, () => {
+      qDb.exec(`INSERT INTO validation_findings (id, finding_id, finding_type, severity, disposition)
+                VALUES (${existing}, 'VF-BIG', 'other', 'low', 'open')`);
+      const result = insertFinding('?', ['VF-AFTER-BIG', 'active-1', 'ses-cp070', 'factual_error', 'low', 'open']);
+      expect(result.row_count).toBe(1);
+      expect(auditedRows(result.write_audit_id)).toBe(1);
+      expect(qDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM validation_findings').get()!.c).toBe(2);
+    });
+  }
 
   test('a NULL entry_id is refused', () => {
     expect(() => insertFinding('NULL', ['VF-N', 'ses-cp070', 'factual_error', 'low', 'open']))
