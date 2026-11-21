@@ -2657,7 +2657,13 @@ function executeValidationFindingInsert(
     const before = readJournalImage(db, targetId);
     if (!before) throw new Error(`validation finding target ${plan.entryId} has no journal image`);
 
-    const result = db.prepare(request.query).run(...(request.params ?? []));
+    const lastFinding = db.query<{ id: number | null }, []>('SELECT MAX(id) AS id FROM validation_findings').get()?.id ?? 0;
+    db.prepare(request.query).run(...(request.params ?? []));
+    // The rows this INSERT added, counted in the table the trigger writes. The driver's `changes` cannot be
+    // used here: SQLite counts no rows for an INSERT on a view that an INSTEAD OF trigger carries out, and
+    // Bun 1.4.4 reports that count (earlier Buns reported a total_changes() difference, which also counts
+    // trigger side effects such as the confidence reduction).
+    const inserted = db.query<{ n: number }, [number]>('SELECT COUNT(*) AS n FROM validation_findings WHERE id > ?').get(lastFinding)!.n;
     const after = readJournalImage(db, targetId);
     if (!after) throw new Error(`validation finding target ${plan.entryId} has no journal image after the INSERT`);
     const finding = db.query<{ severity: string }, [bigint]>(
@@ -2676,11 +2682,11 @@ function executeValidationFindingInsert(
       sessionContext,
       'INSERT',
       'validation_findings_api',
-      result.changes,
+      inserted,
     );
     db.exec('COMMIT');
     inTransaction = false;
-    return { rows: [], columns: [], row_count: result.changes, write_audit_id: auditId };
+    return { rows: [], columns: [], row_count: inserted, write_audit_id: auditId };
   } catch (error) {
     if (inTransaction) {
       try { db.exec('ROLLBACK'); } catch { /* preserve the original error */ }
