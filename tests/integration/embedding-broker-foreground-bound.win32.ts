@@ -115,11 +115,12 @@ import { BrokerWorkerHost, type WorkerHostDiagnostic } from '../../src/embedding
 import { reconstructExpectedProfile } from '../fixtures/embedding-broker/client-process.js';
 import { MODEL_CACHE_AVAILABLE, stageModelCacheInto } from '../fixtures/embedding-broker/worker-fixture.js';
 import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../isolation/harness.js';
+import { privateParentPath } from '../fixtures/external-material.js';
 
 const IS_WINDOWS = process.platform === 'win32';
 const PACKAGE_ROOT = join(import.meta.dir, '..', '..');
 const SRC = join(PACKAGE_ROOT, 'src', 'embedding', 'broker');
-const RAW_ROOT = join(PACKAGE_ROOT, '..', 'Artifacts_Agents', 'evidence', 'cp063', 'stage-b', 'raw', 'b5');
+const RAW_ROOT = privateParentPath('Artifacts_Agents', 'evidence', 'cp063', 'stage-b', 'raw', 'b5');
 
 /** Present ⇒ run the measurement. Its contents are the run id. Removed on completion. */
 const MARKER = join(RAW_ROOT, 'MEASURE-FG-NOW');

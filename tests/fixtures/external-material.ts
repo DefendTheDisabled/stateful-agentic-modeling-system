@@ -17,7 +17,7 @@
  *   its dependencies installed, used as an oracle; each test checks its commit.
  * - PowerShell 7: `pwsh` on PATH.
  *
- * The test supervisor forwards both variables (tests/isolation/harness.ts). A
+ * The test supervisor forwards these variables (tests/isolation/harness.ts). A
  * variable that is set but names the wrong folder is an error, not a skip.
  */
 import { existsSync, statSync } from 'node:fs';
@@ -63,6 +63,15 @@ export function privateParent(environment: NodeJS.ProcessEnv = process.env): Mat
     root: null,
     reason: `needs the private SAMS parent repository (set ${PRIVATE_PARENT_ENV}); it does not ship with SAMS`,
   };
+}
+
+/**
+ * A path inside the private parent repository, for measurement arms and oracles that read or write its evidence only
+ * when a marker or reference file exists there. Without the parent it is a path under this package that never
+ * exists, so those existence checks stay false without looking outside the package.
+ */
+export function privateParentPath(...segments: string[]): string {
+  return join(privateParent().root ?? join(PACKAGE_ROOT, '.absent-private-parent'), ...segments);
 }
 
 export function opencodeCore(environment: NodeJS.ProcessEnv = process.env): Material {

@@ -51,9 +51,9 @@ import {
 import { buildComparedCore, canonicalComparedCore, comparedCoreDigest } from '../../src/embedding/broker/execution-profile.js';
 import { dispatch, type ModelProvider } from '../../src/embedding/broker/worker.js';
 import { PROTOCOL_VERSION, type EmbeddingRequest } from '../../src/embedding/broker/protocol.js';
+import { privateParentPath } from '../fixtures/external-material.js';
 
-const PACKAGE_ROOT = join(import.meta.dir, '..', '..');
-const EVIDENCE = join(PACKAGE_ROOT, '..', 'Artifacts_Agents', 'evidence', 'cp063');
+const EVIDENCE = privateParentPath('Artifacts_Agents', 'evidence', 'cp063');
 const REF_A = join(EVIDENCE, 'stage-a', 'refs', 'selfcal-cpu-q8-A.json');
 const REF_B = join(EVIDENCE, 'stage-a', 'refs', 'selfcal-cpu-q8-B.json');
 const DIGESTS = join(EVIDENCE, 'stage-a', 'refs', 'artifact-closure-digests.json');

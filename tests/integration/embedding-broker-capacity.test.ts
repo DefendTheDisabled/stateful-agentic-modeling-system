@@ -47,9 +47,9 @@ import {
   startWorker,
   type WorkerHandle,
 } from '../fixtures/embedding-broker/worker-fixture.js';
+import { privateParentPath } from '../fixtures/external-material.js';
 
-const PACKAGE_ROOT = join(import.meta.dir, '..', '..');
-const RAW_ROOT = join(PACKAGE_ROOT, '..', 'Artifacts_Agents', 'evidence', 'cp063', 'stage-b', 'raw', 'b5');
+const RAW_ROOT = privateParentPath('Artifacts_Agents', 'evidence', 'cp063', 'stage-b', 'raw', 'b5');
 
 /** Present ⇒ run the measurement. Its contents are the run id. Removed on completion. */
 const MARKER = join(RAW_ROOT, 'MEASURE-NOW');

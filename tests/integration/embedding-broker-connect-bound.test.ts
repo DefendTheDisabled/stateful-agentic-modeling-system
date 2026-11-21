@@ -109,8 +109,7 @@ import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 
 const IS_WINDOWS = process.platform === 'win32';
 
-const PACKAGE_ROOT = join(import.meta.dir, '..', '..');
-const RAW_ROOT = join(PACKAGE_ROOT, '..', 'Artifacts_Agents', 'evidence', 'cp063', 'stage-b', 'raw', 'b8');
+const RAW_ROOT = privateParentPath('Artifacts_Agents', 'evidence', 'cp063', 'stage-b', 'raw', 'b8');
 
 /**
  * Present ⇒ run the 30-second platform-bound reproduction. Its contents are the run id.
@@ -784,6 +783,7 @@ describe('CP-063 §4.7 — a starting supervisor whose connects time out is WAIT
 const STARVED_LISTENER_SOURCE = `
 import { createServer } from 'node:net';
 import { appendFileSync, writeFileSync } from 'node:fs';
+import { privateParentPath } from '../fixtures/external-material.js';
 
 const [ , , pipePath, readyFile, logFile, blockMsRaw, lifeMsRaw ] = process.argv;
 const blockMs = Number(blockMsRaw);
