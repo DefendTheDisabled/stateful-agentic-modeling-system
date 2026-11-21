@@ -1,4 +1,5 @@
 import type { Context, Plugin } from '@sams/opencode-v2';
+import { join } from 'node:path';
 import type { EmbeddingProvider } from '../../types.js';
 import { initializePlugin, shutdownPlugin, type SAMSPluginState } from '../../plugin/index.js';
 import { Activation } from './activation.js';
@@ -90,7 +91,12 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     host.resolvedConfig = resolveConfig(paths.project, paths.environment, { persist: false, sources,
       homeOnlyPaths: roots.contained, ignoredKeys });
     if (roots.contained) host.resolvedConfig.federation_root = federationRoot;
-    try { admitStoredSchemas(paths.project, host.resolvedConfig, paths.environment, roots.contained ? admitStorage : undefined); }
+    try {
+      // Release item M: SAMS writes .state/.gitignore beside the database, so the folder itself is admitted first.
+      // Here rather than in admitStoredSchemas, whose source the rollback packets pin.
+      if (roots.contained) admitStorage(join(paths.project, '.state'));
+      admitStoredSchemas(paths.project, host.resolvedConfig, paths.environment, roots.contained ? admitStorage : undefined);
+    }
     catch (error) {
       if (!(error instanceof SAMSError)) throw error;
       if (error.code === 'NEWER_SAMS_DATABASE') outage.refuseNewerDatabase();

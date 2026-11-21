@@ -367,10 +367,18 @@ test('M K-03 (c): a project cannot turn indexing back on with code extensions wh
   expect(state!.fileWatcher ?? null).toBeNull();
 });
 
-/** The DTD daily home's SAMS plugin options and its projects (folders holding .state/sams.db), read-only; null off DTD. */
+/**
+ * The DTD daily-config checks read a real service config, so they run only when SAMS_TEST_DTD_SERVICE_CONFIG names it
+ * (DTD: C:/ai-work/DTD/home/service-config/a/service.jsonc). There is no default path: a public clone never reads a
+ * production home. Unset, the two checks skip and say so; set to a missing file, they fail.
+ */
+const DTD_CONFIG = process.env.SAMS_TEST_DTD_SERVICE_CONFIG;
+if (!DTD_CONFIG) console.warn('release-m.test.ts: skipping the DTD daily-config checks: SAMS_TEST_DTD_SERVICE_CONFIG is not set');
+
+/** The DTD daily home's SAMS plugin options and its projects (folders holding .state/sams.db), read-only. */
 function dtdShape() {
-  const configPath = process.env.SAMS_TEST_DTD_SERVICE_CONFIG ?? 'C:/ai-work/DTD/home/service-config/a/service.jsonc';
-  if (!existsSync(configPath)) { console.log(`skipped: ${configPath} not present`); return null; }
+  const configPath = DTD_CONFIG!;
+  if (!existsSync(configPath)) throw new Error(`SAMS_TEST_DTD_SERVICE_CONFIG names ${configPath}, which does not exist`);
   const parsed = (Bun as unknown as { JSONC: { parse(text: string): any } }).JSONC.parse(readFileSync(configPath, 'utf8'));
   const options = parsed.plugins.find((plugin: { package?: string }) => /[\\/]plugins[\\/]sams[\\/]/.test(String(plugin.package))).options;
   const root: string = options.projectRoots[0];
@@ -380,9 +388,8 @@ function dtdShape() {
 }
 
 // Passes on the pre-item-M base too: the same decisions as before.
-test('M K-03: the DTD daily config shape (read-only) admits every DTD project and excludes its homes, as before', () => {
+test.skipIf(!DTD_CONFIG)('M K-03: the DTD daily config shape (read-only) admits every DTD project and excludes its homes, as before', () => {
   const shape = dtdShape();
-  if (!shape) return;
   const policy = projectRootsPolicy(shape.options);
   expect(policy.invalid).toBe(false);
   expect(shape.projects.length).toBeGreaterThan(5);
@@ -414,9 +421,8 @@ test('M K-03: a DTD-shaped configuration activates its projects and refuses its 
   expect(outside.state).toBeUndefined();
 });
 
-test('M K-03: no DTD project is a home folder or a filesystem root', () => {
+test.skipIf(!DTD_CONFIG)('M K-03: no DTD project is a home folder or a filesystem root', () => {
   const shape = dtdShape();
-  if (!shape) return;
   const homes = projectRoots.accountHomes(process.env);
   for (const project of shape.projects) {
     expect({ project, unsafe: projectRoots.isUnsafeProjectLocation(project, homes) }).toEqual({ project, unsafe: false });
