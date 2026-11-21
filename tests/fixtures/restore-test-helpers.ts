@@ -65,9 +65,13 @@ export function waitForFileSync(path: string, timeoutMs = 20_000): string {
   return readFileSync(path, 'utf8');
 }
 
+/** The project UUID every probe project database carries (release item D, round 13). */
+export const PROBE_PROJECT_UUID = '7e57c0de-0000-4000-8000-0000000probe';
+
 /**
  * A database holding `values`, in the given journal mode, of the kind restore-backup.ts checks for (release item D):
- * a project database (empty `project_meta` and `state_entries`, this build's stamps, the values in g1_probe), or a
+ * a project database (`project_meta` holding only PROBE_PROJECT_UUID, an empty `state_entries`, this build's stamps,
+ * the values in g1_probe), or a
  * federation database of exactly this build's shape (the values in user_preferences).
  */
 export function makeProbeDb(path: string, mode: 'wal' | 'delete', values: string[],
@@ -88,6 +92,9 @@ export function makeProbeDb(path: string, mode: 'wal' | 'delete', values: string
     }
     db.exec('CREATE TABLE g1_probe(x TEXT)');
     db.exec('CREATE TABLE project_meta(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE state_entries(entry_id TEXT PRIMARY KEY, invalid_at TEXT)');
+    // Round 13 (review R12-01): one project's databases (the live one and its backups), as SAMS gives every database a
+    // project UUID; a default restore installs only a backup carrying the restored project's own one.
+    db.exec(`INSERT INTO project_meta(key, value) VALUES('project_uuid', '${PROBE_PROJECT_UUID}')`);
     // This build's stamps, as every project database SAMS has opened carries (restore refuses one without).
     db.exec('CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL)');
     const stamp = db.prepare('INSERT INTO schema_migrations(version, name) VALUES (?, ?)');

@@ -46,6 +46,12 @@ function run(argv: string[]): { code: number | null; out: string; err: string } 
 }
 
 const runScript = (args: string[]) => run([SCRIPT, '--project', projectDir, ...args]);
+/**
+ * Release item D, round 13 (review R12-01): a restore whose live database has no project identity SAMS can read (missing,
+ * unreadable, damaged, not a SAMS database), so an explicit import of the folder's backup (--backup-dir): a default
+ * restore installs only a backup it can show is this project's.
+ */
+const runExplicit = (args: string[]) => runScript(['--backup-dir', join(projectDir, '.state', 'backups'), ...args]);
 
 /** JSON-normalized rows, so rows read here compare with rows the child printed. */
 function rows(db: Database, table: string): unknown {
@@ -224,7 +230,7 @@ describe('CP-stm-092 P1: restore-backup.ts refuses while a window holds the data
     const name = plainBackup();
     writeFileSync(liveDb() + '-wal', Buffer.alloc(4096, 7));
     writeFileSync(liveDb() + '-journal', Buffer.from('d9d505f920a163d7', 'hex'));
-    const result = runScript(['--backup', name]);
+    const result = runExplicit(['--backup', name]);
     expect(output(result)).toContain(`${liveDb()} is missing but its -wal, -journal file(s) remain`);
     expect(output(result)).toContain('Nothing was changed.');
     expect(result.code).toBe(1);
@@ -236,7 +242,7 @@ describe('CP-stm-092 P1: restore-backup.ts refuses while a window holds the data
 
   test('a missing database with no sidecars restores into the empty path', () => {
     const name = plainBackup();
-    const result = runScript(['--backup', name]);
+    const result = runExplicit(['--backup', name]);
     expect(output(result)).toContain('✓ Restore complete!');
     expect(result.code).toBe(0);
     expect(probeValues(liveDb())).toEqual(['restored']);
@@ -320,7 +326,7 @@ describe('CP-stm-092 P1: restore-backup.ts refuses while a window holds the data
     mkdirSync(join(projectDir, '.state'), { recursive: true });
     writeFileSync(liveDb(), Buffer.alloc(8192, 0x41));
     const name = plainBackup();
-    const result = runScript(['--backup', name]);
+    const result = runExplicit(['--backup', name]);
     expect(output(result)).toContain(`✗ ${liveDb()} cannot be read as a database, so this script cannot check it or copy it safely. With every window closed, move it together with its -wal, -shm and -journal files out of this folder, then run the restore again: it restores into the empty path. Nothing was changed.`);
     expect(result.code).toBe(1);
     expect(readFileSync(liveDb())).toEqual(Buffer.alloc(8192, 0x41));
@@ -365,7 +371,7 @@ describe('CP-stm-092 P1: restore-backup.ts refuses while a window holds the data
     makeDamagedDb(liveDb());
     writeFileSync(liveDb() + '-journal', Buffer.alloc(512, 0)); // inactive journal: part of the unit
     const name = plainBackup();
-    const result = runScript(['--backup', name]);
+    const result = runExplicit(['--backup', name]);
     expect(output(result)).toContain('VACUUM INTO failed');
     expect(output(result)).toContain('✓ Safety copy created (raw copy)');
     expect(output(result)).toContain('✓ Restore complete!');
@@ -397,7 +403,7 @@ describe('CP-stm-092 P1: restore-backup.ts refuses while a window holds the data
     expect(readFileSync(liveDb() + '-journal').subarray(0, 8).toString('hex')).not.toBe('0000000000000000');
     const name = plainBackup();
 
-    const result = runScript(['--backup', name, '--confirm-closed']);
+    const result = runExplicit(['--backup', name, '--confirm-closed']);
 
     expect(output(result)).toContain('✓ Restore complete!');
     expect(result.code).toBe(0);

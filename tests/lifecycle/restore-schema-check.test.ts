@@ -48,8 +48,21 @@ describe('restore-backup.ts checks a backup\'s schema against this build before 
     const p = projectAt22(label);
     mkdirSync(p.backups, { recursive: true });
     const file = 'sams-backup-000001-20260101.db';
+    // Round 13 (review R12-01): a backup of this project, carrying the live database's project UUID (a default restore
+    // installs only this project's own backups).
+    const live = new Database(p.dbPath, { readonly: true });
+    let uuid: string;
+    try {
+      const q = live.prepare("SELECT value FROM project_meta WHERE key = 'project_uuid'");
+      try { uuid = (q.get() as { value: string }).value; } finally { q.finalize(); }
+    } finally { live.close(); }
     const db = new Database(join(p.backups, file));
-    try { initializeProjectDatabase(db); edit(db); } finally { db.close(); }
+    try {
+      initializeProjectDatabase(db);
+      const q = db.prepare("INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('project_uuid', ?, datetime('now'))");
+      try { q.run(uuid); } finally { q.finalize(); }
+      edit(db);
+    } finally { db.close(); }
     return { project: p.project, file };
   }
   const run = (project: string, args: string[]) => {

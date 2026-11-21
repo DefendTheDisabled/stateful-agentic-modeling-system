@@ -5,8 +5,12 @@
  * missed. So D's files no longer touch the filesystem themselves: every create, write, rename, link, copy, removal,
  * folder creation or listing, every read of an archive, image, approval or record, and every SQLite open on D's paths
  * goes through src/core/bound-fs.ts, whose methods re-check a bound folder (and file) immediately before each call.
- * This test fails if any of D's files calls such a primitive itself, or opens a database itself, except on a line
- * marked `// bound-fs: <id>` whose id is in the short ALLOWLIST below, each with its reason and exact count.
+ * This test fails if any of D's files calls such a primitive itself, or opens a database itself, except for the exact
+ * operations in the short EXCEPTIONS list below (round 13: each bound to its whole line, its file and its marker).
+ *
+ * What it claims (round 13, review R12-S1): a tripwire for direct use of the named primitives in these files, not proof
+ * of completeness. It does not resolve imports, wrappers or dynamic calls, and a new module outside D_FILES escapes it
+ * until it is added here.
  *
  * Allowed directly (they write nothing and read no file content): existsSync, statSync, lstatSync, fstatSync,
  * realpathSync, statfsSync, accessSync and the promise `stat`/`lstat`/`access`; and, on descriptors only core/bound-fs.ts
@@ -37,20 +41,49 @@ const D_FILES = [
   'scripts/apply-migrations.ts',
   'scripts/restore-backup.ts',
   'scripts/restore-steps.ts',
+  // Round 13 (review R12-S1): the host's stored-schema admission (it opens the project database read-only, before the
+  // plan's bound open) and the periodic backup's production entry point.
+  'src/host/v2/admission.ts',
+  'src/plugin/message.ts',
 ] as const;
 
-/** The only raw uses left in D's files, by marker id: where, how many marked lines, and why. */
-const ALLOWLIST: Record<string, { file: string; count: number; reason: string }> = {
-  'dev-registry': {
-    file: 'src/plugin/index.ts', count: 2,
+/**
+ * The only raw uses left in D's files (round 13, review R12-S1): each excused for one exact operation, the call's whole
+ * line as written (its marker comment removed), in one file, with its marker id (or none, in a file whose bytes the
+ * rollback packets pin, where no marker can be added), and why. Each must match exactly one finding; any other use,
+ * even of the same name on another line or with other arguments, fails.
+ */
+const EXCEPTIONS: { id: string; file: string; what: string; operation: string; marker: string | null; reason: string }[] = [
+  {
+    id: 'dev-registry', file: 'src/plugin/index.ts', what: 'mkdirSync', marker: 'dev-registry',
+    operation: 'mkdirSync(stateDir, { recursive: true });',
     reason: "Release item L's `_dev-registry` pseudo-project block (its own admission is L's): it creates "
-      + '`_dev-registry/.state` and opens that database. Not one of D\'s paths; kept as L landed it.',
+      + "`_dev-registry/.state`. Not one of D's paths; kept as L landed it.",
   },
-  'opencode-history': {
-    file: 'src/plugin/index.ts', count: 1,
+  {
+    id: 'dev-registry', file: 'src/plugin/index.ts', what: 'openDatabaseUnconfigured', marker: 'dev-registry',
+    operation: 'const devDb = openDatabaseUnconfigured(devDbPath);',
+    reason: "Release item L's `_dev-registry` pseudo-project block: it opens that database. Not one of D's paths.",
+  },
+  {
+    id: 'opencode-history', file: 'src/plugin/index.ts', what: 'new Database', marker: 'opencode-history',
+    operation: "sessionDb = track(watchStatements(new Database(candidatePath, { readonly: true }), 'opencode-v1-read'));",
     reason: "OpenCode's own session database (v1 history), opened read-only. Not one of D's paths.",
   },
-};
+  {
+    id: 'admission-model', file: 'src/host/v2/admission.ts', what: 'new Database', marker: null,
+    operation: "const model = new Database(':memory:');",
+    reason: 'An in-memory database (the schema model admission compares with); it touches no file. The file is '
+      + 'rollback-pinned, so no marker can be added.',
+  },
+  {
+    id: 'admission-read', file: 'src/host/v2/admission.ts', what: 'new Database', marker: null,
+    operation: 'const db = new Database(path, { readonly: true });',
+    reason: "Stored-schema admission's read-only check of a project or federation database by path, before the plan's "
+      + 'bound open (server.ts); it writes nothing. Its responsibility is that read-only open alone, enforced by this exact '
+      + 'text. The file is rollback-pinned, so it is excused here rather than routed through core/bound-fs.ts.',
+  },
+];
 
 const FS_MODULES = new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises']);
 const FS_ALLOWED_IMPORTS = new Set([
@@ -63,10 +96,13 @@ const FS_FORBIDDEN_SYNC = [
   'copyFileSync', 'cpSync', 'unlinkSync', 'rmSync', 'rmdirSync', 'mkdirSync', 'mkdtempSync', 'truncateSync',
   'ftruncateSync', 'readFileSync', 'readdirSync', 'opendirSync', 'utimesSync', 'futimesSync', 'lutimesSync', 'chmodSync',
   'fchmodSync', 'chownSync', 'createWriteStream', 'createReadStream',
+  // Round 13 (review R12 guard answer b): the descriptor and link variants the list lacked.
+  'lchmodSync', 'lchownSync', 'fchownSync', 'fdatasyncSync',
 ];
 /** Promise/callback names: matched when imported from an fs module. */
 const FS_FORBIDDEN_ASYNC = ['open', 'writeFile', 'appendFile', 'rename', 'link', 'symlink', 'copyFile', 'cp', 'unlink', 'rm',
-  'rmdir', 'mkdir', 'mkdtemp', 'truncate', 'readFile', 'readdir', 'opendir', 'utimes', 'chmod', 'chown'];
+  'rmdir', 'mkdir', 'mkdtemp', 'truncate', 'readFile', 'readdir', 'opendir', 'utimes', 'chmod', 'chown',
+  'ftruncate', 'fchmod', 'fchown', 'lchmod', 'lchown', 'futimes', 'lutimes', 'write', 'writev', 'read'];
 /** core/database.ts openers. */
 const DB_OPENERS = ['openDatabase', 'openDatabaseUnconfigured', 'openExistingDatabase', 'openInternal',
   'openInternalUnconfigured', 'openReadonly', 'openReadonlyUnconfigured'];
@@ -154,7 +190,10 @@ export function lex(text: string): Lexed {
   return { code: code.join(''), strings: strings.join('') };
 }
 
-interface Finding { file: string; line: number; what: string; marker: string | null }
+interface Finding { file: string; line: number; what: string; marker: string | null; operation: string }
+
+/** A finding's operation: its whole line as written, the marker comment removed, whitespace collapsed. */
+const operationOf = (line: string) => line.trim().replace(/\/\/\s*bound-fs:.*$/, '').trim().replace(/\s+/g, ' ');
 
 const lineAt = (text: string, index: number) => text.slice(0, index).split('\n').length;
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -164,7 +203,7 @@ export function scan(file: string, text: string): { findings: Finding[]; importP
   const { code, strings } = lex(text);
   const lines = text.split('\n');
   const markerOf = (line: number) => /\/\/\s*bound-fs:\s*([a-z0-9-]+)/.exec(lines[line - 1] ?? '')?.[1] ?? null;
-  const findings: Finding[] = [];
+  const findings: Omit<Finding, 'operation'>[] = [];
   const importProblems: string[] = [];
   const importedFs = new Set<string>();
 
@@ -201,6 +240,11 @@ export function scan(file: string, text: string): { findings: Finding[]; importP
     const line = lineAt(code, m.index!);
     findings.push({ file, line, what: `new ${m[1]}`, marker: markerOf(line) });
   }
+  // Round 13 (review R12 guard answer b): the static constructor form.
+  for (const m of code.matchAll(/\b(Database|FinalizingDatabase)\s*\.\s*open\s*\(/g)) {
+    const line = lineAt(code, m.index!);
+    findings.push({ file, line, what: `${m[1]}.open`, marker: markerOf(line) });
+  }
   for (const m of code.matchAll(/\bBun\s*\.\s*(write|file)\s*\(/g)) {
     const line = lineAt(code, m.index!);
     findings.push({ file, line, what: `Bun.${m[1]}`, marker: markerOf(line) });
@@ -210,14 +254,23 @@ export function scan(file: string, text: string): { findings: Finding[]; importP
     const line = lineAt(strings, m.index!);
     findings.push({ file, line, what: 'VACUUM INTO', marker: markerOf(line) });
   }
+  // Round 13: the other SQL that names a file (ATTACH '<path>', VACUUM <schema> INTO, INTO a bound parameter).
+  for (const m of strings.matchAll(/\bATTACH\s+(DATABASE\s+)?['"?:$@]|VACUUM\s+\w+\s+INTO\b|VACUUM\s+INTO\s+[?:$@]/gi)) {
+    const line = lineAt(strings, m.index!);
+    findings.push({ file, line, what: 'SQL file target', marker: markerOf(line) });
+  }
   // An fs import outside the allowed list is justified only by a marked call of that name in this file.
   for (const name of importedFs) {
     if (FS_ALLOWED_IMPORTS.has(name)) continue;
     if (name === 'constants') { importProblems.push(`${file}: imports fs constants (copy and open flags belong in core/bound-fs.ts)`); continue; }
     if (!findings.some(f => f.what === name && f.marker !== null)) importProblems.push(`${file}: imports ${name} from an fs module`);
   }
-  return { findings, importProblems };
+  return { findings: findings.map(f => ({ ...f, operation: operationOf(lines[f.line - 1] ?? '') })), importProblems };
 }
+
+/** The exception that excuses `f` (same file, name, exact operation and marker), or null. */
+const exceptionFor = (f: Finding) =>
+  EXCEPTIONS.find(e => e.file === f.file && e.what === f.what && e.operation === f.operation && e.marker === f.marker) ?? null;
 
 function scanAll() {
   const findings: Finding[] = [];
@@ -236,22 +289,20 @@ describe('release item D round 12: D\'s files touch the filesystem only through 
     expect(existsSync(join(repo, 'src/core/bound-fs.ts'))).toBe(true);
   });
 
-  test('no raw write, removal, creation, listing, content read or database open outside the allowlist', () => {
+  test('no raw write, removal, creation, listing, content read or database open outside the exceptions', () => {
     const { findings, importProblems } = scanAll();
-    const unmarked = findings.filter(f => f.marker === null).map(f => `${f.file}:${f.line} ${f.what}`);
-    expect(unmarked).toEqual([]);
+    const unexcused = findings.filter(f => exceptionFor(f) === null).map(f => `${f.file}:${f.line} ${f.what}: ${f.operation}`);
+    expect(unexcused).toEqual([]);
     expect(importProblems).toEqual([]);
   });
 
-  test('every marker is on the allowlist, in its file, with its exact count', () => {
+  test('every exception excuses exactly one operation, and every marker is an exception\'s', () => {
     const { findings } = scanAll();
-    const marked = findings.filter(f => f.marker !== null);
-    const unknown = marked.filter(f => !ALLOWLIST[f.marker!] || ALLOWLIST[f.marker!]!.file !== f.file)
-      .map(f => `${f.file}:${f.line} ${f.what} (${f.marker})`);
-    expect(unknown).toEqual([]);
-    const counts = Object.fromEntries(Object.keys(ALLOWLIST).map(id => [id, marked.filter(f => f.marker === id).length]));
-    expect(counts).toEqual(Object.fromEntries(Object.entries(ALLOWLIST).map(([id, entry]) => [id, entry.count])));
-    for (const entry of Object.values(ALLOWLIST)) expect(entry.reason.length).toBeGreaterThan(20);
+    const uses = EXCEPTIONS.map(e => `${e.file} ${e.what}: ${findings.filter(f => exceptionFor(f) === e).length}`);
+    expect(uses).toEqual(EXCEPTIONS.map(e => `${e.file} ${e.what}: 1`));
+    const strayMarkers = findings.filter(f => f.marker !== null && exceptionFor(f) === null).map(f => `${f.file}:${f.line} (${f.marker})`);
+    expect(strayMarkers).toEqual([]);
+    for (const entry of EXCEPTIONS) expect(entry.reason.length).toBeGreaterThan(20);
   });
 });
 
@@ -277,6 +328,20 @@ describe('the guard discriminates (calibration: confusable cases, opposite resul
     expect(findingsIn("import * as database from '../core/database.js';\n").importProblems).toHaveLength(1);
     const marked = findingsIn("mkdirSync(p); // bound-fs: dev-registry\n").findings;
     expect(marked.map(f => [f.what, f.marker])).toEqual([['mkdirSync', 'dev-registry']]);
+  });
+
+  test('round 13: exceptions are bound to the exact operation; Database.open and file-naming SQL are found', () => {
+    const op = (text: string, file = 'src/plugin/index.ts') => scan(file, text).findings.map(f => exceptionFor(f)?.id ?? null);
+    // The excused operation, and a confusable one of the same name, file and marker with another argument.
+    expect(op('    mkdirSync(stateDir, { recursive: true }); // bound-fs: dev-registry\n')).toEqual(['dev-registry']);
+    expect(op('    mkdirSync(otherDir, { recursive: true }); // bound-fs: dev-registry\n')).toEqual([null]);
+    // The pinned file's exact read-only open, and the same call made writable.
+    expect(op('  const db = new Database(path, { readonly: true });\n', 'src/host/v2/admission.ts')).toEqual(['admission-read']);
+    expect(op('  const db = new Database(path, { readwrite: true });\n', 'src/host/v2/admission.ts')).toEqual([null]);
+    expect(unmarked('const db = Database.open(p);\n')).toEqual(['Database.open']);
+    expect(unmarked("db.exec(`ATTACH DATABASE '${p}' AS x`);\ndb.exec('VACUUM main INTO ?');\n"))
+      .toEqual(['SQL file target', 'SQL file target']);
+    expect(unmarked("out.warn('ATTACH failed');\nout.warn(`VACUUM INTO failed: ${e}`);\n")).toEqual([]);
   });
 
   test('imports: aliases, namespaces and unjustified names are refused; allowed reads pass', () => {

@@ -37,7 +37,9 @@ try { vecAvailable = loadExtensions(db).vecLoaded; } catch { /* vec0 not availab
 if (vecAvailable) applyVecSchema(db);
 
 for (const [key, value] of [
-  ['project_id', 'restore-test'], ['project_name', 'Restore Test'], ['schema_version', '1'],
+  // Release item D, round 13 (review R12-01): a project UUID, as every database SAMS opens has; a default restore
+  // installs only a backup carrying the restored project's own one.
+  ['project_id', 'restore-test'], ['project_uuid', '7e57c0de-0000-4000-8000-00000000r13'], ['project_name', 'Restore Test'], ['schema_version', '1'],
   ['session_counter', '25'], ['entry_sequence', '100'], ['backup_change_counter', '1'],
   ['backup_count', '0'], ['primary_session_counter', '0'],
 ] as const) {

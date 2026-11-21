@@ -48,6 +48,11 @@
  * round-11 member (270686d1) and passes on round 12, each control on both. The enumeration itself is enforced by
  * tests/static/release-d-bound-fs.test.ts.
  *
+ * Round 13 adds the round-12 review's findings (`2026-11-21T07-00_review_sams-release-d-round12.md`; source-traced there,
+ * reproduced here) and three of its SHOULDs: each regression fails on the round-12 member (ac627835) and passes on round
+ * 13, each control on both. Tests restoring another project's file now name its folder with --backup-dir (an explicit
+ * import): a default restore installs only this project's own backups (R12-01).
+ *
  * Author: Partner-Opus 2026-11-20 (ses_e0390f4a9ffe), SAMS release item D round 5; round 6 2026-11-21.
  */
 import { expect, spyOn, test } from 'bun:test';
@@ -58,6 +63,7 @@ import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { brotliDecompressSync } from 'node:zlib';
 import { getMigrationManifest, initializeProjectDatabase } from '../../src/core/migrations.js';
+import { BoundDir, BoundFile, BoundFsError } from '../../src/core/bound-fs.js';
 import { FinalizingDatabase } from '../../src/core/database.js';
 import { openTargetDb } from '../../src/core/federation.js';
 import { admitDatabase } from '../../src/host/v2/admission.js';
@@ -144,8 +150,10 @@ async function start(p: Project, atTemplates?: () => void) {
   return { opened, selectors: h.rpcEvents.map(event => event.selector) };
 }
 
-function cli(p: Project, name: string, mode = '--backup') {
-  const result = Bun.spawnSync([process.execPath, '--no-env-file', 'run', restoreScript, '--project', p.directory, '--confirm-closed', mode, name],
+/** Round 13: `explicit` names the backup folder with --backup-dir (an explicit import; a default restore installs only this project's own backups). */
+function cli(p: Project, name: string, mode = '--backup', explicit = false) {
+  const result = Bun.spawnSync([process.execPath, '--no-env-file', 'run', restoreScript, '--project', p.directory, '--confirm-closed',
+    ...(explicit ? ['--backup-dir', p.backups] : []), mode, name],
     { env: p.environment, cwd: checkout, stdout: 'pipe', stderr: 'pipe', timeout: 15_000 });
   return { exit: result.exitCode, out: result.stdout.toString(), err: result.stderr.toString() };
 }
@@ -297,8 +305,9 @@ test('R4-03 control: the same database copied while closed (no journal) verifies
   const p = project('w6-control'), src = journalSource('w6-control-source');
   const filename = 'raw-standalone.db';
   copyFileSync(src.path, join(p.backups, filename));
-  expect(cli(p, filename, '--verify').exit).toBe(0);
-  expect(cli(p, filename).exit).toBe(0);
+  // Round 13: another project's file, so an explicit import (--backup-dir); a default restore refuses it (R12-01).
+  expect(cli(p, filename, '--verify', true).exit).toBe(0);
+  expect(cli(p, filename, '--backup', true).exit).toBe(0);
   expect(row<unknown>(p.path, "SELECT count(*) AS n FROM journal_sample WHERE content LIKE 'committed%'")).toEqual({ n: 100 });
 });
 
@@ -308,8 +317,9 @@ test('R4-03 regression: of two overlapping restores, neither installs the other\
   copyFileSync(a.path, join(p.backups, aName));
   sql(b.path, `INSERT INTO schema_migrations(version,name) VALUES(${tip + 1},'fixture-newer');`);
   copyFileSync(b.path, join(p.backups, bName));
-  expect(cli(p, aName, '--verify').exit).toBe(0);
-  expect(cli(p, bName, '--verify').exit).not.toBe(0);
+  // Round 13: other projects' files, so explicit imports (--backup-dir); a default restore refuses them (R12-01).
+  expect(cli(p, aName, '--verify', true).exit).toBe(0);
+  expect(cli(p, bName, '--verify', true).exit).not.toBe(0);
   const runner = join(p.root, 'pause-restore.ts');
   writeFileSync(runner, `import { existsSync, writeFileSync } from 'node:fs';
     import { pathToFileURL } from 'node:url';
@@ -329,7 +339,8 @@ test('R4-03 regression: of two overlapping restores, neither installs the other\
     await import(pathToFileURL(script).href);`);
   const spawn = (name: string, pause: string) => {
     const ready = join(p.root, `${name}.ready`), go = join(p.root, `${name}.go`);
-    const child = Bun.spawn([process.execPath, '--no-env-file', runner, restoreScript, '--project', p.directory, '--confirm-closed', '--backup', name],
+    const child = Bun.spawn([process.execPath, '--no-env-file', runner, restoreScript, '--project', p.directory, '--confirm-closed',
+      '--backup-dir', p.backups, '--backup', name],
       { env: { ...p.environment, AUDIT_PAUSE: pause, AUDIT_READY: ready, AUDIT_GO: go }, cwd: checkout, stdout: 'pipe', stderr: 'pipe' });
     return { child, ready, go, out: new Response(child.stdout).text(), err: new Response(child.stderr).text() };
   };
@@ -362,8 +373,9 @@ test('R4-03 regression: of two overlapping restores, neither installs the other\
 test('R4-03 control: the same restore run twice, one after the other, installs the chosen backup each time', () => {
   const p = project('w7-control'), a = project('w7-control-source', 'b');
   copyFileSync(a.path, join(p.backups, 'restore-a.db'));
-  expect(cli(p, 'restore-a.db').exit).toBe(0);
-  expect(cli(p, 'restore-a.db').exit).toBe(0);
+  // Round 13: another project's file, so an explicit import (--backup-dir).
+  expect(cli(p, 'restore-a.db', '--backup', true).exit).toBe(0);
+  expect(cli(p, 'restore-a.db', '--backup', true).exit).toBe(0);
   expect(entry(p.path)).toBe('value-b');
 });
 
@@ -1512,4 +1524,217 @@ test('R11-03 control: a fresh start in an empty .state, or with none, creates an
     expect({ mode, opened: started.opened, stamp: version(p.path), gitignore: existsSync(join(p.stateDir, '.gitignore')) })
       .toEqual({ mode, opened: true, stamp: tip, gitignore: true });
   }
+}, 60_000);
+
+// ─── Round 13: the round-12 review's findings ──────────────
+
+/** Two upgraded projects, each with a closed legacy-named image of itself in its own default backup folder. */
+async function twoArchives(label: string) {
+  const p = project(label), q = project(`${label}-other`, 'b');
+  await upgraded(p); await upgraded(q);
+  copyFileSync(p.path, join(p.backups, legacyName));
+  copyFileSync(q.path, join(q.backups, legacyName));
+  return { p, q, qBytes: digest(q.path) };
+}
+
+test('R12-01 regression: a default restore refuses another project\'s archive put at the recorded archive\'s name', async () => {
+  const { p, q, qBytes } = await twoArchives('r13-archive');
+  // A routine relocation, finished before the restore starts: A's archive moved aside, B's renamed into its place.
+  renameSync(p.backups, join(p.directory, 'parked-archive'));
+  renameSync(q.backups, p.backups);
+  const before = digest(p.path);
+  const r = restoreCli(p, '--backup', legacyName);
+  expect({ exit: r.exit, why: r.err.includes(`is of project ${uuid('b')}`), named: r.err.includes('--backup-dir'),
+    unchanged: digest(p.path) === before, marker: entry(p.path), uuid: liveUuidOf(p.path), other: digest(q.path) === qBytes })
+    .toEqual({ exit: 1, why: true, named: true, unchanged: true, marker: 'value-a', uuid: uuid('a'), other: true });
+}, 60_000);
+
+test('R12-01 control: naming another project\'s archive with --backup-dir imports its image on both builds', async () => {
+  const { p, q } = await twoArchives('r13-archive-control');
+  const r = restoreCli(p, '--backup-dir', q.backups, '--backup', legacyName);
+  expect({ exit: r.exit, marker: entry(p.path), uuid: liveUuidOf(p.path) }).toEqual({ exit: 0, marker: 'value-b', uuid: uuid('b') });
+}, 60_000);
+
+/** An upgraded project with a legacy image of itself without a project UUID (an old backup) in its default folder. */
+async function uuidLessImage(label: string) {
+  const p = project(label);
+  await upgraded(p);
+  const image = join(p.backups, legacyName);
+  copyFileSync(p.path, image);
+  sql(image, "DELETE FROM project_meta WHERE key='project_uuid'; UPDATE state_entries SET content='value-legacy' WHERE entry_id='audit:1'");
+  return p;
+}
+
+test('R12-01 regression: a default restore does not install an image without a project UUID; it names --backup-dir', async () => {
+  const p = await uuidLessImage('r13-legacy');
+  const before = digest(p.path);
+  const r = restoreCli(p, '--backup', legacyName);
+  expect({ exit: r.exit, named: r.err.includes('--backup-dir'), why: r.err.includes('has no project UUID'), unchanged: digest(p.path) === before })
+    .toEqual({ exit: 1, named: true, why: true, unchanged: true });
+}, 60_000);
+
+test('R12-01 control: the same image named with --backup-dir is an explicit import, installed on both builds', async () => {
+  const p = await uuidLessImage('r13-legacy-control');
+  const r = restoreCli(p, '--backup-dir', p.backups, '--backup', legacyName);
+  expect({ exit: r.exit, marker: entry(p.path) }).toEqual({ exit: 0, marker: 'value-legacy' });
+}, 60_000);
+
+const undoFiles = (dir: string) => readdirSync(dir).filter(name => name.startsWith('sams-pre-restore-'));
+
+test('R12-02 regression: a restore whose safety copy was removed after it was made does not replace the live database', async () => {
+  const p = project('r13-undo-gone');
+  const own = await upgraded(p);
+  const r = restoreDuring(p, basename(own.path), `
+    for (const name of fs.readdirSync(${JSON.stringify(p.backups)})) {
+      if (name.startsWith('sams-pre-restore-')) fs.renameSync(${JSON.stringify(p.backups)} + '/' + name, ${JSON.stringify(p.root)} + '/moved-' + name);
+    }
+    original('safety copy moved away');`, 'Step 4:');
+  expect(r.out).toContain('safety copy moved away');
+  expect({ exit: r.exit, why: r.err.includes('safety copy'), stamp: version(p.path), marker: entry(p.path) })
+    .toEqual({ exit: 1, why: true, stamp: tip, marker: 'value-a' });
+}, 60_000);
+
+test('R12-02 regression: a restore whose safety copy was replaced at its name before publication does not replace the live database', async () => {
+  const p = project('r13-undo-replaced');
+  const own = await upgraded(p);
+  const r = restoreDuring(p, basename(own.path), `
+    for (const name of fs.readdirSync(${JSON.stringify(p.backups)})) {
+      if (!name.startsWith('sams-pre-restore-')) continue;
+      const at = ${JSON.stringify(p.backups)} + '/' + name;
+      fs.renameSync(at, ${JSON.stringify(p.root)} + '/moved-' + name);
+      fs.writeFileSync(at, 'not the safety copy');
+    }
+    original('safety copy replaced');`, 'Step 5:');
+  expect(r.out).toContain('safety copy replaced');
+  expect({ exit: r.exit, why: r.err.includes('safety copy'), stamp: version(p.path), marker: entry(p.path) })
+    .toEqual({ exit: 1, why: true, stamp: tip, marker: 'value-a' });
+}, 60_000);
+
+test('R12-02 control: left alone, the safety copy holds the outgoing database and the backup is installed on both builds', async () => {
+  const p = project('r13-undo-control');
+  const own = await upgraded(p);
+  const r = restoreCli(p, '--backup', basename(own.path));
+  const undo = undoFiles(p.backups);
+  expect({ exit: r.exit, stamp: version(p.path), undo: undo.length, undoStamp: undo.length === 1 ? version(join(p.backups, undo[0]!)) : null })
+    .toEqual({ exit: 0, stamp: 22, undo: 1, undoStamp: tip });
+}, 60_000);
+
+/**
+ * Round 13 (R12-03): `held.hash()` of the published backup, wrapped so that, once `armed`, the first full re-read ends
+ * with the backup renamed away and a same-size other file put at its name (the descriptor still reads the original).
+ */
+function swapAfterHash(armed: () => boolean) {
+  const originalHold = BoundFile.prototype.hold;
+  let swapped = '';
+  const spy = spyOn(BoundFile.prototype, 'hold').mockImplementation(function (this: BoundFile) {
+    const held = originalHold.call(this);
+    const path = this.path;
+    return { fd: held.fd, problem: () => held.problem(), close: () => held.close(), hash: () => {
+      const result = held.hash();
+      if (armed() && !swapped && path.includes('sams-premigration-')) {
+        renameSync(path, `${path}.parked`);
+        writeFileSync(path, Buffer.alloc(result.bytes, 0x41));
+        swapped = path;
+      }
+      return result;
+    } };
+  });
+  return { spy, swapped: () => swapped };
+}
+
+test('R12-03 regression: a backup renamed and replaced at its name during the last re-read is not reported as the rollback', async () => {
+  const p = project('r13-receipt');
+  let after = false;
+  const swap = swapAfterHash(() => after);
+  let outcome!: Awaited<ReturnType<typeof upgradeWithBackup>>;
+  try { outcome = await pm(p, s => { if (s === 'after_migrations') after = true; }); } finally { swap.spy.mockRestore(); }
+  const at = swap.swapped();
+  expect(at).not.toBe('');
+  expect({ status: outcome.status, approval: existsSync(sidecar(at)), stamp: version(p.path) })
+    .toEqual({ status: 'upgraded_without_backup', approval: false, stamp: tip });
+}, 30_000);
+
+test('R12-03 control: with nothing swapped, the same upgrade reports its backup and keeps its approval on both builds', async () => {
+  const p = project('r13-receipt-control');
+  const swap = swapAfterHash(() => false);
+  let outcome!: Awaited<ReturnType<typeof upgradeWithBackup>>;
+  try { outcome = await pm(p); } finally { swap.spy.mockRestore(); }
+  expect(outcome.status).toBe('upgraded');
+  if (outcome.status === 'upgraded') expect(existsSync(sidecar(outcome.backup.path))).toBe(true);
+}, 30_000);
+
+/** The operator CLI's request for `p` (no destination; the default project archive), as scripts/apply-migrations.ts makes it. */
+const cliUpgrade = (p: Project, preflight?: () => void) => upgradeWithBackup({ dbPath: p.path, source: bindSource(p.path),
+  projectRoot: p.directory, config: premigrationBackupConfig(null), vecAvailable: false, ...(preflight ? { preflight } : {}) });
+
+test('R12-04 regression: the CLI\'s upgrade writes no backup into the archive a re-pointed .state leads to', async () => {
+  const { p, q, physical, point } = aliasedState('r13-cli');
+  const qFiles = readdirSync(q.backups), qBytes = digest(q.path);
+  let moved = false;
+  try {
+    // After the lock and the classification, before the backup: .state now leads to the other project.
+    const outcome = await cliUpgrade(p, () => { point(q.stateDir); moved = true; });
+    expect(moved).toBe(true);
+    point(physical);
+    expect({ status: outcome.status, addedInOther: readdirSync(q.backups).filter(name => !qFiles.includes(name)),
+      other: digest(q.path) === qBytes, stamp: version(join(physical, 'sams.db')) })
+      .toEqual({ status: 'backup_failed', addedInOther: [], other: true, stamp: 22 });
+  } finally { point(physical); rmdirSync(p.stateDir); }
+}, 30_000);
+
+test('R12-04 control: the same CLI upgrade with .state left in place backs up into the project\'s own archive on both builds', async () => {
+  const { p, physical } = aliasedState('r13-cli-control');
+  try {
+    const outcome = await cliUpgrade(p);
+    expect({ status: outcome.status, backups: premigrationFiles(join(physical, 'backups')).length, stamp: version(join(physical, 'sams.db')) })
+      .toEqual({ status: 'upgraded', backups: 1, stamp: tip });
+  } finally { rmdirSync(p.stateDir); }
+}, 30_000);
+
+test('R12-S3 regression: a periodic backup whose folder moved after publication says so instead of a plain success', async () => {
+  const p = project('r13-relocated');
+  await upgraded(p);
+  const parked = join(p.directory, 'parked-archive');
+  let moved = false;
+  const job = await periodicJob(p, 41, 10, step => {
+    if (step !== 'after_metadata' || moved) return;
+    renameSync(p.backups, parked);
+    moved = true;
+  });
+  expect(moved).toBe(true);
+  expect({ status: job.project?.status, said: typeof (job.project as { locationProblem?: string } | undefined)?.locationProblem,
+    kept: readdirSync(parked).filter(name => name.startsWith('sams-backup-')).length })
+    .toEqual({ status: 'created', said: 'string', kept: 1 });
+}, 30_000);
+
+test('R12-S4 regression: a bound-folder refusal at the start\'s plan read is a typed refusal, not a setup failure', async () => {
+  const p = project('r13-typed');
+  const spy = spyOn(BoundDir.prototype, 'openDatabase').mockImplementationOnce(() => {
+    throw new BoundFsError('the folder moved while SAMS checked it (test)');
+  });
+  let result!: { opened: boolean } | { threw: string };
+  try { result = await start(p).then(s => ({ opened: s.opened }), error => ({ threw: String(error) })); } finally { spy.mockRestore(); }
+  expect(result).toEqual({ opened: false });
+  expect(version(p.path)).toBe(22);
+}, 30_000);
+
+test('R12-S4 regression: a database open names the file it expects, not another bound file', () => {
+  const root = createIsolatedTestDir('r13-expected-');
+  writeFileSync(join(root, 'a.db'), s22);
+  writeFileSync(join(root, 'b.db'), s22);
+  const folder = BoundDir.bind(root, { pinned: true });
+  const other = folder.file('b.db');
+  expect(() => folder.openDatabase('a.db', { kind: 'sqlite-read' }, other).close()).toThrow();
+  // Confusable control: the matching file opens on both builds.
+  folder.openDatabase('a.db', { kind: 'sqlite-read' }, folder.file('a.db')).close();
+});
+
+test('R12-S2 regression: the installed database is verified by its identity, not whatever is at the name after publication', async () => {
+  const { p, q } = await twoArchives('r13-installed');
+  const r = restoreDuring(p, legacyName, `
+    fs.renameSync(${JSON.stringify(p.path)}, ${JSON.stringify(p.path)} + '.installed');
+    fs.copyFileSync(${JSON.stringify(q.path)}, ${JSON.stringify(p.path)});
+    original('installed file replaced');`, 'Step 6:');
+  expect(r.out).toContain('installed file replaced');
+  expect({ exit: r.exit, why: r.err.includes('no longer the file SAMS bound') }).toEqual({ exit: 1, why: true });
 }, 60_000);
