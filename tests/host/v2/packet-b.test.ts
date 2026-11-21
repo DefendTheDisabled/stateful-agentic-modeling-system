@@ -219,13 +219,26 @@ test('packet b reference plus virtual defaults carries v1 production agent lists
     'embedding_gpu_space', 'embedding_retired_spaces',
     // CP-stm-126: the home's declared model replacements (default {}); the v2 lead writes the seed value into the home's
     // reference sams.json at batch time (evidence/cp126/impl/model-predecessors.seed.json), not into this sealed packet.
-    'model_predecessors']);
+    'model_predecessors',
+    // Release item L: the source-size limit (default 4 MiB) and the registry opt-in (default false) take their defaults;
+    // DTD's home sets dev_registry through its own sams.json delta, not this sealed packet.
+    'file_index_max_bytes', 'dev_registry']);
   expect(Object.keys(reference).sort()).toEqual(Object.keys(CONFIG_DEFAULTS).filter(key => !omitted.has(key)).sort());
   expect(reference.state_update_agents).toEqual(['primary', 'partner-opus', 'partner-gpt']);
   expect(reference.sams_excluded_agents).toEqual([]);
   expect(parseStateUpdateAgents(JSON.stringify(reference.state_update_agents)).kind).not.toBe('unconfigured');
   expect(reference.federation_root).toBe(false);
-  expect({ ...CONFIG_DEFAULTS, ...reference, federation_root: undefined, state_update_agents: CONFIG_DEFAULTS.state_update_agents }).toEqual(CONFIG_DEFAULTS);
+  // Release item L (K-06): this sealed DTD reference still spells out the DTD conventions that left the public defaults
+  // (they now live in DTD's home sams.json). Exactly those differ; every other value is the default.
+  const acfStateFiles = ['project-state.md', 'project-state-archive.md', 'agent-state.md', 'working-model.md', 'state-archive-index.md'];
+  const dtdAuthority = ['_dev-registry/**', 'sams-roadmap/**'];
+  expect(reference.file_exclude_patterns.filter((p: string) => acfStateFiles.includes(p))).toEqual(acfStateFiles);
+  expect(reference.file_authority_patterns.user_authored.filter((p: string) => dtdAuthority.includes(p))).toEqual(dtdAuthority);
+  const withoutDtd = { ...reference,
+    file_exclude_patterns: reference.file_exclude_patterns.filter((p: string) => !acfStateFiles.includes(p)),
+    file_authority_patterns: { ...reference.file_authority_patterns,
+      user_authored: reference.file_authority_patterns.user_authored.filter((p: string) => !dtdAuthority.includes(p)) } };
+  expect({ ...CONFIG_DEFAULTS, ...withoutDtd, federation_root: undefined, state_update_agents: CONFIG_DEFAULTS.state_update_agents }).toEqual(CONFIG_DEFAULTS);
 });
 
 test('packet b adopted native project with production agent list has no setup prompt', async () => {

@@ -93,6 +93,43 @@ export const FILE_VALID_SPAN_SQL = `(source_start_utf16 IS NOT NULL AND source_e
   AND source_start_utf16>=0 AND source_end_utf16>source_start_utf16
   AND source_end_utf16-source_start_utf16<=2048)`;
 
+/**
+ * Release item L (K-02, session 2 Q3): pending file chunks a drain can actually claim, the backfill claim's row
+ * predicate (current manifest layout and scope generation, valid span). Rows of a hidden manifest (an omitted
+ * over-limit file, a stale generation) stay 'pending' but are never claimed, so counting them would make every
+ * resume spend its no-progress passes and park phantom work. A database without the layout columns keeps the
+ * old unfiltered count (no claim is possible there either way).
+ *
+ * Cost (session 2's Q3 condition): the direct join form read every pending row's table page and measured 324 ms
+ * cold / 13.6 ms warm on state-model's 3.33 GB copy, against 0.3 ms for the old index-only count. This form is
+ * index-only: the pending total from the status index, minus the pending rows of non-current manifests, found as
+ * the rowids of those manifests' chunks (file_id index, which carries the rowid) that are also pending rowids
+ * (status index; the unary + keeps the planner from turning that membership into table lookups). With no
+ * hidden manifest (the usual case) the second count reads nothing; a hidden 33k-chunk index measured ~1 ms warm.
+ *
+ * Boundary: this equals the claim's row predicate for producer-certified spans with a parent manifest for every
+ * chunk (the shipped openers enforce foreign keys). The span predicate is implied for current manifests: the
+ * producer certifies spans at publication, and a chunk write outside it downgrades the manifest
+ * (FILE_LAYOUT_GUARD_TRIGGERS). It counts rows, before the claim's readiness/provider/storage gates, so a
+ * reconciling project can report rows it cannot claim yet. With no receipt generation, or no layout columns, nothing
+ * is claimable and it returns 0 without scanning (CASE evaluates the counts only when a generation exists). One
+ * statement, so the generation and the counts come from one read snapshot.
+ */
+const FILE_SCOPE_RECEIPT_SQL = `(SELECT json_extract(value,'$.scope_generation') FROM project_meta WHERE key='${FILE_SOURCE_STATE_KEY}')`;
+export const FILE_CLAIMABLE_PENDING_COUNT_SQL = `SELECT CASE WHEN ${FILE_SCOPE_RECEIPT_SQL} IS NULL THEN 0 ELSE
+  (SELECT count(*) FROM project_files WHERE embedding_status='pending')
+  - (SELECT count(*) FROM project_files WHERE file_id IN (SELECT id FROM project_file_manifest
+      WHERE NOT (layout_version=${FILE_INDEX_LAYOUT_VERSION} AND scope_generation IS ${FILE_SCOPE_RECEIPT_SQL}))
+    AND +id IN (SELECT id FROM project_files WHERE embedding_status='pending')) END AS n`;
+export function claimablePendingFileCount(db: Database): number {
+  try {
+    return (db.query(FILE_CLAIMABLE_PENDING_COUNT_SQL).get() as { n: number } | null)?.n ?? 0;
+  } catch (error) {
+    if (!/no such column|no such table/i.test(String(error))) throw error;
+    return 0;
+  }
+}
+
 function stamp(db: Database, version: number): { name: string } | null {
   const tables = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'");
   try { if (!tables.get()) return null; } finally { tables.finalize(); }

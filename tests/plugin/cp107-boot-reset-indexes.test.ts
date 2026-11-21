@@ -175,16 +175,39 @@ test('real initializePlugin installs all boot indexes before reset, in the ordin
 });
 
 test('all three rollback packets admit the extra indexes, with their unchanged real guards', () => {
-  // Their admission AND migration/shape guards are byte-identical. Running those same guards
-  // against this fixture therefore exercises each packet, without a second checkout or Core.
+  // Their migration/shape guards are byte-identical, and so is admission.ts apart from release item L's registry
+  // gate (the probe of <root>/_dev-registry now needs dev_registry). admitDatabase, the guard exercised below, is
+  // untouched by that difference. Running these same guards against this fixture therefore exercises each packet,
+  // without a second checkout or Core.
+  // Exact text, so no other line can hide inside the difference.
+  const gated = "    // Release item L (K-06): the registry pseudo-project exists only where the home enables it. Probing an\n"
+    + "    // ordinary sibling named _dev-registry would refuse a contained project whose roots do not reach it.\n"
+    + "    const registry = join(root, '_dev-registry');\n"
+    + "    if (config.dev_registry && existsSync(registry)) admitPath?.(join(registry, '.state', 'sams.db'));\n";
+  const ungated = "    const registry = join(root, '_dev-registry');\n"
+    + "    if (existsSync(registry)) admitPath?.(join(registry, '.state', 'sams.db'));\n";
+  const asPacket = (path: string, text: string): string | null => {
+    if (path !== 'src/host/v2/admission.ts') return text;
+    return text.split(gated).length === 2 ? text.replace(gated, ungated) : null; // the gated block, exactly once
+  };
+  // Confusable negative: any other change inside the block (here executable code in place of the second comment line)
+  // must not normalize to a packet's text.
+  const current = readFileSync(join(root, 'src/host/v2/admission.ts'), 'utf8');
+  const smuggled = current.replace(gated, gated.replace(/\n {4}\/\/ ordinary sibling[^\n]*\n/, '\n    setRemoteDatabaseAdmission(() => {});\n'));
+  expect(smuggled).not.toBe(current);
+  expect(asPacket('src/host/v2/admission.ts', smuggled)).toBeNull();
   for (const ref of ['665b2b20', '747d26aa', '277d165e']) {
     for (const path of ['src/host/v2/admission.ts', 'src/core/migrations.ts', 'src/core/schema.ts',
       'src/core/entry-links-schema.ts', 'src/core/table-definition.ts']) {
       const source = Bun.spawnSync(['git', 'show', `${ref}:${path}`], { cwd: root });
       expect(source.exitCode).toBe(0);
-      expect(source.stdout.toString()).toBe(readFileSync(join(root, path), 'utf8'));
+      const normalized = asPacket(path, readFileSync(join(root, path), 'utf8'));
+      expect(normalized).not.toBeNull();
+      expect(source.stdout.toString()).toBe(normalized!);
     }
   }
+  const admission = readFileSync(join(root, 'src/host/v2/admission.ts'), 'utf8');
+  expect(admission).toContain('if (config.dev_registry && existsSync(registry))'); // the one intended difference
   const directory = mkdtempSync(join(tmpdir(), 'cp107-reset-rollback-'));
   const path = join(directory, 'sams.db'), db = fresh(path);
   try {

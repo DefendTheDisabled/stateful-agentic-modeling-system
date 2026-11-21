@@ -32,6 +32,9 @@ import {
   DEFAULT_FILE_CATEGORY_SUFFIXES,
   DEFAULT_FILE_AUTHORITY_PATTERNS,
   DEFAULT_FILE_INDEX_CODE_EXTENSIONS,
+  DEFAULT_FILE_INDEX_MAX_BYTES,
+  FILE_INDEX_MAX_BYTES_MIN,
+  FILE_INDEX_MAX_BYTES_MAX,
   ACTIVATION_NOTIFICATION_TOKEN_BUDGET,
   SESSION_SEARCH_MAX_RESULTS,
   READ_OUTPUT_MAX_BYTES_DEFAULT,
@@ -125,6 +128,12 @@ export interface SamsConfig {
   file_authority_patterns: Record<string, string[]>;
   /** Code file extensions to index (default: []) */
   file_index_code_extensions: string[];
+  /**
+   * Release item L (K-02): largest source file the file index reads, in bytes (default 4 MiB, clamped to 64 KiB-512 MiB).
+   * A larger file is recorded as omitted and disclosed in file_search coverage; its earlier chunks are hidden, not deleted.
+   * Home-owned when the home contains its projects: indexing one file runs on the shared service thread.
+   */
+  file_index_max_bytes: number;
   /** Agents excluded from all SAMS functionality (default: []) */
   sams_excluded_agents: string[];
   /**
@@ -190,6 +199,13 @@ export interface SamsConfig {
   embedding_broker_idle_shutdown_ms: number;
   /** Federation root path. String = path, null/false = disabled, undefined = use env/walk-up (CP-028) */
   federation_root: string | null | false | undefined;
+  /**
+   * Release item L (K-06): register `<workspace root>/_dev-registry` as the fixed-identity registry pseudo-project
+   * (§8.6.6; ID dtd-dev-registry) and recognise that reserved folder (default false). Home-owned when the home
+   * contains its projects. Off, a folder of that name is an ordinary project, and a database already carrying the
+   * fixed identity outside an enabled registry is left unchanged and unregistered (the existing conflict route).
+   */
+  dev_registry: boolean;
   /** CP-027: Enable/disable automated backup (default: true) */
   backup_enabled: boolean;
   /** CP-027: Primary sessions between backups (default: 5) */
@@ -241,6 +257,7 @@ const CONFIG_DEFAULTS: SamsConfig = {
   file_category_suffixes: { ...DEFAULT_FILE_CATEGORY_SUFFIXES },
   file_authority_patterns: { ...DEFAULT_FILE_AUTHORITY_PATTERNS },
   file_index_code_extensions: [...DEFAULT_FILE_INDEX_CODE_EXTENSIONS],
+  file_index_max_bytes: DEFAULT_FILE_INDEX_MAX_BYTES,
   sams_excluded_agents: [],
   model_predecessors: {},
   state_update_agents: ['state-manager'],
@@ -260,6 +277,7 @@ const CONFIG_DEFAULTS: SamsConfig = {
   embedding_broker_execution_provider: defaultEmbeddingBrokerExecutionProvider(),
   embedding_broker_idle_shutdown_ms: DEFAULT_EMBEDDING_BROKER_IDLE_SHUTDOWN_MS,
   federation_root: undefined,
+  dev_registry: false,
   backup_enabled: true,
   backup_session_interval: BACKUP_SESSION_INTERVAL,
   backup_max_age_days: BACKUP_MAX_AGE_DAYS,
@@ -632,6 +650,8 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     file_category_suffixes: mergeStringRecord(config.file_category_suffixes, overrides.file_category_suffixes),
     file_authority_patterns: mergeStringArrayRecord(config.file_authority_patterns, overrides.file_authority_patterns),
     file_index_code_extensions: mergeStringArray(config.file_index_code_extensions, overrides.file_index_code_extensions),
+    file_index_max_bytes: Math.floor(mergeNumber(config.file_index_max_bytes, overrides.file_index_max_bytes,
+      FILE_INDEX_MAX_BYTES_MIN, FILE_INDEX_MAX_BYTES_MAX)),
     sams_excluded_agents: mergeStringArray(config.sams_excluded_agents, overrides.sams_excluded_agents),
     model_predecessors: mergeModelPredecessors(config.model_predecessors, overrides.model_predecessors),
     state_update_agents: mergeAgentList(config.state_update_agents, overrides.state_update_agents),
@@ -657,6 +677,7 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
     embedding_broker_idle_shutdown_ms: mergeIdleShutdownMs(
       config.embedding_broker_idle_shutdown_ms, overrides.embedding_broker_idle_shutdown_ms),
     federation_root: mergeFederationRoot(config.federation_root, overrides.federation_root),
+    dev_registry: mergeBoolean(config.dev_registry, overrides.dev_registry),
     // CP-027: Backup configuration
     backup_enabled: mergeBoolean(config.backup_enabled, overrides.backup_enabled),
     backup_session_interval: mergeNumber(config.backup_session_interval, overrides.backup_session_interval, 1, 100),
@@ -703,9 +724,11 @@ export interface ConfigSource {
   state: 'absent' | 'unreadable' | 'read'; missing_keys?: string[];
 }
 
-/** Retained contained-home keys. New file_scope_* globs only select within the admitted physical project; they keep ordinary layer precedence. */
+/** Retained contained-home keys. New file_scope_* globs only select within the admitted physical project; they keep ordinary layer precedence.
+ * file_index_max_bytes (release item L, K-02) bounds work on the shared service thread, so one project cannot raise it for every window.
+ * dev_registry (K-06) creates and registers a database at the workspace root, outside any one project. */
 export const HOME_PATH_CONFIG_KEYS = ['federation_root', 'backup_path', 'file_include_patterns',
-  'file_exclude_patterns', 'file_authority_patterns'] as const satisfies readonly (keyof SamsConfig)[];
+  'file_exclude_patterns', 'file_authority_patterns', 'file_index_max_bytes', 'dev_registry'] as const satisfies readonly (keyof SamsConfig)[];
 
 export interface ConfigResolveOptions {
   persist?: boolean; sources?: ConfigSource[]; homeOnlyPaths?: boolean; ignoredKeys?: string[];

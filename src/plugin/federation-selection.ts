@@ -2,8 +2,8 @@
  * CP-stm-094 A — federation selection, connection and registration facts.
  *
  * Selection keeps CP-028's precedence: configuration (project > OPENCODE_CONFIG_DIR >
- * installation, explicit `null`/`false` ends selection), then `SAMS_WORKSPACE_ROOT ??
- * SAMS_DTD_ROOT`, then ONE nearest-ancestor walk from the start directory (`.sams/federation.db`,
+ * installation, explicit `null`/`false` ends selection), then `SAMS_WORKSPACE_ROOT` (release item L,
+ * K-06: the DTD-named alias is no longer read), then ONE nearest-ancestor walk from the start directory (`.sams/federation.db`,
  * then the `.sams` marker at the same level). A nonempty explicit configuration or environment
  * selection whose root is missing, not a directory or unreadable is terminal `unavailable`: no
  * upward walk, no other environment choice, no other federation.
@@ -29,7 +29,7 @@ import type { SessionOwnership } from '../session/session-directory.js';
 
 export type FederationSelectionSource =
   | { kind: 'config'; layer: FederationRootProvenance['layer'] | 'unknown'; file: string | null }
-  | { kind: 'environment'; variable: 'SAMS_WORKSPACE_ROOT' | 'SAMS_DTD_ROOT' }
+  | { kind: 'environment'; variable: 'SAMS_WORKSPACE_ROOT' }
   | { kind: 'marker'; marker: '.sams/federation.db' | '.sams' }
   | { kind: 'option' };
 
@@ -67,13 +67,10 @@ export function selectFederationRoot(input: FederationSelectionInput): Federatio
     return explicit(resolve(configRoot), configSource(input.configSource));
   }
 
-  // `??` keeps today's choice: a defined SAMS_WORKSPACE_ROOT (even empty) masks the alias.
-  // An empty chosen value is no environment selection; a nonempty one is explicit.
-  const variable = environment.SAMS_WORKSPACE_ROOT !== undefined && environment.SAMS_WORKSPACE_ROOT !== null
-    ? 'SAMS_WORKSPACE_ROOT' as const : 'SAMS_DTD_ROOT' as const;
-  const envRoot = environment.SAMS_WORKSPACE_ROOT ?? environment.SAMS_DTD_ROOT;
+  // An empty value is no environment selection; a nonempty one is explicit.
+  const envRoot = environment.SAMS_WORKSPACE_ROOT;
   if (typeof envRoot === 'string' && envRoot.length > 0) {
-    return explicit(resolve(envRoot), { kind: 'environment', variable });
+    return explicit(resolve(envRoot), { kind: 'environment', variable: 'SAMS_WORKSPACE_ROOT' });
   }
 
   // One walk: the start directory itself, then each ancestor; nearest qualifying level wins.

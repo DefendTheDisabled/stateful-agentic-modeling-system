@@ -24,9 +24,10 @@ import { FileWatcher, type FileWatchFactory } from './watcher.js';
 import type { OwnedRun } from '../host/v2/activation.js';
 import { backfillFileEmbeddings, cleanupFileSourceFamilies, type FileSourceFamilyOps } from './indexer.js';
 import { FileScope } from './scope.js';
-import { planFileSourceReconciliation } from './reconcile.js';
+import { planFileSourceReconciliation, type FileSourcePlan } from './reconcile.js';
 import { publishFileSourceReady, readFileSourceReceipt, fileSourceState } from './source-state.js';
 import { isSqliteBusy } from '../core/short-busy.js';
+import { claimablePendingFileCount } from '../core/file-layout-schema.js';
 
 export type FileIndexYieldPoint = 'after_scan' | 'after_watcher_start' | 'after_flush';
 
@@ -40,6 +41,8 @@ export interface FileIndexStartupConfig {
   file_index_code_extensions: string[];
   file_scope_exclude_patterns?: string[];
   file_scope_allow_patterns?: string[];
+  /** Release item L (K-02); absent → DEFAULT_FILE_INDEX_MAX_BYTES. */
+  file_index_max_bytes?: number;
 }
 
 export interface FileIndexStartupDeps {
@@ -108,17 +111,14 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttemp
   try {
     // Run initial filesystem scan to populate manifest
     const scope = new FileScope(config);
-    const plan = await planFileSourceReconciliation(db, projectPath, scope, { signal, familyOps: deps.familyOps });
-    if (plan.root_failed) throw new Error('CP111_ROOT_ENUMERATION_FAILED');
-    samsDebug.info('files', 'Initial file scan complete', {
-      sourceWork: plan.paths.length, selectedFilesKnown: plan.selected_files, unresolvedScopes: plan.unresolved.length,
-    });
-
-    await yieldTurn('after_scan');
-    if (signal.aborted) return 'disposed';
-
-    // Create and start file watcher
-    watcher = new FileWatcher({
+    // K-13: a loss recorded before this start is this start's to clear, and only on its recovery path: the watch is
+    // armed BEFORE the full reconciliation (events queue, nothing is processed), so nothing that changes during or
+    // after the plan's walk goes unseen. A loss recorded later stays until the next start. Ordinary starts keep the
+    // plan-then-arm order.
+    const priorLoss = readFileSourceReceipt(db)?.watch;
+    const recovering = !!priorLoss;
+    let plan: FileSourcePlan | null = null;
+    const createWatcher = () => new FileWatcher({
       db,
       projectPath,
       excludePatterns: config.file_exclude_patterns,
@@ -138,7 +138,7 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttemp
       scope,
       familyOps: deps.familyOps,
       onSourceSettled: () => {
-        if (signal.aborted || initialising) return;
+        if (signal.aborted || initialising || !plan) return;
         try {
           const receipt = readFileSourceReceipt(db);
           if (receipt?.state === 'reconciling' && fileSourceState(db, { verifySpans: false }).pending_files === 0) {
@@ -149,12 +149,25 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttemp
         } catch (error) { if (!isSqliteBusy(error)) throw error; } // a later tick retries publication
       },
     });
+    if (recovering) { watcher = createWatcher(); watcher.start({ processing: false }); }
+
+    plan = await planFileSourceReconciliation(db, projectPath, scope, { signal, familyOps: deps.familyOps });
+    if (plan.root_failed) throw new Error('CP111_ROOT_ENUMERATION_FAILED');
+    samsDebug.info('files', 'Initial file scan complete', {
+      sourceWork: plan.paths.length, selectedFilesKnown: plan.selected_files, unresolvedScopes: plan.unresolved.length,
+    });
+
+    await yieldTurn('after_scan');
+    if (signal.aborted) return 'disposed';
+
+    // Create the file watcher (already armed on the recovery path)
+    watcher ??= createWatcher();
 
     // Remove deleted files from manifest (stale rows from offline deletions)
     for (const f of plan.paths) watcher.queueFile(f);
 
     // Start watching for future changes, and publish the watcher (CP-022.13)
-    watcher.start();
+    if (recovering) watcher.startProcessing(); else watcher.start();
     deps.setWatcher(watcher);
 
     await yieldTurn('after_watcher_start');
@@ -179,6 +192,8 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttemp
     // (no FK cascade). Unconditional: one cheap SELECT…NOT IN, returns 0 when clean.
     const cleanup = cleanupFileSourceFamilies(db, deps.familyOps);
     if (!watcher.policyMismatch && readFileSourceReceipt(db)?.state === 'reconciling') publishFileSourceReady(db, plan.producer);
+    // K-13: the recovery path's armed full reconciliation is complete; clear once nothing is queued or processing.
+    if (!watcher.policyMismatch && recovering) watcher.settleStartupWatch(plan.producer, priorLoss);
     if (cleanup.removed > 0) {
       samsDebug.info('files', 'Startup vec0 orphan drain', { removed: cleanup.removed });
     }
@@ -255,10 +270,8 @@ async function runStartupFileBackfill(db: Database, embed: EmbeddingProvider, si
       if (signal.aborted) return;
 
       if (embedded === 0) {
-        // Check if there are actually pending items left
-        const pendingCount = db.prepare(
-          "SELECT COUNT(*) as c FROM project_files WHERE embedding_status = 'pending'"
-        ).get() as { c: number };
+        // Check if there are actually claimable pending items left (release item L, K-02)
+        const pendingCount = { c: claimablePendingFileCount(db) };
 
         if (pendingCount.c === 0) {
           // Genuinely done — no more pending items
@@ -309,9 +322,7 @@ async function runStartupFileBackfill(db: Database, embed: EmbeddingProvider, si
     if (signal.aborted) return;
 
     // Always log final status
-    const finalPending = db.prepare(
-      "SELECT COUNT(*) as c FROM project_files WHERE embedding_status = 'pending'"
-    ).get() as { c: number };
+    const finalPending = { c: claimablePendingFileCount(db) };
     samsDebug.info('files', 'Startup embedding backfill complete', {
       totalEmbedded,
       batchesCompleted: batchCount,

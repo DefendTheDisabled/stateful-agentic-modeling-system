@@ -816,14 +816,13 @@ export const FILE_FTS5_WEIGHTS = {
 /** File include patterns — default files to index (§3.22, §2.4) */
 export const DEFAULT_FILE_INCLUDE_PATTERNS = ['**/*.md', '**/*.txt'];
 
-/** File exclude patterns — default files to skip (§3.22, §2.4).
- *  ACF state files excluded to prevent redundant indexing — their content
- *  is already in state_entries after migration (§9.8 safety constraint).
- *  Users can add custom exclusions via file_exclude_patterns in sams.json. */
+/** File exclude patterns — default files to skip (§3.22, §2.4): generic safety exclusions only.
+ *  Users can add custom exclusions via file_exclude_patterns in sams.json (a union; never removed).
+ *  Release item L (K-06): ACF's legacy root state files (project-state.md, project-state-archive.md,
+ *  agent-state.md, working-model.md, state-archive-index.md) are no longer public defaults; an ACF home
+ *  lists them in its own sams.json, which keeps its effective set and scope fingerprint unchanged. */
 export const DEFAULT_FILE_EXCLUDE_PATTERNS = [
   '**/.git/**', '**/node_modules/**', '**/.state/**', '**/*.sams-export.md', '**/.env',
-  'project-state.md', 'project-state-archive.md', 'agent-state.md',
-  'working-model.md', 'state-archive-index.md',
 ];
 
 /** Default code file extensions — empty by default, code is opt-in (§3.22) */
@@ -832,22 +831,33 @@ export const DEFAULT_FILE_INDEX_CODE_EXTENSIONS: string[] = [];
 /** CP-stm-111: model-free file recipe, separate from state-entry chunker versions. */
 export const FILE_INDEX_LAYOUT_VERSION = 2;
 
+/**
+ * Release item L (K-02): the largest source file the file index reads. One file is read, chunked and published
+ * in one synchronous step on the service thread, at about 120-200 ms per MB, so 4 MiB bounds that step near
+ * 0.5-0.8 s. A larger file is recorded as omitted (error kind 'size'), never read, and its earlier chunks are
+ * hidden from reads and claims without being deleted. Not part of the scope fingerprint: it applies per file.
+ */
+export const DEFAULT_FILE_INDEX_MAX_BYTES = 4 * 1024 * 1024;
+export const FILE_INDEX_MAX_BYTES_MIN = 64 * 1024;
+export const FILE_INDEX_MAX_BYTES_MAX = 512 * 1024 * 1024;
+
 /** CP-stm-113: independent file-observation retention; active days are UTC dates with a SAMS session. */
 export const FILE_SEARCH_OBSERVATION_ACTIVE_DAYS = 180;
 export const FILE_SEARCH_OBSERVATION_MIN_ROWS = 500;
 export const FILE_SEARCH_OBSERVATION_REVIEW_BYTES = 1_000_000_000;
 export const FILE_INDEX_RECIPE = 'utf8-utf16bom-lossy-v1/sections-greedy-tail2-v1/label512-v1';
 
-/** Reversible retrieval scope, not deletion/retention or Gitignore policy. */
+/** Reversible retrieval scope, not deletion/retention or Gitignore policy.
+ *  Release item L (K-06): DTD's '**\/tui-captures/**' and '**\/{evidence,oc-migrations}/**\/runs/**\/*.txt'
+ *  moved to DTD's home sams.json (file_scope_exclude_patterns is a union, so its effective set is unchanged). */
 export const DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS = [
   '**/raw/**', '**/logs/**', '**/run-output/**', '**/captures/**',
   '**/screenshots/**', '**/tmp/**', '**/temp/**', '**/.cache/**',
-  '**/dist/**', '**/build/**', '**/coverage/**', '**/tui-captures/**',
+  '**/dist/**', '**/build/**', '**/coverage/**',
   '**/{stdout,stderr,test-output,suite-output,run-output}.txt',
   '**/{stdout,stderr,test-output,suite-output,run-output}[-_.]*.txt',
   '**/*[-_.]{stdout,stderr,test-output,suite-output,run-output}.txt',
   '**/*[-_.]{stdout,stderr,test-output,suite-output,run-output}[-_.]*.txt',
-  '**/{evidence,oc-migrations}/**/runs/**/*.txt',
 ];
 export const DEFAULT_FILE_SCOPE_ALLOW_PATTERNS: string[] = [];
 
@@ -859,10 +869,11 @@ export const DEFAULT_FILE_CATEGORY_SUFFIXES: Record<string, string> = {
   roadmap: '.sams-roadmap',
 };
 
-/** Default file authority patterns (§2.4, §3.22) */
+/** Default file authority patterns (§2.4, §3.22). A layer's map replaces this one whole.
+ *  Release item L (K-06): DTD's folder patterns '_dev-registry/**' and 'sams-roadmap/**' are no longer
+ *  defaults; DTD's home sams.json already supplies its full map, in this key order. */
 export const DEFAULT_FILE_AUTHORITY_PATTERNS: Record<string, string[]> = {
   user_authored: [
-    '_dev-registry/**', 'sams-roadmap/**',
     '**/*.sams-registry.*', '*.sams-registry.*',
     '**/*.sams-roadmap.*', '*.sams-roadmap.*',
   ],

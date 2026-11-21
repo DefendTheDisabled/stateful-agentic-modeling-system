@@ -33,13 +33,22 @@ export interface FileSourceReceipt extends FileProducerToken {
   vector_cleanup_pending: boolean;
   selected_files_observed: number | null;
   reason?: string;
+  /**
+   * Release item L (K-13): set when this project's file watch was lost (a root or child watch closed on error, a
+   * child failed to arm, or the watcher failed to start). Edits after `since` may be unindexed until the next
+   * startup reconcile; the next successful watcher start clears it. Absent while the watch is live or unknown.
+   */
+  watch?: FileWatchLoss;
 }
+export interface FileWatchLoss { state: 'lost'; since: string; reason: string }
 export interface FileSourceState extends FileSourceReceipt {
   selected_files: number | null;
   indexed_files: number | null;
   blank_files: number | null;
   pending_files: number | null;
   exception_files: number | null;
+  /** K-02: selected files over the size limit, recorded as omitted; not exceptions. */
+  oversize_files: number | null;
   unclassified_errors: number | null;
   current_chunks: number | null;
   legacy_files: number | null;
@@ -177,31 +186,35 @@ export function fileSourceState(db: Database, options: { verifySpans?: boolean }
   }
   catch { receipt = { ...emptyReceipt(), state: 'error', first_reconciled: true, reason: 'source_state_invalid' }; corrupt = true; }
   const unavailable: FileSourceState = { ...receipt, selected_files: null, indexed_files: null, blank_files: null,
-    pending_files: null, exception_files: null, unclassified_errors: null, current_chunks: null, legacy_files: null,
+    pending_files: null, exception_files: null, oversize_files: null, unclassified_errors: null, current_chunks: null, legacy_files: null,
     invalid_spans: null, decode_lossy_files: null, exception_bound: null, exception_bound_ok: false, schema_available: false };
   if (corrupt || !fileLayoutColumnsPresent(db)) return unavailable;
   if (missingFileLayoutGuards(db).length) return { ...unavailable, state: 'error', reason: 'source_guards_unavailable' };
-  const counts = fileRow<{ selected: number; indexed: number; blank: number; pending: number; errors: number;
+  // K-02: a known 'size' error is a policy omission, not a failure: counted as oversize, never as an exception
+  // (exception_bound_ok gates space switches) or as legacy/unconverted work.
+  const counts = fileRow<{ selected: number; indexed: number; blank: number; pending: number; errors: number; oversize: number;
     unclassified: number; repair: number; legacy: number; lossy: number; settled: number; chunks: number }>(db, `WITH m AS (
       SELECT *, CASE WHEN index_status='error' AND json_valid(error_message)
         THEN json_extract(error_message,'$.v')=1 AND json_extract(error_message,'$.policy')=?
-          AND json_extract(error_message,'$.kind') IN ('decode','access','processing')
+          AND json_extract(error_message,'$.kind') IN ('decode','access','processing','size')
           AND json_extract(error_message,'$.revision')=source_revision ELSE 0 END AS known_error
-      FROM project_file_manifest)
+      FROM project_file_manifest),
+    s AS (SELECT *, CASE WHEN COALESCE(known_error,0) THEN json_extract(error_message,'$.kind')='size' ELSE 0 END AS size_error FROM m)
     SELECT COALESCE(SUM(scope_generation=?),0) AS selected,
       COALESCE(SUM(layout_version=? AND scope_generation=?),0) AS indexed,
       COALESCE(SUM(layout_version=? AND scope_generation=? AND chunk_count=0),0) AS blank,
       COALESCE(SUM(scope_generation=? AND index_status IN ('pending','dirty')),0) AS pending,
-      COALESCE(SUM(scope_generation=? AND index_status='error'),0) AS errors,
+      COALESCE(SUM(scope_generation=? AND index_status='error' AND NOT size_error),0) AS errors,
+      COALESCE(SUM(scope_generation=? AND size_error),0) AS oversize,
       COALESCE(SUM(index_status='error' AND NOT COALESCE(known_error,0)),0) AS unclassified,
       COALESCE(SUM((layout_version<>? OR scope_generation<>?) AND NOT COALESCE(known_error,0)),0) AS repair,
-      COALESCE(SUM(layout_version<>?),0) AS legacy,
+      COALESCE(SUM(layout_version<>? AND NOT size_error),0) AS legacy,
       COALESCE(SUM(layout_version=? AND scope_generation=? AND decode_lossy=1),0) AS lossy,
       COALESCE(SUM(scope_generation=? AND (layout_version=? OR COALESCE(known_error,0))),0) AS settled,
-      COALESCE(SUM(CASE WHEN layout_version=? AND scope_generation=? THEN chunk_count ELSE 0 END),0) AS chunks FROM m`,
+      COALESCE(SUM(CASE WHEN layout_version=? AND scope_generation=? THEN chunk_count ELSE 0 END),0) AS chunks FROM s`,
     receipt.policy_fingerprint, receipt.scope_generation,
     FILE_INDEX_LAYOUT_VERSION, receipt.scope_generation, FILE_INDEX_LAYOUT_VERSION, receipt.scope_generation,
-    receipt.scope_generation, receipt.scope_generation, FILE_INDEX_LAYOUT_VERSION, receipt.scope_generation,
+    receipt.scope_generation, receipt.scope_generation, receipt.scope_generation, FILE_INDEX_LAYOUT_VERSION, receipt.scope_generation,
     FILE_INDEX_LAYOUT_VERSION, FILE_INDEX_LAYOUT_VERSION, receipt.scope_generation, receipt.scope_generation, FILE_INDEX_LAYOUT_VERSION,
     FILE_INDEX_LAYOUT_VERSION, receipt.scope_generation)!;
   const chunks = options.verifySpans === false ? { current: counts.chunks, invalid: null } : fileRow<{ current: number; invalid: number }>(db, `SELECT
@@ -212,7 +225,8 @@ export function fileSourceState(db: Database, options: { verifySpans?: boolean }
   const state = receipt.state === 'ready' && receipt.first_reconciled && counts.repair > 0 ? 'pending' : receipt.state;
   const knownSelected = state === 'reconciling' ? Math.max(counts.selected, receipt.selected_files_observed ?? 0) : counts.selected;
   return { ...receipt, state, selected_files: knownSelected, indexed_files: counts.indexed, blank_files: counts.blank,
-    pending_files: Math.max(counts.pending, state === 'reconciling' ? knownSelected - counts.settled : 0), exception_files: counts.errors, unclassified_errors: counts.unclassified,
+    pending_files: Math.max(counts.pending, state === 'reconciling' ? knownSelected - counts.settled : 0), exception_files: counts.errors,
+    oversize_files: counts.oversize, unclassified_errors: counts.unclassified,
     current_chunks: chunks.current, legacy_files: counts.legacy, invalid_spans: chunks.invalid,
     decode_lossy_files: counts.lossy, exception_bound: exceptionBound,
     exception_bound_ok: state === 'ready' && receipt.unresolved_scopes === 0 && counts.unclassified === 0 && counts.errors <= exceptionBound,
@@ -239,7 +253,7 @@ export function publishFileSourceReady(db: Database, token: FileProducerToken): 
     const work = fileRow<{ n: number }>(db, `SELECT COUNT(*) AS n FROM project_file_manifest WHERE
       (layout_version<>? OR scope_generation<>?) AND NOT COALESCE((CASE WHEN index_status='error' AND json_valid(error_message)
         THEN json_extract(error_message,'$.v')=1 AND json_extract(error_message,'$.policy')=?
-        AND json_extract(error_message,'$.kind') IN ('decode','access','processing')
+        AND json_extract(error_message,'$.kind') IN ('decode','access','processing','size')
         AND json_extract(error_message,'$.revision')=source_revision ELSE 0 END),0)`,
     FILE_INDEX_LAYOUT_VERSION, token.scope_generation, token.policy_fingerprint)?.n ?? 0;
     if (work > 0) return false;
@@ -264,6 +278,36 @@ export function failFileSourceRun(db: Database, token: FileProducerToken, reason
     if (!sameToken(previous, token)) return false;
     saveReceipt(db, { ...previous!, state: 'error', reason });
     return true;
+  });
+}
+
+/**
+ * K-13: record that live file updates stopped. Keeps the first loss's time; readiness and generations are untouched
+ * (a 'pending' reset would make the next writer start a new generation). False when there is no receipt yet.
+ */
+export function markFileWatchLost(db: Database, reason: string, since = new Date().toISOString()): boolean {
+  return fileWrite(db, () => {
+    const previous = readFileSourceReceipt(db);
+    if (!previous) return false;
+    if (previous.watch?.state === 'lost') return true;
+    saveReceipt(db, { ...previous, watch: { state: 'lost', since, reason } });
+    return true;
+  });
+}
+
+/**
+ * K-13: clear the loss a start has caught up — only that record (same time and reason), and only while the
+ * starting producer still owns the receipt. Reads nothing else; writes only when that loss is still recorded.
+ */
+export function clearFileWatchLost(db: Database, token: FileProducerToken, loss: { since: string; reason: string }): void {
+  const matches = (receipt: FileSourceReceipt | null) => sameToken(receipt, token)
+    && receipt!.watch?.since === loss.since && receipt!.watch?.reason === loss.reason;
+  if (!matches(readFileSourceReceipt(db))) return;
+  fileWrite(db, () => {
+    const previous = readFileSourceReceipt(db);
+    if (!matches(previous)) return;
+    const { watch: _cleared, ...rest } = previous!;
+    saveReceipt(db, rest);
   });
 }
 

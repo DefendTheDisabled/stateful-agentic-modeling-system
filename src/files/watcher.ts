@@ -25,21 +25,43 @@ import { samsDebug } from '../core/debug.js';
 import { isSqliteBusy } from '../core/short-busy.js';
 import {
   FILE_INDEX_DEBOUNCE_MS,
+  FILE_INDEX_LAYOUT_VERSION,
   FILE_WATCHER_CHECK_INTERVAL_MS,
   FILE_WATCHER_EMBED_DRAIN_MAX_BATCHES,
   FILE_WATCHER_EMBED_DRAIN_MAX_FAILURES,
 } from '../constants.js';
 import type { OwnedRun } from '../host/v2/activation.js';
 import { listDirectoryCandidates } from './manifest.js';
-import { processFile, backfillFileEmbeddings, removeIndexedFile, type FileSourceFamilyOps, type FileManifestSnapshot } from './indexer.js';
+import { processFile, backfillFileEmbeddings, removeIndexedFile, terminalSourceError, type FileSourceFamilyOps, type FileManifestSnapshot } from './indexer.js';
 import { FileScope } from './scope.js';
-import { readFileSourceReceipt, attachFileProducer } from './source-state.js';
+import { readFileSourceReceipt, attachFileProducer, markFileWatchLost, clearFileWatchLost, type FileProducerToken } from './source-state.js';
+import { claimablePendingFileCount } from '../core/file-layout-schema.js';
 
 /** Optional host watcher; the default remains the standalone/v1 recursive fs.watch. */
 export type FileWatchFactory = (projectPath: string, scope: FileScope, events: {
   changed(filename: string, eventType?: string): void;
   removedDirectory(prefix: string): void;
+  /** Release item L (K-13): part or all of the watch stopped on an error; edits there go unseen until restart. */
+  lost?(reason: string): void;
 }) => FSWatcher;
+
+/** K-13: bounded retries of the small receipt write when the database is busy at the moment of loss. */
+const WATCH_RECEIPT_RETRY_MS = 1000;
+const WATCH_RECEIPT_RETRIES = 30;
+
+/**
+ * Whether a manifest row still describes this file's stat, so a directory reconcile can skip it. Only a certified
+ * indexed row (judged by its indexed stat) or a terminal record (a validated size omission, decode or processing error
+ * of this policy and revision, judged by its recorded stat; the startup planner's own rule) qualifies. Every other row
+ * is reprocessed, an access error above all: its file may have become readable, and file_mtime/file_size may be the
+ * last successful index of different content.
+ */
+function unchangedSince(row: { file_mtime: number; file_size: number; index_status: string; error_message: string | null;
+  layout_version: number | null; source_revision: number }, stat: { mtimeMs: number; size: number }, scope: FileScope): boolean {
+  if (row.index_status === 'indexed') return row.layout_version === FILE_INDEX_LAYOUT_VERSION
+    && row.file_mtime === stat.mtimeMs / 1000 && row.file_size === stat.size;
+  return terminalSourceError(row, stat, scope.fingerprint, scope.config.file_index_max_bytes);
+}
 
 /** Per-tick time budget for starting directory reconciles (CP-stm-092 P3); a started directory completes. */
 export const RENAME_RECONCILE_BUDGET_MS = 25;
@@ -85,6 +107,14 @@ export class FileWatcher {
   private readonly onSourceSettled?: () => void;
   private processing = false;
   private stalePolicy = false;
+  /** K-13: why live updates stopped, once they have; null while the watch is live. */
+  private lostReason: string | null = null;
+  private lostSince: string | null = null;
+  /** K-13: the loss recorded before this start, cleared once startup work has settled with this watch live. */
+  private startupClear: { producer: FileProducerToken; loss: { since: string; reason: string } } | null = null;
+  private deferProcessing = false;
+  private clearAttempts = 0;
+  private receiptRetry: ReturnType<typeof setTimeout> | null = null;
 
   constructor(opts: {
     db: Database;
@@ -134,33 +164,112 @@ export class FileWatcher {
     }
   }
 
-  /** Start watching the project directory */
-  start(): void {
+  /**
+   * Start watching the project directory. `processing: false` arms the watch only: events queue, nothing is processed
+   * until startProcessing() (K-13's recovery path arms before its reconciliation, whose policy the ticks must not
+   * judge first).
+   */
+  start(options: { processing?: boolean } = {}): void {
     if (this.stopped) return;
+    this.deferProcessing = options.processing === false;
     try {
       this.watcher = this.watchFiles ? this.watchFiles(this.projectPath, this.scope, {
         changed: (filename, eventType) => this.handleEvent(filename, eventType),
         removedDirectory: prefix => this.removedDirectories.set(prefix, Date.now()),
+        lost: reason => this.watchLost(reason),
       }) : watch(this.projectPath, { recursive: true },
         (eventType, filename) => {
           if (!filename) return;
           this.handleEvent(filename, eventType);
         });
-
-      // Periodic check: process files past their quiet period
-      this.checkInterval = setInterval(
-        () => this.processQuietFiles(),
-        FILE_WATCHER_CHECK_INTERVAL_MS,
-      );
+      // K-13: a standalone recursive watch that errors delivers no further events.
+      if (!this.watchFiles) this.watcher.on('error', () => this.watchLost('watch_error'));
     } catch (err) {
       samsDebug.warn('watcher', 'File watcher failed to start', { error: err instanceof Error ? err.message : String(err) });
-      // Watcher is supplementary — startup scan + maintenance are correctness anchors
+      // Watcher is supplementary — startup scan + maintenance are correctness anchors. K-13: but coverage must say so.
+      this.watchLost('watch_start_failed');
+      return;
+    }
+    if (!this.deferProcessing) this.startProcessing();
+  }
+
+  /** Periodic check: process files past their quiet period. Idempotent; armed by start() unless it deferred it. */
+  startProcessing(): void {
+    if (this.stopped || this.checkInterval || !this.watcher) return;
+    this.deferProcessing = false;
+    this.checkInterval = setInterval(() => this.processQuietFiles(), FILE_WATCHER_CHECK_INTERVAL_MS);
+  }
+
+  /**
+   * K-13: the only way a recorded loss is cleared. Startup calls it on its recovery path, where this watch was armed
+   * BEFORE the full reconciliation, after that reconciliation has completed and its work has been flushed and
+   * published. There is no clearing during a run otherwise: a loss seen later stays until the next start.
+   * The clear happens only while this watch is still live with no loss of its own and nothing is queued or
+   * processing; a busy write retries through the same gate within a bounded budget.
+   */
+  settleStartupWatch(producer: FileProducerToken, loss: { since: string; reason: string } | null | undefined): void {
+    if (this.stopped || this.lostReason || !loss) return;
+    this.startupClear = { producer, loss: { since: loss.since, reason: loss.reason } };
+    this.clearIfSettled();
+  }
+
+  /**
+   * K-13: the one gate for every clear attempt, a busy retry included: a live watch, no loss of its own, nothing queued
+   * (files, rename-reconcile directories or removed-directory expansions) and nothing processing.
+   */
+  private settledForClear(): boolean {
+    return !!this.startupClear && !this.stopped && !this.lostReason && this.dirtyFiles.size === 0 && this.dirtyDirs.size === 0
+      && this.removedDirectories.size === 0 && !this.processing;
+  }
+
+  private clearIfSettled(): void {
+    if (this.settledForClear()) this.writeWatchReceipt('clear');
+  }
+
+  /**
+   * K-13: live updates stopped. Coverage is disclosed through the file-source receipt (file_search's
+   * incomplete_source and watch_lost); readiness is unchanged and nothing re-arms until the next start.
+   * The receipt write retries briefly on a busy database (30 × 1 s), then only logs: persistence is bounded,
+   * best-effort, and carries the time the loss was seen.
+   */
+  private watchLost(reason: string): void {
+    if (this.stopped || this.lostReason) return;
+    this.lostReason = reason; this.lostSince = new Date().toISOString();
+    this.startupClear = null;
+    samsDebug.warn('watcher', 'File watch lost; edits are not indexed until the next start', { reason });
+    this.writeWatchReceipt('lost');
+  }
+
+  private writeWatchReceipt(kind: 'lost' | 'clear', attempt = 0): void {
+    if (this.receiptRetry) { clearTimeout(this.receiptRetry); this.receiptRetry = null; }
+    if (this.stopped) return;
+    if (kind === 'clear') {
+      // A busy retry passes the same gate as the first attempt; one that finds work queued waits for the tick.
+      if (!this.settledForClear()) return;
+      // Bounded: after this many busy attempts the warning stays until the next start (the safe direction).
+      if (++this.clearAttempts > WATCH_RECEIPT_RETRIES) {
+        this.startupClear = null;
+        samsDebug.warn('watcher', 'File watch recovery not recorded; the warning stays until the next start', { code: 'SQLITE_BUSY' });
+        return;
+      }
+    }
+    try {
+      if (kind === 'lost') markFileWatchLost(this.db, this.lostReason ?? 'unknown', this.lostSince ?? undefined);
+      else { clearFileWatchLost(this.db, this.startupClear!.producer, this.startupClear!.loss); this.startupClear = null; }
+    } catch (error) {
+      if (!isSqliteBusy(error) || attempt >= WATCH_RECEIPT_RETRIES) {
+        samsDebug.warn('watcher', 'File watch receipt not written', { kind, code: isSqliteBusy(error) ? 'SQLITE_BUSY' : 'source_receipt_error' });
+        return;
+      }
+      this.receiptRetry = setTimeout(() => { this.receiptRetry = null; this.writeWatchReceipt(kind, attempt + 1); }, WATCH_RECEIPT_RETRY_MS);
+      (this.receiptRetry as { unref?: () => void }).unref?.();
     }
   }
 
   /** Stop the watcher and clear timers */
   stop(): void {
     this.stopped = true;   // CP-049 Phase 5 — block any in-flight/future drain from touching the DB
+    if (this.receiptRetry) { clearTimeout(this.receiptRetry); this.receiptRetry = null; }
     this.abort.abort();
     this.detachAbort?.(); this.detachAbort = null;
     if (this.watcher) {
@@ -205,12 +314,11 @@ export class FileWatcher {
     });
   }
 
-  /** Check dirty files and process those past their quiet period */
-  processQuietFiles(): void {
-    if (this.stopped || this.stalePolicy) return;
-    if (this.policyMismatch) { this.stalePolicy = true; return; }
-    // Native directory handles can close before the removed subtree emits its leaf events.
-    // Expand only those event-named prefixes, never a periodic filesystem scan.
+  /**
+   * Native directory handles can close before the removed subtree emits its leaf events.
+   * Expand only those event-named prefixes, never a periodic filesystem scan.
+   */
+  private expandRemovedDirectories(): void {
     for (const [prefix, changedAt] of this.removedDirectories) {
       try {
         const statement = this.db.prepare('SELECT file_path FROM project_file_manifest WHERE file_path >= ? AND file_path < ?');
@@ -224,6 +332,14 @@ export class FileWatcher {
         samsDebug.warn('watcher', 'Removed directory reconciliation deferred', { code: isSqliteBusy(error) ? 'SQLITE_BUSY' : 'source_reconcile_error' });
       }
     }
+  }
+
+  /** Check dirty files and process those past their quiet period */
+  processQuietFiles(): void {
+    if (this.stopped || this.stalePolicy) return;
+    if (this.policyMismatch) { this.stalePolicy = true; return; }
+    this.clearIfSettled(); // K-13: a startup clear that waited for a busy retry
+    this.expandRemovedDirectories();
     const now = Date.now();
     const toProcess: string[] = [];
 
@@ -323,6 +439,8 @@ export class FileWatcher {
   /** Actual startup uses bounded turns; the old synchronous helper remains for programmatic compatibility. */
   async flushPendingFilesAsync(): Promise<number> {
     if (this.stopped) return 0;
+    // K-13: on the recovery path the watch was armed during the plan; its removed-directory events belong to this flush.
+    this.expandRemovedDirectories();
     const paths = [...this.dirtyFiles.keys()]; await this.processPathsAsync(paths); return paths.length;
   }
 
@@ -332,12 +450,9 @@ export class FileWatcher {
     catch { return true; }
   }
 
-  /** Count chunks awaiting embedding (CP-049 C-05, DD-6). Uses idx_files_embedding_status. */
+  /** Count chunks awaiting embedding that a drain can claim (CP-049 C-05, DD-6; release item L, K-02). */
   private pendingFileEmbeddings(): number {
-    const row = this.db.prepare(
-      "SELECT COUNT(*) AS c FROM project_files WHERE embedding_status = 'pending'"
-    ).get() as { c: number };
-    return row.c;
+    return claimablePendingFileCount(this.db);
   }
 
   /**
@@ -477,13 +592,14 @@ export class FileWatcher {
     const present = new Set(candidates);
     // Both statements are finalized here, error paths included: an unfinalized bun:sqlite
     // statement keeps its native resources (and, on Windows, the database file) until GC.
-    const rowFor = this.db.prepare('SELECT file_mtime, file_size FROM project_file_manifest WHERE file_path = ?');
+    const rowFor = this.db.prepare(`SELECT file_mtime, file_size, index_status, error_message, layout_version, source_revision
+      FROM project_file_manifest WHERE file_path = ?`);
     try {
       for (const relPath of candidates) {
         let stat: { mtimeMs: number; size: number };
         try { stat = statSync(join(this.projectPath, relPath)); } catch { continue; }
-        const row = rowFor.get(relPath) as { file_mtime: number; file_size: number } | null;
-        if (row && row.file_mtime === stat.mtimeMs / 1000 && row.file_size === stat.size) continue;
+        const row = rowFor.get(relPath) as Parameters<typeof unchangedSince>[0] | null;
+        if (row && unchangedSince(row, stat, this.scope)) continue;
         if (!this.dirtyFiles.has(relPath)) this.queueFile(relPath);
       }
     } finally {

@@ -13,7 +13,7 @@
  */
 
 import { Database } from 'bun:sqlite';
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, openSync, readSync, statSync, type Stats } from 'node:fs';
 import { join } from 'node:path';
 import type { EmbeddingProvider, ParserType } from '../types.js';
 import { computeFileHash, assignFileCategory, assignWriteAuthority, inferParserType } from './manifest.js';
@@ -76,7 +76,8 @@ export interface ProcessFileOptions {
   familyOps?: FileSourceFamilyOps;
   /** Deterministic CAS/rollback test seam; runs after observation, before the transaction. */
   beforeCommit?: () => void;
-  readBytes?: (path: string) => Buffer;
+  /** Test seam for the source read; receives the limit and may return more bytes than it, as a grown file would. */
+  readBytes?: (path: string, maxBytes: number, expectedBytes: number) => Buffer;
   /** Test/diagnostic seam; consumers must not persist raw source in error messages. */
   onError?: (error: unknown) => void;
 }
@@ -174,6 +175,72 @@ export function removeIndexedFileWithCounts(db: Database, path: string, token?: 
   });
 }
 
+// ─── Source-size admission (release item L, K-02) ─────────────
+
+/**
+ * Read at most maxBytes+1 bytes. A result longer than maxBytes means the file is over the limit, even if it grew
+ * after the caller's stat. One buffer sized from the caller's stat (plus a byte to see growth) serves the common
+ * case; only a file that grows while being read widens it, still within maxBytes+1. The limit bounds input bytes,
+ * not parse latency or heap.
+ */
+export function readSourceBytes(path: string, maxBytes: number, expectedBytes = 0): Buffer {
+  const fd = openSync(path, 'r');
+  try {
+    const cap = maxBytes + 1;
+    let buffer = Buffer.allocUnsafe(Math.min(cap, Math.max(1, expectedBytes + 1)));
+    let total = 0;
+    while (total < cap) {
+      if (total === buffer.length) {
+        const wider = Buffer.allocUnsafe(Math.min(cap, Math.max(buffer.length * 2, total + (1 << 16))));
+        buffer.copy(wider, 0, 0, total); buffer = wider;
+      }
+      const read = readSync(fd, buffer, total, buffer.length - total, null);
+      if (read === 0) break;
+      total += read;
+    }
+    return buffer.subarray(0, total);
+  } finally { closeSync(fd); }
+}
+
+/**
+ * K-02 precedence, the one rule every error-recording write takes its record from (processFile's failure path and the
+ * planner's unresolved-scope restamp): a recorded size omission is replaced only by a successful re-admission. A later
+ * error keeps the omission, restamped to the new revision and policy, so its retained chunks stay hidden on every read
+ * arm and the omission's own stat keeps deciding when to retry.
+ */
+export function sourceErrorRecord(current: Pick<FileManifestSnapshot, 'index_status' | 'error_message'> | null,
+  failure: { kind: string; code: string; policy: string; revision: number; stat: [number, number] | null; hash: string | null }): string {
+  const omission = fileSizeOmission(current);
+  return JSON.stringify(omission ? { ...omission, policy: failure.policy, revision: failure.revision } : { v: 1, ...failure });
+}
+
+/**
+ * Whether a recorded error is terminal for this stat; the startup planner and the rename reconcile share it. Only a
+ * validated decode, processing or size record of this policy and revision with a matching stat, the size kind while
+ * still over the limit and the others while within it. An access or any other error always retries.
+ */
+export function terminalSourceError(row: Pick<FileManifestSnapshot, 'index_status' | 'error_message' | 'source_revision'>,
+  stat: { mtimeMs: number; size: number }, policy: string, limit: number): boolean {
+  if (row.index_status !== 'error' || !row.error_message) return false;
+  try {
+    const error = JSON.parse(row.error_message);
+    if (!(error?.v === 1 && ['decode', 'processing', 'size'].includes(error.kind) && error.policy === policy
+      && error.revision === row.source_revision && Array.isArray(error.stat))) return false;
+    return error.stat[0] === stat.mtimeMs && error.stat[1] === stat.size
+      && (error.kind === 'size' ? stat.size > limit : stat.size <= limit);
+  } catch { return false; }
+}
+
+/** The recorded omission of an over-limit file; `null` for any other manifest state. */
+export function fileSizeOmission(manifest: Pick<FileManifestSnapshot, 'index_status' | 'error_message'> | null):
+  { policy: string; revision: number; stat: [number, number]; limit: number } | null {
+  if (manifest?.index_status !== 'error' || !manifest.error_message) return null;
+  try {
+    const error = JSON.parse(manifest.error_message);
+    return error?.v === 1 && error.kind === 'size' && Array.isArray(error.stat) ? error : null;
+  } catch { return null; }
+}
+
 // ─── Core Processing ──────────────────────────────────────────
 
 /**
@@ -203,16 +270,48 @@ export function processFile(
   const parser = inferParserType(relPath, codeExtensions);
   const category = assignFileCategory(relPath, categorySuffixes), authority = assignWriteAuthority(relPath, authorityPatterns);
   const absPath = join(projectPath, relPath);
+  const limit = scope.config.file_index_max_bytes;
   let observed: { mtimeMs: number; size: number } | undefined, hash: string | undefined;
   let committing = false;
+  /**
+   * K-02: record an over-limit file as omitted. One manifest UPDATE: layout_version=0 hides its earlier chunks from
+   * every current read, claim and coverage count; none is deleted, so a later re-admission reuses equal-text chunks
+   * and their vectors. A repeat with the same stat and limit writes nothing.
+   */
+  const omit = (stat: Stats): ProcessFileResult => fileWrite(db, () => {
+    assertFileProducer(db, token);
+    if (!sameSnapshot(captured, snapshot(db, relPath))) return result('retry');
+    const prior = fileSizeOmission(captured);
+    if (captured && prior && prior.policy === token.policy_fingerprint && prior.revision === captured.source_revision
+      && prior.stat[0] === stat.mtimeMs && prior.stat[1] === stat.size && prior.limit === limit
+      && captured.layout_version === 0 && captured.scope_generation === token.scope_generation && captured.parser_type === parser
+      && captured.file_category === category && captured.write_authority === authority) return result('error');
+    const revision = (captured?.source_revision ?? 0) + 1;
+    const failure = JSON.stringify({ v: 1, kind: 'size', code: 'source_too_large', policy: token.policy_fingerprint,
+      revision, stat: [stat.mtimeMs, stat.size], hash: null, limit });
+    const written = captured
+      ? fileRow(db, `UPDATE project_file_manifest SET index_status='error',error_message=?,source_revision=?,file_category=?,
+          write_authority=?,scope_generation=?,parser_type=?,layout_version=0 WHERE id=? AND source_revision=? RETURNING id`,
+        failure, revision, category, authority, token.scope_generation, parser, captured.id, captured.source_revision)
+      : fileRow(db, `INSERT INTO project_file_manifest(file_path,file_hash,file_mtime,file_size,parser_type,file_category,
+          write_authority,index_status,error_message,source_revision,scope_generation,layout_version)
+          VALUES(?,'',0,0,?,?,?,'error',?,?,?,0) RETURNING id`, relPath, parser, category, authority, failure, revision, token.scope_generation);
+    return written ? result('error') : result('retry');
+  });
   try {
     const physical = scope.inspect(projectPath, relPath);
     if (!physical.selected) return result('excluded', 0, 0, removeIndexedFile(db, relPath, token, families));
     const before = statSync(absPath); observed = before;
+    // K-02: before the unchanged shortcut and before any read; the read below is bounded again for growth.
+    if (before.size > limit) return omit(before);
     const certified = captured?.layout_version === FILE_INDEX_LAYOUT_VERSION && captured.scope_generation === token.scope_generation
       && captured.parser_type === parser && captured.file_category === category && captured.write_authority === authority;
     if (certified && captured!.index_status === 'indexed' && captured!.file_mtime === before.mtimeMs / 1000 && captured!.file_size === before.size) return result('unchanged');
-    const bytes = (options.readBytes ?? readFileSync)(absPath);
+    const bytes = (options.readBytes ?? readSourceBytes)(absPath, limit, before.size);
+    if (bytes.length > limit) {
+      const grown = statSync(absPath);
+      return grown.size > limit ? omit(grown) : result('retry');
+    }
     const after = statSync(absPath);
     const stillSafe = scope.inspect(projectPath, relPath);
     if (!stillSafe.selected || before.size !== after.size || before.mtimeMs !== after.mtimeMs
@@ -327,8 +426,9 @@ export function processFile(
     try { fileWrite(db, () => {
       assertFileProducer(db, token); if (!sameSnapshot(captured, snapshot(db, relPath))) return;
       const revision = (captured?.source_revision ?? 0) + 1;
-      const failure = JSON.stringify({ v: 1, kind, code,
-        policy: token.policy_fingerprint, revision, stat: observed ? [observed.mtimeMs, observed.size] : null, hash: hash ?? null });
+      // K-02: through the one precedence rule; a recorded size omission survives this error.
+      const failure = sourceErrorRecord(captured, { kind, code, policy: token.policy_fingerprint, revision,
+        stat: observed ? [observed.mtimeMs, observed.size] : null, hash: hash ?? null });
       if (captured) fileRun(db, `UPDATE project_file_manifest SET index_status='error',error_message=?,source_revision=?,
         file_category=?,write_authority=?,scope_generation=?,parser_type=?,layout_version=? WHERE id=? AND source_revision=?`,
         failure, revision, category, authority, token.scope_generation, parser,
