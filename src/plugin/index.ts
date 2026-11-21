@@ -812,7 +812,8 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // registry identity, or conflicting fixed/legacy metadata, never receives a random UUID.
   const localIdentity = inspectLocalProjectIdentity(db, projectPath, resolvedConfig.dev_registry ? workspaceRoot : null);
   if (localIdentity.kind === 'fixed' && localIdentity.fresh) writeFixedRegistryIdentity(db);
-  ensureProjectMeta(db, projectPath);
+  // A conflict's identity bytes stay exactly as found: no ordinary project_id/project_name defaults beside them.
+  ensureProjectMeta(db, projectPath, localIdentity.kind !== 'conflict');
 
   // ─── Ensure project UUID exists (CP-028.07) ─────
   if (localIdentity.kind === 'ordinary') resolveProjectUuid(db);
@@ -2055,12 +2056,11 @@ function resolveProjectName(db: Database): string | undefined {
 }
 
 /** Ensure required project_meta keys exist */
-function ensureProjectMeta(db: Database, projectPath: string): void {
+function ensureProjectMeta(db: Database, projectPath: string, seedIdentity = true): void {
   const projectId = resolveProjectId(projectPath);
 
   const defaults: [string, string][] = [
-    ['project_id', projectId],
-    ['project_name', projectId],
+    ...(seedIdentity ? [['project_id', projectId], ['project_name', projectId]] as [string, string][] : []),
     // CP-050: hook_enabled (CONFIG, Change 3) and schema_version (vestigial — real
     // authority is the schema_migrations table, Change 5) are no longer seeded here.
     ['session_counter', '0'],

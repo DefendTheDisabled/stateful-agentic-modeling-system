@@ -42,9 +42,10 @@ export function fileIndexStatus(db: Database, ownConfig?: Partial<FileScopeConfi
     selected_files_known: state.selected_files, indexed_files: state.indexed_files, blank_files: state.blank_files,
     pending_source_files: state.pending_files, exception_files: state.exception_files, current_chunks: state.current_chunks,
     // K-02: files omitted by the size limit (kind 'size' in examples); not exceptions, so they never defer a switch.
-    // Present only when there are any, so a status without omissions keeps its earlier bytes.
+    // Present only when there are any, so a status without omissions keeps its earlier bytes. The cap shown is this
+    // window's own configuration (like this_window_policy); each omission records the cap that produced it.
     ...((state.oversize_files ?? 0) > 0 ? { oversize_files: state.oversize_files,
-      ...(policy && ownConfig?.file_include_patterns ? { max_source_bytes: policy.config.file_index_max_bytes } : {}) } : {}),
+      ...(policy && ownConfig?.file_include_patterns ? { this_window_max_source_bytes: policy.config.file_index_max_bytes } : {}) } : {}),
     legacy_or_unconverted_files: state.legacy_files, invalid_or_legacy_spans: state.invalid_spans,
     oversized_chunks: state.invalid_spans === 0 ? 0 : 'unknown (legacy UTF-16 sizes are not read on a status call)',
     decode_lossy_files: state.decode_lossy_files, unresolved_scopes: state.unresolved_scopes,

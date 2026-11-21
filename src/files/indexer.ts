@@ -394,6 +394,10 @@ export function processFile(
     const kind = error instanceof FileSourceDecodeError ? 'decode'
       : ['EACCES', 'EPERM', 'EBUSY', 'ETXTBSY', 'EIO', 'EMFILE', 'ENFILE', 'ENAMETOOLONG'].includes(code) ? 'access'
       : committing ? 'integrity' : 'processing';
+    // K-02: a recorded size omission stands until a successful re-admission replaces it. A later error must not
+    // turn it into an ordinary error, which the legacy read arm admits and the rename reconcile judges by the old
+    // indexed stat. The omission keeps hiding the retained chunks; the next start or event retries.
+    if (kind !== 'integrity' && fileSizeOmission(captured)) return result('error');
     try { fileWrite(db, () => {
       assertFileProducer(db, token); if (!sameSnapshot(captured, snapshot(db, relPath))) return;
       const revision = (captured?.source_revision ?? 0) + 1;

@@ -5,7 +5,7 @@
  * no embedding claim and no coverage count, and a re-admission reuses them.
  * New symbols are imported dynamically so a base run fails per assertion, not at module link time.
  */
-import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, test, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { appendFileSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -13,6 +13,7 @@ import { processFile, backfillFileEmbeddings } from '../../src/files/indexer.js'
 import { FileScope } from '../../src/files/scope.js';
 import { attachFileProducer, publishFileSourceScan, publishFileSourceReady, fileSourceState, type FileProducerToken } from '../../src/files/source-state.js';
 import { fileSourceReadContext } from '../../src/files/source-read.js';
+import { fileIndexStatus } from '../../src/read/file-index-status.js';
 import { planFileSourceReconciliation } from '../../src/files/reconcile.js';
 import { executeFileSearchAsync } from '../../src/files/search.js';
 import { consumerRowsSql } from '../../src/embedding/space-families.js';
@@ -74,6 +75,12 @@ describe('K-02 source-size admission', () => {
       legacy_files: 0, exception_bound_ok: true });
     expect(fileSourceReadContext(db).qualification).toMatchObject({ phase: 'ready', incomplete_source: true, oversize_files: 1,
       exception_files: 0, note: expect.stringContaining('larger than the file index\'s size limit') });
+    // Re-review L-02.S3: the cap a status shows is labelled as this window's own; without own config there is none.
+    const own = fileIndexStatus(db, scope.config), foreign = fileIndexStatus(db);
+    expect(own).toMatchObject({ oversize_files: 1, this_window_max_source_bytes: LIMIT });
+    expect(own.max_source_bytes).toBeUndefined();
+    expect(foreign.oversize_files).toBe(1);
+    expect(foreign.this_window_max_source_bytes).toBeUndefined();
   });
 
   test('a repeated look at an unchanged omitted file writes nothing', () => {
@@ -134,6 +141,14 @@ describe('K-02 source-size admission', () => {
     // Claims: a hidden pending row is neither claimed nor counted; a current pending row is both (control).
     db.query("UPDATE project_files SET embedding_status='pending' WHERE id IN (?, ?)").run(bigChunk!, otherChunk!);
     expect(claimablePendingFileCount(db)).toBe(1);
+    // Re-review L-02.S1: the generation and the counts are read by one statement, so from one snapshot.
+    let statements = 0;
+    const counted = new Proxy(db, { get(target, property) {
+      if (property === 'query' || property === 'prepare') return (sql: string) => { statements++; return target.query(sql); };
+      const value = Reflect.get(target, property); return typeof value === 'function' ? value.bind(target) : value;
+    } });
+    expect(claimablePendingFileCount(counted)).toBe(1);
+    expect(statements).toBe(1);
     // Oracle: the backfill claim's own row predicate, written as the direct join the cheap form replaces.
     const direct = () => db.query<{ n: number }, []>(`SELECT count(*) AS n FROM project_files WHERE embedding_status='pending'
       AND ${FILE_VALID_SPAN_SQL} AND file_id IN (SELECT id FROM project_file_manifest
@@ -241,6 +256,44 @@ describe('K-02 source-size admission', () => {
       expect(watcher.lastReconcileTick.directories).toBe(1);
       const queued = [...(watcher as unknown as { dirtyFiles: Map<string, unknown> }).dirtyFiles.keys()];
       expect(queued).toEqual(['r.md']); // big.md is unchanged and still over the limit
+    } finally { watcher.stop(); }
+  });
+
+  // Re-review MUST 1: a later error (here an access error while the file is still over the cap) must not undo the
+  // omission: before the first reconcile the legacy arm would admit the retained chunks, and the rename reconcile would
+  // judge the row by its old indexed stat.
+  test('a later access error keeps the omission: no legacy hit, and a restore to the earlier stat is still re-admitted', async () => {
+    if (!vecAvailable) throw new Error('K-02 legacy-arm test requires sqlite-vec');
+    const seconds = 1_760_000_000;
+    const at = (name: string, text: string, s: number) => { writeFileSync(join(root, name), text); utimesSync(join(root, name), s, s); };
+    const original = '# Big\nalpha quagga\n';
+    at('big.md', original, seconds); at('other.md', '# Other\nbeta quagga\n', seconds); at('same.md', '# Same\nunchanged\n', seconds);
+    for (const name of ['big.md', 'other.md', 'same.md']) expect(run(name).outcome).toBe('indexed');
+    at('big.md', big('alpha'), seconds + 60);
+    expect(run('big.md').outcome).toBe('error');
+    expect(fileSourceState(db).first_reconciled).toBeFalse(); // the legacy read arm is in force
+    const denied = () => { throw Object.assign(new Error('synthetic EACCES'), { code: 'EACCES' }); };
+    const inspect = spyOn(scope, 'inspect').mockImplementation(denied);
+    try {
+      expect(run('big.md').outcome).toBe('error');
+      expect(run('other.md').outcome).toBe('error'); // confusable negative: an ordinary file records the access error
+    } finally { inspect.mockRestore(); }
+    expect(JSON.parse(manifest('big.md')!.error_message!).kind).toBe('size');
+    expect(JSON.parse(manifest('other.md')!.error_message!).kind).toBe('access');
+    const provider = new AttributedMockEmbeddingProvider();
+    const hits = (await executeFileSearchAsync(db, { query: 'quagga' }, provider, 'k02')).results.map(row => row.file_path);
+    expect(hits).not.toContain('big.md');
+    at('big.md', original, seconds); // the backup restore: the earlier good stat exactly
+    const { FileWatcher } = await import('../../src/files/watcher.js');
+    const watcher = new FileWatcher({ db, projectPath: root, excludePatterns: [], includePatterns: ['**/*.md'], codeExtensions: [],
+      debounceMs: 1, embeddingProvider: null, categorySuffixes: {}, authorityPatterns: {}, renameReconcile: true, scope });
+    try {
+      (watcher as unknown as { handleEvent(n: string, t?: string): void }).handleEvent('.big.md.tmp', 'rename');
+      await Bun.sleep(5);
+      watcher.processQuietFiles();
+      const queued = [...(watcher as unknown as { dirtyFiles: Map<string, unknown> }).dirtyFiles.keys()].sort();
+      // big.md (omitted) and other.md (an error row: its old indexed stat is not trusted) are queued; same.md is not.
+      expect(queued).toEqual(['big.md', 'other.md']);
     } finally { watcher.stop(); }
   });
 

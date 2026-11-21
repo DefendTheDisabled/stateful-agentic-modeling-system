@@ -11,7 +11,8 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEFAULT_FILE_AUTHORITY_PATTERNS, DEFAULT_FILE_EXCLUDE_PATTERNS, DEFAULT_FILE_SCOPE_EXCLUDE_PATTERNS, DEV_REGISTRY_PROJECT_ID } from '../../src/constants.js';
 import { FileScope } from '../../src/files/scope.js';
-import { resolveConfigDetailed } from '../../src/plugin/config.js';
+import { resolveConfigDetailed, CONFIG_DEFAULTS } from '../../src/plugin/config.js';
+import { admitStoredSchemas } from '../../src/host/v2/admission.js';
 import { initializePlugin, shutdownPlugin, type SAMSPluginState } from '../../src/plugin/index.js';
 import { openFederation } from '../../src/core/federation.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
@@ -97,6 +98,24 @@ describe('K-06 DTD home delta keeps DTD\'s effective file scope and fingerprint'
   });
 });
 
+// Re-review MUST 4: v2 admission probed <root>/_dev-registry whatever the flag; under contained projectRoots an empty
+// ordinary sibling of that name then refused the project (OUTSIDE_PROJECT_ROOTS) and v2 setup disabled it.
+describe('K-06 v2 admission probes the registry only when enabled', () => {
+  test('contained roots: an empty _dev-registry sibling does not refuse the project while off; enabled, the probe still runs', () => {
+    const ws = createIsolatedTestDir('k06-admit-'), project = join(ws, 'proj');
+    mkdirSync(join(ws, '_dev-registry')); mkdirSync(project); openFederation(ws).close();
+    const admitted: string[] = [];
+    const contained = (path: string) => { // as v2's contained roots: only paths inside the project are admitted
+      if (!path.startsWith(project)) throw new Error(`OUTSIDE_PROJECT_ROOTS: ${path}`);
+      admitted.push(path);
+    };
+    const config = (devRegistry: boolean) => ({ ...CONFIG_DEFAULTS, federation_root: ws, backup_path: '', dev_registry: devRegistry });
+    expect(() => admitStoredSchemas(project, config(false), {}, contained)).not.toThrow();
+    expect(admitted).toEqual([join(project, '.state', 'sams.db')]);
+    expect(() => admitStoredSchemas(project, config(true), {}, contained)).toThrow('OUTSIDE_PROJECT_ROOTS'); // control
+  });
+});
+
 describe('K-06 registry pseudo-project is opt-in', () => {
   let state: SAMSPluginState | null = null;
   afterEach(() => { if (state) shutdownPlugin(state); state = null; });
@@ -144,7 +163,7 @@ describe('K-06 registry pseudo-project is opt-in', () => {
 
   // Review L-06.1: either stored shape of the fixed identity is refused as an ordinary registration while off.
   test('off: an existing registry database in either fixed-ID shape is not registered; on, both register as the registry', () => {
-    for (const shape of ['marker', 'uuid'] as const) {
+    for (const shape of ['marker', 'uuid', 'uuid-only'] as const) {
       const ws = createIsolatedTestDir(`k06-ws-${shape}-`), registry = join(ws, '_dev-registry');
       mkdirSync(registry); openFederation(ws).close();
       const toggle = (on: boolean) => writeFileSync(join(registry, 'sams.json'), JSON.stringify({ dev_registry: on }));
@@ -152,15 +171,19 @@ describe('K-06 registry pseudo-project is opt-in', () => {
         try { f.query('DELETE FROM projects WHERE id = ?').run(DEV_REGISTRY_PROJECT_ID); } finally { f.close(); } };
       toggle(true); start(registry, ws); shutdownPlugin(state!); state = null; // the enabled registry writes the marker
       expect(registryRow(ws)).toMatchObject({ id: DEV_REGISTRY_PROJECT_ID });
-      if (shape === 'uuid') {
+      if (shape !== 'marker') {
         const local = new Database(join(registry, '.state', 'sams.db'));
-        try { local.query("INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('project_uuid', ?, datetime('now'))").run(DEV_REGISTRY_PROJECT_ID); }
-        finally { local.close(); }
+        try {
+          local.query("INSERT OR REPLACE INTO project_meta (key, value, modified_at) VALUES ('project_uuid', ?, datetime('now'))").run(DEV_REGISTRY_PROJECT_ID);
+          // Re-review L-06.1: the UUID-only shape must not gain ordinary project_id/project_name defaults either.
+          if (shape === 'uuid-only') local.query("DELETE FROM project_meta WHERE key IN ('project_id', 'project_name')").run();
+        } finally { local.close(); }
       }
       dropRow();
       const identity = () => { const m = meta(registry); return { uuid: m.project_uuid, id: m.project_id, name: m.project_name }; };
       const before = identity();
-      expect(shape === 'uuid' ? before.uuid : before.id).toBe(DEV_REGISTRY_PROJECT_ID);
+      expect(shape === 'marker' ? before.id : before.uuid).toBe(DEV_REGISTRY_PROJECT_ID);
+      if (shape === 'uuid-only') { expect(before.id).toBeUndefined(); expect(before.name).toBeUndefined(); }
       toggle(false); start(registry, ws); shutdownPlugin(state!); state = null;
       expect(registryRow(ws)).toBeNull();
       expect(identity()).toEqual(before); // identity bytes untouched; no ordinary UUID added

@@ -164,6 +164,10 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttemp
 
     await yieldTurn('after_watcher_start');
     if (signal.aborted) return 'disposed';
+    // K-13: after a recorded loss, a second walk with the watch live catches what changed between the plan and the
+    // arm; only a completed walk lets this start clear the warning. Ordinary starts skip it.
+    const caughtUp = priorLoss ? await watcher.reconcileAfterArm(() => new Promise<void>(resolve => setTimeout(resolve, 0))) : true;
+    if (signal.aborted) return 'disposed';
 
     // Process the startup scan batch immediately so project_files chunks exist
     // before the deferred embedding backfill starts. Ongoing filesystem changes
@@ -184,7 +188,7 @@ export async function runFileIndexStartup(deps: FileIndexStartupDeps, busyAttemp
     // (no FK cascade). Unconditional: one cheap SELECT…NOT IN, returns 0 when clean.
     const cleanup = cleanupFileSourceFamilies(db, deps.familyOps);
     if (!watcher.policyMismatch && readFileSourceReceipt(db)?.state === 'reconciling') publishFileSourceReady(db, plan.producer);
-    if (!watcher.policyMismatch) watcher.settleStartupWatch(plan.producer, priorLoss);
+    if (!watcher.policyMismatch && caughtUp) watcher.settleStartupWatch(plan.producer, priorLoss);
     if (cleanup.removed > 0) {
       samsDebug.info('files', 'Startup vec0 orphan drain', { removed: cleanup.removed });
     }

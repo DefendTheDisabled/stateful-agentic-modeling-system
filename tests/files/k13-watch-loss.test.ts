@@ -10,6 +10,7 @@ import { join, normalize } from 'node:path';
 import { watchProjectFiles } from '../../src/host/v2/file-watcher.js';
 import { FileScope } from '../../src/files/scope.js';
 import { readFileSourceReceipt } from '../../src/files/source-state.js';
+import * as sourceState from '../../src/files/source-state.js';
 import { fileSourceReadContext } from '../../src/files/source-read.js';
 import { fileIndexStatus } from '../../src/read/file-index-status.js';
 import { runFileIndexStartup } from '../../src/files/startup.js';
@@ -100,6 +101,32 @@ test('K-13 v2 watch: an uninspectable armed child and a failed rename rescan are
       await until(() => lost.length > 1);
     } finally { readdir.mockRestore(); }
     expect(lost).toEqual(['child_inspect_failed', 'rename_rescan_failed']);
+  } finally { owned?.close(); handles.restore(); }
+});
+
+// Re-review MUST 2: the child's error closes it before the root's old-name-only rename event, which then no longer
+// sees a known child. The error edge itself must arm the destination (or report the loss).
+test('K-13 v2 watch: a child error on a renamed directory arms its destination at once; a removal arms nothing and loses nothing', async () => {
+  const directory = createIsolatedTestDir('k13-rename-');
+  for (const name of ['docs', 'other']) fs.mkdirSync(join(directory, name));
+  fs.writeFileSync(join(directory, 'docs/a.md'), '# A\n');
+  const scope = new FileScope({ file_include_patterns: ['**/*.md'] });
+  const handles = countHandles(), lost: string[] = [];
+  const armed = (name: string) => handles.opened.some(item => item.path === normalize(join(directory, name)));
+  let owned: ReturnType<typeof watchProjectFiles> | undefined;
+  try {
+    owned = watchProjectFiles(directory, scope, { changed() {}, removedDirectory() {}, lost: reason => lost.push(reason) });
+    const other = handles.opened.find(item => item.path === normalize(join(directory, 'other')))!.watcher;
+    const before = handles.opened.length;
+    fs.rmSync(join(directory, 'other'), { recursive: true });
+    other.emit('error', new Error('synthetic: the handle of a removed directory')); // confusable negative: a removal
+    expect(handles.opened.length).toBe(before);
+    expect(lost).toEqual([]);
+    const docs = handles.opened.find(item => item.path === normalize(join(directory, 'docs')))!.watcher;
+    fs.renameSync(join(directory, 'docs'), join(directory, 'docs-renamed'));
+    docs.emit('error', new Error('synthetic: the handle of a renamed directory')); // before any root event
+    expect(armed('docs-renamed')).toBeTrue(); // synchronously, by the error edge's rescan
+    expect(lost).toEqual([]);
   } finally { owned?.close(); handles.restore(); }
 });
 
@@ -219,4 +246,49 @@ test('K-13: a startup clear waits for queued files, then the watcher tick clears
     expect(readFileSourceReceipt(db)!.watch).toMatchObject({ reason: 'root_watch_error' });
     await until(() => { second.watcher()!.processQuietFiles(); return !readFileSourceReceipt(db)!.watch; }, 10_000);
   } finally { second.stop(); db.close(); }
+});
+
+// Re-review MUST 3a: a busy clear's retry passes the same settlement gate as the first attempt.
+test('K-13: a busy clear retried while a file is queued does not clear; once settled it does', async () => {
+  const project = createIsolatedTestDir('k13-busy-'), { db } = createTestDb();
+  fs.writeFileSync(join(project, 'a.md'), '# A\n');
+  let events!: Parameters<FileWatchFactory>[2];
+  const first = startup(db, project, (_p, _s, callbacks) => { events = callbacks; return fakeRoot(); });
+  try { expect(await first.done).toBe('completed'); events.lost!('root_watch_error'); } finally { first.stop(); }
+  const busy = spyOn(sourceState, 'clearFileWatchLost').mockImplementationOnce(() => { throw new Error('database is locked'); });
+  const second = startup(db, project, () => fakeRoot());
+  try {
+    expect(await second.done).toBe('completed');
+    expect(busy).toHaveBeenCalledTimes(1); // the first clear met a busy database; its retry is due in 1 s
+    second.watcher()!.queueFile('a.md'); // work arrives before the retry
+    await Bun.sleep(1300);
+    expect(readFileSourceReceipt(db)!.watch).toMatchObject({ reason: 'root_watch_error' }); // the retry did not clear
+    await until(() => { second.watcher()!.processQuietFiles(); return !readFileSourceReceipt(db)!.watch; }, 10_000);
+  } finally { busy.mockRestore(); second.stop(); db.close(); }
+});
+
+// Re-review MUST 3b: startup plans before it arms the watch; after a loss, a change in that gap must be caught
+// before the warning clears. An ordinary start (no recorded loss) does not pay the second walk.
+test('K-13: after a loss, a file created between the plan and the arm is indexed before the warning clears', async () => {
+  const project = createIsolatedTestDir('k13-gap-'), { db } = createTestDb();
+  fs.writeFileSync(join(project, 'a.md'), '# A\n');
+  let events!: Parameters<FileWatchFactory>[2];
+  const first = startup(db, project, (_p, _s, callbacks) => { events = callbacks; return fakeRoot(); });
+  try { expect(await first.done).toBe('completed'); events.lost!('root_watch_error'); } finally { first.stop(); }
+  const indexed = (path: string) => db.query<{ index_status: string }, [string]>('SELECT index_status FROM project_file_manifest WHERE file_path=?').get(path)?.index_status;
+  const second = startup(db, project, () => fakeRoot(), { yieldTurn: async point => {
+    if (point === 'after_scan') fs.writeFileSync(join(project, 'late.md'), '# Late\ncreated after the plan\n');
+  } });
+  try {
+    expect(await second.done).toBe('completed');
+    expect(indexed('late.md')).toBe('indexed');
+    expect(readFileSourceReceipt(db)!.watch).toBeUndefined();
+  } finally { second.stop(); }
+  const third = startup(db, project, () => fakeRoot(), { yieldTurn: async point => {
+    if (point === 'after_scan') fs.writeFileSync(join(project, 'later.md'), '# Later\nno loss recorded\n');
+  } });
+  try {
+    expect(await third.done).toBe('completed');
+    expect(indexed('later.md')).toBeUndefined(); // no recovery walk without a loss: left to its next event or start
+  } finally { third.stop(); db.close(); }
 });

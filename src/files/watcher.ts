@@ -17,7 +17,7 @@
  *   RENAME_RECONCILE_BUDGET_MS. Windows reports atomic-save targets and is unchanged.
  */
 
-import { existsSync, statSync, watch, type FSWatcher } from 'node:fs';
+import { existsSync, readdirSync, statSync, watch, type Dirent, type FSWatcher } from 'node:fs';
 import { extname, join, posix } from 'node:path';
 import { Database } from 'bun:sqlite';
 import type { DirtyFileEntry, EmbeddingProvider } from '../types.js';
@@ -25,6 +25,7 @@ import { samsDebug } from '../core/debug.js';
 import { isSqliteBusy } from '../core/short-busy.js';
 import {
   FILE_INDEX_DEBOUNCE_MS,
+  FILE_INDEX_LAYOUT_VERSION,
   FILE_WATCHER_CHECK_INTERVAL_MS,
   FILE_WATCHER_EMBED_DRAIN_MAX_BATCHES,
   FILE_WATCHER_EMBED_DRAIN_MAX_FAILURES,
@@ -47,6 +48,25 @@ export type FileWatchFactory = (projectPath: string, scope: FileScope, events: {
 /** K-13: bounded retries of the small receipt write when the database is busy at the moment of loss. */
 const WATCH_RECEIPT_RETRY_MS = 1000;
 const WATCH_RECEIPT_RETRIES = 30;
+
+/**
+ * Whether a manifest row still describes this file's stat, so a directory reconcile can skip it. Only a certified
+ * indexed row is judged by its indexed stat; a size omission by the stat it recorded (and only while still over the
+ * limit); an error by the stat its attempt saw. Any other row (uncertified, pending, no recorded stat) is reprocessed:
+ * its file_mtime/file_size may be the last successful index of different content.
+ */
+function unchangedSince(row: { file_mtime: number; file_size: number; index_status: string; error_message: string | null;
+  layout_version: number | null }, stat: { mtimeMs: number; size: number }, limit: number): boolean {
+  const omission = fileSizeOmission(row);
+  if (omission) return omission.stat[0] === stat.mtimeMs && omission.stat[1] === stat.size && stat.size > limit;
+  if (row.index_status === 'indexed') return row.layout_version === FILE_INDEX_LAYOUT_VERSION
+    && row.file_mtime === stat.mtimeMs / 1000 && row.file_size === stat.size;
+  if (row.index_status !== 'error' || !row.error_message) return false;
+  try {
+    const error = JSON.parse(row.error_message);
+    return Array.isArray(error?.stat) && error.stat[0] === stat.mtimeMs && error.stat[1] === stat.size;
+  } catch { return false; }
+}
 
 /** Per-tick time budget for starting directory reconciles (CP-stm-092 P3); a started directory completes. */
 export const RENAME_RECONCILE_BUDGET_MS = 25;
@@ -97,6 +117,7 @@ export class FileWatcher {
   private lostSince: string | null = null;
   /** K-13: the loss recorded before this start, cleared once startup work has settled with this watch live. */
   private startupClear: { producer: FileProducerToken; loss: { since: string; reason: string } } | null = null;
+  private clearAttempts = 0;
   private receiptRetry: ReturnType<typeof setTimeout> | null = null;
 
   constructor(opts: {
@@ -187,9 +208,39 @@ export class FileWatcher {
     this.clearIfSettled();
   }
 
+  /**
+   * K-13: the recovery scan. Startup plans before this watch is armed, so a change made between the plan's walk and
+   * the arm is seen by neither. After a recorded loss, startup calls this once the watch is live: it walks every
+   * selected directory again and queues what differs from the manifest (the rename reconcile's rule). False when the
+   * walk could not be completed; the warning then stays until the next start.
+   */
+  async reconcileAfterArm(pause: () => Promise<void>): Promise<boolean> {
+    const dirs = [''];
+    let visited = 0;
+    while (dirs.length) {
+      if (this.stopped) return false;
+      const dir = dirs.pop()!;
+      let entries: Dirent[];
+      try { entries = readdirSync(dir ? join(this.projectPath, dir) : this.projectPath, { withFileTypes: true }); }
+      catch { return false; }
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+        const path = dir ? `${dir}/${entry.name}` : entry.name;
+        if (this.scope.classify(path, true).selected) dirs.push(path);
+      }
+      try { this.reconcileDirectory(dir); } catch { return false; }
+      if (++visited % 32 === 0) await pause();
+    }
+    return true;
+  }
+
+  /** K-13: the one gate for every clear attempt, a busy retry included: a live watch, no loss of its own, nothing queued. */
+  private settledForClear(): boolean {
+    return !!this.startupClear && !this.stopped && !this.lostReason && this.dirtyFiles.size === 0 && !this.processing;
+  }
+
   private clearIfSettled(): void {
-    if (!this.startupClear || this.stopped || this.lostReason || this.dirtyFiles.size > 0 || this.processing) return;
-    this.writeWatchReceipt('clear');
+    if (this.settledForClear()) this.writeWatchReceipt('clear');
   }
 
   /**
@@ -209,7 +260,16 @@ export class FileWatcher {
   private writeWatchReceipt(kind: 'lost' | 'clear', attempt = 0): void {
     if (this.receiptRetry) { clearTimeout(this.receiptRetry); this.receiptRetry = null; }
     if (this.stopped) return;
-    if (kind === 'clear' && (this.lostReason || !this.startupClear)) return; // a loss since then: nothing to clear
+    if (kind === 'clear') {
+      // A busy retry passes the same gate as the first attempt; one that finds work queued waits for the tick.
+      if (!this.settledForClear()) return;
+      // Bounded: after this many busy attempts the warning stays until the next start (the safe direction).
+      if (++this.clearAttempts > WATCH_RECEIPT_RETRIES) {
+        this.startupClear = null;
+        samsDebug.warn('watcher', 'File watch recovery not recorded; the warning stays until the next start', { code: 'SQLITE_BUSY' });
+        return;
+      }
+    }
     try {
       if (kind === 'lost') markFileWatchLost(this.db, this.lostReason ?? 'unknown', this.lostSince ?? undefined);
       else { clearFileWatchLost(this.db, this.startupClear!.producer, this.startupClear!.loss); this.startupClear = null; }
@@ -541,18 +601,15 @@ export class FileWatcher {
     const present = new Set(candidates);
     // Both statements are finalized here, error paths included: an unfinalized bun:sqlite
     // statement keeps its native resources (and, on Windows, the database file) until GC.
-    const rowFor = this.db.prepare('SELECT file_mtime, file_size, index_status, error_message FROM project_file_manifest WHERE file_path = ?');
+    const rowFor = this.db.prepare('SELECT file_mtime, file_size, index_status, error_message, layout_version FROM project_file_manifest WHERE file_path = ?');
     const limit = this.scope.config.file_index_max_bytes;
     try {
       for (const relPath of candidates) {
         let stat: { mtimeMs: number; size: number };
         try { stat = statSync(join(this.projectPath, relPath)); } catch { continue; }
-        const row = rowFor.get(relPath) as { file_mtime: number; file_size: number; index_status: string; error_message: string | null } | null;
-        // K-02: a size omission keeps the last indexed stat, so it is compared with the stat it recorded instead.
-        const omission = fileSizeOmission(row);
-        if (omission) {
-          if (omission.stat[0] === stat.mtimeMs && omission.stat[1] === stat.size && stat.size > limit) continue;
-        } else if (row && row.file_mtime === stat.mtimeMs / 1000 && row.file_size === stat.size) continue;
+        const row = rowFor.get(relPath) as { file_mtime: number; file_size: number; index_status: string;
+          error_message: string | null; layout_version: number | null } | null;
+        if (row && unchangedSince(row, stat, limit)) continue;
         if (!this.dirtyFiles.has(relPath)) this.queueFile(relPath);
       }
     } finally {

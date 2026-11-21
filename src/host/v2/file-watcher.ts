@@ -78,10 +78,15 @@ export function watchProjectFiles(project: string, scope: FileScope, events: Par
         if (children.get(name)?.watcher !== watcher) return;
         closeChild(name); events.removedDirectory(name);
         if (stopped) return;
-        // K-13: a removal explains the error, and so does a replacement (its root event arms the new directory).
-        // A directory still there unchanged is unwatched until the next start: nothing re-arms it.
+        // K-13: a removal or replacement explains the error. It may also be the only notice of a rename: Bun on
+        // Windows reports a renamed directory by its old name, and the root's recovery below needs the child still
+        // known, which this close has just undone. So recover here: a top-level rescan arms the destination or the
+        // replacement (a failed rescan is a loss). A directory still there unchanged is unwatched until the next start.
         const now = presentAt(name);
-        if (now === null || (now !== 'unknown' && (now.dev !== stat.dev || now.ino !== stat.ino))) return;
+        if (now === null || (now !== 'unknown' && (now.dev !== stat.dev || now.ino !== stat.ino))) {
+          try { scanTopLevel(true); } catch (error) { failed(project, error); if (!stopped) events.lost?.('rename_rescan_failed'); }
+          return;
+        }
         events.lost?.('child_watch_error');
       });
       if (catchExisting) void catchUp(name).catch(error => failed(name, error));

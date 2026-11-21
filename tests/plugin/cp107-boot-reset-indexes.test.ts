@@ -175,16 +175,23 @@ test('real initializePlugin installs all boot indexes before reset, in the ordin
 });
 
 test('all three rollback packets admit the extra indexes, with their unchanged real guards', () => {
-  // Their admission AND migration/shape guards are byte-identical. Running those same guards
-  // against this fixture therefore exercises each packet, without a second checkout or Core.
+  // Their migration/shape guards are byte-identical, and so is admission.ts apart from release item L's registry
+  // gate (the probe of <root>/_dev-registry now needs dev_registry). admitDatabase, the guard exercised below, is
+  // untouched by that difference. Running these same guards against this fixture therefore exercises each packet,
+  // without a second checkout or Core.
+  const registryGate = /\n {4}\/\/ Release item L \(K-06\)[^\n]*\n[^\n]*\n(?= {4}const registry)/;
+  const asPacket = (path: string, text: string) => path !== 'src/host/v2/admission.ts' ? text
+    : text.replace(registryGate, '\n').replace('if (config.dev_registry && existsSync(registry))', 'if (existsSync(registry))');
   for (const ref of ['665b2b20', '747d26aa', '277d165e']) {
     for (const path of ['src/host/v2/admission.ts', 'src/core/migrations.ts', 'src/core/schema.ts',
       'src/core/entry-links-schema.ts', 'src/core/table-definition.ts']) {
       const source = Bun.spawnSync(['git', 'show', `${ref}:${path}`], { cwd: root });
       expect(source.exitCode).toBe(0);
-      expect(source.stdout.toString()).toBe(readFileSync(join(root, path), 'utf8'));
+      expect(source.stdout.toString()).toBe(asPacket(path, readFileSync(join(root, path), 'utf8')));
     }
   }
+  const admission = readFileSync(join(root, 'src/host/v2/admission.ts'), 'utf8');
+  expect(admission).toContain('if (config.dev_registry && existsSync(registry))'); // the one intended difference
   const directory = mkdtempSync(join(tmpdir(), 'cp107-reset-rollback-'));
   const path = join(directory, 'sams.db'), db = fresh(path);
   try {

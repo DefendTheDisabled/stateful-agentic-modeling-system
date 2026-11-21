@@ -112,18 +112,18 @@ export const FILE_VALID_SPAN_SQL = `(source_start_utf16 IS NOT NULL AND source_e
  * producer certifies spans at publication, and a chunk write outside it downgrades the manifest
  * (FILE_LAYOUT_GUARD_TRIGGERS). It counts rows, before the claim's readiness/provider/storage gates, so a
  * reconciling project can report rows it cannot claim yet. With no receipt generation, or no layout columns, nothing
- * is claimable and it returns 0 without scanning.
+ * is claimable and it returns 0 without scanning (CASE evaluates the counts only when a generation exists). One
+ * statement, so the generation and the counts come from one read snapshot.
  */
-export const FILE_CLAIMABLE_PENDING_COUNT_SQL = `SELECT (SELECT count(*) FROM project_files WHERE embedding_status='pending')
+const FILE_SCOPE_RECEIPT_SQL = `(SELECT json_extract(value,'$.scope_generation') FROM project_meta WHERE key='${FILE_SOURCE_STATE_KEY}')`;
+export const FILE_CLAIMABLE_PENDING_COUNT_SQL = `SELECT CASE WHEN ${FILE_SCOPE_RECEIPT_SQL} IS NULL THEN 0 ELSE
+  (SELECT count(*) FROM project_files WHERE embedding_status='pending')
   - (SELECT count(*) FROM project_files WHERE file_id IN (SELECT id FROM project_file_manifest
-      WHERE NOT (layout_version=${FILE_INDEX_LAYOUT_VERSION} AND scope_generation IS ?1))
-    AND +id IN (SELECT id FROM project_files WHERE embedding_status='pending')) AS n`;
+      WHERE NOT (layout_version=${FILE_INDEX_LAYOUT_VERSION} AND scope_generation IS ${FILE_SCOPE_RECEIPT_SQL}))
+    AND +id IN (SELECT id FROM project_files WHERE embedding_status='pending')) END AS n`;
 export function claimablePendingFileCount(db: Database): number {
   try {
-    const generation = (db.query(`SELECT json_extract(value,'$.scope_generation') AS g FROM project_meta WHERE key=?`)
-      .get(FILE_SOURCE_STATE_KEY) as { g: string | null } | null)?.g ?? null;
-    if (generation === null) return 0;
-    return (db.query(FILE_CLAIMABLE_PENDING_COUNT_SQL).get(generation) as { n: number } | null)?.n ?? 0;
+    return (db.query(FILE_CLAIMABLE_PENDING_COUNT_SQL).get() as { n: number } | null)?.n ?? 0;
   } catch (error) {
     if (!/no such column|no such table/i.test(String(error))) throw error;
     return 0;
