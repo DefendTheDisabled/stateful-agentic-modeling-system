@@ -51,19 +51,22 @@ function seed(db: Database, content: string) {
   attestTestVectors(db, 'vec_project_files', ids);
 }
 
-async function world() {
+async function world(file_include_patterns = ['**/*.md']) {
   const f = fixture('cp107-m2a-file-'), watch = watchMain();
-  writeFileSync(join(f.directory, 'sams.json'), JSON.stringify({ federation_root: f.root, file_include_patterns: [], backup_enabled: false }));
+  const environment = { ...f.environment, XDG_CONFIG_HOME: join(f.root, 'config') };
+  mkdirSync(join(environment.XDG_CONFIG_HOME, 'opencode'), { recursive: true });
+  writeFileSync(join(environment.XDG_CONFIG_HOME, 'opencode', 'sams.json'), JSON.stringify({ file_include_patterns, backup_enabled: false }));
   const native = fakeHost(f.directory);
+  native.options = { projectRoots: [f.root], federationRoot: f.root };
   let activation!: Activation, state!: SAMSPluginState;
-  const cleanup = await setup(native, { environment: f.environment, embeddingProvider: null, observe(a, s) {
+  const cleanup = await setup(native, { environment, embeddingProvider: null, observe(a, s) {
     activation = a; state = s;
     // Freeze only this fixture's deferred scans; the registered tool and reader binding are production setup's.
     for (const timer of a.timers) clearTimeout(timer);
     a.timers.clear();
   } });
   cleanups.push(cleanup);
-  expect(state.db).toBeDefined(); expect(state.federationDb).toBeDefined(); expect(state.vecAvailable).toBe(true);
+  expect(state.db).toBeDefined(); expect(state.federationDb).toBeTruthy(); expect(state.vecAvailable).toBe(true);
   expect(state.embeddingProvider).toBeNull(); expect(state.host?.searchReader).toBeDefined();
   seed(state.db!, LOCAL_TEXT);
   const peerDir = join(f.root, 'peer'), peerPath = join(peerDir, '.state', 'sams.db');
@@ -82,7 +85,7 @@ async function world() {
   const provider = new AttributedMockEmbeddingProvider();
   provider.registerQueryEmbedding(QUERY, unit());
   const nativeProvider = fakeHost(f.directory);
-  await registerTools(nativeProvider, activation, { ...state, embeddingProvider: provider }, f.environment);
+  await registerTools(nativeProvider, activation, { ...state, embeddingProvider: provider }, environment);
   const legacy = async (embeddingProvider: typeof provider | null) => {
     const host = fakeHost(f.directory);
     await adaptTools(host, activation, createOpenCodeTools({ db: state.db!, readDb: state.readDb!,
@@ -92,7 +95,7 @@ async function world() {
       sessionPipeline: state.sessionPipeline })); // deliberately host-absent: no fileSearchReader
     return host;
   };
-  return { ...f, native, nativeProvider, legacyNull: await legacy(null), legacyProvider: await legacy(provider),
+  return { ...f, environment, native, nativeProvider, legacyNull: await legacy(null), legacyProvider: await legacy(provider),
     activation, state, provider, peerPath, watch };
 }
 type Host = ReturnType<typeof fakeHost>;
@@ -151,6 +154,34 @@ test('M2a T1/T5: real native file routes equal the host-absent tool; no main-thr
     }
   }
 }, 30000);
+
+test('M2a with release M: indexing off never reads or dispatches the home leg, but searches an eligible peer', async () => {
+  const w = await world([]);
+  // Keep actual indexed rows on both homes, so a missing off gate would produce a local result.
+  expect(w.state.db!.query('SELECT id FROM project_files LIMIT 1').get()).toBeTruthy();
+  const read = spyOn(w.state.host!.searchReader!, 'read');
+  cleanups.push(() => { read.mockRestore(); });
+  for (const input of [{ query: QUERY }, { query: QUERY, cross_project: true }] as const) {
+    read.mockClear();
+    w.watch.start();
+    const raw = await invoke(w.nativeProvider, input);
+    const statements = w.watch.stop();
+    expect(raw).toBe(await invoke(w.legacyProvider, input));
+    const output = JSON.parse(raw);
+    expect(output.error).toBeUndefined();
+    expect(output.file_indexing).toMatch(/File indexing is off/);
+    expect(statements.filter(r => samePath(r.path, w.state.dbPath)
+      && /\b(?:FROM|JOIN)\s+(?:project_file_manifest|project_files(?:_fts)?|vec_project_files\w*)\b/i.test(r.sql))).toEqual([]);
+    if ('cross_project' in input) {
+      expect(output.results.map((row: any) => row.chunk_content)).toEqual([PEER_TEXT]);
+      expect(output.sources.not_searched).toEqual([expect.objectContaining({ reason: 'file_indexing_off' })]);
+      expect(read.mock.calls.map(([job]) => job.db.route)).toEqual(['file-peer']);
+    } else {
+      expect(output.results).toEqual([]);
+      expect(read).not.toHaveBeenCalled();
+    }
+  }
+});
 
 test('M2a T5: registerTools with state.host absent refuses local, named and all; no synchronous fallback', async () => {
   const w = await world();
