@@ -3,8 +3,9 @@
  * src/, never a release flag. Both rows are removed together, as they were added together (CP-121 §3.5).
  */
 const ADMISSION_ROW = /\n *\/\/ CP-stm-121 G1 fallback[^\n]*\n *\{ binding: 'llamacpp-cuda-linux\/q8_0'[\s\S]*?\},(?=\n)/;
-// Release item B (CP-122 D4) added the Linux 4B and 0.6B rows together; 'unadmitted' removes every Linux row.
-const SMALL_TIER_ROWS = /\n *\/\/ Release item B \(state-model:1456 #10[^\n]*\n *\{ binding: 'llamacpp-cuda-linux\/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-4B\/q8_0\/tq1',[\s\S]*?\},\n *\{ binding: 'llamacpp-cuda-linux\/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-0\.6B\/q8_0\/tq1',[\s\S]*?\},(?=\n)/;
+// Release item B (CP-122 D4) adds the Linux small-tier rows (0.6B now; 4B once its QA run passes) under one
+// comment block; 'unadmitted' removes that whole block, so no Linux row remains.
+const SMALL_TIER_ROWS = /\n *\/\/ Release item B \(state-model:1456 #10[^\n]*(?:\n *\/\/[^\n]*)*(?:\n *\{ binding: 'llamacpp-cuda-linux\/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-(?:4B|0\.6B)\/q8_0\/tq1',[\s\S]*?\},)+(?=\n)/;
 const VECTOR_ROW = /\n *\/\/ CP-stm-121: the Linux producing label[^\n]*\n *'llamacpp-cuda-linux\/q8_0': Object\.freeze\(\{[\s\S]*?\}\),(?=\n)/;
 function removeOnce(source: string, row: RegExp, what: string): string {
   const matches = source.replaceAll('\r\n', '\n').match(new RegExp(row.source, 'g')) ?? [];

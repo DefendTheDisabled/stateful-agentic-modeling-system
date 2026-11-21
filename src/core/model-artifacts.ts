@@ -2,7 +2,7 @@
  * re-export them unchanged so existing preparation/native importers keep their API. */
 import { createHash } from 'node:crypto';
 import { createReadStream, type BigIntStats } from 'node:fs';
-import { readFile, readdir, stat, writeFile, rename, unlink } from 'node:fs/promises';
+import { lstat, readFile, readdir, readlink, stat, writeFile, rename, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { samsDebug } from './debug.js';
 import { QWEN3_8B_ARTIFACTS, modelArtifactReceiptPath, type ModelArtifact } from './model-artifact-data.js';
@@ -91,19 +91,30 @@ async function checkModelArtifacts(root: string, options: ArtifactVerificationOp
   return { ok: true, receipt, rehashed, receiptPersisted: true };
 }
 
-/** Release item B (state-model:1456 #3): ggml loads every libggml-* backend library beside llama-server, and the
- * bundle's RUNPATH $ORIGIN resolves NEEDED libraries there before system ones. So the executable's directory must
- * hold exactly the pinned names of that directory; any other entry, of any type, refuses. Names only: the pinned
- * files' bytes are verified separately, by the same artifact list. Callers apply this on Linux only.
+/** Release item B (state-model:1456 #3): ggml loads the backend libraries it finds beside the running executable
+ * (located through /proc/self/exe), and the bundle's RUNPATH $ORIGIN resolves NEEDED libraries there before system
+ * ones. So the executable's directory must hold exactly the pinned names of that directory; any other entry, of
+ * any type, refuses. The executable must be a regular file there (a link would move /proc/self/exe elsewhere), and
+ * a pinned SONAME link may only name another pinned entry of the same directory, so the loaded closure stays in
+ * it. The pinned files' bytes are verified separately, by the same artifact list. Callers apply this on Linux only.
  */
 export async function bundleDirectoryHoldsOnlyPinned(root: string, artifacts: readonly ModelArtifact[], executable: string): Promise<boolean> {
   const directory = dirname(executable);
   const pinned = new Set(artifacts.map(artifact => artifactPath(root, artifact.path))
     .filter(path => dirname(path) === directory).map(path => basename(path)));
   if (!pinned.has(basename(executable))) return false;
-  let names: string[];
-  try { names = await readdir(directory); } catch { return false; }
-  return names.length === pinned.size && names.every(name => pinned.has(name));
+  try {
+    const names = await readdir(directory);
+    if (names.length !== pinned.size || !names.every(name => pinned.has(name))) return false;
+    for (const name of names) {
+      const entry = await lstat(join(directory, name));
+      if (entry.isFile()) continue;
+      if (!entry.isSymbolicLink() || name === basename(executable)) return false;
+      const target = await readlink(join(directory, name));
+      if (target.includes('/') || !pinned.has(target)) return false;
+    }
+    return true;
+  } catch { return false; }
 }
 
 /** CP-stm-121: check only the bytes a model-free device probe executes. Never publish a

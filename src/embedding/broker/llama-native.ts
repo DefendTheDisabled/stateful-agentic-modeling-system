@@ -286,21 +286,25 @@ export async function checkLlamaSystemConfig(path = '/etc/llama.cpp/config.ini')
  */
 export const WSL_GPU_DEVICE = '/dev/dxg';
 export const WSL_NVIDIA_SMI = '/usr/lib/wsl/lib/nvidia-smi';
-export const WSL_NVIDIA_SMI_ARGUMENTS: readonly string[] = Object.freeze(['--query-gpu=name,memory.free', '--format=csv,noheader,nounits']);
+export const WSL_NVIDIA_SMI_ARGUMENTS: readonly string[] = Object.freeze(['--query-gpu=name,memory.total,memory.free', '--format=csv,noheader,nounits']);
 /** 'shared': /dev/dxg exists (WSL GPU paravirtualization); 'native': it does not; null: cannot be determined. */
 export async function linuxGpuSharing(path = WSL_GPU_DEVICE): Promise<'shared' | 'native' | null> {
   try { await lstat(path); return 'shared'; }
   catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'native' : null; }
 }
-/** The least free MiB among nvidia-smi rows naming the device, or null when no row names it. Other lines,
- * including [N/A] values and warnings, are ignored: they can only remove a row, which refuses. */
+/** The least free MiB among nvidia-smi rows naming the device (CUDA and NVML order need not agree, so rows are
+ * matched by name and identical boards give the least figure). Every row naming the device must read
+ * `name, total, free` with 0 <= free <= total and total > 0; one that does not ([N/A], malformed) makes the
+ * whole reading unknown (null), as does no matching row. Lines naming other devices are ignored. */
 export function wslSharedFreeMiB(text: string, deviceName: string): number | null {
   let least: number | null = null;
   for (const line of text.split(/\r?\n/)) {
-    const match = /^(.*),[ \t]*(\d+)[ \t]*$/.exec(line);
-    if (!match || match[1]!.trim() !== deviceName) continue;
-    const free = Number(match[2]);
-    if (Number.isSafeInteger(free)) least = Math.min(least ?? free, free);
+    if (!line.startsWith(`${deviceName},`)) continue;
+    const match = /^(.*),[ \t]*(\d+)[ \t]*,[ \t]*(\d+)[ \t]*$/.exec(line);
+    if (!match || match[1]!.trim() !== deviceName) return null;
+    const total = Number(match[2]), free = Number(match[3]);
+    if (!Number.isSafeInteger(total) || !Number.isSafeInteger(free) || total <= 0 || free > total) return null;
+    least = Math.min(least ?? free, free);
   }
   return least;
 }
@@ -422,33 +426,42 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
     const needMiB = requiredLlamaTotalMiB(profile.unitItems, process.platform, modelInfo.artifact.sha256);
     if (totalMiB < needMiB) throw new LlamaFailure('insufficient_gpu_memory', 'none', { totalMiB, needMiB });
     if (harness) observe({ stage: 'device', totalMiB, needMiB, passed: true });
-    // Release item B (#9): under WSL, compare the model's own addition with the whole GPU's free memory before
-    // any model load. The same guarded, model-free probe path runs nvidia-smi, with an empty environment. A
-    // shortfall is the incumbent startup gpu_out_of_memory; an unreadable figure refuses rather than guess.
+    // Release item B (#9): under WSL the whole GPU is shared with Windows, so before each model-owning launch the
+    // same guarded, model-free probe path runs the Windows driver's nvidia-smi with an empty environment. Shared
+    // free memory must cover the tier's whole need (its addition plus SAMS's 1,024 MiB margin), so a co-resident
+    // Windows workload keeps headroom; a shortfall is the incumbent startup gpu_out_of_memory (retried later, never
+    // a CPU or smaller-model fallback); an unknown reading refuses rather than guess. A point-in-time read, not a
+    // reservation. Native Linux (no /dev/dxg) keeps the incumbent llama-server figure.
+    let wslDeviceName: string | null = null;
     if (linux && provider === 'llamacpp-cuda') {
       const sharing = await linuxGpuSharing(options.wslGpuDevicePath);
       if (sharing === null) throw new LlamaFailure('model_setup_refused', 'device');
       if (sharing === 'shared') {
-        const name = cudaListedDevices(deviceListing)?.find(d => d.index === (options.selection?.deviceIndex ?? 0))?.name;
-        const smi = options.wslNvidiaSmiPath ?? WSL_NVIDIA_SMI;
-        if (!name || !(await stat(smi).catch(() => null))?.isFile()) throw new LlamaFailure('model_setup_refused', 'device');
-        let listing: string;
-        try { listing = await probeLlamaProcess(smi, WSL_NVIDIA_SMI_ARGUMENTS, cwd, {}, options.linux, harness); }
-        catch (error) {
-          // A refused exec of the driver's tool is a device fact, not a SAMS artifact; transient failures keep their class.
-          throw error instanceof LlamaFailure && error.kind === 'model_setup_refused' ? new LlamaFailure('model_setup_refused', 'device') : error;
+        wslDeviceName = cudaListedDevices(deviceListing)?.find(d => d.index === (options.selection?.deviceIndex ?? 0))?.name ?? null;
+        if (!wslDeviceName || !(await stat(options.wslNvidiaSmiPath ?? WSL_NVIDIA_SMI).catch(() => null))?.isFile()) {
+          throw new LlamaFailure('model_setup_refused', 'device');
         }
-        const sharedFreeMiB = wslSharedFreeMiB(listing, name), addedMiB = llamaAddedMiB(profile.unitItems, modelInfo.artifact.sha256);
-        if (sharedFreeMiB === null) throw new LlamaFailure('model_setup_refused', 'device');
-        if (harness) observe({ stage: 'device', sharedFreeMiB, passed: sharedFreeMiB >= addedMiB });
-        if (sharedFreeMiB < addedMiB) throw new LlamaFailure('gpu_incident', 'gpu_out_of_memory');
       }
     }
+    const wslSharedGuard = async (): Promise<void> => {
+      if (wslDeviceName === null) return;
+      let listing: string;
+      try { listing = await probeLlamaProcess(options.wslNvidiaSmiPath ?? WSL_NVIDIA_SMI, WSL_NVIDIA_SMI_ARGUMENTS, cwd, {}, options.linux, harness); }
+      catch (error) {
+        // A refused exec of the driver's tool is a device fact, not a SAMS artifact; transient failures keep their class.
+        throw error instanceof LlamaFailure && error.kind === 'model_setup_refused' ? new LlamaFailure('model_setup_refused', 'device') : error;
+      }
+      const sharedFreeMiB = wslSharedFreeMiB(listing, wslDeviceName);
+      if (sharedFreeMiB === null) throw new LlamaFailure('model_setup_refused', 'device');
+      if (harness) observe({ stage: 'device', sharedFreeMiB, passed: sharedFreeMiB >= needMiB });
+      if (sharedFreeMiB < needMiB) throw new LlamaFailure('gpu_incident', 'gpu_out_of_memory');
+    };
     const sentinels = modelInfo.calibration!.sentinels;
     if (sentinels.length !== 8 || sentinels.filter(s => s.kind === 'query').length !== 4
       || sentinels.some(s => s.vector.length !== 1024)) throw new LlamaFailure('model_setup_refused', 'sentinel');
 
     for (let attempt = 0; attempt < 5; attempt++) {
+      await wslSharedGuard(); // fresh before every launch attempt, including a port-collision retry
       output = new ServerOutput(profile.unitItems, process.platform, modelInfo.artifact.sha256, options.selection);
       const port = await freshPort(), alias = `sams-${randomBytes(16).toString('hex')}`;
       child = await launchLlamaProcess(exe, llamaServerArguments(model, alias, port, profile, options.selection), cwd, env, options.linux, false, harness);

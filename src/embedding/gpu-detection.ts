@@ -1,5 +1,5 @@
 /** CP-stm-121/122: model-free background measurement. Imported lazily after init on Windows/Linux. */
-import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { bundleDirectoryHoldsOnlyPinned, llamaBuildFor, llamaRuntimeArtifacts, llamaServerExecutable, modelArtifactReceiptPath,
   verifyModelArtifactSubset, type ModelArtifact } from '../core/model-artifacts.js';
@@ -107,7 +107,8 @@ async function measureGpu(backend: GpuBackend, options: GpuDetectionOptions): Pr
     options.signal?.throwIfAborted();
     if (platform === 'linux') {
       let configAbsent = false;
-      try { await stat(options.systemConfigPath ?? '/etc/llama.cpp/config.ini'); }
+      // lstat, as the worker's checkLlamaSystemConfig: a dangling link is a present entry, not confirmed absence.
+      try { await lstat(options.systemConfigPath ?? '/etc/llama.cpp/config.ini'); }
       catch (error) { configAbsent = (error as NodeJS.ErrnoException).code === 'ENOENT'; }
       if (!configAbsent) { check = result('failed', 'system_config'); return check; }
     }

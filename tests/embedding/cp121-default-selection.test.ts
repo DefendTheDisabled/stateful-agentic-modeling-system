@@ -14,12 +14,12 @@ import { BOOT, MACHINE, device, facts, record } from '../fixtures/cp121-selectio
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 test('CP121 decision table: CUDA0 at need, one MiB below, missing, foreign and damaged are distinct', () => {
-  const need = 9836, q4 = 'Qwen3-Embedding-4B/q8_0/tq1', q06 = 'Qwen3-Embedding-0.6B/q8_0/tq1';
+  const need = 9836, q06 = 'Qwen3-Embedding-0.6B/q8_0/tq1';
   for (const [input, mode, space, basis] of [
     [facts({ record: { state: 'ok', value: record({ devices: [device(need)] }) } }), 'gpu', DEFAULT_ENGINE_GPU_SPACE, 'detected_gpu'],
-    // Release item B (CP-122 D4): the Linux 4B and 0.6B rows are admitted, so the 8B need minus one gives the 4B,
-    // the 4B need minus one the 0.6B, and only below the 0.6B need does the processor apply (gpu_below_need).
-    [facts({ record: { state: 'ok', value: record({ devices: [device(need - 1)] }) } }), 'gpu', q4, 'detected_gpu'],
+    // Release item B (CP-122 D4): the Linux 0.6B row is admitted (the 4B's is held until its own QA run), so
+    // below the 8B need the 0.6B serves, and only below the 0.6B need does the processor apply (gpu_below_need).
+    [facts({ record: { state: 'ok', value: record({ devices: [device(need - 1)] }) } }), 'gpu', q06, 'detected_gpu'],
     [facts({ record: { state: 'ok', value: record({ devices: [device(6273)] }) } }), 'gpu', q06, 'detected_gpu'],
     [facts({ record: { state: 'ok', value: record({ devices: [device(2330)] }) } }), 'gpu', q06, 'detected_gpu'],
     [facts({ record: { state: 'ok', value: record({ devices: [device(2329)] }) } }), 'cpu_only', DEFAULT_ENGINE_GPU_SPACE, 'gpu_below_need'],

@@ -23,10 +23,11 @@ const wsl = mode.startsWith('native-wsl-') ? { device: join(root, mode === 'nati
   smi: join(root, 'fixture-nvidia-smi'), ran: join(root, 'fixture-nvidia-smi-ran') } : null;
 if (wsl) {
   if (mode !== 'native-wsl-native') writeFileSync(wsl.device, '');
-  const free = mode === 'native-wsl-short' ? 10 : 15000, row = mode === 'native-wsl-unreadable' ? '[N/A]' : String(free);
+  // The 8B's Linux need at U=1 is 9,836 MiB (addition + 1,024 margin): short is one below it, enough exactly at it.
+  const free = mode === 'native-wsl-short' ? 9835 : 9836, row = mode === 'native-wsl-unreadable' ? '[N/A]' : String(free);
   writeFileSync(wsl.smi, '#!/usr/bin/python3\nimport json, os, sys\n'
     + `open(${JSON.stringify(wsl.ran)}, 'w').write(json.dumps({'argv': sys.argv[1:], 'env': sorted(os.environ)}))\n`
-    + `print('another fixture GPU, 1')\nprint('public model-free fixture, ${row}')\n`, { mode: 0o755 });
+    + `print('another fixture GPU, 16000, 1')\nprint('public model-free fixture, 16000, ${row}')\n`, { mode: 0o755 });
 }
 const start = () => startLlamaNative({ modelsRoot, scratchRoot: root, profile: buildLlamaComparedCore(1, 'linux'),
   ...(wsl ? { wslGpuDevicePath: wsl.device, wslNvidiaSmiPath: wsl.smi } : {}),
@@ -48,7 +49,7 @@ try {
     if (mode === 'native-wsl-native') assert(!existsSync(wsl.ran), 'native_linux_never_runs_nvidia_smi');
     else {
       const ran = JSON.parse(readFileSync(wsl.ran, 'utf8'));
-      assert.deepEqual(ran.argv, ['--query-gpu=name,memory.free', '--format=csv,noheader,nounits'], 'wsl_smi_argv');
+      assert.deepEqual(ran.argv, ['--query-gpu=name,memory.total,memory.free', '--format=csv,noheader,nounits'], 'wsl_smi_argv');
       // PEP 538 adds LC_CTYPE inside Python itself under an empty environment; nothing else may appear.
       assert.deepEqual(ran.env.filter((k: string) => k !== 'LC_CTYPE'), [], 'wsl_smi_empty_environment');
     }
