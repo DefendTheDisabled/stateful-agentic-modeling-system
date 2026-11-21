@@ -40,8 +40,8 @@ import { projectSchemaProblem, storedKind, storedStamps } from '../src/core/stam
 import { admitDatabase } from '../src/host/v2/admission.js';
 import { canonicalStoragePath } from '../src/host/v2/project-roots.js';
 import {
-  BACKUP_LOCATION_FILE, PREMIGRATION_BACKUP_PREFIX, premigrationApprovalFor, readBackupLocation,
-  sha256OfDescriptor, sha256OfFile, sortBackupNames, type PremigrationApproval,
+  BACKUP_LOCATION_FILE, PREMIGRATION_BACKUP_PREFIX, premigrationApprovalFor, projectIdentityOf, readBackupLocation,
+  recoveryIdentity, sha256OfDescriptor, sha256OfFile, sortBackupNames, type PremigrationApproval, type RecoveryIdentity,
 } from '../src/lifecycle/backup.js';
 
 // ─── Argument Parsing ───────────────────────────────────────
@@ -218,10 +218,24 @@ function assertBackupFileName(name: string, backupDir: string): void {
  * time, so a configured `backup_path` and this project's subfolder under it are found without reading the
  * configuration again, and without the database); else `<project>/.state/backups`.
  */
-function resolveBackupDir(projectPath: string, explicit: string | null): { dir: string; note: string } {
+function resolveBackupDir(projectPath: string, explicit: string | null, identity: RecoveryIdentity):
+  { dir: string; note: string } {
   if (explicit) return { dir: resolve(explicit), note: 'from --backup-dir' };
   const recorded = readBackupLocation(projectPath);
   if (recorded?.current) {
+    // Round 9 (review R8-01): the recorded folder is this project's only when the record names the project being
+    // restored (backup.ts recoveryIdentity). When the live database is another project, or one without a UUID, the
+    // record's folder is not used, and nothing is guessed in its place.
+    if (identity.conflict) {
+      fail(`Refused: ${identity.conflict}. The database was replaced, or the record came with another project, since `
+        + 'SAMS wrote it, so this script does not choose between them. To restore the live database\'s own project, pass '
+        + "--backup-dir <folder> naming that project's backup folder. To restore the recorded project, first move the "
+        + 'live database (with any -wal and -shm beside it) out of .state; the record then identifies the project.');
+    }
+    if (!recorded.projectUuid || recorded.projectUuid !== identity.uuid) {
+      return { dir: join(projectPath, '.state', 'backups'), note: `the project's own backup folder. .state/`
+        + `${BACKUP_LOCATION_FILE} names ${recorded.folder} without naming this project; to use it, pass --backup-dir` };
+    }
     // Round 8 (review R7-01): the recorded folder is used only while it still leads where SAMS wrote the backups. One
     // moved or re-pointed since (a junction changed to another project's folder) is not followed, and nothing else is
     // guessed in its place: the user names the folder.
@@ -286,50 +300,32 @@ function isPremigrationBackup(filename: string): boolean {
 }
 
 /**
- * Round 8 (review R7-01): the project being restored, by its project UUID: the one SAMS recorded with this project's
- * backup folder (written for this project folder), else the one in the project's database, read-only. Unknown when
- * neither can be read; no pre-migration backup is then offered (backup.ts premigrationApprovalFor never matches it).
+ * The project being restored (rounds 8 and 9, reviews R7-01, R8-01, R8-02): decided once, before anything else, by
+ * backup.ts recoveryIdentity, the one resolver (a readable live database governs; SAMS's record of this project only
+ * when the database is missing or unreadable; a disagreement is refused; no positive identity matches nothing). Set
+ * in main, below; federation operations never consult it.
  */
-type RecoveringProject = { uuid: string | null; from: string } | { unknown: string };
-
-function recoveringProject(projectPath: string, dbPath: string): RecoveringProject {
-  const recorded = readBackupLocation(projectPath);
-  if (recorded?.current && recorded.projectUuid !== undefined) {
-    return { uuid: recorded.projectUuid, from: `.state/${BACKUP_LOCATION_FILE}` };
-  }
-  if (!existsSync(dbPath)) return { unknown: `${dbPath} does not exist, and SAMS has no record naming this project` };
-  try {
-    const db = new Database(dbPath, { readonly: true });
-    try {
-      const row = db.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key = 'project_uuid'").get();
-      return { uuid: row?.value ?? null, from: dbPath };
-    } finally { db.close(); }
-  } catch (err) {
-    return { unknown: `${dbPath} could not be read as a SAMS project database (${(err as Error).message}), and SAMS has `
-      + 'no record naming this project' };
-  }
-}
-
-/** Set once the target is known (main, below); federation operations never consult it. */
-let recovering: RecoveringProject = { unknown: 'not determined' };
+let identity: RecoveryIdentity = { uuid: null, basis: 'not determined', conflict: null };
 
 /**
  * The approval a pre-migration backup must have to be listed, verified or restored, or why it has none: backup.ts's
- * one eligibility test (round 7), for this project (round 8). The bytes are checked against it where they are used:
+ * one eligibility test (round 7), for this project's identity. The bytes are checked against it where they are used:
  * what --backup stages, what --verify reads, including the project UUID inside them.
  */
 function premigrationApproval(backupPath: string): ReturnType<typeof premigrationApprovalFor> {
-  return premigrationApprovalFor(backupPath, 'uuid' in recovering ? recovering.uuid : undefined);
+  return premigrationApprovalFor(backupPath, identity.uuid);
 }
 
-/** Whether the database image read or staged is of the approved project (round 8): its own project UUID, inside it. */
-function imageProjectProblem(db: Database, approval: PremigrationApproval): string | null {
+/**
+ * Whether the database image read or staged is of the project being restored: its own project UUID, read by the same
+ * reader (backup.ts projectIdentityOf), positive and equal to the identity the approval was matched against.
+ */
+function imageProjectProblem(db: Database): string | null {
   let uuid: string | null = null;
-  try {
-    uuid = db.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key = 'project_uuid'").get()?.value ?? null;
-  } catch { /* no project_meta: compared as none */ }
-  return uuid === approval.project_uuid ? null
-    : `the database inside it is of project ${uuid ?? 'none'}, not of this one (${approval.project_uuid ?? 'none'})`;
+  try { uuid = projectIdentityOf(db); } catch { /* no project_meta: no identity */ }
+  return uuid !== null && uuid === identity.uuid ? null
+    : `the database inside it is of ${uuid === null ? 'a project without a project UUID' : `project ${uuid}`}, not of `
+      + `this one (${identity.uuid ?? 'none identified'})`;
 }
 
 /** The refusal for a pre-migration backup without a usable approval, with the deliberate way past it. */
@@ -536,7 +532,7 @@ function verifyBackup(backupDir: string, filename: string, federation: boolean):
         return false;
       }
       if (approval) {
-        const problem = imageProjectProblem(db, approval);
+        const problem = imageProjectProblem(db);
         if (problem) { console.error(`  ✗ Refused: ${problem}. A restore refuses it too.`); return false; }
       }
 
@@ -672,7 +668,7 @@ function restoreBackup(
         }
         console.log('  ✓ Backup integrity verified');
         if (approval) {
-          const problem = imageProjectProblem(db, approval);
+          const problem = imageProjectProblem(db);
           if (problem) {
             console.error(`  ✗ Refused: ${filename}: ${problem}. Nothing was changed.`);
             return false;
@@ -785,14 +781,16 @@ if (args.federation) {
     if (name !== null) assertBackupFileName(name, backupDir);
   }
 } else {
-  const resolved = resolveBackupDir(args.projectPath, args.backupDir);
+  dbPath = resolveDbPath(args.projectPath);
+  // Which project this is, decided once (backup.ts recoveryIdentity), before the folder: a disagreement between the
+  // live database and SAMS's record stops the default folder too.
+  identity = recoveryIdentity(args.projectPath, dbPath);
+  const resolved = resolveBackupDir(args.projectPath, args.backupDir, identity);
   backupDir = resolved.dir;
   console.log(`Backup folder: ${backupDir} (${resolved.note})`);
-  dbPath = resolveDbPath(args.projectPath);
-  recovering = recoveringProject(args.projectPath, dbPath);
-  console.log('uuid' in recovering
-    ? `Project: ${recovering.uuid ?? 'no project UUID'} (from ${recovering.from}); pre-migration backups of other projects are not offered`
-    : `Project not identified: ${recovering.unknown}; no pre-migration backup is offered`);
+  console.log(identity.uuid !== null
+    ? `Project: ${identity.uuid} (from ${identity.basis}); pre-migration backups of other projects are not offered`
+    : `Project not identified: ${identity.basis}; no pre-migration backup is offered`);
 }
 
 if (args.list) {

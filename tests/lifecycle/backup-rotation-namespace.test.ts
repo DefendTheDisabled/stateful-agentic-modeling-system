@@ -17,7 +17,7 @@ import { applySchema } from '../../src/core/schema.js';
 import { loadExtensions } from '../../src/core/database.js';
 import {
   backupNamespace, enforceRotation, getDefaultBackupConfig, performBackup, periodicBackupFileName, resolveBackupDir,
-  setBackupNonceForTests, sortBackupNames, type BackupConfig,
+  setBackupNonceForTests, sortBackupNames, sourceLocation, type BackupConfig,
 } from '../../src/lifecycle/backup.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 
@@ -186,8 +186,9 @@ describe('restore-backup.ts finds the backups SAMS wrote (K-12)', () => {
     const uuid = '33333333-3333-4333-8333-333333333333';
     const { db, vec } = project(root, uuid);
     changed(db);
+    // The record is written only where the database was as it was opened (round 9: openBound; here read just after).
     const made = await performBackup(db, 5, { ...getDefaultBackupConfig(), backupPath: shared }, root, vec, true,
-      { now: at(4) });
+      { now: at(4), source: sourceLocation(join(root, '.state', 'sams.db')) });
     db.close();
     // A lost database: the record beside it still says where its backups are.
     for (const suffix of ['', '-wal', '-shm']) rmSync(join(root, '.state', `sams.db${suffix}`), { force: true });

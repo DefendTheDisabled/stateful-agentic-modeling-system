@@ -60,6 +60,11 @@ export interface PremigrationBackupRequest {
   config: BackupConfig;
   /** The backup folder the host admitted (release item D, round 5). */
   destination?: AdmittedBackupDestination | null;
+  /**
+   * The project UUID the sequence gives the database if it has none (round 9, review R8-02): the host chose it before
+   * admitting the folder, whose name under a configured backup_path depends on it.
+   */
+  newProjectUuid?: string | null;
   owner: string;
   /** This caller's disposal: ends its wait only. The sequence itself, once started, runs to its end. */
   signal?: AbortSignal | null;
@@ -202,6 +207,7 @@ async function runSequence(request: PremigrationBackupRequest): Promise<Premigra
         dbPath: request.dbPath, sessionIndex: 0, force: true, projectRoot: request.projectRoot,
         // The job loads sqlite-vec where it can, to drop vector tables from the copy; without it they are kept.
         vecAvailable: true, premigration: request.step, destination: request.destination ?? null,
+        newProjectUuid: request.newProjectUuid ?? null,
       },
       workerFactory: request.workerFactory ?? null,
     });

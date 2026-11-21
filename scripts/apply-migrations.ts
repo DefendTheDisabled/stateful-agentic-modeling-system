@@ -29,6 +29,9 @@
  *     --expected-before-version <n> \
  *     ( --expected-project-uuid <uuid> | --expect-project-uuid-absent )
  *
+ * The UUID expectation is checked before anything is written. A database upgraded without a project UUID is given one
+ * first (release item D, round 9), so its pre-migration backup is tied to it; the new UUID is printed.
+ *
  * CP-stm-087 BD5 word-match-index actions (exactly one; never combined with migration; the database must have NO
  * pending migration relative to this source, and this source must compile the B2c family):
  *     --build-search-coverage [--max-rows N]   bounded drain, short batches, one short lock attempt each
@@ -316,6 +319,11 @@ try {
       dbPath: target, projectRoot: dirname(dirname(target)), config, vecAvailable: vecLoaded,
       preflight: locked => { const problem = preflightProblem(locked, args); if (problem) throw new Error(problem); },
     });
+    // Round 9 (review R8-02): a database with no project UUID was given one before its backup, so its backup is tied
+    // to it; said once, here.
+    if ('assignedProjectUuid' in outcome && outcome.assignedProjectUuid) {
+      console.log(`project UUID given (it had none): ${outcome.assignedProjectUuid}`);
+    }
     switch (outcome.status) {
       case 'upgraded':
         console.log(`pre-migration backup: ${outcome.backup.path}`);

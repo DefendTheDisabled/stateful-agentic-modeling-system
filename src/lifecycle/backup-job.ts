@@ -19,6 +19,7 @@ import { existsSync } from 'node:fs';
 import { openExistingDatabase } from '../core/database.js';
 import { BUSY_TIMEOUT } from '../constants.js';
 import {
+  openBound,
   performBackup,
   runFederationBackup,
   type AdmittedBackupDestination,
@@ -41,6 +42,8 @@ export interface BackupJobProjectInput {
   premigration?: PremigrationStep | null;
   /** The backup folder the host admitted (release item D, round 5); the job writes only there. */
   destination?: AdmittedBackupDestination | null;
+  /** For the sequence: the project UUID to give a database that has none (the host named the admitted folder by it). */
+  newProjectUuid?: string | null;
 }
 
 export interface BackupJobFederationInput {
@@ -114,6 +117,7 @@ export async function runBackupJob(input: BackupJobInput, hooks: BackupJobHooks 
     const outcome = await upgradeWithBackup({
       dbPath: p.dbPath, projectRoot: p.projectRoot, config: input.config, destination: p.destination ?? null,
       vecAvailable: p.vecAvailable, jobId: input.jobId, protectedJobIds: input.protectedJobIds,
+      ...(p.newProjectUuid ? { newProjectUuid: p.newProjectUuid } : {}),
     }, { onStep: hooks.onStep });
     result.upgrade = outcome;
     if (outcome.status === 'upgraded') {
@@ -131,12 +135,16 @@ export async function runBackupJob(input: BackupJobInput, hooks: BackupJobHooks 
     const p = input.project;
     let db: Database | null = null;
     try {
-      db = openForJob(p.dbPath, p.vecAvailable);
+      // Round 9 (review R8-03): opened through openBound, so the project's backup-folder record is written only where
+      // the database was as this connection opened it (none if its folder was re-pointed around the open).
+      const bound = openBound(p.dbPath, () => openForJob(p.dbPath, p.vecAvailable));
+      db = bound.opened;
       const created = await performBackup(db, p.sessionIndex, input.config, p.projectRoot, p.vecAvailable, p.force, {
         jobId: input.jobId,
         protectedJobIds: input.protectedJobIds,
         onStep: hooks.onStep,
         destination: p.destination ?? null,
+        source: bound.source,
       });
       result.project = created
         ? { status: 'created', path: created.path, sizeBytes: created.sizeBytes }

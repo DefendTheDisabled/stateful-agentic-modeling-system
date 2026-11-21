@@ -309,12 +309,20 @@ describe('CP-068 C-23 — offline migration entrypoint (T-22)', () => {
       '--expected-before-version', String(PRE_CP068), ...uuidAbsent,
     ]);
     expectOk(first);
+    // Release item D, round 9: a database upgraded without a project UUID is given one before its backup, so its
+    // pre-migration backup is tied to it; the second run expects that UUID.
+    const given = /project UUID given \(it had none\): (\S+)/.exec(first.stdout)?.[1];
+    expect(given).toBeDefined();
+    const check = new Database(db, { readonly: true });
+    try {
+      expect(check.query("SELECT value FROM project_meta WHERE key = 'project_uuid'").get()).toEqual({ value: given });
+    } finally { check.close(); }
 
     // The first run left the database at the manifest head, so THAT is the expected
-    // before-version for a second run — not CP-068's version, which is no longer terminal.
+    // before-version for a second run - not CP-068's version, which is no longer terminal.
     const second = run([
       '--database', db, '--expected-project-id', PROJECT_ID,
-      '--expected-before-version', String(MANIFEST_HEAD), ...uuidAbsent,
+      '--expected-before-version', String(MANIFEST_HEAD), '--expected-project-uuid', given!,
     ]);
     expect(second.status).toBe(0);
     expect(second.stdout).toContain('result: noop');

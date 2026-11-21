@@ -216,6 +216,7 @@ export function launchBackupJob(request: BackupLaunchRequest): BackupLaunch {
       vecAvailable: request.project.vecAvailable,
       ...(request.project.premigration ? { premigration: request.project.premigration } : {}),
       ...(projectDestination ? { destination: projectDestination } : {}),
+      ...(request.project.newProjectUuid ? { newProjectUuid: request.project.newProjectUuid } : {}),
     } : null,
     federation: federationLease ? request.federation ?? null : null,
     testExitAfterStep: request.testExitAfterStep ?? null,

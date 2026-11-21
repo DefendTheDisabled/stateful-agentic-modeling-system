@@ -1,4 +1,5 @@
 import type { Context, Plugin } from '@sams/opencode-v2';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { EmbeddingProvider } from '../../types.js';
 import { initializePlugin, shutdownPlugin, type SAMSPluginState } from '../../plugin/index.js';
@@ -34,7 +35,7 @@ import { backupAndUpgrade, premigrationBackupConfig, premigrationBackupDir, prem
   upgradeFailedRefusal, upgradeRefusedRefusal, upgradeSettled } from '../../lifecycle/premigration-backup.js';
 import { isSqliteBusy } from '../../core/short-busy.js';
 import { MIGRATION_GATE_REFUSALS, readStoredPlan, type MigrationPlan } from '../../core/migration-gate.js';
-import { admittedBackupDestination, resolveBackupDir, type AdmittedBackupDestination } from '../../lifecycle/backup.js';
+import { admittedBackupDestination, positiveProjectUuid, resolveBackupDir, type AdmittedBackupDestination } from '../../lifecycle/backup.js';
 
 /** Release item D (round 5): the database was locked by another process (its upgrade, or a program holding it). */
 function databaseBusyMessage(dbPath: string): string {
@@ -117,6 +118,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     if (activation.abort.signal.aborted) return activation.cleanup;
     let plan: MigrationPlan | null;
     let destination: AdmittedBackupDestination | null = null;
+    let newProjectUuid: string | null = null;
     try {
       // Release item M: SAMS writes .state/.gitignore beside the database, so the folder itself is admitted first.
       // Here rather than in admitStoredSchemas, whose source the rollback packets pin.
@@ -133,7 +135,10 @@ export async function setup(context: Context, options: SetupOptions = {}) {
         // .state/backups, or its own subfolder under a configured backup_path; junctions followed) passes the same
         // storage admission before anything is created there. The Worker writes, publishes and prunes only while it
         // still resolves to the place admitted here (lifecycle/backup.ts AdmittedBackupDestination).
-        const dir = resolveBackupDir(backupConfig, paths.project, stored.projectUuid);
+        // Round 9 (review R8-02): a database with no project UUID is given one by the sequence before its backup; it
+        // is chosen here, so the folder admitted is the one named by it.
+        if (!positiveProjectUuid(stored.projectUuid)) newProjectUuid = randomUUID();
+        const dir = resolveBackupDir(backupConfig, paths.project, positiveProjectUuid(stored.projectUuid) ?? newProjectUuid);
         if (roots.contained) admitStorage(dir);
         destination = admittedBackupDestination(dir);
       }
@@ -162,7 +167,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     const migration = plan?.kind === 'upgrade' ? plan.step : null;
     if (migration) {
       const outcome = await backupAndUpgrade({ dbPath: projectDb, projectRoot: paths.project, step: migration,
-        config: backupConfig, destination, owner: activation.owner, signal: activation.abort.signal,
+        config: backupConfig, destination, newProjectUuid, owner: activation.owner, signal: activation.abort.signal,
         lifetime: host.backupLifetime });
       if (!outcome.ok) {
         if (activation.abort.signal.aborted) return activation.cleanup;

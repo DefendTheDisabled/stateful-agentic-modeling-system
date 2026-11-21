@@ -134,6 +134,11 @@ export interface BackupJobOptions {
   premigration?: PremigrationStep;
   /** The folder the host admitted for this backup (release item D, round 5); checked before every write there. */
   destination?: AdmittedBackupDestination | null;
+  /**
+   * Where the database was as the caller opened it (openBound; round 9, review R8-03). A periodic backup records its
+   * folder in the project only with it: a direct call without it writes no record.
+   */
+  source?: SourceLocation | null;
 }
 
 /** The schema versions a pre-migration backup protects: the stamped version and this build's last migration. */
@@ -290,6 +295,84 @@ export function sameSourceLocation(a: SourceLocation, b: SourceLocation): boolea
   return a.dbPath === b.dbPath && a.resolved === b.resolved && sameIdentity(b.identity, a.identity);
 }
 
+/**
+ * Round 9 (review R8-03): open the database at `dbPath` through `open`, reading where it is just before and just after
+ * the open. The location is returned only when both readings agree, so it names the file the connection opened (a
+ * path re-pointed around the open gives none). The one binding the backup-folder record is written by: the
+ * backup-and-upgrade sequence and the periodic backup Worker both open through it.
+ */
+export function openBound<T>(dbPath: string, open: () => T): { opened: T; source: SourceLocation | null } {
+  const before = sourceLocation(dbPath);
+  const opened = open();
+  const after = sourceLocation(dbPath);
+  return { opened, source: before && after && sameSourceLocation(before, after) ? after : null };
+}
+
+// ─── Project identity (round 9, reviews R8-01, R8-02) ───────
+
+/** A project UUID as an identity: a non-empty string, else null. A missing UUID is never an identity. */
+export function positiveProjectUuid(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+/**
+ * A database's project identity: its `project_meta.project_uuid` when that is a non-empty string, else null. Throws
+ * when `project_meta` cannot be read (not a SAMS project database, or damaged). The one reader of a database's
+ * identity for recovery: the backup-and-upgrade sequence on its locked connection, the pre-migration copy's check,
+ * the restore script's live database and the image it stages.
+ */
+export function projectIdentityOf(db: Database): string | null {
+  const q = db.prepare("SELECT value FROM project_meta WHERE key = 'project_uuid'");
+  try { return positiveProjectUuid((q.get() as { value?: unknown } | null)?.value); } finally { q.finalize(); }
+}
+
+/** The project being recovered, as {@link recoveryIdentity} decides it. */
+export interface RecoveryIdentity {
+  /** Its project UUID, or null when no positive identity exists: no pre-migration backup is then offered. */
+  uuid: string | null;
+  /** Where the identity came from, or why there is none. */
+  basis: string;
+  /** Set when the live database and SAMS's record of this project disagree: the recorded folder is then not used. */
+  conflict: string | null;
+}
+
+/**
+ * The one decision of which project a restore recovers (round 9). A readable live database governs: its project UUID,
+ * or none. SAMS's record (`.state/backup-location.json`, written for this project folder) supplies the UUID only when
+ * the database is missing or cannot be read. When both exist and disagree (the record names another project, or a
+ * project where the live database has none), `conflict` says so. With no positive identity nothing is matched: two
+ * databases without a UUID are not one project.
+ */
+export function recoveryIdentity(projectRoot: string, dbPath: string): RecoveryIdentity {
+  const recorded = readBackupLocation(projectRoot);
+  const recordUuid = recorded?.current ? recorded.projectUuid ?? null : null;
+  let unreadable: string | null = null;
+  if (existsSync(dbPath)) {
+    let live: string | null | undefined;
+    try {
+      const db = new Database(dbPath, { readonly: true });
+      try { live = projectIdentityOf(db); } finally { db.close(); }
+    } catch (err) { unreadable = err instanceof Error ? err.message : String(err); }
+    if (live !== undefined) {
+      if (live === null) {
+        return { uuid: null, basis: `${dbPath} has no project UUID`, conflict: recordUuid
+          ? `the live database ${dbPath} has no project UUID, but SAMS's record of this project's backup folder `
+            + `(.state/${BACKUP_LOCATION_FILE}) was written for project ${recordUuid}` : null };
+      }
+      return { uuid: live, basis: dbPath, conflict: recordUuid && recordUuid !== live
+        ? `the live database ${dbPath} is project ${live}, but SAMS's record of this project's backup folder `
+          + `(.state/${BACKUP_LOCATION_FILE}) was written for project ${recordUuid}` : null };
+    }
+  }
+  if (recordUuid) {
+    return { uuid: recordUuid, basis: `.state/${BACKUP_LOCATION_FILE}, as ${unreadable === null ? `${dbPath} does not exist`
+      : `${dbPath} cannot be read (${unreadable})`}`, conflict: null };
+  }
+  return { uuid: null, conflict: null, basis: unreadable === null
+    ? `${dbPath} does not exist, and SAMS has no record naming this project`
+    : `${dbPath} cannot be read as a SAMS project database (${unreadable}), and SAMS has no record naming this project` };
+}
+
 /** Why the database is no longer where `source` found it, or null when it still is. */
 function sourceMoved(source: SourceLocation): string | null {
   let now: string;
@@ -309,14 +392,17 @@ function sourceMoved(source: SourceLocation): string | null {
  * the database itself is lost. With it, where the folder resolved (the restore script refuses to follow it once it
  * leads elsewhere) and the project's UUID (the only project whose pre-migration backups it offers; round 8, review
  * R7-01). Written only while the backup folder is the admitted one, and only into the database's own folder as it was
- * when the database was opened (`source`; review R7-02), through a temp this call creates and alone removes. A backup
- * of some other file (the operator CLI's) must not repoint it (R2-03). Best effort: the backup itself is what matters.
+ * when the database was opened (`source`, from {@link openBound}; reviews R7-02, R8-03), through a temp this call
+ * creates and alone removes. Only for a project with a positive identity (round 9). A backup of some other file (the
+ * operator CLI's) must not repoint it (R2-03). Best effort: the backup itself is what matters. The only code that
+ * writes `backup-location.json`; the backup-and-upgrade sequence and the periodic backup call it.
  */
 export function recordProjectBackupLocation(source: SourceLocation | null, projectRoot: string, backupDir: string,
   destination: AdmittedBackupDestination, projectUuid: string | null): void {
   if (!source || !sameFile(source.dbPath, join(projectRoot, '.state', 'sams.db'))) return;
   const target = join(source.stateDir, BACKUP_LOCATION_FILE);
   const notWritten = (reason: string) => samsDebug.warn('backup', 'Backup folder record not written', { file: target, reason });
+  if (!positiveProjectUuid(projectUuid)) { notWritten('the database has no project UUID'); return; }
   try { assertBackupDestination(destination, backupDir, 'recorded'); } catch (err) {
     notWritten(err instanceof Error ? err.message : String(err));
     return;
@@ -347,7 +433,7 @@ export function recordProjectBackupLocation(source: SourceLocation | null, proje
 /** The record {@link recordProjectBackupLocation} wrote, read back. */
 export type RecordedBackupLocation =
   /** Written for this project folder: where its backups went, where that folder then resolved, and its project UUID. */
-  | { folder: string; current: true; resolved?: string; projectUuid?: string | null }
+  | { folder: string; current: true; resolved?: string; projectUuid?: string }
   /** Written for another folder (it came with a copied or moved project): only a candidate. */
   | { folder: string; current: false; writtenFor: string };
 
@@ -368,7 +454,7 @@ export function readBackupLocation(projectRoot: string): RecordedBackupLocation 
     return {
       folder: value.folder, current: true,
       ...(typeof value.resolved === 'string' && value.resolved ? { resolved: value.resolved } : {}),
-      ...(typeof value.project_uuid === 'string' || value.project_uuid === null ? { projectUuid: value.project_uuid } : {}),
+      ...(positiveProjectUuid(value.project_uuid) ? { projectUuid: value.project_uuid as string } : {}),
     };
   } catch { return null; }
 }
@@ -681,21 +767,24 @@ export function readPremigrationApproval(backupPath: string): { approval: Premig
 /**
  * The one eligibility test for a pre-migration backup as a recovery point (round 7, review R6-02): its approval reads
  * as one SAMS wrote for this file name, it was approved for the project being recovered (round 8, review R7-01: the
- * same project UUID; `undefined`, a project SAMS cannot identify, is never matched), and the file has the approved
- * size. The restore script's listing, verify and restore use it, as does the backup-and-upgrade sequence's final
- * check; verify and restore then also require the approved digest of the bytes they read and that UUID inside them.
- * A metadata screen: it reads no file content.
+ * same project UUID, from {@link recoveryIdentity} or the upgrade's locked database; round 9, review R8-02: a positive
+ * one on both sides, so a missing UUID matches nothing), and the file has the approved size. The restore script's
+ * listing, verify and restore use it, as does the backup-and-upgrade sequence's final check; verify and restore then
+ * also require the approved digest of the bytes they read and that UUID inside them. A metadata screen: it reads no
+ * file content.
  */
-export function premigrationApprovalFor(backupPath: string, projectUuid: string | null | undefined):
+export function premigrationApprovalFor(backupPath: string, projectUuid: string | null):
   { approval: PremigrationApproval } | { problem: string } {
   const found = readPremigrationApproval(backupPath);
   if ('problem' in found) return found;
-  if (projectUuid === undefined) {
-    return { problem: 'SAMS cannot tell which project it must belong to, as the project being restored cannot be identified' };
+  const project = positiveProjectUuid(projectUuid);
+  if (project === null) {
+    return { problem: 'SAMS cannot tell which project it must belong to: the project being restored has no project UUID '
+      + 'SAMS can read' };
   }
-  if (found.approval.project_uuid !== projectUuid) {
-    return { problem: `it is a backup of another project (${found.approval.project_uuid ?? 'one without a project UUID'}), `
-      + `not of this one (${projectUuid ?? 'without a project UUID'})` };
+  if (found.approval.project_uuid !== project) {
+    return { problem: `it is a backup of ${found.approval.project_uuid === null ? 'a project without a project UUID'
+      : `another project (${found.approval.project_uuid})`}, not of this one (${project})` };
   }
   let size: number;
   try { size = statSync(backupPath).size; } catch (err) {
@@ -727,6 +816,11 @@ function assertPremigrationStamps(copy: Database, step: PremigrationStep): void 
  * bind instead).
  */
 function validatePremigrationCopy(files: JobFiles, path: string, step: PremigrationStep, sourceUuid: string | null): void {
+  // Round 9 (review R8-02): only a source with a positive identity is backed up for an upgrade (the sequence gives one
+  // that lacks it before the backup); a missing UUID never matches another.
+  if (positiveProjectUuid(sourceUuid) === null) {
+    throw new Error('the database has no project UUID, so its backup could not be tied to it');
+  }
   files.check(path, 'checked');
   const copy = new Database(path, { readonly: true });
   try {
@@ -734,7 +828,7 @@ function validatePremigrationCopy(files: JobFiles, path: string, step: Premigrat
     if (check?.quick_check !== 'ok') throw new Error(`Backup integrity check failed: ${check?.quick_check}`);
     assertPremigrationStamps(copy, step);
     let copyUuid: string | null = null;
-    try { copyUuid = getMetaValue(copy, 'project_uuid'); } catch { /* no project_meta: compared as none */ }
+    try { copyUuid = projectIdentityOf(copy); } catch { /* no project_meta: no identity */ }
     if (copyUuid !== sourceUuid) {
       throw new Error(`the backup copy is not of this database (project ${copyUuid ?? 'none'}, not ${sourceUuid ?? 'none'})`);
     }
@@ -1167,8 +1261,9 @@ export async function performBackup(
   // CP-027 audit F9: Defensive config.enabled check. A pre-migration backup is not part of the periodic schedule
   // that setting turns off: it is what protects the upgrade, so it runs regardless.
   if (!config.enabled && !premigration) return null;
-  // Round 8 (review R7-02): where the database is as the backup starts; the backup-folder record is written there only.
-  const source = premigration ? null : sourceLocation(db.filename);
+  // Rounds 8 and 9 (reviews R7-02, R8-03): where the database was as its caller opened it (openBound); the backup-folder
+  // record is written there only, and not at all without it.
+  const source = premigration ? null : options.source ?? null;
 
   // Duplicate guard: skip if already backed up this session (uses global session_index)
   if (!premigration && alreadyBackedUpThisSession(db, sessionIndex)) {

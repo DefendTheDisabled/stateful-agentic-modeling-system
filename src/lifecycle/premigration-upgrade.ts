@@ -10,7 +10,9 @@
  *    for other connections to close; from here no other connection can read or write the file;
  * 3. classify the file against this build's manifest on that connection (core/migration-gate.ts); anything other
  *    than an older database with a sound stamp prefix ends the sequence unchanged;
- * 4. run the caller's preflight (the CLI's identity checks), still before any write;
+ * 4. run the caller's preflight (the CLI's identity checks), still before any write; then make sure the database has
+ *    a project UUID, giving it one if it has none (round 9, review R8-02): the one write before the backup, so the
+ *    backup and its approval are tied to a positive identity (a missing UUID never matches another);
  * 5. back it up (backup.ts performBackup, pre-migration mode): a VACUUM INTO copy through this connection, cleaned,
  *    then digested, validated (integrity, stamps, this source's project UUID) and digested again, the two digests
  *    equal (round 7, review R6-01), and published create-only into the admitted folder;
@@ -39,7 +41,8 @@
  * What this makes true by construction: the backup is of the file that is then migrated (the same open connection, so
  * the same file whatever is put at its path meanwhile), at the stamps that are then migrated (nothing else can write
  * it between the copy and the migration), and is the exact image the migration starts from (no other writer: the
- * earlier same-file point-in-time cutoff no longer applies). Nothing has to be carried to another thread or checked
+ * earlier same-file point-in-time cutoff no longer applies; a database that had no project UUID is imaged with the one
+ * step 4 gave it). Nothing has to be carried to another thread or checked
  * later against a path. The host's main thread never migrates an existing database (initializePlugin's gate refuses
  * one below this build's schema): one put at the path after this sequence ran is refused, not upgraded.
  *
@@ -49,6 +52,7 @@
  */
 
 import type { Database } from 'bun:sqlite';
+import { randomUUID } from 'node:crypto';
 import { closeSync, fstatSync, lstatSync, openSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { BUSY_TIMEOUT } from '../constants.js';
@@ -59,8 +63,8 @@ import { ProjectMigrationError, runProjectMigrations } from '../core/project-mig
 import { isSqliteBusy } from '../core/short-busy.js';
 import { SAMSError } from '../errors.js';
 import {
-  performBackup, premigrationApprovalFor, premigrationApprovalPath, recordProjectBackupLocation, sameSourceLocation,
-  sha256OfDescriptor, sourceLocation, withdrawPremigrationApproval, writePremigrationApproval,
+  openBound, performBackup, premigrationApprovalFor, premigrationApprovalPath, projectIdentityOf,
+  recordProjectBackupLocation, sha256OfDescriptor, withdrawPremigrationApproval, writePremigrationApproval,
   type AdmittedBackupDestination, type BackupConfig, type BackupStep, type FileIdentity, type SourceLocation,
 } from './backup.js';
 
@@ -78,6 +82,11 @@ export interface UpgradeRequest {
   vecAvailable: boolean;
   /** Runs on the locked connection after classification and before any write; throw to refuse. */
   preflight?: (db: Database, plan: { kind: 'upgrade'; step: MigrationStep }) => void;
+  /**
+   * The project UUID to give the database if it has none (round 9): the one the host named the admitted backup folder
+   * by. Absent: a new one.
+   */
+  newProjectUuid?: string;
   lockWaitMs?: number;
   jobId?: string;
   protectedJobIds?: readonly string[];
@@ -91,27 +100,34 @@ export interface UpgradeHooks {
 /** An approved pre-migration backup: published by this sequence, its bytes confirmed, its approval written. */
 export interface VerifiedBackup { path: string; sizeBytes: number; sha256: string; contentSha256: string }
 
+/**
+ * `assignedProjectUuid`, on the outcomes after the identity step: the project UUID this sequence gave a database that
+ * had none (round 9, review R8-02), which its backup and approval carry.
+ */
 export type UpgradeOutcome =
   | { status: 'upgraded'; step: MigrationStep; backup: VerifiedBackup; applied: number[]; version: number;
-    foreignKeys: boolean }
+    foreignKeys: boolean; assignedProjectUuid?: string }
   /**
    * Upgraded, but the backup or its approval changed during the migrations (rounds 6 and 7, reviews R5-01, S1): the
    * approval and record were withdrawn, so it is not offered for restore.
    */
   | { status: 'upgraded_without_backup'; step: MigrationStep; reason: string; applied: number[]; version: number;
-    foreignKeys: boolean }
+    foreignKeys: boolean; assignedProjectUuid?: string }
   /** Nothing to upgrade under the lock: a new database, or one already at this build's schema. */
   | { status: 'not_needed'; plan: 'create' | 'current' }
-  /** Refused before any write: the file could not be opened or locked, or the classifier or preflight refused it. */
-  | { status: 'refused'; stage: 'open' | 'lock' | 'classify' | 'preflight'; reason: string; code?: string }
+  /**
+   * Refused before any write: the file could not be opened or locked, the classifier or preflight refused it, or no
+   * project UUID could be read or given (`identity`).
+   */
+  | { status: 'refused'; stage: 'open' | 'lock' | 'classify' | 'preflight' | 'identity'; reason: string; code?: string }
   /** No backup was made (or its check failed); nothing was migrated. */
-  | { status: 'backup_failed'; step: MigrationStep; reason: string }
+  | { status: 'backup_failed'; step: MigrationStep; reason: string; assignedProjectUuid?: string }
   /**
    * The backup was made; the migrations then failed (committed ones stay committed, one transaction each). `backup` is
    * null when it, too, was found changed afterwards and withdrawn (`backupProblem` says how).
    */
   | { status: 'migration_failed'; step: MigrationStep; backup: VerifiedBackup | null; backupProblem?: string;
-    reason: string; applied: number[]; version: number };
+    reason: string; applied: number[]; version: number; assignedProjectUuid?: string };
 
 function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -218,15 +234,16 @@ function withdraw(db: Database, backup: VerifiedBackup, approved: Approved): str
 /** Run the sequence for the database at `request.dbPath`. Never throws. */
 export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeHooks = {}): Promise<UpgradeOutcome> {
   let db: Database;
-  // Round 8 (review R7-02): where the database is, read before it is opened and again once it is locked. Only if both
-  // readings agree is the backup-folder record written, and only there (backup.ts recordProjectBackupLocation).
-  const sourceBefore = sourceLocation(request.dbPath);
-  let source: SourceLocation | null = null;
+  // Rounds 8 and 9 (reviews R7-02, R8-03): where the database is, read just before and just after it is opened
+  // (backup.ts openBound, which the periodic backup also opens through). Only if both readings agree is the
+  // backup-folder record written, and only there (backup.ts recordProjectBackupLocation).
+  let source: SourceLocation | null;
   try {
     // Existing only, no pragmas. A connection that finalizes every statement prepared on it when it closes, the
     // migrations' own included: an unfinalized statement would keep the closed connection, and in exclusive locking
     // mode the whole file, held until garbage collection (the CLI and tests run the sequence in their own thread).
-    db = new FinalizingDatabase(request.dbPath, { create: false, readwrite: true });
+    ({ opened: db, source } = openBound(request.dbPath,
+      () => new FinalizingDatabase(request.dbPath, { create: false, readwrite: true })));
   } catch (err) {
     return { status: 'refused', stage: 'open', reason: `${request.dbPath} could not be opened (${message(err)})` };
   }
@@ -243,9 +260,6 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
         : `${request.dbPath} could not be locked for its upgrade (${message(err)})` };
     }
 
-    const sourceLocked = sourceLocation(request.dbPath);
-    source = sourceBefore && sourceLocked && sameSourceLocation(sourceBefore, sourceLocked) ? sourceLocked : null;
-
     // From here no other connection reads or writes the file. Classified on this connection, before any write.
     let plan;
     try { plan = migrationPlan(db); } catch (err) {
@@ -256,6 +270,32 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
     try { request.preflight?.(db, plan); } catch (err) {
       return { status: 'refused', stage: 'preflight', reason: message(err) };
     }
+
+    // Round 9 (review R8-02): the backup is tied to this project by its project UUID, so the database has a positive
+    // one before anything is copied. One that has none is given one here, on this locked connection: the identity SAMS
+    // gives every database at its first start (CP-028.07), chosen by the host when it admitted the backup folder (whose
+    // name depends on it under a configured backup_path), else new. That row is the one write before the backup, which
+    // then holds it; no schema changes before the backup.
+    let projectUuid: string | null;
+    let assignedProjectUuid: string | undefined;
+    try {
+      projectUuid = projectIdentityOf(db);
+      if (projectUuid === null) {
+        const fresh = request.newProjectUuid ?? randomUUID();
+        const q = db.prepare(`INSERT INTO project_meta (key, value, modified_at) VALUES ('project_uuid', ?, datetime('now'))
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value, modified_at = excluded.modified_at`);
+        try { q.run(fresh); } finally { q.finalize(); }
+        projectUuid = projectIdentityOf(db);
+        if (projectUuid !== fresh) throw new Error('the new project UUID did not read back');
+        assignedProjectUuid = fresh;
+        samsDebug.info('backup', 'Project UUID given to a database that had none, before its backup', {
+          dbPath: request.dbPath, projectUuid: fresh });
+      }
+    } catch (err) {
+      return { status: 'refused', stage: 'identity', reason: `${request.dbPath} has no project UUID SAMS could read or give `
+        + `it (${message(err)}), so its backup could not be tied to it; nothing was migrated` };
+    }
+    const assigned = assignedProjectUuid ? { assignedProjectUuid } : {};
 
     const vecLoaded = request.vecAvailable ? loadVec(db) : false;
     let backup!: VerifiedBackup;
@@ -275,11 +315,6 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
       // checked ones. A file that fails here was never approved or recorded, so nothing offers it for a restore; it
       // is left where it is (it may no longer be this sequence's bytes to remove).
       held.confirm('before the upgrade began');
-      let projectUuid: string | null = null;
-      try {
-        const q = db.prepare("SELECT value FROM project_meta WHERE key = 'project_uuid'");
-        try { projectUuid = (q.get() as { value?: string } | null)?.value ?? null; } finally { q.finalize(); }
-      } catch { /* the approval says null */ }
       const approvedAt = new Date().toISOString();
       approved = {
         identity: writePremigrationApproval(backup.path, {
@@ -312,7 +347,7 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
       recordProjectBackupLocation(source, request.projectRoot, dirname(backup.path), made.destination, projectUuid);
     } catch (err) {
       const left = approved ? withdraw(db, backup, approved) : null;
-      return { status: 'backup_failed', step, reason: message(err) + (left ? `; ${left}` : '') };
+      return { status: 'backup_failed', step, reason: message(err) + (left ? `; ${left}` : ''), ...assigned };
     }
 
     let applied: number[];
@@ -346,7 +381,7 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
     }
     if (failure !== null) {
       return { status: 'migration_failed', step, backup: changed === null ? backup : null,
-        ...(changed === null ? {} : { backupProblem: changed }), reason: message(failure), applied, version };
+        ...(changed === null ? {} : { backupProblem: changed }), reason: message(failure), applied, version, ...assigned };
     }
     // From here the database is upgraded: nothing below changes that outcome.
     let foreignKeys = false;
@@ -357,13 +392,13 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
       samsDebug.warn('backup', 'Foreign-key setting not read after the upgrade', { error: message(err) });
     }
     if (changed !== null) {
-      return { status: 'upgraded_without_backup', step, reason: changed, applied, version, foreignKeys };
+      return { status: 'upgraded_without_backup', step, reason: changed, applied, version, foreignKeys, ...assigned };
     }
     // No earlier pre-migration backup is removed (round 7): SAMS never deletes one.
     samsDebug.info('backup', 'Database backed up and upgraded', {
       dbPath: request.dbPath, ...step, backup: backup.path, applied, version,
     });
-    return { status: 'upgraded', step, backup, applied, version, foreignKeys };
+    return { status: 'upgraded', step, backup, applied, version, foreignKeys, ...assigned };
   } catch (err) {
     return { status: 'refused', stage: 'open', reason: message(err) };
   } finally {
