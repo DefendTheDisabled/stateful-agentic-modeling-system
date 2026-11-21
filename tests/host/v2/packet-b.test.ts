@@ -25,6 +25,7 @@ import { rootOf, samsControl, skipWithout } from '../../fixtures/external-materi
 import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';
 import { fixture } from './p1-fixtures.js';
 import { fakeHost } from './fake-host.js';
+import { requireModelsAbsent } from '../../fixtures/model-premise.js';
 import { fixture as stateFixture, federationFixture, seed, body, meta, UUID, OTHER } from '../../fixtures/cp084.js';
 
 const cleanups: Array<() => unknown | Promise<unknown>> = [];
@@ -53,6 +54,8 @@ test('packet b absent models: setup status, startup backfill and file drains sta
   resetEmbeddingHealthForTests();
   const f = fixture('packet-b-absence'), h = fakeHost(f.directory), before = tree(f.config);
   writeFileSync(join(f.directory, 'sams.json'), JSON.stringify({ federation_root: false, file_include_patterns: CONFIG_DEFAULTS.file_include_patterns }));
+  // Release item C: an order-dependent failure in full runs; fail here with what the process sees.
+  requireModelsAbsent(resolveConfig(f.directory, f.environment, { persist: false }), 'packet b absent models');
   let state!: ReturnType<typeof initializePlugin>;
   const cleanup = await setup(h, { environment: f.environment, observe(_activation, value) { state = value; } });
   cleanups.push(cleanup);

@@ -20,6 +20,8 @@ import * as detection from '../../../src/embedding/gpu-detection.js';
 import { createTestDb, seedProjectMeta } from '../../fixtures/test-helpers.js';
 import { fixture, start, gatedProvider, deferred } from './p1-fixtures.js';
 import { fakeHost } from './fake-host.js';
+import { resolveConfig } from '../../../src/plugin/config.js';
+import { requireModelsAbsent } from '../../fixtures/model-premise.js';
 
 function populate(db: Database, project: string) {
   for (const [suffix, invalid] of [['current', null], ['archived', '2026-01-01']] as const) {
@@ -69,6 +71,8 @@ test('N2 activation Cleanup releases its OWL archived timer/corpus and memo, nev
 
 test('N2 no-model v2 setup creates no recovery runtime, GPU probe, broker or child process', async () => {
   const f = fixture('n2-no-models'), host = fakeHost(f.directory);
+  // Release item C: an order-dependent failure in full runs; fail here with what the process sees, not at the broker spy.
+  requireModelsAbsent(resolveConfig(f.directory, f.environment, { persist: false }), 'N2 no-model setup');
   const spawn = spyOn(Bun, 'spawn').mockImplementation(() => { throw new Error('N2 forbids child launch'); });
   const sync = spyOn(Bun, 'spawnSync').mockImplementation(() => { throw new Error('N2 forbids sync child launch'); });
   const broker = spyOn(production, 'composeProductionBroker').mockImplementation(() => { throw new Error('N2 forbids broker launch'); });
