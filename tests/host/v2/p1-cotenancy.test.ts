@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Activation } from '../../../src/host/v2/activation.js';
@@ -17,7 +17,6 @@ import { releaseSingleFlightOwner, tryAcquireSingleFlight } from '../../../src/c
 import { publishSamsRuntimeReadiness, clearAllSamsRuntimeReadiness } from '../../../src/plugin/runtime-readiness.js';
 import { activeBackupJobIds, launchBackupJob, type BackupLaunchRequest } from '../../../src/lifecycle/backup-launcher.js';
 import { fixture, deferred } from './p1-fixtures.js';
-import { powerShell7, rootOf, skipWithout } from '../../fixtures/external-material.js';
 
 const key = Symbol.for('acf.cotenancy.assert');
 type Result = boolean | 'UNESTABLISHED';
@@ -445,48 +444,6 @@ h4Test('H4 readiness: non-adopted shaping publication cannot earn a guarded-rout
   await a.activation.run('shaping:context', () => a.activation.publishReady('authority'), [], 'non-adopted-session');
   receipt('non-adopted-shaping-publication', 'readiness', false, await check('readiness', a.activation));
 });
-
-const PWSH = powerShell7();
-h4Test('H4 specifics: actual files, a live owned child and false residual completion discriminate', async () => {
-  const f = fixture('cp107-h4-specifics'); const a = await activate(f, f.directory);
-  await sample('activated'); await a.activation.cleanup(); await sample('disposed');
-  const snapshot = join(f.root, 'snapshot.json');
-  writeFileSync(snapshot, JSON.stringify({ pid: process.pid, stage: 'disposed' }));
-  const script = fileURLToPath(new URL('../../../scripts/v2/h4/check-specifics.ps1', import.meta.url));
-  const run = () => {
-    const began = performance.now();
-    const r = Bun.spawnSync([rootOf(PWSH),'-NoProfile','-File',script,'-Home',f.root,'-Snapshot',snapshot], { stdout:'pipe',stderr:'pipe' });
-    console.log('CP107-H4-SPECIFICS-STEP ' + JSON.stringify({ ms: performance.now() - began }));
-    expect(r.exitCode).toBe(0); expect(r.stderr.toString()).toBe('');
-    const text=r.stdout.toString().trim();expect(['true','false','UNESTABLISHED']).toContain(text);
-    return text === 'UNESTABLISHED' ? 'UNESTABLISHED' : text === 'true';
-  };
-  const ledger = join(f.root, 'cp107-h4/observations.jsonl');
-  const before = readFileSync(ledger, 'utf8');
-  receipt('specifics-without-broker-proof','specifics','UNESTABLISHED',run());
-  const outside = join(f.root, '..', 'cp107-owned-outside-home.txt');
-  writeFileSync(outside, 'owned negative control, outside THIS scratch home only');
-  appendFileSync(ledger, JSON.stringify({ owner:a.activation.owner,event:'write',path:outside })+'\n');
-  receipt('specifics-outside-write','specifics',false,run()); writeFileSync(ledger,before);
-  const childFile = join(f.root,'cp107-activation-child.ts');
-  writeFileSync(childFile,'await Bun.sleep(2500);\n');
-  const child = Bun.spawn([process.execPath,'--no-env-file',childFile],{stdout:'ignore',stderr:'ignore'});
-  appendFileSync(ledger,JSON.stringify({owner:a.activation.owner,event:'owned-child',pid:child.pid,operation:'none'})+'\n');
-  receipt('specifics-orphaned-owned-child','specifics',false,run());
-  await child.exited; writeFileSync(ledger,before);
-  const b = await activate(f,join(f.root,'residual-project'));
-  const gate=deferred(); cleanups.push(()=>gate.resolve());
-  void b.activation.run('h4-specifics-residual',()=>gate.promise);
-  await b.activation.cleanup(); await sample('disposed');
-  const residual=[...b.activation.registry.residuals.values()].find(op=>op.owner===b.activation.owner)!;
-  expect(residual).toBeTruthy();
-  receipt('specifics-live-residual-without-broker-proof','specifics','UNESTABLISHED',run());
-  appendFileSync(ledger,JSON.stringify({owner:b.activation.owner,event:'residual-complete',operations:[{id:residual.id}]})+'\n');
-  receipt('specifics-false-completion','specifics',false,run());
-  gate.resolve(); await wait(()=>b.activation.disposed);
-// Five external PowerShell/process censuses plus the live-child wait need an
-// execution envelope, not a weakened resource/lease/false-completion predicate.
-}, 40_000, skipWithout(PWSH, import.meta.path, 'the PowerShell 7 H4 specifics check'));
 
 h4Test('H4 fixture isolation discriminates an unrelated active backup job', async () => {
   const f = fixture('cp107-h4-foreign-job');

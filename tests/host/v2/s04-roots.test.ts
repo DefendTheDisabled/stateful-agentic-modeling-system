@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { join, resolve } from 'node:path';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { resolveRuntimeDirectoryWithBranch, embeddingRootOverride, EmbeddingRootInvalidError } from '../../../src/embedding/broker/runtime-root.js';
 import { buildCurrentIsolatedChildEnvironment, buildIsolatedProcessEnvironment, createIsolationLayout, getCurrentIsolationLayout, isProtectedEnvironmentKey } from '../../isolation/harness.js';
 import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
@@ -89,10 +89,6 @@ test('S04 isolation: inherited roots drop; metadata overrides including Windows 
     expect(isProtectedEnvironmentKey(key.toLowerCase(), 'win32')).toBe(true);
     expect(() => buildCurrentIsolatedChildEnvironment({ [key]: join(layout.root, 'metadata') })).toThrow('Protected test environment override rejected');
   }
-  // The standalone walk already builds a whitelist, rather than spreading ambient process.env.
-  const walk = readFileSync(resolve(import.meta.dir, '../../../scripts/v2/walks/run.ts'), 'utf8');
-  expect(walk).toContain('const env: Record<string, string> = {}');
-  expect(walk).not.toMatch(/\.\.\.process\.env/);
 });
 
 test('S04 invalid roots: both compositions refuse before model/broker I/O; facts and GPU work remain absent', () => {

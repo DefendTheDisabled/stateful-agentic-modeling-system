@@ -3,11 +3,10 @@
   "version": "0.1.0",
   "description": "Stateful Agentic Modeling System — persistent state management for ACF projects",
   "type": "module",
-  "main": "src/index.ts",
+  "main": "server.ts",
   "scripts": {
     "test": "bun --no-env-file tests/isolation/supervisor.ts",
     "typecheck": "bunx tsc --noEmit",
-    "build": "bun build src/index.ts --outdir dist --target bun",
     "setup-fixtures": "bun run tests/fixtures/setup-db.ts"
   },
   "dependencies": {
@@ -18,7 +17,7 @@
     "zod": "^4.3.6"
   },
   "devDependencies": {
-    "@types/bun": "latest",
+    "@types/bun": "1.3.10",
     "typescript": "^5.7.0"
   }
 }

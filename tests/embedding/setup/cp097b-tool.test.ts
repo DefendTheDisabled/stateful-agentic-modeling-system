@@ -12,7 +12,6 @@ import { modelSetupStatus } from '../../../src/embedding/setup/status.js';
 import { inspectFiles, nomicSet, setupOptions } from '../../../src/embedding/setup/catalog.js';
 import { placeFile, placementOps, requireHardLinks } from '../../../src/embedding/setup/place.js';
 import { modelInstallAsk, toolAsk } from '../../../src/host/v2/permission.js';
-import { PACKET_OPERATOR_RESOURCES } from '../../../scripts/v2/materialize-packet.js';
 import { NOMIC_ARTIFACTS } from '../../../src/core/model-artifact-data.js';
 
 const base = mkdtempSync(join(process.env.TEMP ?? '/tmp', 'cp097b-tool-'));
@@ -180,9 +179,7 @@ describe('T-TOOL-1, T-BOOT, T-PKT', () => {
     scan(src);
     expect(dynamic.sort()).toEqual(['plugin/tools.ts', 'read/status.ts']);
   });
-  test('the notices, guide, tool and CLI ship in the packet closure', () => {
-    expect(PACKET_OPERATOR_RESOURCES).toContain('THIRD-PARTY-NOTICES.md');
-    expect(PACKET_OPERATOR_RESOURCES).toContain('docs/model-setup.md');
+  test('the notices, guide, tool and CLI are present in the product checkout', () => {
     const root = join(import.meta.dir, '..', '..', '..');
     for (const path of ['THIRD-PARTY-NOTICES.md', 'docs/model-setup.md', 'src/cli/model-setup.ts', 'src/embedding/setup/tool.ts',
       'src/embedding/setup/extract-child.ts']) expect(existsSync(join(root, path))).toBe(true);

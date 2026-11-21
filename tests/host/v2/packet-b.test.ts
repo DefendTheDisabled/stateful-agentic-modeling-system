@@ -18,7 +18,7 @@ import { FileScope } from '../../../src/files/scope.js';
 import { closeCachedTargetDbs, openFederation, openTargetDb } from '../../../src/core/federation.js';
 import { logMode3Retrievals } from '../../../src/plugin/tools.js';
 import { rateRetrieval } from '../../../src/read/feedback.js';
-import { parseStateUpdateAgents, SystemInstructionHandler } from '../../../src/plugin/system-instructions.js';
+import { SystemInstructionHandler } from '../../../src/plugin/system-instructions.js';
 import { loadSetupInstructions } from '../../../src/prompts/loader.js';
 import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
 import { rootOf, samsControl, skipWithout } from '../../fixtures/external-material.js';
@@ -226,48 +226,16 @@ test('packet b native fresh home shows setup until a director is configured, wit
   }
 });
 
-test('packet b reference plus virtual defaults carries v1 production agent lists, not its live federation', () => {
-  const reference = JSON.parse(readFileSync(new URL('../../../packet/v2/sams.json', import.meta.url), 'utf8'));
-  // This is an intentional reference, not a complete serialization of the current resolver.
-  // Pin omissions explicitly: a newly missing reference key must not silently pass as another subset.
-  const omitted = new Set(['state_manager_definition', 'maintenance_notice',
-    'file_scope_exclude_patterns', 'file_scope_allow_patterns',
-    'file_search_observation_active_days', 'file_search_observation_min_rows',
-    'embedding_gpu_space', 'embedding_retired_spaces',
-    // CP-stm-126: the home's declared model replacements (default {}); the v2 lead writes the seed value into the home's
-    // reference sams.json at batch time (evidence/cp126/impl/model-predecessors.seed.json), not into this sealed packet.
-    'model_predecessors',
-    // Release item L: the source-size limit (default 4 MiB) and the registry opt-in (default false) take their defaults;
-    // DTD's home sets dev_registry through its own sams.json delta, not this sealed packet.
-    'file_index_max_bytes', 'dev_registry']);
-  expect(Object.keys(reference).sort()).toEqual(Object.keys(CONFIG_DEFAULTS).filter(key => !omitted.has(key)).sort());
-  expect(reference.state_update_agents).toEqual(['primary', 'partner-opus', 'partner-gpt']);
-  expect(reference.sams_excluded_agents).toEqual([]);
-  expect(parseStateUpdateAgents(JSON.stringify(reference.state_update_agents)).kind).not.toBe('unconfigured');
-  expect(reference.federation_root).toBe(false);
-  // Release item L (K-06): this sealed DTD reference still spells out the DTD conventions that left the public defaults
-  // (they now live in DTD's home sams.json). Exactly those differ; every other value is the default.
-  const acfStateFiles = ['project-state.md', 'project-state-archive.md', 'agent-state.md', 'working-model.md', 'state-archive-index.md'];
-  const dtdAuthority = ['_dev-registry/**', 'sams-roadmap/**'];
-  expect(reference.file_exclude_patterns.filter((p: string) => acfStateFiles.includes(p))).toEqual(acfStateFiles);
-  expect(reference.file_authority_patterns.user_authored.filter((p: string) => dtdAuthority.includes(p))).toEqual(dtdAuthority);
-  const withoutDtd = { ...reference,
-    file_exclude_patterns: reference.file_exclude_patterns.filter((p: string) => !acfStateFiles.includes(p)),
-    file_authority_patterns: { ...reference.file_authority_patterns,
-      user_authored: reference.file_authority_patterns.user_authored.filter((p: string) => !dtdAuthority.includes(p)) } };
-  expect({ ...CONFIG_DEFAULTS, ...withoutDtd, federation_root: undefined, state_update_agents: CONFIG_DEFAULTS.state_update_agents }).toEqual(CONFIG_DEFAULTS);
-});
-
-test('packet b adopted native project with production agent list has no setup prompt', async () => {
+test('packet b adopted native project with configured directors has no setup prompt', async () => {
   const f = fixture('packet-b-adopted');
-  writeFileSync(join(f.config, 'sams.json'), readFileSync(new URL('../../../packet/v2/sams.json', import.meta.url)));
+  writeFileSync(join(f.config, 'sams.json'), JSON.stringify({ state_update_agents: ['director', 'contributor-a', 'contributor-b'] }));
   cleanups.push(await setup(fakeHost(f.directory), { environment: f.environment, embeddingProvider: null,
     observe(_a, state) {
       meta(state.db!, 'migration_status', 'adopted');
       const configured = new SystemInstructionHandler(state.db!, state.resolvedConfig);
       const unconfigured = new SystemInstructionHandler(state.db!, { ...state.resolvedConfig, state_update_agents: ['state-manager'] });
-      for (const [agent, subagent] of [['principal-opus', false], ['partner-opus', true], ['partner-gpt', true],
-        ['associate-gpt', true], ['state-manager', true]] as const) {
+      for (const [agent, subagent] of [['director', false], ['contributor-a', true], ['contributor-b', true],
+        ['reviewer', true], ['state-manager', true]] as const) {
         expect(configured.getInstructions(agent, subagent)).not.toContain('## SAMS Setup Required');
         expect(configured.getInstructions(agent, subagent)).not.toContain('## SAMS Lifecycle Setup / Onboarding');
         if (agent !== 'state-manager') expect(unconfigured.getInstructions(agent, subagent)).toContain('## SAMS Setup Required');

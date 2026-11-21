@@ -9,7 +9,10 @@
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { PACKAGE_ROOT } from '../../fixtures/external-material.js';
+import { pathToFileURL } from 'node:url';
+import { opencodeCore, PACKAGE_ROOT, rootOf, skipWithout } from '../../fixtures/external-material.js';
+import { SAMS_PACKAGE_VERSION } from '../../../src/constants.js';
+import { version } from '../../../package.json';
 
 const ENTRY_SUBPATHS = ['./server', './rpc', './tui'] as const;
 
@@ -35,3 +38,26 @@ test("this repository's package.json keeps the server, rpc and tui parts resolva
   const manifest = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8'));
   expect(entriesResolve(manifest)).toBe(true);
 });
+
+test('packet source version mirrors authoritative package metadata', () => {
+  expect(SAMS_PACKAGE_VERSION).toBe(version);
+});
+
+const PARTS = ['server', 'rpc', 'tui'] as const;
+
+test('the root entry files hand OpenCode the v2 host parts', async () => {
+  for (const part of PARTS) {
+    const entry = await import(pathToFileURL(join(PACKAGE_ROOT, `${part}.ts`)).href);
+    const source = await import(pathToFileURL(join(PACKAGE_ROOT, 'src/host/v2', `${part}.ts`)).href);
+    expect(entry.default).toBe(source.default);
+  }
+});
+
+const CORE = opencodeCore();
+test.skipIf(skipWithout(CORE, import.meta.path, "OpenCode's own directory resolution"))(
+  'OpenCode resolves this directory to its root server, rpc and tui files', async () => {
+    const from = join(rootOf(CORE), 'packages/core/test/plugin');
+    const { Host } = await import(pathToFileURL(Bun.resolveSync('@opencode/plugin/host', from)).href);
+    const entries = Host.resolve({ directory: PACKAGE_ROOT });
+    for (const part of PARTS) expect(entries[part]).toBe(pathToFileURL(join(PACKAGE_ROOT, `${part}.ts`)).href);
+  });
