@@ -23,8 +23,11 @@ const checkpoint = (db: Database) => db.query<{ busy: number; log: number; check
 async function noShare(path: string) {
   // A separate Windows process asks for no sharing. Rename on POSIX proves nothing about readers.
   const command = '$ErrorActionPreference="Stop"; $f=[System.IO.File]::Open($env:SAMS_HANDLE_FIXTURE,"Open","ReadWrite","None"); $f.Dispose()';
-  const child = Bun.spawn(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', command], {
-    env: { ...process.env, SAMS_HANDLE_FIXTURE: path }, stdout: 'ignore', stderr: 'pipe',
+  const windows = process.env.SystemRoot ?? process.env.WINDIR;
+  if (!windows) throw new Error('Windows root is required for the no-sharing fixture');
+  const powershell = join(windows, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const child = Bun.spawn([powershell, '-NoProfile', '-NonInteractive', '-Command', command], {
+    env: buildCurrentIsolatedChildEnvironment({ SAMS_HANDLE_FIXTURE: path }), stdout: 'ignore', stderr: 'pipe',
   });
   const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
   if (exit !== 0 && !/used by another process|cannot access the file|sharing violation/i.test(stderr)) throw new Error(stderr);

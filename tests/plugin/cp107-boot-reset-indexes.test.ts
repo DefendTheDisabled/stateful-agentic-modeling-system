@@ -188,9 +188,34 @@ test('all three rollback packets admit the extra indexes, with their unchanged r
     + "    if (config.dev_registry && existsSync(registry)) admitPath?.(join(registry, '.state', 'sams.db'));\n";
   const ungated = "    const registry = join(root, '_dev-registry');\n"
     + "    if (existsSync(registry)) admitPath?.(join(registry, '.state', 'sams.db'));\n";
+  // CP-107 M1 relocated this exact definition to narrow the reader's import graph.
+  // Check the relocated bytes before reversing only the move for the old guards.
+  const ddl = [
+    'export const SESSION_INDEX_DIRECTORIES_DDL = `CREATE TABLE IF NOT EXISTS session_index_directories (',
+    '    session_id TEXT PRIMARY KEY,',
+    '    directory_key TEXT,',
+    '    source_key TEXT,',
+    '    CHECK (directory_key IS NULL OR source_key IS NOT NULL)',
+    ') STRICT;`;',
+  ].join('\n');
+  const moved = readFileSync(join(root, 'src/session/session-directory.ts'), 'utf8');
+  expect(moved.match(/^export const SESSION_INDEX_DIRECTORIES_DDL = `[^`]+`;$/gm)).toEqual([ddl]);
+  const imported = "import { SESSION_INDEX_DIRECTORIES_DDL } from '../session/session-directory.js';";
+  const replaceOnce = (text: string, from: string, to: string): string | null =>
+    text.split(from).length === 2 ? text.replace(from, to) : null;
   const asPacket = (path: string, text: string): string | null => {
-    if (path !== 'src/host/v2/admission.ts') return text;
-    return text.split(gated).length === 2 ? text.replace(gated, ungated) : null; // the gated block, exactly once
+    if (path === 'src/host/v2/admission.ts') return replaceOnce(text, gated, ungated);
+    if (path === 'src/core/migrations.ts') {
+      const without = replaceOnce(text, `${imported}\r\n`, '');
+      return without === null ? null : replaceOnce(without, '  VECTOR_ATTRIBUTION_DDL,\r\n',
+        '  VECTOR_ATTRIBUTION_DDL,\r\n  SESSION_INDEX_DIRECTORIES_DDL,\r\n');
+    }
+    if (path === 'src/core/schema.ts') {
+      const without = replaceOnce(text, `${imported}\n`, '');
+      const anchor = 'const SESSION_CONTENT_FTS_DDL = ';
+      return without === null ? null : replaceOnce(without, anchor, `${ddl.replaceAll('\n', '\r\n')}\r\n\r\n${anchor}`);
+    }
+    return text;
   };
   // Confusable negative: any other change inside the block (here executable code in place of the second comment line)
   // must not normalize to a packet's text.

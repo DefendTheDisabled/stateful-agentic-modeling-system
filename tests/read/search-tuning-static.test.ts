@@ -48,9 +48,14 @@ test('CP-stm-083 static: full native/bridge state/file descriptions and input su
   const bridge = text('plugin/mcp-bridge.ts').split("      name: 'sams_search',")[1].split('      handler:')[0];
   const nativeFile = text('plugin/tools.ts').split('  tools.file_search = {')[1].split('    execute:')[0];
   const bridgeFile = text('plugin/mcp-bridge.ts').split("      name: 'file_search',")[1].split('      handler:')[0];
+  // CP-stm-107 §16.30 adds only the bound Worker's request envelope to this description.
+  // Retain the old pin after reversing exactly that one line; all other edits still fail.
+  const workerDescription = '    description: deps.fileSearchReader ? `${FILE_SEARCH_DESCRIPTION} max_results must be a whole number from 1 to 200.` : FILE_SEARCH_DESCRIPTION,\n';
+  expect(nativeFile.split(workerDescription)).toHaveLength(2);
+  const nativeFileBeforeEnvelope = nativeFile.replace(workerDescription, '    description: FILE_SEARCH_DESCRIPTION,\n');
   // Fix B deliberately replaces the old description-excluding pins with complete descriptor-block pins.
   // Generated after exact SPEC/source warning parity passed; names/types and CTE/helper pins stay fixed.
-  expect([hash(input), hash(native), hash(bridge), hash(nativeFile), hash(bridgeFile)])
+  expect([hash(input), hash(native), hash(bridge), hash(nativeFileBeforeEnvelope), hash(bridgeFile)])
     // CP-stm-099 re-pin (Partner-Opus 2026-10-24): SearchInput gains `offset` and both sams_search descriptors gain the
     // `offset` argument (CP Appendix A.1/A.2), without a description (prompt-craft A5, G-T1 v2), verified by line diff
     // against d75a812 to be the only change in each surface
