@@ -235,7 +235,7 @@ function analyse(option: SetupOption, machine: PlanMachine, layers: EmbeddingCon
     return { ...base, outcome: 'blocked', blocked: 'embedding_broker_enabled is false; the shared OpenCode v2 service runs embeddings only through the broker', notes };
   }
   if (pending) return { ...base, outcome: 'measurement_pending', notes: [...notes, pending] };
-  if (option.id === 'nomic-cpu') notes.push('Processor mode is a separate vector space and the user\'s choice, never a remedy for a failing GPU (state-model:1558).');
+  if (option.id === 'nomic-cpu') notes.push('Processor mode is a separate vector space and the user\'s choice, never a remedy for a failing GPU.');
   const after = simulateSelection(layers, factsAfter);
   if (after.option === option.id) return { ...base, outcome: 'runs_by_default', notes };
   if (option.kind === 'qwen' && after.mode === 'gpu' && after.provider && after.provider !== option.engine!.provider) {

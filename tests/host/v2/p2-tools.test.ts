@@ -154,7 +154,9 @@ test('CP-stm-097 B T-PERM-1 (composed): install asserts sams_model_install with 
   try {
     const { resolveModelsRoot } = await import('../../../src/embedding/broker/constants.js');
     const M = resolveModelsRoot();
-    expect(M).not.toMatch(/[\\/]DTD[\\/]\.sams[\\/]/i); // the isolation harness's model folder, never the live one
+    // The isolation harness's model folder (under its own XDG cache), never a live one.
+    expect(process.env.XDG_CACHE_HOME).toBeTruthy();
+    expect(M.toLowerCase().startsWith(process.env.XDG_CACHE_HOME!.toLowerCase())).toBe(true);
     const denial = new Error('deny');
     let seen: Record<string, unknown> | undefined;
     host.permission.assert = async input => { seen = input as unknown as Record<string, unknown>; throw denial; };
