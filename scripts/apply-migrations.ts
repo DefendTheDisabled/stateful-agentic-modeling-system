@@ -56,6 +56,7 @@ import { runMigrations, getMigrationManifest } from '../src/core/migrations.js';
 import { currentShapeProblem, migrationPlan, type MigrationPlan } from '../src/core/migration-gate.js';
 import { premigrationBackupConfig } from '../src/lifecycle/premigration-backup.js';
 import { upgradeWithBackup } from '../src/lifecycle/premigration-upgrade.js';
+import { openBound, type SourceLocation } from '../src/lifecycle/backup.js';
 import { runCoverageAction, type CoverageAction } from '../src/lifecycle/coverage-maintenance-job.js';
 import { SEARCH_RANKING_FAMILY, SEARCH_COVERAGE_DEFAULT_MAX_ROWS } from '../src/constants.js';
 
@@ -266,10 +267,13 @@ function hasVec0Objects(db: Database): boolean {
 const args = parseArgs(process.argv.slice(2));
 const target = resolveTarget(args.database);
 
-// Step 2: open the EXISTING database. No pragmas yet.
+// Step 2: open the EXISTING database. No pragmas yet. Release item D, round 10 (review R9-01): where it is and which
+// file it is, read around this open; the backup-and-upgrade sequence below migrates only that file (the one the
+// preflight checks ran on), and refuses before any write if it opens another.
 let db: Database;
+let source: SourceLocation | null;
 try {
-  db = openExistingDatabase(target);
+  ({ opened: db, source } = openBound(target, () => openExistingDatabase(target)));
 } catch (err) {
   fail(`could not open ${target}: ${err instanceof Error ? err.message : String(err)}`);
 }
@@ -310,13 +314,14 @@ try {
   // then migrates. This process is the operator's, so the sequence runs here. A failed backup migrates nothing.
   const plan: MigrationPlan = migrationPlan(db); // preflight's own classification passed: this does not throw
   if (plan.kind === 'upgrade') {
+    if (!source) fail(`${target} was moved or re-pointed while it was opened, so which file was checked cannot be told; nothing was changed.`);
     closeDb();
     // A project database (<project>/.state/sams.db) uses its project's own backup folder, as SAMS does; any other
     // file uses a backups/ folder beside it (with the per-project subfolder resolveBackupDir adds there).
     const inProject = basename(dirname(target)) === '.state';
     const config = premigrationBackupConfig(inProject ? null : join(dirname(target), 'backups'));
     const outcome = await upgradeWithBackup({
-      dbPath: target, projectRoot: dirname(dirname(target)), config, vecAvailable: vecLoaded,
+      dbPath: target, source, projectRoot: dirname(dirname(target)), config, vecAvailable: vecLoaded,
       preflight: locked => { const problem = preflightProblem(locked, args); if (problem) throw new Error(problem); },
     });
     // Round 9 (review R8-02): a database with no project UUID was given one before its backup, so its backup is tied

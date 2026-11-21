@@ -21,6 +21,7 @@ import type { BackupWorkerLike } from '../../src/lifecycle/backup-launcher.js';
 import { backupAndUpgrade, premigrationBackupConfig, upgradeSettled }
   from '../../src/lifecycle/premigration-backup.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+import { admittedSourceForTests } from '../fixtures/migration-receipt.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 
 const manifest = getMigrationManifest().map(m => ({ version: m.version, name: m.name }));
@@ -187,7 +188,7 @@ describe('backupAndUpgrade (the queue in front of the backup-and-upgrade sequenc
     return { started, factory };
   }
   const request = (dbPath: string, workerFactory: () => BackupWorkerLike) => ({
-    dbPath, projectRoot: resolve(dbPath, '..', '..'), step: { fromVersion: 22, toVersion: tip },
+    dbPath, source: admittedSourceForTests(dbPath), projectRoot: resolve(dbPath, '..', '..'), step: { fromVersion: 22, toVersion: tip },
     config: premigrationBackupConfig(null), owner: 'item-d-test', workerFactory });
   const tick = () => new Promise(resolve => setTimeout(resolve, 20));
 

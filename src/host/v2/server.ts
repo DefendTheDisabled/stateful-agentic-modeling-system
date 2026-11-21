@@ -23,7 +23,7 @@ import { registerTemplates, validateStateManagerOverrides } from './templates.js
 import { registerCompaction } from './compaction.js';
 import { registerOutage } from './outage.js';
 import { SAMSError } from '../../errors.js';
-import { projectRootsPolicy, containedFederationRoot, isUnsafeProjectLocation, accountHomes, storageAdmission } from './project-roots.js';
+import { projectRootsPolicy, containedFederationRoot, isUnsafeProjectLocation, accountHomes, storageAdmission, canonicalStoragePath } from './project-roots.js';
 import { SAMS_OFF_LOG, coreLogDirectory, logSamsOffOnce, serviceLogFile } from './service-log.js';
 import { bindDatabaseAdmission } from '../../core/remote-admission.js';
 import { FROZEN_TOAST_PAYLOADS } from '../../core/embedding-health.js';
@@ -35,7 +35,8 @@ import { backupAndUpgrade, premigrationBackupConfig, premigrationBackupDir, prem
   upgradeFailedRefusal, upgradeRefusedRefusal, upgradeSettled } from '../../lifecycle/premigration-backup.js';
 import { isSqliteBusy } from '../../core/short-busy.js';
 import { MIGRATION_GATE_REFUSALS, readStoredPlan, type MigrationPlan } from '../../core/migration-gate.js';
-import { admittedBackupDestination, positiveProjectUuid, resolveBackupDir, type AdmittedBackupDestination } from '../../lifecycle/backup.js';
+import { admittedBackupDestination, positiveProjectUuid, resolveBackupDir, sameSourceLocation, sourceLocation, type AdmittedBackupDestination,
+  type SourceLocation } from '../../lifecycle/backup.js';
 
 /** Release item D (round 5): the database was locked by another process (its upgrade, or a program holding it). */
 function databaseBusyMessage(dbPath: string): string {
@@ -119,7 +120,16 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     let plan: MigrationPlan | null;
     let destination: AdmittedBackupDestination | null = null;
     let newProjectUuid: string | null = null;
+    let admittedSource: SourceLocation | null = null;
     try {
+      // Release item D, round 10 (review R9-01): the database admitted here is bound by where its folder resolves and
+      // which file it is, read before the admission and again after the plan read: both readings must agree, so the
+      // folder admitted and the file whose plan was read are the ones bound. That binding is carried to everything
+      // that later writes this project's database (the backup-and-upgrade Worker, initializePlugin's connections and,
+      // through them, the periodic backup), and each refuses a different file before its first write.
+      const stateFolder = join(paths.project, '.state');
+      const beforeDir = canonicalStoragePath(stateFolder);
+      const before = sourceLocation(projectDb);
       // Release item M: SAMS writes .state/.gitignore beside the database, so the folder itself is admitted first.
       // Here rather than in admitStoredSchemas, whose source the rollback packets pin.
       if (roots.contained) admitStorage(join(paths.project, '.state'));
@@ -130,6 +140,21 @@ export async function setup(context: Context, options: SetupOptions = {}) {
       // change.
       const stored = readStoredPlan(projectDb);
       plan = stored?.plan ?? null;
+      const after = sourceLocation(projectDb);
+      const afterDir = canonicalStoragePath(stateFolder);
+      // The folder resolves to the same place at both readings, and a database there at both is the same file. One
+      // that appears in that folder meanwhile (another window of this project creating it) is bound as found; an
+      // upgrade needs the same file at both readings.
+      if (afterDir !== beforeDir || (before && after && !sameSourceLocation(before, after))
+        || (stored?.plan.kind === 'upgrade' && !(before && after))) {
+        throw new SAMSError('SOURCE_MOVED', `SAMS did not start in ${paths.project}: ${projectDb} was moved, replaced or `
+          + 're-pointed while SAMS checked it, so which database was checked cannot be told. Nothing was written to it. '
+          + 'Restart OpenCode once .state is where it belongs.');
+      }
+      // The bound folder itself (the canonical place both readings found) is what is admitted.
+      if (roots.contained) admitStorage(afterDir);
+      admittedSource = after;
+      host.admittedSource = { resolved: afterDir, source: after };
       if (stored?.plan.kind === 'upgrade') {
         // Release item D (round 5, review R4-04): the folder the pre-migration backup actually goes to (the project's
         // .state/backups, or its own subfolder under a configured backup_path; junctions followed) passes the same
@@ -165,8 +190,8 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     // and remedy in a warning, as a database from a newer SAMS does. Shared outage warnings reach this Location only
     // once SAMS will serve it (admit, after the upgrade).
     const migration = plan?.kind === 'upgrade' ? plan.step : null;
-    if (migration) {
-      const outcome = await backupAndUpgrade({ dbPath: projectDb, projectRoot: paths.project, step: migration,
+    if (migration && admittedSource) {
+      const outcome = await backupAndUpgrade({ dbPath: projectDb, source: admittedSource, projectRoot: paths.project, step: migration,
         config: backupConfig, destination, newProjectUuid, owner: activation.owner, signal: activation.abort.signal,
         lifetime: host.backupLifetime });
       if (!outcome.ok) {

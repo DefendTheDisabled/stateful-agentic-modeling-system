@@ -5,9 +5,12 @@
  *
  * One connection does everything, in this order, holding SQLite's exclusive lock from before its first read until it
  * closes after the last migration:
- * 1. open the existing file only (never created), with no write-affecting pragma;
+ * 1. open the existing file only (never created), with no write-affecting pragma, and require that it is the file the
+ *    caller admitted (`request.source`, round 10, review R9-01: the v2 host's binding from where it admitted the
+ *    project's storage, carried to the Worker; the CLI's from its own preflighted open);
  * 2. take the exclusive lock (`locking_mode = EXCLUSIVE`, then `BEGIN EXCLUSIVE; COMMIT`), waiting a bounded time
- *    for other connections to close; from here no other connection can read or write the file;
+ *    for other connections to close; from here no other connection can read or write the file; the admitted file must
+ *    still be at its admitted place before anything is written;
  * 3. classify the file against this build's manifest on that connection (core/migration-gate.ts); anything other
  *    than an older database with a sound stamp prefix ends the sequence unchanged;
  * 4. run the caller's preflight (the CLI's identity checks), still before any write; then make sure the database has
@@ -64,7 +67,8 @@ import { isSqliteBusy } from '../core/short-busy.js';
 import { SAMSError } from '../errors.js';
 import {
   openBound, performBackup, premigrationApprovalFor, premigrationApprovalPath, projectIdentityOf,
-  recordProjectBackupLocation, sha256OfDescriptor, withdrawPremigrationApproval, writePremigrationApproval,
+  recordProjectBackupLocation, sha256OfDescriptor, sourceMoved, sourceProblem, withdrawPremigrationApproval,
+  writePremigrationApproval,
   type AdmittedBackupDestination, type BackupConfig, type BackupStep, type FileIdentity, type SourceLocation,
 } from './backup.js';
 
@@ -73,6 +77,13 @@ export const UPGRADE_LOCK_WAIT_MS = 30_000;
 
 export interface UpgradeRequest {
   dbPath: string;
+  /**
+   * The database as its caller admitted it (round 10, review R9-01): where its folder resolved and which file it was
+   * (backup.ts sourceLocation), taken by the v2 host where it admitted the project's storage and read the plan, or by
+   * the operator CLI where it opened and preflighted the file. The sequence migrates, identifies, backs up and records
+   * only that file: the one it opens must be it, and still be it under the lock, or it refuses before any write.
+   */
+  source: SourceLocation;
   projectRoot: string;
   /** The backup folder setting (premigration-backup.ts premigrationBackupConfig). */
   config: BackupConfig;
@@ -119,7 +130,7 @@ export type UpgradeOutcome =
    * Refused before any write: the file could not be opened or locked, the classifier or preflight refused it, or no
    * project UUID could be read or given (`identity`).
    */
-  | { status: 'refused'; stage: 'open' | 'lock' | 'classify' | 'preflight' | 'identity'; reason: string; code?: string }
+  | { status: 'refused'; stage: 'open' | 'source' | 'lock' | 'classify' | 'preflight' | 'identity'; reason: string; code?: string }
   /** No backup was made (or its check failed); nothing was migrated. */
   | { status: 'backup_failed'; step: MigrationStep; reason: string; assignedProjectUuid?: string }
   /**
@@ -234,21 +245,31 @@ function withdraw(db: Database, backup: VerifiedBackup, approved: Approved): str
 /** Run the sequence for the database at `request.dbPath`. Never throws. */
 export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeHooks = {}): Promise<UpgradeOutcome> {
   let db: Database;
-  // Rounds 8 and 9 (reviews R7-02, R8-03): where the database is, read just before and just after it is opened
-  // (backup.ts openBound, which the periodic backup also opens through). Only if both readings agree is the
-  // backup-folder record written, and only there (backup.ts recordProjectBackupLocation).
-  let source: SourceLocation | null;
+  // Rounds 8 to 10 (reviews R7-02, R8-03, R9-01): where the database is, read just before and just after it is opened
+  // (backup.ts openBound, which the periodic backup also opens through), must be the database the caller admitted
+  // (`request.source`). The backup-folder record is written only into that database's folder.
+  const source: SourceLocation = request.source;
+  if (!source) {
+    return { status: 'refused', stage: 'source', code: 'SOURCE_MOVED',
+      reason: `no admitted database was named for ${request.dbPath}; nothing was opened or written` };
+  }
+  let opened: SourceLocation | null;
   try {
     // Existing only, no pragmas. A connection that finalizes every statement prepared on it when it closes, the
     // migrations' own included: an unfinalized statement would keep the closed connection, and in exclusive locking
     // mode the whole file, held until garbage collection (the CLI and tests run the sequence in their own thread).
-    ({ opened: db, source } = openBound(request.dbPath,
+    ({ opened: db, source: opened } = openBound(request.dbPath,
       () => new FinalizingDatabase(request.dbPath, { create: false, readwrite: true })));
   } catch (err) {
     return { status: 'refused', stage: 'open', reason: `${request.dbPath} could not be opened (${message(err)})` };
   }
+  const notAdmitted = (problem: string) => ({ status: 'refused' as const, stage: 'source' as const, code: 'SOURCE_MOVED',
+    reason: `the database opened is not the one SAMS admitted for this upgrade: ${problem}; nothing was written to it` });
   let held: HeldBackup | null = null;
   try {
+    // Round 10 (review R9-01): before anything else on this connection, it must be on the admitted file.
+    const different = sourceProblem(source, opened);
+    if (different) return notAdmitted(different);
     try {
       db.exec(`PRAGMA busy_timeout = ${Math.min(BUSY_TIMEOUT, 250)}`);
       lockExclusively(db, request.lockWaitMs ?? UPGRADE_LOCK_WAIT_MS);
@@ -259,6 +280,9 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
           + 'database browser), then restart OpenCode'
         : `${request.dbPath} could not be locked for its upgrade (${message(err)})` };
     }
+    // And again under the lock, before the first change: the admitted file, still where it was admitted.
+    const moved = sourceMoved(source);
+    if (moved) return notAdmitted(moved);
 
     // From here no other connection reads or writes the file. Classified on this connection, before any write.
     let plan;
@@ -339,11 +363,7 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
       } finally { q.finalize(); }
       // Where this project's backups are, inside the project (K-12), said only now the backup is a recovery point,
       // only while the folder is the admitted one (round 7, review S2), and only into the locked database's own
-      // folder as it was found (round 8, review R7-02).
-      if (source === null) {
-        samsDebug.warn('backup', 'Backup folder record not written: the database\'s folder changed while it was opened',
-          { dbPath: request.dbPath });
-      }
+      // folder as it was admitted and opened (rounds 8 and 10, reviews R7-02, R9-01).
       recordProjectBackupLocation(source, request.projectRoot, dirname(backup.path), made.destination, projectUuid);
     } catch (err) {
       const left = approved ? withdraw(db, backup, approved) : null;

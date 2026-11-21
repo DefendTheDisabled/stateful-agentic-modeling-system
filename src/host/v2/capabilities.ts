@@ -9,6 +9,7 @@ import { embeddingClaimLease } from './settlement.js';
 import { createOwlCorpusCache, bindOwlCorpusCache, releaseOwlCorpusCache } from '../../read/search-owl-corpus.js';
 import { createPageMemoCache, bindPageMemoCache, releasePageMemoCache } from '../../read/search-page-memo.js';
 import type { FileWatchFactory } from '../../files/watcher.js';
+import type { SourceLocation } from '../../lifecycle/backup.js';
 import { watchProjectFiles } from './file-watcher.js';
 
 export interface SamsHostCapabilities {
@@ -33,6 +34,12 @@ export interface SamsHostCapabilities {
   bindSearchCaches?: (db: Database) => void;
   /** No model-free GPU measurement or recovery bookkeeping has a function on the contained v2 lane. */
   modelWork?: boolean;
+  /**
+   * Release item D, round 10 (review R9-01): the project's `.state` folder and database as the host admitted them
+   * (server.ts). initializePlugin opens its connections only on that database (or, when there was none, only in that
+   * folder), and refuses before any pragma or write otherwise.
+   */
+  admittedSource?: { resolved: string; source: SourceLocation | null };
 }
 
 /** Native history readers are separate. Never run the v1 discovery, indexer or tripwire. */

@@ -252,6 +252,11 @@ export interface MessageHandlerDeps {
   backgroundSignal?: AbortSignal | null;
   /** CP107: a v2 Worker retains leases until close, and joins the activation drain. */
   backupLifetime?: import('../host/v2/capabilities.js').SamsHostCapabilities['backupLifetime'];
+  /**
+   * Release item D, round 10 (review R9-01): the project database as this plugin's connections opened it (and, under the
+   * v2 host, as the host admitted it). The periodic backup Worker writes only to that file; without it, none is made.
+   */
+  source?: import('../lifecycle/backup.js').SourceLocation | null;
   /** CP-stm-086 D8 test seam: replaces the backup Worker factory. */
   backupWorkerFactory?: BackupWorkerFactory | null;
   /**
@@ -1527,6 +1532,7 @@ export class MessageHandler {
           projectRoot,
           vecAvailable,
           triggers: project.triggers,
+          source: this.deps.source ?? null,
         } : null,
         federation,
         workerFactory: this.deps.backupWorkerFactory ?? null,

@@ -35,7 +35,7 @@ import { join, resolve } from 'node:path';
 import { samsDebug } from '../core/debug.js';
 import { SAMSError } from '../errors.js';
 import { backupSpaceNeededFor, describeSize, getDefaultBackupConfig,
-  type AdmittedBackupDestination, type BackupConfig, type PremigrationStep } from './backup.js';
+  type AdmittedBackupDestination, type BackupConfig, type PremigrationStep, type SourceLocation } from './backup.js';
 import { launchBackupJob, type BackupLaunchRequest } from './backup-launcher.js';
 import type { UpgradeOutcome } from './premigration-upgrade.js';
 
@@ -54,6 +54,11 @@ export function premigrationBackupDir(config: BackupConfig, projectRoot: string)
 
 export interface PremigrationBackupRequest {
   dbPath: string;
+  /**
+   * The database as the host admitted it (round 10, review R9-01; backup.ts SourceLocation): the sequence upgrades
+   * that file only, and refuses before any write if the Worker opens another.
+   */
+  source: SourceLocation;
   projectRoot: string;
   /** The step the host's plan read expects; the sequence takes the database's own under its lock. */
   step: PremigrationStep;
@@ -207,7 +212,7 @@ async function runSequence(request: PremigrationBackupRequest): Promise<Premigra
         dbPath: request.dbPath, sessionIndex: 0, force: true, projectRoot: request.projectRoot,
         // The job loads sqlite-vec where it can, to drop vector tables from the copy; without it they are kept.
         vecAvailable: true, premigration: request.step, destination: request.destination ?? null,
-        newProjectUuid: request.newProjectUuid ?? null,
+        newProjectUuid: request.newProjectUuid ?? null, source: request.source,
       },
       workerFactory: request.workerFactory ?? null,
     });

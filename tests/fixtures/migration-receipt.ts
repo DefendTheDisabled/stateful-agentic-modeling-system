@@ -15,8 +15,9 @@
  * Edited by: Partner-Opus 2026-11-20 (ses_e0390f4a9ffe) — round 5: the real sequence replaces the stand-in receipt.
  */
 import type { Database } from 'bun:sqlite';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { getMigrationManifest } from '../../src/core/migrations.js';
+import { sourceLocation, type SourceLocation } from '../../src/lifecycle/backup.js';
 import { premigrationBackupConfig } from '../../src/lifecycle/premigration-backup.js';
 import { upgradeWithBackup, type UpgradeOutcome } from '../../src/lifecycle/premigration-upgrade.js';
 
@@ -25,13 +26,23 @@ export function stampAsWriteTarget(db: Database): void {
   try { for (const m of getMigrationManifest()) insert.run(m.version, m.name); } finally { insert.finalize(); }
 }
 
+/**
+ * The binding a caller admits a database by (round 10, lifecycle/backup.ts sourceLocation), read now, as the host does
+ * where it admits it. For a path with no file, a binding no file has, so a sequence given it refuses (it cannot open
+ * a missing file anyway).
+ */
+export function admittedSourceForTests(dbPath: string): SourceLocation {
+  return sourceLocation(dbPath) ?? { dbPath: resolve(dbPath), stateDir: dirname(resolve(dbPath)), resolved: '',
+    identity: { dev: -1n, ino: -1n } };
+}
+
 /** The sequence's outcome for `<project>/.state/sams.db` (or any database: its backups go beside its folder's parent). */
 export function runUpgradeForTests(dbPath: string, options: { vecAvailable?: boolean } = {}): Promise<UpgradeOutcome> {
   // A fixture's closed connection whose prepared statements were not finalized still holds the file until garbage
   // collection, and the sequence takes the file's exclusive lock: collect them first.
   Bun.gc(true);
-  return upgradeWithBackup({ dbPath, projectRoot: dirname(dirname(dbPath)), config: premigrationBackupConfig(null),
-    vecAvailable: options.vecAvailable ?? true, lockWaitMs: 2_000 });
+  return upgradeWithBackup({ dbPath, source: admittedSourceForTests(dbPath), projectRoot: dirname(dirname(dbPath)),
+    config: premigrationBackupConfig(null), vecAvailable: options.vecAvailable ?? true, lockWaitMs: 2_000 });
 }
 
 /** Back up and upgrade the database at `dbPath` with the real sequence; throws unless it was upgraded. */

@@ -42,9 +42,12 @@ export type MigrationPlan = { kind: 'current' } | { kind: 'create' } | { kind: '
 /** The project_meta key the pre-migration backup records itself under, in the database it copied. */
 export const PREMIGRATION_RECORD_KEY = 'last_premigration_backup';
 
-/** The codes the classifier and the gate refuse with; each leaves the database unchanged. */
+/**
+ * The codes the classifier and the gate refuse with; each leaves the database unchanged. `SOURCE_MOVED` (release item
+ * D, round 10): the database opened is not the one the host admitted (lifecycle/backup.ts sourceProblem).
+ */
 export const MIGRATION_GATE_REFUSALS: ReadonlySet<string> = new Set([
-  'UNSTAMPED_SAMS_DATABASE', 'NEWER_SAMS_DATABASE', 'SAMS_SCHEMA_CONFLICT', 'MIGRATION_NOT_BACKED_UP',
+  'UNSTAMPED_SAMS_DATABASE', 'NEWER_SAMS_DATABASE', 'SAMS_SCHEMA_CONFLICT', 'MIGRATION_NOT_BACKED_UP', 'SOURCE_MOVED',
 ]);
 
 function read<T>(db: Database, sql: string): T[] {

@@ -5,7 +5,7 @@ import { capabilities } from '../../../src/host/v2/capabilities.js';
 import { settlementRegistry } from '../../../src/host/v2/settlement.js';
 import { backfillStateEntryEmbeddings } from '../../../src/lifecycle/state-entry-backfill.js';
 import { launchBackupJob, defaultBackupWorkerFactory } from '../../../src/lifecycle/backup-launcher.js';
-import { getDefaultBackupConfig } from '../../../src/lifecycle/backup.js';
+import { getDefaultBackupConfig, sourceLocation } from '../../../src/lifecycle/backup.js';
 import { onSingleFlightRelease, singleFlightHolder } from '../../../src/core/single-flight-registry.js';
 import { fixture, start, deferred, gatedProvider } from './p1-fixtures.js';
 
@@ -106,7 +106,8 @@ test('P1-T4b Worker: real backup result/Worker close precedes DB-path lease rele
   cleanups.push(unsubscribe);
   const launch = launchBackupJob({ db: p.db, owner: p.activation.owner, signal: p.activation.abort.signal,
     lifetime: capabilities(p.activation, () => {}).backupLifetime,
-    config: getDefaultBackupConfig(), project: { dbPath: p.state.dbPath, projectRoot: f.directory, sessionIndex: 1, force: true, vecAvailable: p.state.vecAvailable },
+    config: getDefaultBackupConfig(), project: { dbPath: p.state.dbPath, projectRoot: f.directory, sessionIndex: 1, force: true, vecAvailable: p.state.vecAvailable,
+      source: sourceLocation(p.state.dbPath) },
     workerFactory: () => {
       const worker = defaultBackupWorkerFactory();
       worker.addEventListener('message', event => { resultSeen = Boolean(event.data?.jobId); });

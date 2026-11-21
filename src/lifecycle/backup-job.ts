@@ -22,7 +22,9 @@ import {
   openBound,
   performBackup,
   runFederationBackup,
+  sourceProblem,
   type AdmittedBackupDestination,
+  type SourceLocation,
   type BackupConfig,
   type BackupStep,
   type PremigrationStep,
@@ -44,6 +46,12 @@ export interface BackupJobProjectInput {
   destination?: AdmittedBackupDestination | null;
   /** For the sequence: the project UUID to give a database that has none (the host named the admitted folder by it). */
   newProjectUuid?: string | null;
+  /**
+   * The project database as the launching thread admitted and opened it (round 10, review R9-01; backup.ts
+   * SourceLocation). The job writes to, backs up and records only that file: the one it opens must be it. Without one
+   * (null) the job writes nothing. Required, so every caller states it.
+   */
+  source: SourceLocation | null;
 }
 
 export interface BackupJobFederationInput {
@@ -114,11 +122,12 @@ export async function runBackupJob(input: BackupJobInput, hooks: BackupJobHooks 
   if (input.project?.premigration) {
     // Release item D (round 5): back up and upgrade on one connection under one lock (premigration-upgrade.ts).
     const p = input.project;
-    const outcome = await upgradeWithBackup({
-      dbPath: p.dbPath, projectRoot: p.projectRoot, config: input.config, destination: p.destination ?? null,
-      vecAvailable: p.vecAvailable, jobId: input.jobId, protectedJobIds: input.protectedJobIds,
-      ...(p.newProjectUuid ? { newProjectUuid: p.newProjectUuid } : {}),
-    }, { onStep: hooks.onStep });
+    const outcome: UpgradeOutcome = p.source ? await upgradeWithBackup({
+      dbPath: p.dbPath, source: p.source, projectRoot: p.projectRoot, config: input.config,
+      destination: p.destination ?? null, vecAvailable: p.vecAvailable, jobId: input.jobId,
+      protectedJobIds: input.protectedJobIds, ...(p.newProjectUuid ? { newProjectUuid: p.newProjectUuid } : {}),
+    }, { onStep: hooks.onStep }) : { status: 'refused', stage: 'source', code: 'SOURCE_MOVED',
+      reason: `the host did not say which database at ${p.dbPath} it admitted; nothing was written to it` };
     result.upgrade = outcome;
     if (outcome.status === 'upgraded') {
       result.project = { status: 'created', path: outcome.backup.path, sizeBytes: outcome.backup.sizeBytes };
@@ -135,16 +144,20 @@ export async function runBackupJob(input: BackupJobInput, hooks: BackupJobHooks 
     const p = input.project;
     let db: Database | null = null;
     try {
-      // Round 9 (review R8-03): opened through openBound, so the project's backup-folder record is written only where
-      // the database was as this connection opened it (none if its folder was re-pointed around the open).
+      // Rounds 9 and 10 (reviews R8-03, R9-01): opened through openBound, and that file must be the one the launching
+      // thread admitted and opened (p.source) before this job writes its success metadata into it, copies it into
+      // this project's folder or records that folder in its .state. Otherwise nothing is written.
+      if (!p.source) throw new Error(`the launching thread did not say which database at ${p.dbPath} it opened; no backup was made`);
       const bound = openBound(p.dbPath, () => openForJob(p.dbPath, p.vecAvailable));
       db = bound.opened;
+      const different = sourceProblem(p.source, bound.source);
+      if (different) throw new Error(`the database opened is not the one this project's SAMS opened: ${different}; no backup was made`);
       const created = await performBackup(db, p.sessionIndex, input.config, p.projectRoot, p.vecAvailable, p.force, {
         jobId: input.jobId,
         protectedJobIds: input.protectedJobIds,
         onStep: hooks.onStep,
         destination: p.destination ?? null,
-        source: bound.source,
+        source: p.source,
       });
       result.project = created
         ? { status: 'created', path: created.path, sizeBytes: created.sizeBytes }

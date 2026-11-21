@@ -182,8 +182,12 @@ interface FederationEndpoint {
   backupDir: string;
 }
 
+/** A restore's reservation of its target, held from before the restore is decided (round 10); released on every exit. */
+let heldStage: RestoreStage | null = null;
+
 function fail(message: string): never {
   console.error(message);
+  heldStage?.release();
   process.exit(1);
 }
 
@@ -221,7 +225,8 @@ function assertBackupFileName(name: string, backupDir: string): void {
 function resolveBackupDir(projectPath: string, explicit: string | null, identity: RecoveryIdentity):
   { dir: string; note: string } {
   if (explicit) return { dir: resolve(explicit), note: 'from --backup-dir' };
-  const recorded = readBackupLocation(projectPath);
+  // Round 10 (review R9 SHOULD): the record as the identity decision read it, not a second reading.
+  const recorded = identity.recorded;
   if (recorded?.current) {
     // Round 9 (review R8-01): the recorded folder is this project's only when the record names the project being
     // restored (backup.ts recoveryIdentity). When the live database is another project, or one without a UUID, the
@@ -305,7 +310,21 @@ function isPremigrationBackup(filename: string): boolean {
  * when the database is missing or unreadable; a disagreement is refused; no positive identity matches nothing). Set
  * in main, below; federation operations never consult it.
  */
-let identity: RecoveryIdentity = { uuid: null, basis: 'not determined', conflict: null };
+let identity: RecoveryIdentity = { uuid: null, basis: 'not determined', conflict: null, live: { state: 'absent' }, recorded: null };
+
+/**
+ * Round 10 (review R9-02): the live database, as the gate connection that will be copied, folded and replaced reads it,
+ * is still the one this restore's identity was read from: the same project UUID (or still none). A database put there
+ * after that decision is refused, never restored over.
+ */
+function gateProjectProblem(gate: Database): string | null {
+  let now: string | null = null;
+  try { now = projectIdentityOf(gate); } catch { /* no project_meta: no identity */ }
+  const then = identity.live.state === 'readable' ? identity.live.uuid : null;
+  if (now === then) return null;
+  const name = (uuid: string | null) => uuid === null ? 'a database without a project UUID' : `project ${uuid}`;
+  return `the live database is now ${name(now)}, not ${name(then)} as it was when this restore was decided`;
+}
 
 /**
  * The approval a pre-migration backup must have to be listed, verified or restored, or why it has none: backup.ts's
@@ -588,6 +607,21 @@ function restoreBackup(
   dbPath: string,
   backupDir: string,
   filename: string,
+  stage: RestoreStage,
+  options: { noSafetyCopy: boolean; confirmClosed: boolean; federation: boolean },
+): boolean {
+  try { return restoreReserved(dbPath, backupDir, filename, stage, options); }
+  finally {
+    // This restore's own folder and what it put there; an installed copy was renamed into place already.
+    stage.release();
+  }
+}
+
+function restoreReserved(
+  dbPath: string,
+  backupDir: string,
+  filename: string,
+  stage: RestoreStage,
   options: { noSafetyCopy: boolean; confirmClosed: boolean; federation: boolean },
 ): boolean {
   const backupPath = join(backupDir, filename);
@@ -625,19 +659,15 @@ function restoreBackup(
   }
   console.log('');
 
-  // Release item D (review rounds 3 and 4): this restore first reserves its own working folder beside the live
-  // database (restore-steps.ts reserveRestoreStage), so no other restore of this database runs meanwhile, and stages
-  // the selected backup's exact bytes (decompressed, for a .db.br) there. That staged file is what is checked and
-  // what is installed, by one rename; nothing else writes or removes it. Whatever happens to the selected backup
-  // meanwhile (a safety copy, another process) cannot change what is installed.
-  let stage: RestoreStage;
-  try { stage = reserveRestoreStage(dbPath); } catch (err) {
-    console.error(`  ✗ Refused: ${(err as Error).message}`);
-    return false;
-  }
+  // Release item D (review rounds 3, 4 and 10): this restore reserved its own working folder beside the live database
+  // (restore-steps.ts reserveRestoreStage) before anything about it was decided (main, below), so no other restore of
+  // this database runs meanwhile, and stages the selected backup's exact bytes (decompressed, for a .db.br) there.
+  // That staged file is what is checked and what is installed, by one rename; nothing else writes or removes it.
+  // Whatever happens to the selected backup meanwhile (a safety copy, another process) cannot change what is
+  // installed, and it replaces only the database the reservation found (restore-steps.ts RestoreStage.problem).
   const sourcePath = stage.path;
 
-  try {
+  {
     console.log(filename.endsWith('.db.br') ? 'Step 0: Decompressing the backup beside the database...'
       : 'Step 0: Copying the backup beside the database...');
     try {
@@ -696,6 +726,8 @@ function restoreBackup(
     const prepared = prepareRestore({
       dbPath, sourcePath, stage, backupDir, federation: options.federation,
       noSafetyCopy: options.noSafetyCopy, confirmClosed: options.confirmClosed,
+      // Round 10 (review R9-02): the project database being replaced is the one this restore was decided for.
+      ...(options.federation ? {} : { confirmGate: gateProjectProblem }),
     });
     if (prepared === null || !publishRestore(prepared)) return false;
 
@@ -725,9 +757,6 @@ function restoreBackup(
     console.log('  • State entry keyword search (FTS5) works immediately');
 
     return true;
-  } finally {
-    // This restore's own folder and what it put there; an installed copy was renamed into place already.
-    stage.release();
   }
 }
 
@@ -771,6 +800,17 @@ if (args.backupDir !== null && (args.federation || args.backupDir.length === 0))
 // explicit endpoint; project operations keep their existing routing.
 let backupDir: string;
 let dbPath: string;
+// Round 10 (review R9-02): a restore (--backup) reserves its target before anything about the target is read or
+// decided, so what it decides (which project, which folder, whether the backup is this project's) is about the database
+// it then replaces; restore-steps.ts confirms that again on the live connection before each change. --list and
+// --verify change nothing and read a snapshot.
+function reserveTarget(path: string): RestoreStage | null {
+  if (!args.backupFilename || args.list || args.verifyFilename) return null;
+  try { return reserveRestoreStage(path); } catch (err) {
+    console.error(`  ✗ Refused: ${(err as Error).message}`);
+    process.exit(1);
+  }
+}
 if (args.federation) {
   const endpoint = resolveFederationEndpoint(args);
   backupDir = endpoint.backupDir;
@@ -780,11 +820,16 @@ if (args.federation) {
   for (const name of [args.backupFilename, args.verifyFilename]) {
     if (name !== null) assertBackupFileName(name, backupDir);
   }
+  heldStage = reserveTarget(dbPath);
 } else {
   dbPath = resolveDbPath(args.projectPath);
+  heldStage = reserveTarget(dbPath);
   // Which project this is, decided once (backup.ts recoveryIdentity), before the folder: a disagreement between the
-  // live database and SAMS's record stops the default folder too.
+  // live database and SAMS's record stops the default folder too. For a restore, after the reservation, and read from
+  // the database it reserved.
   identity = recoveryIdentity(args.projectPath, dbPath);
+  const unreserved = heldStage?.problem();
+  if (unreserved) fail(`Refused: ${unreserved}. Nothing was changed.`);
   const resolved = resolveBackupDir(args.projectPath, args.backupDir, identity);
   backupDir = resolved.dir;
   console.log(`Backup folder: ${backupDir} (${resolved.note})`);
@@ -803,8 +848,8 @@ if (args.verifyFilename) {
   process.exit(ok ? 0 : 1);
 }
 
-if (args.backupFilename) {
-  const ok = restoreBackup(dbPath, backupDir, args.backupFilename, {
+if (args.backupFilename && heldStage) {
+  const ok = restoreBackup(dbPath, backupDir, args.backupFilename, heldStage, {
     noSafetyCopy: args.noSafetyCopy, confirmClosed: args.confirmClosed, federation: args.federation,
   });
   process.exit(ok ? 0 : 1);

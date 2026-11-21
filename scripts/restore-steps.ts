@@ -23,6 +23,13 @@
  *   what it put there, never another invocation's files. So the file installed is the one this restore checked, and
  *   its safety copy is of the database it replaced. A restore that stops without finishing leaves the folder, and the
  *   next restore says to remove it.
+ * - What it replaces is what it was decided for (round 10, review R9-02): the reservation records the live database as
+ *   it is once reserved (absent, or that file), the caller decides (which project it is) only after that, and the gate,
+ *   the safety copy, the fold and the replacement each act only while the path still leads to that entry and the
+ *   working folder is still the one reserved; the gate connection is also checked by the caller (`confirmGate`). An
+ *   absent database's path is filled create-only. Each check precedes its change; a change made by another process
+ *   between a check and the very next call is not covered (an ordinary local tool, not a guard against a hostile
+ *   process of the same user).
  * - A sidecar present right after the rename shows that another process used the database during
  *   the restore; the restore then fails loudly. A clean result does not prove that no window opened:
  *   a window that writes only after the check is not seen. Starting no window while the restore
@@ -31,8 +38,8 @@
 
 import { Database } from 'bun:sqlite';
 import {
-  closeSync, constants as fsConstants, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync,
-  renameSync, rmdirSync, statSync, unlinkSync, writeFileSync,
+  closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync,
+  openSync, readFileSync, readSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -72,6 +79,12 @@ export interface RestorePlan {
   noSafetyCopy: boolean;
   /** The operator confirms every window using the database is closed (needed for a non-WAL target). */
   confirmClosed: boolean;
+  /**
+   * Release item D, round 10 (review R9-02): run on the live database's gate connection (holding its exclusive lock),
+   * each time one is opened, before the safety copy, the fold and the replacement: why this database is not the one
+   * the restore was decided for (the script: not the project it identified), or null. A refusal leaves it unchanged.
+   */
+  confirmGate?: (gate: Database) => string | null;
 }
 
 /** The result of `prepareRestore` that `publishRestore` consumes. */
@@ -82,6 +95,11 @@ export interface PreparedRestore {
   safetyCopy: string | null;
   /** This restore's reservation; `publishRestore` releases it. */
   stage: RestoreStage;
+  /**
+   * No database was at the path when this restore reserved it: the replacement is put there create-only (round 10), so
+   * a database that appeared meanwhile is never replaced.
+   */
+  createOnly: boolean;
 }
 
 /** The sidecar suffixes present beside `dbPath`, in SIDECAR_SUFFIXES order. */
@@ -262,8 +280,41 @@ export interface RestoreStage {
   dir: string;
   /** The staged database inside it: what is checked is this file, and this file is what is installed. */
   path: string;
-  /** Remove what this restore put in its folder (the staged file unless installed, its sidecars) and the folder. */
+  /**
+   * Release item D, round 10 (review R9-02): the live database as this reservation found it, just after it was made
+   * (absent, or the file at the path then). A restore of one database is decided after its reservation, and it copies,
+   * folds and replaces only that same file; a database that appeared at an absent path is never replaced.
+   */
+  target: TargetEntry;
+  /**
+   * Why this restore may no longer change the target, or null: its working folder must still be the one it reserved
+   * (a re-pointed `.state` leads elsewhere), and the live database's path must still lead to {@link target}.
+   */
+  problem(): string | null;
+  /**
+   * Remove what this restore put in its folder (the staged file unless installed, its sidecars) and the folder, only
+   * while the folder is still the one it reserved; otherwise nothing is removed.
+   */
   release(): void;
+}
+
+/** What a path is (links not followed): nothing, or the entry with this identity on its volume. */
+export type TargetEntry = { present: false } | { present: true; dev: bigint; ino: bigint };
+
+/** The entry at `path`, or a description of why it cannot be told. */
+function entryAt(path: string): TargetEntry | string {
+  try {
+    const s = lstatSync(path, { bigint: true });
+    return { present: true, dev: s.dev, ino: s.ino };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { present: false };
+    return `whether ${path} exists cannot be told (${messageOf(error)})`;
+  }
+}
+
+function sameEntry(a: TargetEntry, b: TargetEntry): boolean {
+  if (!a.present || !b.present) return a.present === b.present;
+  return a.dev === b.dev && a.ino === b.ino;
 }
 
 /** The working folder a restore of `dbPath` reserves (`reserveRestoreStage`). */
@@ -293,16 +344,36 @@ export function reserveRestoreStage(dbPath: string): RestoreStage {
       + `working folder ${dir} exists. A restore of one database runs alone. If no restore is running, delete that folder `
       + '(it holds only that restore\'s staged copy, never the live database), then retry. Nothing was changed.');
   }
+  const reserved = entryAt(dir);
+  const ours = (): boolean => { const now = entryAt(dir); return typeof now !== 'string' && typeof reserved !== 'string' && sameEntry(now, reserved); };
+  let released = false;
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    // Only this reservation's own folder: one that a re-pointed .state now leads to is another's, and is left alone.
+    if (!ours()) return;
+    for (const name of [STAGE_FILE, ...SIDECAR_SUFFIXES.map(suffix => STAGE_FILE + suffix), STAGE_OWNER]) removeQuietly(join(dir, name));
+    try { rmdirSync(dir); } catch { /* something else was put there: left in place, never deleted blindly */ }
+  };
   writeFileSync(join(dir, STAGE_OWNER), JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() }) + '\n', { flag: 'wx' });
   const path = join(dir, STAGE_FILE);
-  let released = false;
+  // Round 10 (review R9-02): the target as it is now that this restore holds the reservation; everything this restore
+  // decides about the target (which project it is) is read after this, and every change is made only to this entry.
+  const target = entryAt(dbPath);
+  if (typeof reserved === 'string' || typeof target === 'string') {
+    release();
+    throw new Error(`${typeof target === 'string' ? target : reserved}. Nothing was changed.`);
+  }
   return {
-    dir, path,
-    release(): void {
-      if (released) return;
-      released = true;
-      for (const name of [STAGE_FILE, ...SIDECAR_SUFFIXES.map(suffix => STAGE_FILE + suffix), STAGE_OWNER]) removeQuietly(join(dir, name));
-      try { rmdirSync(dir); } catch { /* something else was put there: left in place, never deleted blindly */ }
+    dir, path, target, release,
+    problem(): string | null {
+      if (!ours()) return `this restore's working folder ${dir} is no longer the one it reserved (.state was moved or re-pointed)`;
+      const now = entryAt(dbPath);
+      if (typeof now === 'string') return now;
+      if (sameEntry(now, target)) return null;
+      if (!target.present) return `${dbPath} appeared after this restore began, when no database was there`;
+      return now.present ? `${dbPath} is now another file than the database this restore began with`
+        : `${dbPath} was removed after this restore began`;
     },
   };
 }
@@ -350,8 +421,22 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
   const refuse = (): null => { if (!plan.stage) stage.release(); return null; };
   const tmpPath = stage.path;
   let safetyCopy: string | null = null;
+  // Round 10 (review R9-02): every change below is to the database this restore reserved and was decided for. A
+  // different one (another restore or program put it there, or .state now leads elsewhere) is refused unchanged.
+  const changed = (tail: string): boolean => {
+    const problem = stage.problem();
+    if (problem) out.error(`✗ Refused: ${problem}. The restore was decided for the database that was there; run it again to decide it for this one. ${tail}`);
+    return problem !== null;
+  };
+  const notTheTarget = (gate: Database, tail: string): boolean => {
+    if (changed(tail)) return true;
+    const problem = plan.confirmGate?.(gate) ?? null;
+    if (problem) out.error(`✗ Refused: ${problem}. ${tail}`);
+    return problem !== null;
+  };
 
-  if (!existsSync(dbPath)) {
+  if (!stage.target.present) {
+    if (changed('Nothing was changed.')) return refuse();
     // No database to hold, so no gate; but its sidecars must not end up beside the restored file:
     // SQLite would roll a hot journal (or a WAL) into it on the next open.
     const left = presentSidecars(dbPath);
@@ -366,10 +451,11 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
       out.error(`  ✗ Restore failed: ${messageOf(error)}`);
       return refuse();
     }
-    return { dbPath, tmpPath, safetyCopy, stage };
+    return { dbPath, tmpPath, safetyCopy, stage, createOnly: true };
   }
 
   out.info('Step 2: Checking that no window has the database open...');
+  if (changed('Nothing was changed.')) return refuse();
   let opened = openGate(plan, 'Nothing was changed.', out);
   if (!opened.ok) {
     out.error(opened.message);
@@ -378,6 +464,7 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
   let gate: Database | null = opened.gate;
 
   try {
+    if (notTheTarget(gate, 'Nothing was changed.')) return refuse();
     // Unchanged warning; statSync does not open the file, so it leaves the gate's locks alone.
     const walPath = `${dbPath}-wal`;
     if (existsSync(walPath) && statSync(walPath).size > 0) {
@@ -396,12 +483,17 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
         out.error(`  ⚠ Safety copy failed: files named ${safetyPath}-wal/-shm/-journal already exist. Nothing was changed.`);
         return refuse();
       }
+      let reservedCopy: TargetEntry;
       try {
-        closeSync(openSync(safetyPath, 'wx'));
+        const fd = openSync(safetyPath, 'wx');
+        try { const s = fstatSync(fd, { bigint: true }); reservedCopy = { present: true, dev: s.dev, ino: s.ino }; }
+        finally { closeSync(fd); }
       } catch (error) {
         out.error(`  ⚠ Safety copy failed: ${safetyPath} could not be reserved (${messageOf(error)}). Nothing was changed.`);
         return refuse();
       }
+      // Round 10: the reservation is removed only while its name still leads to the file this restore created.
+      const ownCopy = (): boolean => { const now = entryAt(safetyPath); return typeof now !== 'string' && sameEntry(now, reservedCopy); };
       try {
         // Through the gate: a second connection would be blocked by the gate's lock, and on POSIX
         // closing one would drop the gate's own lock.
@@ -416,8 +508,12 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
         out.warn(`  ⚠ VACUUM INTO failed (DB may be corrupt): ${messageOf(vacuumError)}`);
         out.warn('  Falling back to raw file copy for safety...');
         try {
-          // The file at the name is this restore's own reservation (a failed VACUUM INTO may have written part of it).
+          // The file at the name is this restore's own reservation (a failed VACUUM INTO may have written part of it);
+          // it is removed only while it still is (round 10). The raw copy is of the database this restore reserved.
+          if (!ownCopy()) throw new Error(`${safetyPath} is no longer the file this restore reserved, so it was left as it is`);
           removeQuietly(safetyPath);
+          const moved = stage.problem();
+          if (moved) throw new Error(moved);
           copyFileSync(dbPath, safetyPath, fsConstants.COPYFILE_EXCL);
           for (const suffix of SIDECAR_SUFFIXES) {
             if (existsSync(dbPath + suffix)) copyFileSync(dbPath + suffix, safetyPath + suffix, fsConstants.COPYFILE_EXCL);
@@ -435,12 +531,14 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
           return refuse();
         }
         gate = opened.gate;
+        if (notTheTarget(gate, `The safety copy ${safetyFilename} was made; nothing else was changed.`)) return refuse();
       }
     } else {
       out.info('Step 3: Skipping safety copy (--no-safety-copy)');
     }
 
     out.info('Step 4: Folding the WAL and removing the old database files beside it...');
+    if (changed(`Nothing was replaced; ${safetyPhrase(safetyCopy)}.`)) return refuse();
     try {
       foldAndDispose(gate!, dbPath);
       out.info('  ✓ WAL folded into the database; -wal and -shm removed');
@@ -466,7 +564,25 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
     out.error(checked.message);
     return refuse();
   }
-  return { dbPath, tmpPath, safetyCopy, stage };
+  return { dbPath, tmpPath, safetyCopy, stage, createOnly: false };
+}
+
+/**
+ * Put the replacement at an absent database's path, create-only (round 10, review R9-02): a hard link, or where the
+ * folder's filesystem has none, an exclusive copy, flushed. A database that appeared at the path is never replaced.
+ */
+function installCreateOnly(tmpPath: string, dbPath: string): void {
+  try {
+    linkSync(tmpPath, dbPath);
+    return;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? '';
+    if (code === 'EEXIST') throw new Error(`${dbPath} appeared during the restore, when no database was there before; it was not replaced`);
+    if (!['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', 'EPERM', 'EINVAL'].includes(code)) throw error;
+  }
+  copyFileSync(tmpPath, dbPath, fsConstants.COPYFILE_EXCL);
+  const fd = openSync(dbPath, 'r+');
+  try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
 /**
@@ -475,10 +591,18 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
  * reservation either way. Returns false on failure, after reporting it. Never removes a sidecar of the live database.
  */
 export function publishRestore(prepared: PreparedRestore, out: RestoreReporter = consoleReporter): boolean {
-  const { dbPath, tmpPath, safetyCopy, stage } = prepared;
+  const { dbPath, tmpPath, safetyCopy, stage, createOnly } = prepared;
   try {
+    // Round 10 (review R9-02): at the publication point, the target is still the database this restore was decided
+    // for (or still absent); otherwise nothing is replaced.
+    const problem = stage.problem();
+    if (problem) {
+      out.error(`  ✗ Refused: ${problem}. The live database was not replaced; ${safetyPhrase(safetyCopy)}.`);
+      return false;
+    }
     try {
-      renameSync(tmpPath, dbPath);
+      if (createOnly) installCreateOnly(tmpPath, dbPath);
+      else renameSync(tmpPath, dbPath);
     } catch (error) {
       out.error(`  ✗ Restore failed: ${messageOf(error)}. Another window probably opened the database during the restore. The live database was not replaced; ${safetyPhrase(safetyCopy)}.`);
       return false;

@@ -271,6 +271,11 @@ export const BACKUP_LOCATION_FILE = 'backup-location.json';
  * then (junctions followed), and the database file's identity then. The backup-folder record is written into that
  * folder, and only while it still resolves to the same place and its database name still leads to that same file:
  * never into another project's `.state` that a re-pointed junction now leads to.
+ *
+ * Round 10 (review R9-01): it is also the binding of a project database to the authority that admitted it. The v2 host
+ * takes it where it admits the project's storage and reads the database's plan, and carries it with the work: the
+ * backup-and-upgrade sequence, the main connections and the periodic backup Worker each compare it with the file they
+ * opened ({@link sourceProblem}) before their first write, and refuse a different one.
  */
 export interface SourceLocation {
   dbPath: string;
@@ -279,12 +284,22 @@ export interface SourceLocation {
   identity: FileIdentity;
 }
 
+/**
+ * The identity of the file `path` leads to (a link to the database followed, as SQLite follows it), or null when it is
+ * not a file that can be told.
+ */
+function databaseIdentityAt(path: string): FileIdentity | null {
+  let s;
+  try { s = statSync(path, { bigint: true }); } catch { return null; }
+  return s.isFile() ? { dev: s.dev, ino: s.ino } : null;
+}
+
 /** Where the database at `dbPath` is now, or null when that cannot be told (no such file, not a file, unresolvable). */
 export function sourceLocation(dbPath: string): SourceLocation | null {
   try {
     const path = resolve(dbPath);
-    const identity = identityAt(path);
-    if (identity === null || identity === 'other') return null;
+    const identity = databaseIdentityAt(path);
+    if (identity === null) return null;
     const stateDir = dirname(path);
     return { dbPath: path, stateDir, resolved: canonicalStoragePath(stateDir), identity };
   } catch { return null; }
@@ -293,6 +308,23 @@ export function sourceLocation(dbPath: string): SourceLocation | null {
 /** The same database, in the same place: two readings of {@link sourceLocation} agree. */
 export function sameSourceLocation(a: SourceLocation, b: SourceLocation): boolean {
   return a.dbPath === b.dbPath && a.resolved === b.resolved && sameIdentity(b.identity, a.identity);
+}
+
+/**
+ * Why `found` (the database as a connection opened it, or as its path leads now) is not the database `expected` names,
+ * or null when it is (round 10, review R9-01). `found` null: the file could not be located the same way twice around
+ * the open, so which file was opened cannot be told.
+ */
+export function sourceProblem(expected: SourceLocation, found: SourceLocation | null): string | null {
+  if (!found) return `${expected.dbPath} was moved or re-pointed while it was opened, so which file was opened cannot be told`;
+  if (found.dbPath !== expected.dbPath) return `${found.dbPath} is not ${expected.dbPath}`;
+  if (found.resolved !== expected.resolved) {
+    return `${expected.stateDir} now leads to ${found.resolved}, not to ${expected.resolved} where SAMS admitted the database`;
+  }
+  if (!sameIdentity(found.identity, expected.identity)) {
+    return `${expected.dbPath} is now another file than the database SAMS admitted`;
+  }
+  return null;
 }
 
 /**
@@ -326,6 +358,35 @@ export function projectIdentityOf(db: Database): string | null {
   try { return positiveProjectUuid((q.get() as { value?: unknown } | null)?.value); } finally { q.finalize(); }
 }
 
+/**
+ * What the live database itself says about its project (round 10, review R9-03): there is none at the path (`absent`);
+ * it is a readable SQLite database, with its positive project UUID or none (`uuid` null; `noMetadata` when it has no
+ * `project_meta` table at all); or something is there that cannot be read as one (`unreadable`: damaged, not a
+ * database, locked, not permitted).
+ */
+export type LiveIdentity =
+  | { state: 'absent' }
+  | { state: 'readable'; uuid: string | null; noMetadata: boolean }
+  | { state: 'unreadable'; reason: string };
+
+/** Read {@link LiveIdentity} from `dbPath`, read-only. Only a path with nothing at it is `absent`. */
+export function liveIdentity(dbPath: string): LiveIdentity {
+  try { lstatSync(dbPath); } catch (err) {
+    if (errorCode(err) === 'ENOENT') return { state: 'absent' };
+    return { state: 'unreadable', reason: err instanceof Error ? err.message : String(err) };
+  }
+  try {
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      const table = db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'project_meta'");
+      let found: unknown;
+      try { found = table.get(); } finally { table.finalize(); }
+      if (!found) return { state: 'readable', uuid: null, noMetadata: true };
+      return { state: 'readable', uuid: projectIdentityOf(db), noMetadata: false };
+    } finally { db.close(); }
+  } catch (err) { return { state: 'unreadable', reason: err instanceof Error ? err.message : String(err) }; }
+}
+
 /** The project being recovered, as {@link recoveryIdentity} decides it. */
 export interface RecoveryIdentity {
   /** Its project UUID, or null when no positive identity exists: no pre-migration backup is then offered. */
@@ -334,56 +395,46 @@ export interface RecoveryIdentity {
   basis: string;
   /** Set when the live database and SAMS's record of this project disagree: the recorded folder is then not used. */
   conflict: string | null;
+  /** The live database as read for this decision; a restore confirms it again on the database it replaces. */
+  live: LiveIdentity;
+  /** SAMS's record as read for this decision (read once; the restore script's folder choice uses this reading). */
+  recorded: RecordedBackupLocation | null;
 }
 
 /**
- * The one decision of which project a restore recovers (round 9). A readable live database governs: its project UUID,
- * or none. SAMS's record (`.state/backup-location.json`, written for this project folder) supplies the UUID only when
- * the database is missing or cannot be read. When both exist and disagree (the record names another project, or a
- * project where the live database has none), `conflict` says so. With no positive identity nothing is matched: two
+ * The one decision of which project a restore recovers (rounds 9 and 10). A live database at the path governs: its
+ * positive project UUID, or none. SAMS's record (`.state/backup-location.json`, written for this project folder)
+ * supplies the UUID only when there is no database at the path at all (round 10, review R9-03): a readable database
+ * without a project UUID or without a `project_meta` table, and one that cannot be read (damaged, locked, not a
+ * database), have no identity, and the record is not used in their place. When the record names a project and the
+ * live database is another one or has none, `conflict` says so. With no positive identity nothing is matched: two
  * databases without a UUID are not one project.
  */
 export function recoveryIdentity(projectRoot: string, dbPath: string): RecoveryIdentity {
   const recorded = readBackupLocation(projectRoot);
   const recordUuid = recorded?.current ? recorded.projectUuid ?? null : null;
-  let unreadable: string | null = null;
-  if (existsSync(dbPath)) {
-    let live: string | null | undefined;
-    try {
-      const db = new Database(dbPath, { readonly: true });
-      try { live = projectIdentityOf(db); } finally { db.close(); }
-    } catch (err) { unreadable = err instanceof Error ? err.message : String(err); }
-    if (live !== undefined) {
-      if (live === null) {
-        return { uuid: null, basis: `${dbPath} has no project UUID`, conflict: recordUuid
-          ? `the live database ${dbPath} has no project UUID, but SAMS's record of this project's backup folder `
-            + `(.state/${BACKUP_LOCATION_FILE}) was written for project ${recordUuid}` : null };
-      }
-      return { uuid: live, basis: dbPath, conflict: recordUuid && recordUuid !== live
-        ? `the live database ${dbPath} is project ${live}, but SAMS's record of this project's backup folder `
-          + `(.state/${BACKUP_LOCATION_FILE}) was written for project ${recordUuid}` : null };
-    }
+  const live = liveIdentity(dbPath);
+  const record = `SAMS's record of this project's backup folder (.state/${BACKUP_LOCATION_FILE}) was written for project`;
+  if (live.state === 'absent') {
+    return recordUuid
+      ? { uuid: recordUuid, basis: `.state/${BACKUP_LOCATION_FILE}, as ${dbPath} does not exist`, conflict: null, live, recorded }
+      : { uuid: null, basis: `${dbPath} does not exist, and SAMS has no record naming this project`, conflict: null, live, recorded };
   }
-  if (recordUuid) {
-    return { uuid: recordUuid, basis: `.state/${BACKUP_LOCATION_FILE}, as ${unreadable === null ? `${dbPath} does not exist`
-      : `${dbPath} cannot be read (${unreadable})`}`, conflict: null };
+  if (live.state === 'readable' && live.uuid !== null) {
+    return { uuid: live.uuid, basis: dbPath, live, recorded, conflict: recordUuid && recordUuid !== live.uuid
+      ? `the live database ${dbPath} is project ${live.uuid}, but ${record} ${recordUuid}` : null };
   }
-  return { uuid: null, conflict: null, basis: unreadable === null
-    ? `${dbPath} does not exist, and SAMS has no record naming this project`
-    : `${dbPath} cannot be read as a SAMS project database (${unreadable}), and SAMS has no record naming this project` };
+  const none = live.state === 'readable'
+    ? `the live database ${dbPath} has no project UUID${live.noMetadata ? ' (it has no project_meta table)' : ''}`
+    : `the live database ${dbPath} cannot be read (${live.reason})`;
+  return { uuid: null, basis: none, live, recorded, conflict: recordUuid
+    ? `${none}, but ${record} ${recordUuid}; SAMS uses that record only when no database is at ${dbPath}` : null };
 }
 
 /** Why the database is no longer where `source` found it, or null when it still is. */
-function sourceMoved(source: SourceLocation): string | null {
-  let now: string;
-  try { now = canonicalStoragePath(source.stateDir); } catch (err) {
-    return `${source.stateDir} could not be resolved (${err instanceof Error ? err.message : String(err)})`;
-  }
-  if (now !== source.resolved) return `${source.stateDir} now leads to ${now}, not to ${source.resolved} where the database was`;
-  if (!sameIdentity(identityAt(source.dbPath), source.identity)) {
-    return `${source.dbPath} no longer names the database that was backed up`;
-  }
-  return null;
+export function sourceMoved(source: SourceLocation): string | null {
+  const now = sourceLocation(source.dbPath);
+  return now ? sourceProblem(source, now) : `${source.dbPath} no longer leads to a database file whose identity can be told`;
 }
 
 /**
@@ -1279,9 +1330,10 @@ export async function performBackup(
     return null;
   }
 
-  // K-12: under a configured backup_path, this project's own folder.
+  // K-12: under a configured backup_path, this project's own folder. Round 10 (review R9 SHOULD): read by the one
+  // identity reader, as it also checks the pre-migration copy and names the project in the backup-folder record.
   let projectUuid: string | null = null;
-  try { projectUuid = getMetaValue(db, 'project_uuid'); } catch { /* no project_meta: the root-path digest names it */ }
+  try { projectUuid = projectIdentityOf(db); } catch { /* no project_meta: the root-path digest names it */ }
   const backupDir = resolveBackupDir(config, projectRoot, projectUuid);
   // Release item D (round 5, review R4-04): only into the folder the host admitted under its storage policy, and only
   // while it still resolves where it did then; checked before the folder is created, and again below.

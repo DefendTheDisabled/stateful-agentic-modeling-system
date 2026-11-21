@@ -217,6 +217,8 @@ export function launchBackupJob(request: BackupLaunchRequest): BackupLaunch {
       ...(request.project.premigration ? { premigration: request.project.premigration } : {}),
       ...(projectDestination ? { destination: projectDestination } : {}),
       ...(request.project.newProjectUuid ? { newProjectUuid: request.project.newProjectUuid } : {}),
+      // Round 10 (review R9-01): the database as this thread admitted and opened it; the job writes to that file only.
+      source: request.project.source ?? null,
     } : null,
     federation: federationLease ? request.federation ?? null : null,
     testExitAfterStep: request.testExitAfterStep ?? null,

@@ -34,6 +34,7 @@ import { premigrationBackupConfig } from '../../src/lifecycle/premigration-backu
 import { upgradeWithBackup, type UpgradeRequest } from '../../src/lifecycle/premigration-upgrade.js';
 import { canonicalStoragePath } from '../../src/host/v2/project-roots.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+import { admittedSourceForTests } from '../fixtures/migration-receipt.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 
 const tip = getMigrationManifest().at(-1)!.version;
@@ -89,7 +90,7 @@ const premigrationFiles = (p: Project) => existsSync(p.backups) ? readdirSync(p.
 
 function sequence(p: Project, extra: Partial<UpgradeRequest> = {}, onStep?: (step: BackupStep) => void) {
   return upgradeWithBackup({ dbPath: p.dbPath, projectRoot: p.project, config: premigrationBackupConfig(null),
-    vecAvailable: false, lockWaitMs: 500, ...extra }, { onStep });
+    vecAvailable: false, lockWaitMs: 500, ...extra, source: extra.source ?? admittedSourceForTests(p.dbPath) }, { onStep });
 }
 
 async function initialize(p: Project): Promise<{ error?: unknown }> {
@@ -255,10 +256,10 @@ describe('P2: the backup-and-upgrade sequence backs up and migrates the same fil
     mkdirSync(join(root, '.state'));
     const path = join(root, '.state', 'sams.db');
     const fresh = new Database(path); initializeProjectDatabase(fresh); fresh.close();
-    const outcome = await upgradeWithBackup({ dbPath: path, projectRoot: root, config: premigrationBackupConfig(null), vecAvailable: false });
+    const outcome = await upgradeWithBackup({ dbPath: path, source: admittedSourceForTests(path), projectRoot: root, config: premigrationBackupConfig(null), vecAvailable: false });
     expect(outcome).toEqual({ status: 'not_needed', plan: 'current' });
     expect(existsSync(join(root, '.state', 'backups'))).toBe(false);
-    const missing = await upgradeWithBackup({ dbPath: join(root, '.state', 'absent.db'), projectRoot: root, config: premigrationBackupConfig(null), vecAvailable: false });
+    const missing = await upgradeWithBackup({ dbPath: join(root, '.state', 'absent.db'), source: admittedSourceForTests(join(root, '.state', 'absent.db')), projectRoot: root, config: premigrationBackupConfig(null), vecAvailable: false });
     expect(missing).toMatchObject({ status: 'refused', stage: 'open' });
     expect(existsSync(join(root, '.state', 'absent.db'))).toBe(false);
   });
@@ -532,12 +533,13 @@ describe('one recovery-identity resolver (round 9, reviews R8-01, R8-02)', () =>
     } finally { db.close(); }
   };
 
-  test('a readable live database governs; the record is used only when the database is missing or unreadable', async () => {
+  test('a live database governs; the record is used only when no database is at the path (round 10)', async () => {
     const p = projectAt22('identity-live');
     const outcome = await sequence(p);
     expect(outcome.status).toBe('upgraded');
     const own = one<{ value: string }>(p.dbPath, "SELECT value FROM project_meta WHERE key = 'project_uuid'").value;
-    expect(recoveryIdentity(p.project, p.dbPath)).toEqual({ uuid: own, basis: p.dbPath, conflict: null });
+    expect(recoveryIdentity(p.project, p.dbPath)).toMatchObject({ uuid: own, basis: p.dbPath, conflict: null,
+      live: { state: 'readable', uuid: own }, recorded: { current: true, projectUuid: own } });
     // Another project's database in its place: its own UUID governs, and the disagreement is named.
     setUuid(p.dbPath, 'another-project-uuid');
     const replaced = recoveryIdentity(p.project, p.dbPath);
@@ -548,11 +550,19 @@ describe('one recovery-identity resolver (round 9, reviews R8-01, R8-02)', () =>
     const none = recoveryIdentity(p.project, p.dbPath);
     expect(none.uuid).toBeNull();
     expect(none.conflict).toContain(own);
-    // Unreadable, then missing: the record's UUID.
+    // Round 10 (review R9-03): readable without a project_meta table, and unreadable, are no identity either; the
+    // record is not used in their place, and the disagreement is named. Only a path with nothing at it uses the record.
+    const bare = new Database(p.dbPath);
+    try { bare.exec('DROP TABLE project_meta'); } finally { bare.close(); }
+    const noMeta = recoveryIdentity(p.project, p.dbPath);
+    expect(noMeta).toMatchObject({ uuid: null, live: { state: 'readable', uuid: null, noMetadata: true } });
+    expect(noMeta.conflict).toContain(own);
     writeFileSync(p.dbPath, 'not a database');
-    expect(recoveryIdentity(p.project, p.dbPath)).toMatchObject({ uuid: own, conflict: null });
+    const unreadable = recoveryIdentity(p.project, p.dbPath);
+    expect(unreadable).toMatchObject({ uuid: null, live: { state: 'unreadable' } });
+    expect(unreadable.conflict).toContain(own);
     renameSync(p.dbPath, p.dbPath + '.parked');
-    expect(recoveryIdentity(p.project, p.dbPath)).toMatchObject({ uuid: own, conflict: null });
+    expect(recoveryIdentity(p.project, p.dbPath)).toMatchObject({ uuid: own, conflict: null, live: { state: 'absent' } });
   });
 
   test('missing never equals missing: an approval without a UUID matches no project, and no project matches without one', async () => {

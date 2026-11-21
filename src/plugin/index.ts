@@ -90,6 +90,7 @@ import type { SessionIndexRunner } from '../session/index.js';
 import { createOwnerToken, releaseSingleFlightOwner } from '../core/single-flight-registry.js';
 import { createEmbeddingRecoveryRuntime, prepareVectorRecoveryStartup } from '../lifecycle/embedding-recovery-runtime.js';
 import { canServeHere } from '../lifecycle/space-switch.js';
+import { sameSourceLocation, sourceLocation, sourceProblem, type SourceLocation } from '../lifecycle/backup.js';
 import { getEmbeddingRecovery } from '../lifecycle/embedding-recovery.js';
 import { flushQueryEmbeddingMisses } from '../core/embedding-operational-log.js';
 import { createLivenessState, probeSessionPipeline } from './liveness.js';
@@ -361,9 +362,33 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   let db: Database;
   let readDb: Database;
   let internalDb: Database;
+  // Release item D, round 10 (review R9-01): the database these connections are on, read before the first opens and
+  // after the last. Under the v2 host it must be the one the host admitted (or, when there was none, be in the folder
+  // admitted), checked on the write connection before its gate and pragmas and again once all three are open. The
+  // periodic backup Worker later writes only to this same file (lifecycle/backup-job.ts).
+  let source: SourceLocation | null = null;
   try {
+    const admitted = host?.admittedSource;
+    const before = sourceLocation(dbPath);
+    let opened: SourceLocation | null = null;
+    const bound = (stage: string): void => {
+      const now = sourceLocation(dbPath);
+      const reference = opened ?? before;
+      const problem = !now || (reference && !sameSourceLocation(reference, now))
+        ? `${dbPath} was moved or replaced while it was opened`
+        : admitted?.source ? sourceProblem(admitted.source, now)
+          : admitted && now.resolved !== admitted.resolved
+            ? `${stateDir} now leads to ${now.resolved}, not to ${admitted.resolved} where SAMS admitted it` : null;
+      if (problem) {
+        throw new SAMSError('SOURCE_MOVED', `SAMS did not open ${dbPath} ${stage}: it is not the database SAMS admitted for `
+          + `this project (${problem}). Nothing was written to it. Restart OpenCode once .state is where it belongs.`);
+      }
+      opened = now;
+      source = now;
+    };
     const candidate = openDatabaseUnconfigured(dbPath);
     try {
+      bound('for writing');
       assertNoUnbackedUpgrade(candidate, dbPath);
       applyConnectionPragmas(candidate);
     } catch (err) {
@@ -376,6 +401,10 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     db = track(candidate);
     readDb = track(openReadonly(dbPath));
     internalDb = track(openInternal(dbPath));
+    try { bound('with all its connections'); } catch (err) {
+      samsDebug.error('plugin', 'Database refused', { error: (err as Error).message, code: 'SOURCE_MOVED', dbPath });
+      throw err;
+    }
     samsDebug.info('plugin', 'Database connections opened');
   } catch (err) {
     samsDebug.error('plugin', 'Failed to open databases', { error: err instanceof Error ? err.message : String(err), dbPath });
@@ -846,6 +875,9 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     backupOwner: instanceOwner,
     backgroundSignal: backgroundAbort.signal,
     backupLifetime: host?.backupLifetime,
+    // Release item D, round 10 (review R9-01): the file this project's connections are on; the periodic backup
+    // Worker writes to, copies and records only that file.
+    source,
     // CP-stm-094 A8: the current work-blocking federation fault, recomputed (with a live binding
     // recheck) at each delivery opportunity, so a self-recovered condition is never reported.
     federationFault: () => {
