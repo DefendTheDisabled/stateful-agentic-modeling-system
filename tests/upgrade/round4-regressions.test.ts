@@ -39,6 +39,10 @@
  * on round 10, each control on both. Direct calls of the sequence and the Worker body pass a source binding
  * (`bindSource`), which older members ignore.
  *
+ * Round 11 adds the round-10 review's witnesses (`2026-11-21T04-40_review_sams-release-d-round10.md`; source
+ * `audit-release-d-round10.test.ts`, lines 229, 268 and 295) and the journal-removal SHOULD: each regression fails on
+ * the round-10 member (f602d590) and passes on round 11, each control on both.
+ *
  * Author: Partner-Opus 2026-11-20 (ses_e0390f4a9ffe), SAMS release item D round 5; round 6 2026-11-21.
  */
 import { expect, spyOn, test } from 'bun:test';
@@ -59,6 +63,7 @@ import { runBackupJob } from '../../src/lifecycle/backup-job.js';
 import { premigrationBackupConfig } from '../../src/lifecycle/premigration-backup.js';
 import { upgradeWithBackup } from '../../src/lifecycle/premigration-upgrade.js';
 import { initializePlugin, shutdownPlugin } from '../../src/plugin/index.js';
+import { checkBeforePublication } from '../../scripts/restore-steps.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { fakeHost } from '../host/v2/fake-host.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
@@ -1167,15 +1172,15 @@ test('R9-01 regression (periodic Worker): the Worker copies and writes only the 
   } finally { point(physical); rmdirSync(p.stateDir); }
 }, 30_000);
 
-/** A restore of `name` for `p` that runs `during` (script text) when it prints its restore plan. */
-function restoreDuring(p: Project, name: string, during: string) {
+/** A restore of `name` for `p` that runs `during` (script text) when it prints `boundary` (its restore plan). */
+function restoreDuring(p: Project, name: string, during: string, boundary = 'Restore plan:') {
   const wrapper = join(p.root, `restore-during-${Math.random().toString(36).slice(2)}.ts`);
   writeFileSync(wrapper, `
     const fs = require('node:fs');
     const original = console.log.bind(console);
     let reached = false;
     console.log = (...args) => {
-      if (!reached && String(args[0]).includes('Restore plan:')) { reached = true; ${during} }
+      if (!reached && String(args[0]).includes(${JSON.stringify(boundary)})) { reached = true; ${during} }
       original(...args);
     };
     await import(${JSON.stringify(pathToFileURL(restoreScript).href)});`);
@@ -1248,3 +1253,132 @@ test('R9-03 regression: a readable replacement without a project_meta table is n
     reservationLeft: existsSync(p.path + '.restore'),
   }).toEqual({ offered: false, verified: false, installed: false, marker: 'value-b', unchanged: true, reservationLeft: false });
 }, 30_000);
+
+// ─── Round 11: the round-10 review's witnesses ─────────────
+
+/** v2 setup for `p` with `move` run once, just after the first `PRAGMA optimize` on a `sams.db` (the primary's last). */
+async function startMovingAtOptimize(p: Project, move: (() => void) | null) {
+  const host = fakeHost(p.directory);
+  const original = Database.prototype.exec;
+  let moved = false, walAfterMove = 0, opened = false;
+  const spy = spyOn(Database.prototype, 'exec').mockImplementation(function (this: Database, statement: string, ...rest: unknown[]) {
+    if (moved && statement === 'PRAGMA journal_mode = WAL') walAfterMove++;
+    const result = (original as (...args: unknown[]) => ReturnType<typeof original>).call(this, statement, ...rest);
+    if (move && !moved && statement === 'PRAGMA optimize = 0x10002' && basename(this.filename) === 'sams.db') { move(); moved = true; }
+    return result;
+  } as typeof original);
+  try {
+    const cleanup = await setup(host, { environment: p.environment, embeddingProvider: null, observe() { opened = true; } });
+    await cleanup();
+  } finally { spy.mockRestore(); }
+  const refusal = host.rpcEvents.find(event => event.selector === 'disabled:backup_failed')?.setupAction ?? '';
+  return { moved, walAfterMove, opened, refusal };
+}
+
+test('R10-01 regression: no startup connection runs a write-capable pragma on a database .state was re-pointed to while SAMS opened', async () => {
+  const { p, q, physical, point } = aliasedState('r11-aux');
+  await upgraded(p);
+  sql(q.path, 'PRAGMA journal_mode=DELETE');
+  const qBytes = digest(q.path);
+  try {
+    const started = await startMovingAtOptimize(p, () => point(q.stateDir));
+    expect(started.moved).toBe(true);
+    const other = { mode: row<{ journal_mode: string }>(q.path, 'PRAGMA journal_mode').journal_mode, stamp: version(q.path),
+      marker: entry(q.path), unchanged: digest(q.path) === qBytes, gitignore: existsSync(join(q.stateDir, '.gitignore')) };
+    expect({ opened: started.opened, refused: started.refusal.includes('with all its connections'), walAfterMove: started.walAfterMove, other })
+      .toEqual({ opened: false, refused: true, walAfterMove: 0, other: { mode: 'delete', stamp: 22, marker: 'value-b', unchanged: true, gitignore: false } });
+  } finally { point(physical); rmdirSync(p.stateDir); }
+}, 30_000);
+
+test('R10-01 control: the same start with .state left in place opens all its connections; the other project is untouched on both builds', async () => {
+  const { p, q, physical } = aliasedState('r11-aux-control');
+  await upgraded(p);
+  sql(q.path, 'PRAGMA journal_mode=DELETE');
+  const qBytes = digest(q.path);
+  try {
+    const started = await startMovingAtOptimize(p, null);
+    expect({ opened: started.opened, mode: row<{ journal_mode: string }>(q.path, 'PRAGMA journal_mode').journal_mode,
+      unchanged: digest(q.path) === qBytes, own: existsSync(join(physical, '.gitignore')) })
+      .toEqual({ opened: true, mode: 'delete', unchanged: true, own: true });
+  } finally { rmdirSync(p.stateDir); }
+}, 30_000);
+
+/** An upgraded project whose `.state/backups` is a junction to its own `original-backups`, and a second project. */
+async function aliasedUndoFolder(label: string) {
+  const p = project(label), q = project(`${label}-other`, 'b');
+  const physical = join(p.directory, 'original-backups');
+  renameSync(p.backups, physical);
+  symlinkSync(physical, p.backups, 'junction');
+  const own = await upgraded(p);
+  expect(restoreCli(p, '--verify', basename(own.path)).exit).toBe(0);
+  return { p, q, physical, own, qFiles: readdirSync(q.backups), qBytes: digest(q.path) };
+}
+
+test('R10-02 regression: a restore writes its undo copy in the backup folder it chose, not where a re-pointed junction leads', async () => {
+  const { p, q, physical, own, qFiles, qBytes } = await aliasedUndoFolder('r11-undo');
+  try {
+    const r = restoreDuring(p, basename(own.path), `
+      fs.rmdirSync(${JSON.stringify(p.backups)});
+      fs.symlinkSync(${JSON.stringify(q.backups)}, ${JSON.stringify(p.backups)}, 'junction');
+      original('backup folder re-pointed');`, 'Step 2:');
+    expect(r.out).toContain('backup folder re-pointed');
+    const undo = readdirSync(physical).filter(name => name.startsWith('sams-pre-restore-'));
+    expect({ exit: r.exit, installed: entry(p.path), stamp: version(p.path), addedInOther: readdirSync(q.backups).filter(name => !qFiles.includes(name)),
+      other: digest(q.path) === qBytes, undo: undo.length, undoHolds: undo.length === 1 ? entry(join(physical, undo[0]!)) : null })
+      .toEqual({ exit: 0, installed: 'value-a', stamp: 22, addedInOther: [], other: true, undo: 1, undoHolds: 'value-a' });
+  } finally { rmdirSync(p.backups); }
+}, 60_000);
+
+test('R10-02 control: with the junction left in place, the restore writes its undo copy in the same folder on both builds', async () => {
+  const { p, q, physical, own, qFiles } = await aliasedUndoFolder('r11-undo-control');
+  try {
+    const r = restoreCli(p, '--backup', basename(own.path));
+    expect({ exit: r.exit, installed: entry(p.path), undo: readdirSync(physical).filter(name => name.startsWith('sams-pre-restore-')).length,
+      addedInOther: readdirSync(q.backups).filter(name => !qFiles.includes(name)) })
+      .toEqual({ exit: 0, installed: 'value-a', undo: 1, addedInOther: [] });
+  } finally { rmdirSync(p.backups); }
+}, 60_000);
+
+/** An upgraded project (backups in a configured folder) whose `.state` is a junction, and another with a leftover reservation. */
+async function stagedNeighbour(label: string) {
+  const { p, q, physical, point } = aliasedState(label);
+  const own = await upgraded(p, { config: { ...rawConfig(), backupPath: join(p.directory, 'configured') } });
+  const qStage = q.path + '.restore';
+  mkdirSync(qStage);
+  writeFileSync(join(qStage, 'keep.txt'), 'material from an interrupted restore of the other project');
+  return { p, q, physical, point, own, qStage, liveA: digest(join(physical, 'sams.db')), liveB: digest(q.path) };
+}
+
+test('R10-03 regression: after .state is re-pointed, a restore stages nothing in the other project\'s leftover reservation', async () => {
+  const { p, q, physical, point, own, qStage, liveA, liveB } = await stagedNeighbour('r11-stage');
+  try {
+    const r = restoreDuring(p, basename(own.path), `
+      fs.rmdirSync(${JSON.stringify(p.stateDir)});
+      fs.symlinkSync(${JSON.stringify(q.stateDir)}, ${JSON.stringify(p.stateDir)}, 'junction');
+      original('state re-pointed');`);
+    expect(r.out).toContain('state re-pointed');
+    expect({ exit: r.exit, written: readdirSync(qStage).filter(name => name !== 'keep.txt'), a: digest(join(physical, 'sams.db')) === liveA,
+      b: digest(q.path) === liveB, ownLeft: existsSync(join(physical, 'sams.db.restore')) })
+      .toEqual({ exit: 1, written: [], a: true, b: true, ownLeft: false });
+  } finally { point(physical); rmdirSync(p.stateDir); }
+}, 60_000);
+
+test('R10-03 control: with .state left in place, the same restore installs its backup and leaves the other reservation alone on both builds', async () => {
+  const { p, physical, own, qStage } = await stagedNeighbour('r11-stage-control');
+  try {
+    const r = restoreCli(p, '--backup', basename(own.path));
+    expect({ exit: r.exit, installed: entry(join(physical, 'sams.db')), stamp: version(join(physical, 'sams.db')), other: readdirSync(qStage) })
+      .toEqual({ exit: 0, installed: 'value-a', stamp: 22, other: ['keep.txt'] });
+  } finally { rmdirSync(p.stateDir); }
+}, 60_000);
+
+test('R10 SHOULD regression: an inactive journal is removed only after the reservation is confirmed just before', () => {
+  const root = createIsolatedTestDir('r11-journal-');
+  const db = join(root, 'sams.db');
+  writeFileSync(db, s22);
+  writeFileSync(db + '-journal', Buffer.alloc(16)); // inactive: its first 8 bytes are zero
+  const refused = checkBeforePublication(db, () => 'the reservation is no longer this restore\'s');
+  expect({ ok: refused.ok, kept: existsSync(db + '-journal') }).toEqual({ ok: false, kept: true });
+  // Confusable control: the same check confirmed removes the inactive journal (both builds, the old one ignoring it).
+  expect({ ok: checkBeforePublication(db, () => null).ok, kept: existsSync(db + '-journal') }).toEqual({ ok: true, kept: false });
+});
