@@ -29,13 +29,17 @@ import type { PluginOptionName } from './rpc.js';
 import { sessionDatabase } from './session-db.js';
 import { createSessionIndexer, indexStatus } from './session-index.js';
 import type { SessionIndexRunner } from '../../session/session-index-run.js';
-import { dirname } from 'node:path';
-import { backupBeforeMigration, premigrationBackupConfig, premigrationBackupDir,
-  premigrationRefusal, prunePremigrationBackups, receiptFor } from '../../lifecycle/premigration-backup.js';
-import { grantMigration, storedMigrationPlan, type MigrationPlan } from '../../core/migration-gate.js';
+import { backupAndUpgrade, premigrationBackupConfig, premigrationBackupDir, premigrationRefusal,
+  upgradeFailedRefusal, upgradeRefusedRefusal, upgradeSettled } from '../../lifecycle/premigration-backup.js';
+import { isSqliteBusy } from '../../core/short-busy.js';
+import { MIGRATION_GATE_REFUSALS, readStoredPlan, type MigrationPlan } from '../../core/migration-gate.js';
+import { admittedBackupDestination, resolveBackupDir, type AdmittedBackupDestination } from '../../lifecycle/backup.js';
 
-/** The migration gate's refusals (core/migration-gate.ts): shown as SAMS's warning for the project, not a crash. */
-const MIGRATION_GATE_REFUSALS = new Set(['UNSTAMPED_SAMS_DATABASE', 'MIGRATION_NOT_BACKED_UP']);
+/** Release item D (round 5): the database was locked by another process (its upgrade, or a program holding it). */
+function databaseBusyMessage(dbPath: string): string {
+  return `SAMS could not read ${dbPath}: another program has it locked (another OpenCode upgrading it, or a program `
+    + 'holding it open). Nothing was changed. Close that program, or wait for the other OpenCode to finish, then restart OpenCode.';
+}
 
 export interface SetupOptions {
   environment?: NodeJS.ProcessEnv;
@@ -103,57 +107,91 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     // The debug setting is known now; the pre-migration backup's record below needs it before initializePlugin.
     sink = debugSink(paths.config, host.resolvedConfig.debug || host.resolvedConfig.debug_verbose);
     const projectDb = join(paths.project, '.state', 'sams.db');
+    const backupConfig = premigrationBackupConfig(host.resolvedConfig.backup_path);
+    // Release item D (round 5): a backup-and-upgrade of this database already running in this process (another
+    // activation of the same project) holds the file's exclusive lock; wait for it, then read the upgraded database.
+    await Promise.race([upgradeSettled(projectDb), new Promise<void>(resolve => {
+      if (activation.abort.signal.aborted) resolve(); else activation.abort.signal.addEventListener('abort', () => resolve(), { once: true });
+    })]);
+    if (activation.abort.signal.aborted) return activation.cleanup;
     let plan: MigrationPlan | null;
+    let destination: AdmittedBackupDestination | null = null;
     try {
       // Release item M: SAMS writes .state/.gitignore beside the database, so the folder itself is admitted first.
       // Here rather than in admitStoredSchemas, whose source the rollback packets pin.
       if (roots.contained) admitStorage(join(paths.project, '.state'));
       admitStoredSchemas(paths.project, host.resolvedConfig, paths.environment, roots.contained ? admitStorage : undefined);
       // Release item D: what this start's migration would do, read once on a short read-only connection after
-      // admission. A database with tables but no stamps is refused here, before any backup or change (review round 3).
-      plan = storedMigrationPlan(projectDb);
+      // admission and judged against the whole manifest (core/migration-gate.ts). A database with tables but no
+      // stamps, or with stamps this build does not define or a skipped slot, is refused here, before any backup or
+      // change.
+      const stored = readStoredPlan(projectDb);
+      plan = stored?.plan ?? null;
+      if (stored?.plan.kind === 'upgrade') {
+        // Release item D (round 5, review R4-04): the folder the pre-migration backup actually goes to (the project's
+        // .state/backups, or its own subfolder under a configured backup_path; junctions followed) passes the same
+        // storage admission before anything is created there. The Worker writes, publishes and prunes only while it
+        // still resolves to the place admitted here (lifecycle/backup.ts AdmittedBackupDestination).
+        const dir = resolveBackupDir(backupConfig, paths.project, stored.projectUuid);
+        if (roots.contained) admitStorage(dir);
+        destination = admittedBackupDestination(dir);
+      }
     } catch (error) {
+      if (isSqliteBusy(error)) {
+        // Another process is upgrading it, or holds it exclusively: nothing here changed it.
+        outage.refuseUnbackedMigration(databaseBusyMessage(projectDb));
+        return activation.cleanup;
+      }
       if (!(error instanceof SAMSError)) throw error;
       if (error.code === 'NEWER_SAMS_DATABASE') outage.refuseNewerDatabase();
       else if (error.code === 'OUTSIDE_PROJECT_ROOTS') { outage.disable('disabled:outside_project_roots'); logOff('storageOutside', SAMS_OFF_LOG.storageOutside(paths.project)); }
       else if (error.code === 'UNSAFE_PROJECT_LOCATION') { outage.disable('disabled:unsafe_project_location'); logOff('storageUnsafe', SAMS_OFF_LOG.storageUnsafe(paths.project)); }
-      else if (error.code === 'UNSTAMPED_SAMS_DATABASE') outage.refuseUnbackedMigration(error.message);
+      else if (MIGRATION_GATE_REFUSALS.has(error.code)) outage.refuseUnbackedMigration(error.message);
       else throw error;
       // Keep only the warning carrier alive for late/reconnecting TUI clients.
       // No initializer, provider, tools, work handlers or project writes run.
       return activation.cleanup;
     }
-    // Release item D: before initializePlugin migrates an existing database, back it up in the backup Worker and
-    // wait; the copy never runs on this thread. An ordinary start, with nothing to migrate, does no further work
-    // here. A backup that cannot be made leaves SAMS off in this project, with the cause and remedy in a warning, as
-    // a database from a newer SAMS does. Shared outage warnings reach this Location only once SAMS will serve it
-    // (admit, after the backup).
+    // Release item D (round 5): an existing database below this build's schema is backed up and upgraded in one step,
+    // in the backup Worker, on one connection under SQLite's exclusive lock (lifecycle/premigration-upgrade.ts); this
+    // thread only waits. An ordinary start, with nothing to migrate, does no further work here. If the backup cannot
+    // be made, or the database cannot be locked, nothing is migrated and SAMS stays off in this project with the cause
+    // and remedy in a warning, as a database from a newer SAMS does. Shared outage warnings reach this Location only
+    // once SAMS will serve it (admit, after the upgrade).
     const migration = plan?.kind === 'upgrade' ? plan.step : null;
-    let backupFolder: string | undefined, backupPath: string | undefined, releaseReceipt: (() => void) | undefined;
     if (migration) {
-      const backupConfig = premigrationBackupConfig(host.resolvedConfig.backup_path);
-      const backup = await backupBeforeMigration({ dbPath: projectDb, projectRoot: paths.project, step: migration,
-        config: backupConfig, owner: activation.owner, signal: activation.abort.signal, lifetime: host.backupLifetime });
-      if (!backup.ok) {
+      const outcome = await backupAndUpgrade({ dbPath: projectDb, projectRoot: paths.project, step: migration,
+        config: backupConfig, destination, owner: activation.owner, signal: activation.abort.signal,
+        lifetime: host.backupLifetime });
+      if (!outcome.ok) {
         if (activation.abort.signal.aborted) return activation.cleanup;
-        // Name the file whose "backup_path" this start reads (review R2-10): the home's own when SAMS is limited to
-        // project roots (config.ts reads only that one then), the project's otherwise.
-        const setting = roots.contained
-          ? { file: join(hostXdgDir('config', paths.environment), 'opencode', 'sams.json'), insideRoots: true }
-          : { file: join(paths.project, 'sams.json'), insideRoots: false };
-        const refusal = await premigrationRefusal(projectDb, migration, premigrationBackupDir(backupConfig, paths.project),
-          backup.reason, setting);
-        sink('premigration-backup-failed', { message: refusal.message, ...migration });
+        if (outcome.kind === 'refused' && outcome.code === 'NEWER_SAMS_DATABASE') {
+          // A newer database put at the path after the plan read: the typed newer-database warning.
+          outage.refuseNewerDatabase();
+          return activation.cleanup;
+        }
+        let refusal: SAMSError;
+        if (outcome.kind === 'migration_failed') {
+          refusal = upgradeFailedRefusal(projectDb, outcome.step ?? migration, outcome.backupPath ?? '(see the backup folder)', outcome.reason);
+        } else if (outcome.kind === 'refused') {
+          refusal = upgradeRefusedRefusal(projectDb, migration, outcome.reason);
+        } else {
+          // Name the file whose "backup_path" this start reads (review R2-10): the home's own when SAMS is limited to
+          // project roots (config.ts reads only that one then), the project's otherwise.
+          const setting = roots.contained
+            ? { file: join(hostXdgDir('config', paths.environment), 'opencode', 'sams.json'), insideRoots: true }
+            : { file: join(paths.project, 'sams.json'), insideRoots: false };
+          refusal = await premigrationRefusal(projectDb, outcome.step ?? migration,
+            premigrationBackupDir(backupConfig, paths.project), outcome.reason, setting);
+        }
+        sink('premigration-backup-failed', { message: refusal.message, kind: outcome.kind, ...migration });
         outage.refuseUnbackedMigration(refusal.message);
         return activation.cleanup;
       }
-      backupFolder = dirname(backup.path);
-      backupPath = backup.path;
-      // The receipt the migration gate checks on the connection that migrates (core/migration-gate.ts); it ends with
-      // the migration, or with this activation.
-      releaseReceipt = grantMigration(receiptFor({ dbPath: projectDb, step: migration }, backup));
-      activation.register(() => releaseReceipt?.());
-      sink('premigration-backup', { path: backup.path, sizeBytes: backup.sizeBytes, ...migration });
+      if (outcome.upgraded) {
+        sink('premigration-backup', { path: outcome.path, sizeBytes: outcome.sizeBytes, sha256: outcome.sha256,
+          ...outcome.step, applied: outcome.applied, version: outcome.version });
+      }
     }
     outage.admit();
     await registerTemplates(context, activation, pluginOptions.stateManager, host.resolvedConfig.state_manager_definition);
@@ -173,9 +211,10 @@ export async function setup(context: Context, options: SetupOptions = {}) {
           ignored: `Ignored in this OpenCode home: ${ignoredKeys.join(', ')} (set only by the home's SAMS configuration).` } : {}),
         observation: 'SAMS reads sams.json on OpenCode v2 without writing it. Missing keys take defaults or higher-priority layers; invalid present values are not diagnosed here.' },
     };
-    // Release item D (review round 3): initializePlugin passes the migration gate on the connection it migrates,
-    // before its first change, on every start: a database replaced at the path, or one that arrived there after
-    // admission found none or found it current, is refused there with its cause, as a failed backup is.
+    // Release item D (round 5): initializePlugin classifies the file on the connection it writes through, before any
+    // write-affecting pragma (core/migration-gate.ts), on every start. A database put at the path after the plan read
+    // or the upgrade (an older one, which only the backup-and-upgrade step upgrades; a newer or foreign one; one
+    // without stamps) is refused there unchanged, with its cause, as a failed backup is.
     let state: ReturnType<typeof initializePlugin>;
     try {
       state = initializePlugin({ projectPath: paths.project, environment: paths.environment,
@@ -184,16 +223,18 @@ export async function setup(context: Context, options: SetupOptions = {}) {
           ? 'entered:broker_may_recover' : 'cleared:broker_may_recover']),
         acquireConfiguredRoster: () => acquireConfiguredRoster(context, 2000, activation.abort.signal) });
     } catch (error) {
+      if (isSqliteBusy(error)) {
+        sink('migration-refused', { message: String(error), code: 'SQLITE_BUSY' });
+        outage.refuseUnbackedMigration(databaseBusyMessage(projectDb));
+        return activation.cleanup;
+      }
       if (!(error instanceof SAMSError) || !MIGRATION_GATE_REFUSALS.has(error.code)) throw error;
       sink('migration-refused', { message: error.message, code: error.code });
-      outage.refuseUnbackedMigration(error.message);
+      if (error.code === 'NEWER_SAMS_DATABASE') outage.refuseNewerDatabase();
+      else outage.refuseUnbackedMigration(error.message);
       return activation.cleanup;
     }
     activation.own(`runtime:${state.dbPath}`, () => shutdownPlugin(state));
-    // initializePlugin throws when a migration fails, so this runs only once the upgrade has completed. The receipt
-    // ends here. Asynchronous file operations, not awaited: setup does not wait for old copies to go.
-    releaseReceipt?.();
-    if (backupFolder) void prunePremigrationBackups(backupFolder, undefined, backupPath);
     const indexer=createSessionIndexer(state,activation,()=>bulk.get()); Object.assign(nativeRunner!,indexer);
     if (roots.contained) for (const db of [state.db, state.readDb, state.internalDb, state.federationDb, state.federationReadDb]) {
       if (db) bindDatabaseAdmission(db, admitStorage);

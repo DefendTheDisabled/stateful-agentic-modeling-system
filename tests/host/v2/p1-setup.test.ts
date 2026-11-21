@@ -51,7 +51,8 @@ test('P1-T1/T8/T10: async setup resolves to Cleanup; synchronous memoized shutdo
 test('P1-T2: health validation failure unwinds every acquired handle', () => {
   const f = fixture('cp107-health-unwind');
   const acquired: import('bun:sqlite').Database[] = [];
-  const spies = (['openDatabase', 'openReadonly', 'openInternal'] as const).map(name => {
+  // Release item D, round 5: the write handle is opened unconfigured, classified, then configured.
+  const spies = (['openDatabaseUnconfigured', 'openReadonly', 'openInternal'] as const).map(name => {
     const original = connections[name];
     return spyOn(connections, name).mockImplementation((path: string) => {
       const db = original(path); acquired.push(db); return db;

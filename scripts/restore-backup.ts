@@ -33,8 +33,9 @@ import {
 } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import { mkdtempSync, rmSync } from 'node:fs';
 import * as zlib from 'node:zlib';
-import { prepareRestore, publishRestore, restoreStagingPath } from './restore-steps.js';
+import { prepareRestore, publishRestore, reserveRestoreStage, type RestoreStage } from './restore-steps.js';
 import { projectSchemaProblem, storedKind, storedStamps } from '../src/core/stamp-check.js';
 import { admitDatabase } from '../src/host/v2/admission.js';
 import { BACKUP_LOCATION_FILE, readBackupLocation, sortBackupNames } from '../src/lifecycle/backup.js';
@@ -222,10 +223,30 @@ function resolveBackupDir(projectPath: string, explicit: string | null): { dir: 
   return { dir: fallback, note: "the project's own backup folder; if SAMS was set to back up elsewhere, pass --backup-dir" };
 }
 
-/** A raw backup with a non-empty `-wal` file beside it (a `.db.br` is self-contained). */
-function hasSidecar(backupPath: string): boolean {
-  if (backupPath.endsWith('.br')) return false;
-  try { return statSync(`${backupPath}-wal`).size > 0; } catch { return false; }
+/**
+ * Why a raw backup is not a standalone file this script can check and install as it is, or null (review round 4,
+ * R4-03): a `-wal` (committed changes outside the main file) or a `-journal` (a rollback journal: without it the main
+ * file can hold an unfinished transaction's pages, which can still pass an integrity check) beside it, or a sidecar
+ * whose presence cannot be told. SAMS's own backups never have either; a `.db.br` is self-contained. `--verify` and
+ * `--backup` apply this one rule.
+ */
+function rawSourceProblem(backupPath: string): string | null {
+  if (backupPath.endsWith('.br')) return null;
+  for (const suffix of ['-wal', '-journal'] as const) {
+    try {
+      // An empty one holds nothing (opening a WAL-mode file read-only, as --verify does, can leave an empty -wal).
+      if (statSync(backupPath + suffix).size === 0) continue;
+      return `a ${suffix} file is beside it, which SAMS's own backups never have: the main file alone may lack committed `
+        + `changes${suffix === '-journal' ? ' or hold an unfinished transaction' : ''} that this script would neither check `
+        + 'nor copy. Open and close that database once with SQLite (which folds or rolls back the file beside it), or '
+        + 'choose another backup';
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        return `whether a ${suffix} file is beside it cannot be told (${(err as Error).message})`;
+      }
+    }
+  }
+  return null;
 }
 
 function resolveDbPath(projectPath: string): string {
@@ -241,9 +262,11 @@ function resolveDbPath(projectPath: string): string {
  */
 function decompressIfNeeded(filePath: string): { dbPath: string; tempFile: string | null } {
   if (filePath.endsWith('.db.br')) {
-    const tempPath = join(tmpdir(), `sams-restore-${process.pid}-${Date.now()}.db`);
-    writeFileSync(tempPath, decompressBackup(filePath));
-    return { dbPath: tempPath, tempFile: tempPath };
+    // A folder this invocation creates and alone uses (release item D, round 5), removed with what SQLite puts there.
+    const tempDir = mkdtempSync(join(tmpdir(), 'sams-verify-'));
+    const tempPath = join(tempDir, 'backup.db');
+    writeFileSync(tempPath, decompressBackup(filePath), { flag: 'wx' });
+    return { dbPath: tempPath, tempFile: tempDir };
   }
   return { dbPath: filePath, tempFile: null };
 }
@@ -343,8 +366,9 @@ function verifyBackup(backupDir: string, filename: string, federation: boolean):
   }
 
   console.log(`Verifying: ${filename}`);
-  if (hasSidecar(fullPath)) {
-    console.error('  ✗ A -wal file is beside this backup; SAMS\'s own backups never have one, and a restore refuses it');
+  const raw = rawSourceProblem(fullPath);
+  if (raw) {
+    console.error(`  ✗ Not a standalone backup: ${raw}. A restore refuses it too.`);
     return false;
   }
 
@@ -404,7 +428,7 @@ function verifyBackup(backupDir: string, filename: string, federation: boolean):
     return false;
   } finally {
     if (decompTempFile) {
-      try { unlinkSync(decompTempFile); } catch { /* ignore */ }
+      try { rmSync(decompTempFile, { recursive: true, force: true }); } catch { /* ignore */ }
     }
   }
 }
@@ -425,12 +449,11 @@ function restoreBackup(
     return false;
   }
 
-  // SAMS's backups are closed single files. One with a write-ahead log beside it may hold changes this script would
-  // not check and would not copy (review D-06).
-  if (hasSidecar(backupPath)) {
-    console.error(`Refused: ${backupPath} has a -wal file beside it, which SAMS's own backups never have; it may hold `
-      + 'changes this restore would neither check nor copy. Nothing was changed. Open and close that database once '
-      + 'with SQLite (which folds the -wal into it), or choose another backup.');
+  // SAMS's backups are closed single files. One with a write-ahead log or a rollback journal beside it may hold
+  // changes, or an unfinished transaction, this script would not check (review D-06, R4-03); --verify says the same.
+  const raw = rawSourceProblem(backupPath);
+  if (raw) {
+    console.error(`Refused: ${backupPath} is not a standalone backup: ${raw}. Nothing was changed.`);
     return false;
   }
 
@@ -442,18 +465,24 @@ function restoreBackup(
   }
   console.log('');
 
-  // Release item D (review round 3): the selected backup's exact bytes (decompressed, for a .db.br) are staged beside
-  // the live database first; that staged file is what is checked and what is installed, by one rename. Whatever
-  // happens to the selected backup meanwhile (a safety copy, another process) cannot change what is installed.
-  const sourcePath = restoreStagingPath(dbPath);
-  let installed = false;
+  // Release item D (review rounds 3 and 4): this restore first reserves its own working folder beside the live
+  // database (restore-steps.ts reserveRestoreStage), so no other restore of this database runs meanwhile, and stages
+  // the selected backup's exact bytes (decompressed, for a .db.br) there. That staged file is what is checked and
+  // what is installed, by one rename; nothing else writes or removes it. Whatever happens to the selected backup
+  // meanwhile (a safety copy, another process) cannot change what is installed.
+  let stage: RestoreStage;
+  try { stage = reserveRestoreStage(dbPath); } catch (err) {
+    console.error(`  ✗ Refused: ${(err as Error).message}`);
+    return false;
+  }
+  const sourcePath = stage.path;
 
   try {
     console.log(filename.endsWith('.db.br') ? 'Step 0: Decompressing the backup beside the database...'
       : 'Step 0: Copying the backup beside the database...');
     try {
       stageBackup(backupPath, sourcePath);
-      console.log(`  ✓ Staged as ${basename(sourcePath)}`);
+      console.log(`  ✓ Staged in ${basename(stage.dir)}`);
     } catch (err) {
       console.error(`  ✗ Could not stage the backup: ${(err as Error).message}. Nothing was changed.`);
       return false;
@@ -490,11 +519,26 @@ function restoreBackup(
     // 3-7. Gate, safety copy, fold and sidecar disposal, one rename, sidecar and integrity checks
     // (CP-stm-092 P1; restore-steps.ts).
     const prepared = prepareRestore({
-      dbPath, sourcePath, backupDir, federation: options.federation,
+      dbPath, sourcePath, stage, backupDir, federation: options.federation,
       noSafetyCopy: options.noSafetyCopy, confirmClosed: options.confirmClosed,
     });
     if (prepared === null || !publishRestore(prepared)) return false;
-    installed = true;
+
+    // A diagnostic, not the protection (that is the reserved stage above): the installed file is the kind and
+    // schema that were checked.
+    try {
+      const installedDb = new Database(dbPath, { readonly: true });
+      try {
+        const schema = schemaProblem(installedDb, dbPath, options.federation);
+        if (schema.problem) {
+          console.error(`  ✗ The installed database is not the checked backup (${schema.problem}). Restore again with every window closed.`);
+          return false;
+        }
+      } finally { installedDb.close(); }
+    } catch (err) {
+      console.error(`  ✗ Cannot check the installed database: ${(err as Error).message}`);
+      return false;
+    }
 
     // 8. Success
     console.log('\n✓ Restore complete!');
@@ -507,19 +551,16 @@ function restoreBackup(
 
     return true;
   } finally {
-    // A staged copy that was not installed is removed (an installed one was renamed into place).
-    if (!installed) {
-      try { unlinkSync(sourcePath); } catch { /* absent */ }
-    }
+    // This restore's own folder and what it put there; an installed copy was renamed into place already.
+    stage.release();
   }
 }
 
 /**
- * Write the backup's exact bytes at `staged`, create-only, and flush them: a raw backup copied, a .db.br decompressed
- * (with the 500 MB decompression guard). A staging file left by an interrupted restore is removed first.
+ * Write the backup's exact bytes at `staged` (in this restore's own folder), create-only, and flush them: a raw backup
+ * copied, a .db.br decompressed (with the 500 MB decompression guard).
  */
 function stageBackup(backupPath: string, staged: string): void {
-  try { unlinkSync(staged); } catch (err) { if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err; }
   if (backupPath.endsWith('.db.br')) {
     const bytes = decompressBackup(backupPath);
     const fd = openSync(staged, 'wx');

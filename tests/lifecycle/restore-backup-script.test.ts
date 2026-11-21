@@ -105,7 +105,7 @@ describe('restore-backup.ts on a compressed backup made by performBackup', () =>
     expect(result.err).not.toContain('Restore failed');
     // Release item D, review round 3: decompressed straight to the staged file that is checked and installed.
     expect(result.out).toContain('Step 0: Decompressing the backup beside the database');
-    expect(result.out).toContain('✓ Staged as sams.db.restore-tmp');
+    expect(result.out).toContain('✓ Staged in sams.db.restore');
     expect(result.out).toContain('✓ Restored database integrity verified');
     expect(result.out).toContain('✓ Restore complete!');
     expect(result.code).toBe(0);
@@ -131,7 +131,7 @@ describe('restore-backup.ts on a compressed backup made by performBackup', () =>
     } finally {
       safetyDb.close();
     }
-    expect(readdirSync(join(projectDir, '.state')).filter(name => name.endsWith('.restore-tmp'))).toEqual([]);
+    expect(readdirSync(join(projectDir, '.state')).filter(name => name.endsWith('.restore'))).toEqual([]);
     expect(restoreTempFiles()).toEqual(before);
   });
 });
@@ -212,7 +212,7 @@ function holder(cwd = projectDir): Holder {
 const output = (r: { out: string; err: string }) => r.out + r.err;
 const safetyCopies = (dir = join(projectDir, '.state', 'backups')) =>
   readdirSync(dir).filter(name => name.startsWith('sams-pre-restore-') && name.endsWith('.db'));
-const leftovers = () => readdirSync(join(projectDir, '.state')).filter(name => name.endsWith('.restore-tmp'));
+const leftovers = () => readdirSync(join(projectDir, '.state')).filter(name => name.endsWith('.restore'));
 const sidecarsBeside = (path: string) => ['-wal', '-shm', '-journal'].filter(suffix => existsSync(path + suffix));
 
 describe('CP-stm-092 P1: restore-backup.ts refuses while a window holds the database', () => {

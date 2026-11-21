@@ -9,15 +9,16 @@ import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { brotliDecompressSync } from 'node:zlib';
+import { createHash } from 'node:crypto';
 import { getMigrationManifest, initializeProjectDatabase } from '../../src/core/migrations.js';
-import { grantMigration, migrationPlan, storedMigrationPlan } from '../../src/core/migration-gate.js';
+import { migrationPlan, storedMigrationPlan } from '../../src/core/migration-gate.js';
 import { openTargetDb } from '../../src/core/federation.js';
 import { admitDatabase } from '../../src/host/v2/admission.js';
 import { attachOutageRoute } from '../../src/host/v2/outage.js';
 import type { Outage } from '../../src/host/v2/rpc.js';
-import { enforceRotation, performBackup, readBackupLocation, setFreeSpaceProbeForTests } from '../../src/lifecycle/backup.js';
+import { admittedBackupDestination, enforceRotation, performBackup, readBackupLocation, setFreeSpaceProbeForTests } from '../../src/lifecycle/backup.js';
 import type { BackupWorkerLike } from '../../src/lifecycle/backup-launcher.js';
-import { backupBeforeMigration, premigrationBackupConfig, prunePremigrationBackups }
+import { backupAndUpgrade, premigrationBackupConfig, prunePremigrationBackups, upgradeSettled }
   from '../../src/lifecycle/premigration-backup.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
@@ -82,7 +83,9 @@ describe('performBackup with the premigration option', () => {
     expect(copy.query("SELECT content FROM state_entries WHERE entry_id = 'item-d:1'").get()).toEqual({ content: 'A made-up entry.' });
 
     const meta = (key: string) => (db.query('SELECT value FROM project_meta WHERE key = ?').get(key) as { value: string } | null)?.value ?? null;
-    expect(JSON.parse(meta('last_premigration_backup')!)).toMatchObject({ path: result!.path, from_version: 22, to_version: tip });
+    expect(JSON.parse(meta('last_premigration_backup')!)).toMatchObject({ path: result!.path, from_version: 22, to_version: tip,
+      sha256: createHash('sha256').update(readFileSync(result!.path)).digest('hex') });
+    expect(result!.sha256).toBe(createHash('sha256').update(readFileSync(result!.path)).digest('hex'));
     expect(meta('last_backup_at')).toBeNull();
     expect(meta('last_backup_change_counter')).toBe('4');
     // No rotation by this backup; the periodic rotation never removes it.
@@ -154,22 +157,27 @@ describe('a database with content but no stamps is neither new nor upgraded (rev
   });
 });
 
-describe('backupBeforeMigration', () => {
+describe('backupAndUpgrade (the queue in front of the backup-and-upgrade sequence)', () => {
   /** A Worker stand-in that finishes only when the test says so. */
   function controlledWorkers() {
-    const started: Array<{ input: any; finish(): void }> = [];
+    const started: Array<{ input: any; finish(): void; terminated: number }> = [];
     const factory = (): BackupWorkerLike => {
+      let job: { input: any; finish(): void; terminated: number } | undefined;
       const listeners: Record<string, Array<(event: any) => void>> = {};
       return {
         addEventListener(type, listener) { (listeners[type] ??= []).push(listener); },
         postMessage(input: any) {
-          started.push({ input, finish() {
+          job = { input, terminated: 0, finish() {
+            const path = `${input.project.dbPath}.backup`;
             for (const listener of listeners.message ?? []) listener({ data: { jobId: input.jobId, ok: true,
-              project: { status: 'created', path: `${input.project.dbPath}.backup`, sizeBytes: 1 } } });
+              project: { status: 'created', path, sizeBytes: 1 },
+              upgrade: { status: 'upgraded', step: input.project.premigration, backup: { path, sizeBytes: 1, sha256: 'ab' },
+                applied: [tip], version: tip, foreignKeys: true, pruned: [] } } });
             for (const listener of listeners.close ?? []) listener({});
-          } });
+          } };
+          started.push(job);
         },
-        terminate() {}, unref() {},
+        terminate() { if (job) job.terminated++; }, unref() {},
       };
     };
     return { started, factory };
@@ -183,15 +191,16 @@ describe('backupBeforeMigration', () => {
     const { started, factory } = controlledWorkers();
     const root = createIsolatedTestDir('pmb-queue');
     const a = join(root, 'a', '.state', 'sams.db'), b = join(root, 'b', '.state', 'sams.db');
-    const first = backupBeforeMigration(request(a, factory));
-    const joined = backupBeforeMigration(request(a, factory));
-    const second = backupBeforeMigration(request(b, factory));
+    const first = backupAndUpgrade(request(a, factory));
+    const joined = backupAndUpgrade(request(a, factory));
+    const second = backupAndUpgrade(request(b, factory));
     expect(joined).toBe(first);
     await tick();
     expect(started.map(job => job.input.project.dbPath)).toEqual([a]); // b waits its turn
     expect(started[0]!.input.project.premigration).toEqual({ fromVersion: 22, toVersion: tip });
     started[0]!.finish();
-    expect(await first).toEqual({ ok: true, path: `${a}.backup`, sizeBytes: 1 });
+    expect(await first).toEqual({ ok: true, upgraded: true, path: `${a}.backup`, sizeBytes: 1, sha256: 'ab',
+      step: { fromVersion: 22, toVersion: tip }, applied: [tip], version: tip });
     await tick();
     expect(started.map(job => job.input.project.dbPath)).toEqual([a, b]);
     started[1]!.finish();
@@ -201,9 +210,9 @@ describe('backupBeforeMigration', () => {
   test('a disposal while waiting ends the request without starting a job', async () => {
     const { started, factory } = controlledWorkers();
     const root = createIsolatedTestDir('pmb-dispose');
-    const first = backupBeforeMigration(request(join(root, 'a', '.state', 'sams.db'), factory));
+    const first = backupAndUpgrade(request(join(root, 'a', '.state', 'sams.db'), factory));
     const abort = new AbortController();
-    const waiting = backupBeforeMigration({ ...request(join(root, 'b', '.state', 'sams.db'), factory), signal: abort.signal });
+    const waiting = backupAndUpgrade({ ...request(join(root, 'b', '.state', 'sams.db'), factory), signal: abort.signal });
     abort.abort();
     await tick();
     started[0]!.finish();
@@ -217,26 +226,26 @@ describe('backupBeforeMigration', () => {
     const root = createIsolatedTestDir('pmb-leader-gone');
     const a = join(root, 'a', '.state', 'sams.db');
     const leaderAbort = new AbortController();
-    const leader = backupBeforeMigration({ ...request(a, factory), signal: leaderAbort.signal });
-    const joiner = backupBeforeMigration({ ...request(a, factory), signal: new AbortController().signal });
+    const leader = backupAndUpgrade({ ...request(a, factory), signal: leaderAbort.signal });
+    const joiner = backupAndUpgrade({ ...request(a, factory), signal: new AbortController().signal });
     await tick();
     expect(started).toHaveLength(1);
     leaderAbort.abort();
     expect(await leader).toMatchObject({ ok: false, reason: expect.stringContaining('shutting down') });
     started[0]!.finish();
-    expect(await joiner).toEqual({ ok: true, path: `${a}.backup`, sizeBytes: 1 });
+    expect(await joiner).toMatchObject({ ok: true, upgraded: true, path: `${a}.backup` });
   });
 
   test('a caller arriving after every earlier caller left gets a job of its own, not the cancelled one (review R2-08)', async () => {
     const { started, factory } = controlledWorkers();
     const root = createIsolatedTestDir('pmb-rejoin');
-    const blocker = backupBeforeMigration(request(join(root, 'first', '.state', 'sams.db'), factory));
+    const blocker = backupAndUpgrade(request(join(root, 'first', '.state', 'sams.db'), factory));
     const a = join(root, 'a', '.state', 'sams.db');
     const gone = new AbortController();
-    const cancelled = backupBeforeMigration({ ...request(a, factory), signal: gone.signal });
+    const cancelled = backupAndUpgrade({ ...request(a, factory), signal: gone.signal });
     gone.abort();
     expect(await cancelled).toMatchObject({ ok: false, reason: expect.stringContaining('shutting down') });
-    const later = backupBeforeMigration(request(a, factory));
+    const later = backupAndUpgrade(request(a, factory));
     await tick();
     started[0]!.finish();
     await blocker;
@@ -250,8 +259,8 @@ describe('backupBeforeMigration', () => {
   test('a request for another step of the same database queues its own job, not the first one (review round 3)', async () => {
     const { started, factory } = controlledWorkers();
     const a = join(createIsolatedTestDir('pmb-step-key'), 'a', '.state', 'sams.db');
-    const from22 = backupBeforeMigration(request(a, factory));
-    const from21 = backupBeforeMigration({ ...request(a, factory), step: { fromVersion: 21, toVersion: tip } });
+    const from22 = backupAndUpgrade(request(a, factory));
+    const from21 = backupAndUpgrade({ ...request(a, factory), step: { fromVersion: 21, toVersion: tip } });
     expect(from21).not.toBe(from22);
     await tick();
     started[0]!.finish();
@@ -262,9 +271,26 @@ describe('backupBeforeMigration', () => {
     expect(await from21).toMatchObject({ ok: true });
   });
 
+  test('upgradeSettled waits for a running or queued sequence of the same database only (round 5)', async () => {
+    const { started, factory } = controlledWorkers();
+    const root = createIsolatedTestDir('pmb-settled');
+    const a = join(root, 'a', '.state', 'sams.db'), b = join(root, 'b', '.state', 'sams.db');
+    const job = backupAndUpgrade(request(a, factory));
+    await tick();
+    let settled = false;
+    const waiting = upgradeSettled(a).then(() => { settled = true; });
+    await upgradeSettled(b); // another database: at once
+    await tick();
+    expect(settled).toBe(false);
+    started[0]!.finish();
+    await job;
+    await waiting;
+    expect(settled).toBe(true);
+  });
+
   test('a Worker that cannot start says why', async () => {
     const root = createIsolatedTestDir('pmb-no-worker');
-    const outcome = await backupBeforeMigration(request(join(root, 'a', '.state', 'sams.db'), () => { throw new Error('no threads left'); }));
+    const outcome = await backupAndUpgrade(request(join(root, 'a', '.state', 'sams.db'), () => { throw new Error('no threads left'); }));
     expect(outcome).toMatchObject({ ok: false, reason: expect.stringContaining('no threads left') });
   });
 });
@@ -288,18 +314,15 @@ describe('prunePremigrationBackups', () => {
     expect(existsSync(join(dir, early))).toBe(true);
   });
 
-  test('never removes a backup an outstanding receipt names, until that receipt ends (review round 3)', async () => {
-    const dir = createIsolatedTestDir('pmb-prune-receipt');
+  test('removes nothing from an admitted folder that now leads elsewhere (review R4-04); the same folder unchanged prunes', async () => {
+    const dir = createIsolatedTestDir('pmb-prune-destination');
     for (const name of names) writeFileSync(join(dir, name), '');
-    // Another activation's migration, not yet run, relies on the oldest one.
-    const release = grantMigration({ dbPath: join(dir, 'other.db'), fromVersion: 20, toVersion: 21,
-      backupPath: join(dir, names[0]!), sizeBytes: 0 });
-    try {
-      expect(await prunePremigrationBackups(dir, 3, undefined, later())).toEqual([names[1]]);
-      expect(existsSync(join(dir, names[0]!))).toBe(true);
-    } finally { release(); }
-    // Confusable negative: the same file once its receipt has ended is pruned as usual.
-    expect(await prunePremigrationBackups(dir, 3, undefined, later())).toEqual([names[0]]);
+    const admitted = admittedBackupDestination(dir);
+    await expect(prunePremigrationBackups(dir, 3, undefined, later(), { ...admitted, resolved: `${admitted.resolved}-elsewhere` }))
+      .rejects.toThrow(/now leads to .*nothing was removed/);
+    expect(readdirSync(dir)).toHaveLength(names.length);
+    // Confusable negative: the folder as admitted.
+    expect(await prunePremigrationBackups(dir, 3, undefined, later(), admitted)).toEqual(names.slice(0, 2));
   });
 
   test('never removes one written in the last day, which another process may rely on; an older one goes', async () => {

@@ -10,10 +10,11 @@
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, basename, resolve } from 'node:path';
-import { openDatabase, openInternal, loadExtensions, setPageSize } from '../core/database.js';
+import { applyConnectionPragmas, openDatabaseUnconfigured, openInternal, loadExtensions, setPageSize } from '../core/database.js';
 import { applySchema, applyVecSchema } from '../core/schema.js';
 import { initializeProjectDatabase } from '../core/migrations.js';
-import { assertMigrationAllowed } from '../core/migration-gate.js';
+import { assertNoUnbackedUpgrade } from '../core/migration-gate.js';
+import { SAMSError } from '../errors.js';
 import { openFederation, registerProject } from '../core/federation.js';
 import { processWritePipeline } from '../write/pipeline.js';
 import type { EmbeddingProvider, WriteInput, WriteOutput, MigrationResult } from '../types.js';
@@ -80,7 +81,17 @@ export async function bootstrapProject(
   const dbPath = join(stateDir, 'sams.db');
 
   // 2. Initialize database
-  const db = openDatabase(dbPath);
+  // Release item D: the migration gate (core/migration-gate.ts), on the write connection before any pragma.
+  // Bootstrapping creates a database; an existing one from a newer or other SAMS, without stamps, or below this
+  // build's schema (upgraded only by the backup-and-upgrade sequence) is refused unchanged.
+  const db = openDatabaseUnconfigured(dbPath);
+  try {
+    assertNoUnbackedUpgrade(db, dbPath);
+    applyConnectionPragmas(db);
+  } catch (err) {
+    try { db.close(); } catch { /* keep the refusal */ }
+    throw err;
+  }
   // CP-stm-080 Part C (opener inventory): `db` is the connection the AGENTS.md scan's pipeline
   // calls write vectors through; sqlite-vec is per-connection, so it needs its own load. Never
   // throws: on failure those entries end 'pending' for the backfill. Loaded before migrations,
@@ -91,17 +102,13 @@ export async function bootstrapProject(
   const internalDb = openInternal(dbPath);
   const { vecLoaded } = loadExtensions(internalDb);
 
-  // Release item D: the migration gate (core/migration-gate.ts). Bootstrapping creates a database; an existing one
-  // without stamps, or one due an upgrade with no backup taken for it in this process, is refused unchanged.
-  try {
-    assertMigrationAllowed(db, dbPath);
-  } catch (err) {
-    for (const connection of [db, internalDb]) { try { connection.close(); } catch { /* keep the refusal */ } }
-    throw err;
-  }
-
   // Run migrations (sets page_size if fresh, applies schema)
   const { migrationResult } = initializeProjectDatabase(db);
+  // Review round 4 (SHOULD): nothing more is written into a database whose migrations failed.
+  if (!migrationResult.success) {
+    for (const connection of [db, internalDb]) { try { connection.close(); } catch { /* keep the failure */ } }
+    throw new SAMSError('MIGRATION_FAILED', `SAMS database migration failed for ${dbPath}: ${migrationResult.error}`);
+  }
 
   // Apply vec schema if extension loaded
   let vecAvailable = vecLoaded;

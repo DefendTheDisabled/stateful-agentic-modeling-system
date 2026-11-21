@@ -21,10 +21,12 @@ import { BUSY_TIMEOUT } from '../constants.js';
 import {
   performBackup,
   runFederationBackup,
+  type AdmittedBackupDestination,
   type BackupConfig,
   type BackupStep,
   type PremigrationStep,
 } from './backup.js';
+import { upgradeWithBackup, type UpgradeOutcome } from './premigration-upgrade.js';
 
 export interface BackupJobProjectInput {
   dbPath: string;
@@ -32,8 +34,13 @@ export interface BackupJobProjectInput {
   force: boolean;
   projectRoot: string;
   vecAvailable: boolean;
-  /** Set for the backup taken before migrations (premigration-backup.ts); see BackupJobOptions.premigration. */
+  /**
+   * Set for the backup-and-upgrade sequence (premigration-upgrade.ts): the step the host expected. The sequence takes
+   * the database's own step under its lock, backs it up and migrates it on one connection.
+   */
   premigration?: PremigrationStep | null;
+  /** The backup folder the host admitted (release item D, round 5); the job writes only there. */
+  destination?: AdmittedBackupDestination | null;
 }
 
 export interface BackupJobFederationInput {
@@ -66,6 +73,8 @@ export interface BackupJobResult {
   project?: BackupPartResult;
   federation?: BackupPartResult;
   error?: string;
+  /** The backup-and-upgrade sequence's outcome, for a pre-migration job. */
+  upgrade?: UpgradeOutcome;
 }
 
 export interface BackupJobHooks {
@@ -99,7 +108,23 @@ function openForJob(dbPath: string, vecAvailable: boolean): Database {
 export async function runBackupJob(input: BackupJobInput, hooks: BackupJobHooks = {}): Promise<BackupJobResult> {
   const result: BackupJobResult = { jobId: input.jobId, ok: true };
 
-  if (input.project) {
+  if (input.project?.premigration) {
+    // Release item D (round 5): back up and upgrade on one connection under one lock (premigration-upgrade.ts).
+    const p = input.project;
+    const outcome = await upgradeWithBackup({
+      dbPath: p.dbPath, projectRoot: p.projectRoot, config: input.config, destination: p.destination ?? null,
+      vecAvailable: p.vecAvailable, jobId: input.jobId, protectedJobIds: input.protectedJobIds,
+    }, { onStep: hooks.onStep });
+    result.upgrade = outcome;
+    if (outcome.status === 'upgraded') {
+      result.project = { status: 'created', path: outcome.backup.path, sizeBytes: outcome.backup.sizeBytes };
+    } else if (outcome.status === 'not_needed') {
+      result.project = { status: 'skipped' };
+    } else {
+      result.project = { status: 'failed', error: outcome.reason };
+      result.ok = false;
+    }
+  } else if (input.project) {
     const p = input.project;
     let db: Database | null = null;
     try {
@@ -108,7 +133,7 @@ export async function runBackupJob(input: BackupJobInput, hooks: BackupJobHooks 
         jobId: input.jobId,
         protectedJobIds: input.protectedJobIds,
         onStep: hooks.onStep,
-        ...(p.premigration ? { premigration: p.premigration } : {}),
+        destination: p.destination ?? null,
       });
       result.project = created
         ? { status: 'created', path: created.path, sizeBytes: created.sizeBytes }

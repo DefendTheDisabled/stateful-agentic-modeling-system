@@ -1,48 +1,42 @@
 /**
- * A verified backup before a migration changes an existing project database (SAMS release item D).
+ * A verified backup before a migration changes an existing project database, taken in the same step that then
+ * upgrades it (SAMS release item D; round 5).
  *
  * Where migrations run, and how each is protected:
- * - Activation (`initializePlugin`, from the v2 host's setup): the host first awaits `backupBeforeMigration`, one job
- *   on the existing backup Worker (`backup-launcher.ts`, `backup-job.ts`, `performBackup` with its `premigration`
- *   option). OpenCode's thread only waits: the free-space checks, the copy, its stamp check and its read-back all run
- *   in the Worker. If the backup fails, nothing is migrated: SAMS stays off in that project, with the refusal
- *   (`premigrationRefusal`: cause, space needed, remedy) as its warning. A successful backup gives the host a receipt
- *   (`receiptFor`), which the migration gate (core/migration-gate.ts) checks on the connection that migrates.
+ * - Activation (v2 host setup): before `initializePlugin`, the host awaits `backupAndUpgrade`, one job on the existing
+ *   backup Worker (`backup-launcher.ts`, `backup-job.ts`), which runs the backup-and-upgrade sequence
+ *   (`premigration-upgrade.ts`): one connection, under SQLite's exclusive lock, classifies the database, backs it up,
+ *   checks the published backup and migrates it. OpenCode's thread only waits. If the backup cannot be made, nothing is
+ *   migrated: SAMS stays off in that project, with the refusal (`premigrationRefusal`: cause, space needed, remedy)
+ *   as its warning. `initializePlugin` then finds the database at this build's schema; one below it (put at the path
+ *   after the sequence ran) is refused there, never upgraded.
  * - A cross-project write (`openTargetDb`) refuses a target below this build's schema instead of migrating it: that
  *   project backs itself up and upgrades the next time SAMS starts there (federation.ts).
- * - The operator CLI `scripts/apply-migrations.ts` takes the same backup in its own process before it migrates.
+ * - The operator CLI `scripts/apply-migrations.ts` runs the same sequence in its own process.
  *
  * - Only when a migration is due: the host reads the stamps once, after admission (the migration gate's
- *   `storedMigrationPlan`); no file, or one with no tables, holds nothing to protect, and one at this build's last
- *   migration needs nothing. A database with tables but no stamps is refused there, never backed up and upgraded
- *   (review round 3).
- * - One backup at a time in the process, across every activation and packet copy: after an update restart several
+ *   `readStoredPlan`); no file, or one with no tables, holds nothing to protect, and one at this build's last
+ *   migration needs nothing. A database with tables but no stamps is refused there, never backed up and upgraded.
+ * - One sequence at a time in the process, across every activation and packet copy: after an update restart several
  *   projects activate together, and parallel copies of large databases would saturate the disk. Each waits its turn.
- *   Measured on a 3.3 GB project database (warm cache, Bun 1.4.2): about 19 s, to a 277 MB copy.
- * - The file is `sams-premigration-<UTC time>-v<from>-v<to>-<random>.db[.br]` in the project's backup folder. The periodic
- *   rotation (prefix `sams-backup-`) never touches it. `prunePremigrationBackups` keeps the newest few and runs only
- *   after the migration succeeded, so a failing multi-step upgrade never rotates away the copy from before it began.
+ *   Measured on a 3.3 GB project database (warm cache, Bun 1.4.2): about 19 s for the backup, to a 277 MB copy.
+ * - The file is `sams-premigration-<UTC time>-v<from>-v<to>-<random>.db[.br]` in the project's backup folder, which
+ *   the host admits under its storage policy first. The periodic rotation (prefix `sams-backup-`) never touches it.
+ *   `prunePremigrationBackups` keeps the newest few and runs only after the migration succeeded, inside the sequence.
  * - The copy is the periodic backup's format (unique state; regenerable indexes dropped), restored with
  *   `scripts/restore-backup.ts`, which lists these files.
  */
 
-import { readdir, stat, unlink } from 'node:fs/promises';
-import { join } from 'node:path';
-import { databaseKey, outstandingBackups, type MigrationReceipt } from '../core/migration-gate.js';
+import { stat } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { samsDebug } from '../core/debug.js';
 import { SAMSError } from '../errors.js';
-import { backupSpaceNeededFor, describeSize, getDefaultBackupConfig, PREMIGRATION_BACKUP_PREFIX, sortBackupNames,
-  type BackupConfig, type PremigrationStep } from './backup.js';
+import { backupSpaceNeededFor, describeSize, getDefaultBackupConfig,
+  type AdmittedBackupDestination, type BackupConfig, type PremigrationStep } from './backup.js';
 import { launchBackupJob, type BackupLaunchRequest } from './backup-launcher.js';
+import type { UpgradeOutcome } from './premigration-upgrade.js';
 
-/** Pre-migration backups kept in a folder after a successful migration: the latest few upgrades. */
-export const PREMIGRATION_BACKUPS_KEPT = 3;
-
-/** The receipt a successful pre-migration backup gives the migration gate (core/migration-gate.ts). */
-export function receiptFor(request: { dbPath: string; step: PremigrationStep },
-  backup: { path: string; sizeBytes: number }): MigrationReceipt {
-  return { dbPath: request.dbPath, ...request.step, backupPath: backup.path, sizeBytes: backup.sizeBytes };
-}
+export { prunePremigrationBackups, PREMIGRATION_BACKUPS_KEPT, PREMIGRATION_PRUNE_MIN_AGE_MS } from './premigration-upgrade.js';
 
 /** The project's own backup folder setting, with the shipped defaults for the rest. */
 export function premigrationBackupConfig(backupPath?: string | null): BackupConfig {
@@ -60,59 +54,73 @@ export function premigrationBackupDir(config: BackupConfig, projectRoot: string)
 export interface PremigrationBackupRequest {
   dbPath: string;
   projectRoot: string;
+  /** The step the host's plan read expects; the sequence takes the database's own under its lock. */
   step: PremigrationStep;
   config: BackupConfig;
+  /** The backup folder the host admitted (release item D, round 5). */
+  destination?: AdmittedBackupDestination | null;
   owner: string;
+  /** This caller's disposal: ends its wait only. The sequence itself, once started, runs to its end. */
   signal?: AbortSignal | null;
   lifetime?: BackupLaunchRequest['lifetime'];
   workerFactory?: BackupLaunchRequest['workerFactory'];
 }
 
 export type PremigrationBackupOutcome =
-  | { ok: true; path: string; sizeBytes: number }
-  | { ok: false; reason: string };
+  | { ok: true; upgraded: true; path: string; sizeBytes: number; sha256: string; step: PremigrationStep; applied: number[]; version: number }
+  /** Under the sequence's lock there was nothing to upgrade (another start upgraded it, or it is new). */
+  | { ok: true; upgraded: false }
+  | { ok: false; kind: 'refused' | 'backup_failed' | 'migration_failed' | 'not_started'; reason: string; code?: string;
+    backupPath?: string; step?: PremigrationStep };
 
 /**
  * Shared by every SAMS module copy in this process (a duplicate packet graph included), as the v2 outage router is:
  * the tail of the one-at-a-time queue, and the job each database is already waiting on.
  */
 interface PremigrationRealm {
-  version: 2;
+  version: 3;
   tail: Promise<unknown>;
   waiting: Map<string, QueuedBackup>;
 }
-/** One database's job, shared by every caller waiting on it; it is cancelled only when all of them have gone. */
+/** One database's job, shared by every caller waiting on it; it is not started once all of them have gone. */
 interface QueuedBackup {
   job: Promise<PremigrationBackupOutcome>;
   controller: AbortController;
   waiters: number;
 }
-const REALM = Symbol.for('dtd.sams.premigration-backup.v2');
+const REALM = Symbol.for('dtd.sams.premigration-backup.v3');
 function realm(): PremigrationRealm {
   const slot = globalThis as unknown as Record<symbol, PremigrationRealm | undefined>;
   const existing = slot[REALM];
-  if (existing?.version === 2 && existing.waiting instanceof Map) return existing;
-  const created: PremigrationRealm = { version: 2, tail: Promise.resolve(), waiting: new Map() };
+  if (existing?.version === 3 && existing.waiting instanceof Map) return existing;
+  const created: PremigrationRealm = { version: 3, tail: Promise.resolve(), waiting: new Map() };
   slot[REALM] = created;
   return created;
 }
 
 /** A fresh object each time: each caller owns the outcome it receives. */
-const shuttingDown = (): PremigrationBackupOutcome => ({ ok: false, reason: 'SAMS was shutting down before the backup finished' });
+const shuttingDown = (): PremigrationBackupOutcome => ({ ok: false, kind: 'not_started', reason: 'SAMS was shutting down before the backup finished' });
 
-/** One job per file and step: a request for another step of the same file queues its own (review round 3). */
+/** One spelling per file: resolved, one separator, case-folded on Windows. */
+function databaseKey(path: string): string {
+  const normalized = resolve(path).replace(/[\\/]+/g, '/');
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+/** One job per file and expected step: a request for another step of the same file queues its own. */
 function jobKey(request: PremigrationBackupRequest): string {
   return `${databaseKey(request.dbPath)}|${request.step.fromVersion}-${request.step.toVersion}`;
 }
 
 /**
- * Take the pre-migration backup in the backup Worker and wait for it, after any earlier one in this process has
- * finished. A second request for the same database and step, already waiting or running, joins that job. Each
- * caller's own disposal ends only its own wait (with a shutting-down outcome); the job is cancelled once every caller
- * waiting on it has gone (review D-09). Never throws. The caller grants the migration its receipt (`receiptFor`,
- * `grantMigration`); the gate checks it on the connection that migrates.
+ * Back the database up and upgrade it in the backup Worker (the backup-and-upgrade sequence) and wait for it, after
+ * any earlier one in this process has finished. A second request for the same database and step, already waiting or
+ * running, joins that job. Each caller's own disposal ends only its own wait (with a shutting-down outcome); a job
+ * whose callers have all gone before it starts is not started. A job that has started runs to its end, its Worker
+ * not terminated mid-migration: an interrupted upgrade is SQLite's committed prefix, which the next start backs up
+ * and continues. Never throws.
  */
-export function backupBeforeMigration(request: PremigrationBackupRequest): Promise<PremigrationBackupOutcome> {
+export function backupAndUpgrade(request: PremigrationBackupRequest): Promise<PremigrationBackupOutcome> {
   const shared = realm();
   const key = jobKey(request);
   let entry = shared.waiting.get(key);
@@ -120,14 +128,27 @@ export function backupBeforeMigration(request: PremigrationBackupRequest): Promi
   if (!entry || entry.controller.signal.aborted) {
     const controller = new AbortController();
     const queued: QueuedBackup = { controller, waiters: 0, job: undefined as unknown as Promise<PremigrationBackupOutcome> };
-    const job = shared.tail.then(() => controller.signal.aborted ? shuttingDown()
-      : runBackup({ ...request, signal: controller.signal }));
+    const job = shared.tail.then(() => controller.signal.aborted ? shuttingDown() : runSequence(request));
     shared.tail = job.catch(() => undefined);
     queued.job = job.finally(() => { if (shared.waiting.get(key) === queued) shared.waiting.delete(key); });
     shared.waiting.set(key, queued);
     entry = queued;
   }
   return waitFor(entry, request.signal ?? null);
+}
+
+/**
+ * Resolves once no backup-and-upgrade job for `dbPath` is queued or running in this process (at once when none is).
+ * The host waits on it before it reads the database at all: a running sequence holds the file's exclusive lock, so an
+ * activation of the same project starting meanwhile waits for it, then finds the database upgraded. Never rejects.
+ */
+export async function upgradeSettled(dbPath: string): Promise<void> {
+  const prefix = `${databaseKey(dbPath)}|`;
+  for (;;) {
+    const pending = [...realm().waiting.entries()].filter(([key]) => key.startsWith(prefix)).map(([, entry]) => entry.job);
+    if (pending.length === 0) return;
+    await Promise.allSettled(pending);
+  }
 }
 
 function waitFor(entry: QueuedBackup, signal: AbortSignal | null): Promise<PremigrationBackupOutcome> {
@@ -142,74 +163,51 @@ function waitFor(entry: QueuedBackup, signal: AbortSignal | null): Promise<Premi
   });
 }
 
-async function runBackup(request: PremigrationBackupRequest): Promise<PremigrationBackupOutcome> {
+function fromUpgrade(outcome: UpgradeOutcome): PremigrationBackupOutcome {
+  switch (outcome.status) {
+    case 'upgraded':
+      return { ok: true, upgraded: true, path: outcome.backup.path, sizeBytes: outcome.backup.sizeBytes,
+        sha256: outcome.backup.sha256, step: outcome.step, applied: outcome.applied, version: outcome.version };
+    case 'not_needed':
+      return { ok: true, upgraded: false };
+    case 'refused':
+      return { ok: false, kind: 'refused', reason: outcome.reason, ...(outcome.code ? { code: outcome.code } : {}) };
+    case 'backup_failed':
+      return { ok: false, kind: 'backup_failed', reason: outcome.reason, step: outcome.step };
+    case 'migration_failed':
+      return { ok: false, kind: 'migration_failed', reason: outcome.reason, step: outcome.step, backupPath: outcome.backup.path };
+  }
+}
+
+async function runSequence(request: PremigrationBackupRequest): Promise<PremigrationBackupOutcome> {
   try {
-    samsDebug.info('backup', 'Pre-migration backup starting', {
+    samsDebug.info('backup', 'Backup and upgrade starting', {
       dbPath: request.dbPath, fromVersion: request.step.fromVersion, toVersion: request.step.toVersion,
     });
     const launch = launchBackupJob({
       owner: request.owner,
-      signal: request.signal ?? null,
+      // No disposal signal: a started sequence is never terminated mid-migration (see backupAndUpgrade).
+      signal: null,
       lifetime: request.lifetime,
       config: { ...request.config, enabled: true },
       project: {
         dbPath: request.dbPath, sessionIndex: 0, force: true, projectRoot: request.projectRoot,
         // The job loads sqlite-vec where it can, to drop vector tables from the copy; without it they are kept.
-        vecAvailable: true, premigration: request.step,
+        vecAvailable: true, premigration: request.step, destination: request.destination ?? null,
       },
       workerFactory: request.workerFactory ?? null,
     });
     if (launch.status !== 'started') {
-      return { ok: false, reason: launch.status === 'skipped_in_flight'
+      return { ok: false, kind: 'not_started', reason: launch.status === 'skipped_in_flight'
         ? 'another backup of this database is running in this process; start SAMS again once it has finished'
         : `the backup job did not start (${launch.status}${launch.error ? `: ${launch.error}` : ''})` };
     }
     const outcome = await launch.done;
-    const project = outcome?.result?.project;
-    if (outcome?.status === 'succeeded' && project?.status === 'created' && project.path) {
-      return { ok: true, path: project.path, sizeBytes: project.sizeBytes ?? 0 };
-    }
-    return { ok: false, reason: project?.error ?? outcome?.reason ?? 'the backup job ended without a backup' };
+    if (outcome?.result?.upgrade) return fromUpgrade(outcome.result.upgrade);
+    return { ok: false, kind: 'backup_failed', reason: outcome?.result?.project?.error ?? outcome?.reason ?? 'the backup job ended without a result' };
   } catch (err) {
-    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    return { ok: false, kind: 'backup_failed', reason: err instanceof Error ? err.message : String(err) };
   }
-}
-
-/**
- * A pre-migration backup younger than this is never pruned: it may be the copy an upgrade in another process (another
- * OpenCode service, the operator CLI) is about to rely on, which this process's receipts cannot see.
- */
-export const PREMIGRATION_PRUNE_MIN_AGE_MS = 24 * 60 * 60 * 1000;
-
-/**
- * After a successful migration, keep the newest `keep` pre-migration backups in the folder and remove older ones.
- * Never call it before the migration has completed. Asynchronous file operations only. Resolves to the removed
- * names; a failed listing or removal is logged and the file kept. Never removed (review round 3): the backup this
- * start took (`protect`), any backup an outstanding receipt in this process names (a migration not yet run relies on
- * it), and any written in the last day (one another process may rely on).
- */
-export async function prunePremigrationBackups(backupDir: string, keep: number = PREMIGRATION_BACKUPS_KEPT,
-  protect?: string, now: number = Date.now()): Promise<string[]> {
-  if (keep <= 0) return [];
-  let names: string[];
-  try { names = await readdir(backupDir); } catch { return []; }
-  // Oldest first by the time in the name; a name this build cannot date is never removed (review D-10), nor the
-  // backup this start just took, whatever its name dates it to (a clock set back; review R2-05).
-  const kept = new Set([...(protect ? [protect] : []), ...outstandingBackups()].map(path => databaseKey(path)));
-  const backups = sortBackupNames(names.filter(name => name.startsWith(PREMIGRATION_BACKUP_PREFIX)));
-  const removed: string[] = [];
-  for (const name of backups.slice(0, Math.max(0, backups.length - keep))) {
-    const path = join(backupDir, name);
-    if (kept.has(databaseKey(path))) continue;
-    try { if (now - (await stat(path)).mtimeMs < PREMIGRATION_PRUNE_MIN_AGE_MS) continue; } catch { continue; }
-    try { await unlink(path); removed.push(name); } catch (err) {
-      samsDebug.warn('backup', 'Old pre-migration backup could not be removed', {
-        file: name, error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
-  if (removed.length) samsDebug.info('backup', 'Old pre-migration backups removed', { files: removed });
-  return removed;
 }
 
 /**
@@ -237,4 +235,18 @@ export async function premigrationRefusal(dbPath: string, step: PremigrationStep
   let bytes = 0;
   for (const path of [dbPath, `${dbPath}-wal`]) { try { bytes += (await stat(path)).size; } catch { /* absent */ } }
   return new PremigrationBackupError(dbPath, step, backupDir, reason, backupSpaceNeededFor(bytes), setting);
+}
+
+/** The refusal for an upgrade whose backup was made and whose migrations then failed. */
+export function upgradeFailedRefusal(dbPath: string, step: PremigrationStep, backupPath: string, reason: string): SAMSError {
+  return new SAMSError('MIGRATION_FAILED', `SAMS backed up ${dbPath} (to ${backupPath}) and began upgrading it from `
+    + `schema ${step.fromVersion} to ${step.toVersion}, but the upgrade failed: ${reason}. The migrations that finished `
+    + 'stay; the next start backs the database up again and continues. To go back to the state before this upgrade, '
+    + `restore ${backupPath} with scripts/restore-backup.ts.`);
+}
+
+/** The refusal for a database the sequence would not open, lock or upgrade; the database is unchanged. */
+export function upgradeRefusedRefusal(dbPath: string, step: PremigrationStep, reason: string): SAMSError {
+  return new SAMSError('MIGRATION_NOT_STARTED', `SAMS did not upgrade ${dbPath} from schema ${step.fromVersion} to `
+    + `${step.toVersion}: ${reason}. Nothing was changed.`);
 }

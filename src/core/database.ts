@@ -86,8 +86,19 @@ export function setPageSize(db: Database): void {
  * Layer 3 validation must be applied before executing agent-supplied SQL.
  */
 export function openDatabase(dbPath: string): Database {
-  const db = watchStatements(new Database(dbPath, { create: true }), projectLabel('project-write', dbPath));
+  const db = openDatabaseUnconfigured(dbPath);
   applyConnectionPragmas(db);
+  return db;
+}
+
+/**
+ * `openDatabase`'s connection (created when the file is missing) without its pragmas, apart from the connection-local
+ * busy timeout (release item D, round 5). The caller classifies the file on it first (core/migration-gate.ts) and only
+ * then calls `applyConnectionPragmas`, so a refused database is left without a changed journal mode or statistics.
+ */
+export function openDatabaseUnconfigured(dbPath: string): Database {
+  const db = watchStatements(new Database(dbPath, { create: true, readwrite: true }), projectLabel('project-write', dbPath));
+  try { db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT}`); } catch (err) { db.close(); throw err; }
   return db;
 }
 

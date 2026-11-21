@@ -25,9 +25,10 @@
 
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, readdirSync, unlinkSync, statSync, statfsSync, renameSync, readFileSync, writeFileSync,
-  openSync, writeSync, fsyncSync, closeSync } from 'node:fs';
+  openSync, writeSync, fsyncSync, closeSync, linkSync, copyFileSync, readSync, constants as fsConstants } from 'node:fs';
 import { projectSchemaProblem } from '../core/stamp-check.js';
 import { PREMIGRATION_RECORD_KEY } from '../core/migration-gate.js';
+import { canonicalStoragePath } from '../host/v2/project-roots.js';
 import { basename, dirname, join, resolve } from 'node:path';
 import * as zlib from 'node:zlib';
 import { createHash } from 'node:crypto';
@@ -62,10 +63,49 @@ export interface BackupResult {
   path: string;
   sessionIndex: number;
   sizeBytes: number;
+  /** A pre-migration backup's SHA-256 of the bytes it checked and published (release item D, round 5). */
+  sha256?: string;
 }
 
-/** CP-stm-086 D8: named steps of a backup job, for interruption tests. */
-export type BackupStep = 'after_vacuum_into' | 'after_clean' | 'after_compress' | 'after_publish' | 'after_metadata';
+/**
+ * CP-stm-086 D8: named steps of a backup job, for interruption tests. `after_backup_verified` is the
+ * backup-and-upgrade sequence's last step before it migrates (lifecycle/premigration-upgrade.ts).
+ */
+export type BackupStep = 'after_vacuum_into' | 'after_clean' | 'after_compress' | 'after_publish' | 'after_metadata'
+  | 'after_backup_verified';
+
+/**
+ * Release item D (round 5, review R4-04): a backup folder the host admitted under its storage policy (release item M,
+ * host/v2/project-roots.ts), as given and as it resolved then (junctions followed, existing ancestors resolved). The
+ * job writes, creates and prunes only there, and checks before each that the folder still resolves to the same place.
+ */
+export interface AdmittedBackupDestination {
+  dir: string;
+  resolved: string;
+}
+
+/** The admitted destination for `dir` as it resolves now. */
+export function admittedBackupDestination(dir: string): AdmittedBackupDestination {
+  return { dir: resolve(dir), resolved: canonicalStoragePath(dir) };
+}
+
+/**
+ * Throws unless `dir` is the admitted destination and still resolves where it did when it was admitted: a folder
+ * swapped for a junction or link to somewhere else since is refused before anything is created, written or removed.
+ */
+export function assertBackupDestination(destination: AdmittedBackupDestination, dir: string, when: string): void {
+  if (!sameFile(dir, destination.dir)) {
+    throw new Error(`the backup folder ${dir} is not the folder that was checked (${destination.dir}); nothing was ${when}`);
+  }
+  let now: string;
+  try { now = canonicalStoragePath(dir); } catch (err) {
+    throw new Error(`the backup folder ${dir} could not be resolved (${err instanceof Error ? err.message : String(err)}); nothing was ${when}`);
+  }
+  if (now !== destination.resolved) {
+    throw new Error(`the backup folder ${dir} now leads to ${now}, not to ${destination.resolved} where it led when it was `
+      + `checked; nothing was ${when}`);
+  }
+}
 
 /** CP-stm-086 D8: per-job options. All optional; direct callers pass none. */
 export interface BackupJobOptions {
@@ -85,6 +125,8 @@ export interface BackupJobOptions {
    * itself in `last_premigration_backup` rather than the periodic metadata, and its published file is read back.
    */
   premigration?: PremigrationStep;
+  /** The folder the host admitted for this backup (release item D, round 5); checked before every write there. */
+  destination?: AdmittedBackupDestination | null;
 }
 
 /** The schema versions a pre-migration backup protects: the stamped version and this build's last migration. */
@@ -257,9 +299,11 @@ function sameFile(a: string, b: string): boolean {
 }
 
 /**
- * Flush a folder's entries (a just-renamed file's name) on platforms that support it; Windows journals renames and
- * cannot open a folder to flush it. A failure fails the backup (review round 3): a backup whose name may not survive
- * a crash is not one an upgrade can rely on.
+ * Flush a folder's entries (a just-published file's name) on platforms that support it. A failure fails the backup
+ * (review round 3): a backup whose name may not survive a crash is not one an upgrade can rely on. Windows cannot
+ * open a folder to flush it, so there this is no barrier at all: the name's survival of a power loss rests on NTFS's
+ * own metadata journaling, which is not proved here (review round 4; the file's bytes are flushed on every platform).
+ * The POSIX flush is exercised through the test seam, not yet on a real Linux filesystem.
  */
 function syncDirectory(dir: string): void {
   try {
@@ -301,6 +345,48 @@ function writeDurably(path: string, data: Uint8Array): void {
     while (written < data.length) written += writeSync(fd, data, written, data.length - written);
     fsyncSync(fd);
   } finally { closeSync(fd); }
+}
+
+/** SHA-256 of a file's bytes, read through one descriptor (exported for the backup-and-upgrade sequence). */
+export function sha256OfFile(path: string): { sha256: string; bytes: number } {
+  const fd = openSync(path, 'r');
+  try { return sha256OfDescriptor(fd); } finally { closeSync(fd); }
+}
+
+/** SHA-256 of everything readable through `fd` from its start. */
+export function sha256OfDescriptor(fd: number): { sha256: string; bytes: number } {
+  const hash = createHash('sha256');
+  const chunk = Buffer.allocUnsafe(1024 * 1024);
+  let position = 0;
+  for (;;) {
+    const read = readSync(fd, chunk, 0, chunk.length, position);
+    if (read === 0) break;
+    hash.update(read === chunk.length ? chunk : chunk.subarray(0, read));
+    position += read;
+  }
+  return { sha256: hash.digest('hex'), bytes: position };
+}
+
+/**
+ * Publish `from` at `to` without replacing anything (review R4-01): a hard link, then the temp name removed; where the
+ * folder's filesystem has no hard links, an exclusive copy, flushed. Either way an existing file at `to` is never
+ * overwritten (the publish fails instead), and `from` is gone afterwards.
+ */
+function publishCreateOnly(from: string, to: string): void {
+  // Its bytes on disk first (a raw copy has not been flushed by this code otherwise).
+  const flush = openSync(from, 'r+');
+  try { fsyncSync(flush); } finally { closeSync(flush); }
+  try {
+    linkSync(from, to);
+  } catch (err) {
+    const code = errorCode(err);
+    if (code === 'EEXIST') throw new Error(`${to} already exists; a backup never replaces a file`);
+    if (code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'ENOSYS' && code !== 'EXDEV' && code !== 'EPERM' && code !== 'EINVAL') throw err;
+    copyFileSync(from, to, fsConstants.COPYFILE_EXCL);
+    const fd = openSync(to, 'r+');
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+  }
+  unlinkWithRetry(from);
 }
 
 /**
@@ -749,9 +835,14 @@ export async function performBackup(
   let projectUuid: string | null = null;
   try { projectUuid = getMetaValue(db, 'project_uuid'); } catch { /* no project_meta: the root-path digest names it */ }
   const backupDir = resolveBackupDir(config, projectRoot, projectUuid);
+  // Release item D (round 5, review R4-04): only into the folder the host admitted under its storage policy, and only
+  // while it still resolves where it did then; checked before the folder is created, and again below.
+  const destination = options.destination ?? null;
+  if (destination) assertBackupDestination(destination, backupDir, 'created or written');
 
   // Ensure backup directory exists. The folders a new one was created in are flushed with the backup's own entry.
   const createdIn = existsSync(backupDir) ? [] : makeBackupDir(backupDir);
+  if (destination) assertBackupDestination(destination, backupDir, 'written');
 
   const jobId = options.jobId ?? String(process.pid);
   const now = options.now?.() ?? Date.now();
@@ -904,6 +995,8 @@ export async function performBackup(
     // 3. CP-027 Rev 5: Brotli compression
     const rawStats = statSync(tmpPath);
     let finalPath: string;
+    // Release item D (round 5): a pre-migration backup's digest of exactly the bytes checked here, and published.
+    let sha256: string | undefined;
     // The compressed file sits beside the raw copy until it is complete: without room for it, keep the raw copy.
     const roomForCompressed = readFree(backupDir);
     const compress = rawStats.size <= config.brotliMaxSize
@@ -916,19 +1009,29 @@ export async function performBackup(
       writeDurably(brTmpPath, compressed);
       // A pre-migration backup is the one copy an upgrade relies on: before it is published, prove that the file on
       // disk decompresses to the checked bytes (a write or codec fault would otherwise surface only at restore).
-      if (premigration && !zlib.brotliDecompressSync(readFileSync(brTmpPath)).equals(rawData)) {
-        throw new Error('Pre-migration backup read-back failed: the compressed file does not reproduce the checked copy');
+      if (premigration) {
+        const onDisk = readFileSync(brTmpPath);
+        if (!zlib.brotliDecompressSync(onDisk).equals(rawData)) {
+          throw new Error('Pre-migration backup read-back failed: the compressed file does not reproduce the checked copy');
+        }
+        sha256 = createHash('sha256').update(onDisk).digest('hex');
       }
       unlinkWithRetry(tmpPath); // Delete raw only after compressed is fully written
       step('after_compress');
-      renameWithRetry(brTmpPath, backupPath + '.br');
+      if (destination) assertBackupDestination(destination, backupDir, 'published');
+      // Create-only for a pre-migration backup (review R4-01): it never replaces a file at its name.
+      if (premigration) publishCreateOnly(brTmpPath, backupPath + '.br');
+      else renameWithRetry(brTmpPath, backupPath + '.br');
       finalPath = backupPath + '.br';
     } else {
       samsDebug.warn('backup', 'Backup stored uncompressed: larger than brotliMaxSize, or no room to compress it', {
         size: rawStats.size, threshold: config.brotliMaxSize, free: roomForCompressed,
       });
+      if (premigration) sha256 = sha256OfFile(tmpPath).sha256;
       step('after_compress');
-      renameWithRetry(tmpPath, backupPath);
+      if (destination) assertBackupDestination(destination, backupDir, 'published');
+      if (premigration) publishCreateOnly(tmpPath, backupPath);
+      else renameWithRetry(tmpPath, backupPath);
       finalPath = backupPath;
     }
     step('after_publish');
@@ -946,24 +1049,25 @@ export async function performBackup(
     if (sameFile(db.filename, join(projectRoot, '.state', 'sams.db'))) recordBackupLocation(projectRoot, backupDir);
 
     if (premigration) {
-      // The record binds the backup to this database (review round 3): the migration gate upgrades the file at this
-      // path only if it still carries it, so a database replaced or restored there afterwards is refused. Without
-      // it the backup cannot serve, so a failed write fails the job (the file stays, and is listed for a restore).
+      // The record says, inside the database, which backup precedes its upgrade (with the backup's digest), so it can be
+      // found without a debug log. It binds nothing: the backup-and-upgrade sequence backs up and migrates the same
+      // open file under one lock (lifecycle/premigration-upgrade.ts). A database that cannot take this write could
+      // not take the migration either, so a failed write fails the job (the file stays, and is listed for a restore).
       // The periodic metadata, its change counter and rotation are left as they were: this copy is not part of
       // that schedule.
       try {
         setMetaValue(db, PREMIGRATION_RECORD_KEY, JSON.stringify({
           path: finalPath, from_version: premigration.fromVersion, to_version: premigration.toVersion,
-          created_at: new Date(now).toISOString(), size_bytes: sizeBytes,
+          created_at: new Date(now).toISOString(), size_bytes: sizeBytes, sha256,
         }));
       } catch (err) {
         throw new Error(`the backup ${finalPath} was made, but its record could not be written into the database `
           + `(${err instanceof Error ? err.message : String(err)})`);
       }
       samsDebug.info('backup', 'Pre-migration backup created', {
-        path: finalPath, fromVersion: premigration.fromVersion, toVersion: premigration.toVersion, sizeBytes,
+        path: finalPath, fromVersion: premigration.fromVersion, toVersion: premigration.toVersion, sizeBytes, sha256,
       });
-      return { path: finalPath, sessionIndex, sizeBytes };
+      return { path: finalPath, sessionIndex, sizeBytes, sha256 };
     }
 
     // 5. Update metadata in source DB (transactional — CP-027 audit F4). CP-stm-086 D8: the
@@ -983,7 +1087,8 @@ export async function performBackup(
     }
     step('after_metadata');
 
-    // 6. Enforce rotation
+    // 6. Enforce rotation (in the admitted folder only, release item D round 5)
+    if (destination) assertBackupDestination(destination, backupDir, 'removed');
     const deleted = await enforceRotation(backupDir, config.maxCount, basename(finalPath));
     if (deleted.length > 0) {
       samsDebug.info('backup', 'Rotation enforcement — old backups deleted', { count: deleted.length, files: deleted });

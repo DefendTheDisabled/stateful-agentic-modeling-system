@@ -141,8 +141,9 @@ describe('resolveTargetProject', () => {
     const oldDbPath = join(oldProjectDir, '.state', 'sams.db');
     const oldDb = new Database(oldDbPath, { create: true });
     applySchema(oldDb);
-    for (let v = 1; v <= 10; v++) {
-      oldDb.exec(`INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (${v}, 'test-stamp')`);
+    // This build's own names for 1-10 (release item D, round 5: stamps under other names are refused as foreign).
+    for (const m of getMigrationManifest().filter(m => m.version <= 10)) {
+      oldDb.query('INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (?, ?)').run(m.version, m.name);
     }
     oldDb.close();
 

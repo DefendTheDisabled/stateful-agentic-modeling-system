@@ -23,7 +23,9 @@
 import type { Database } from 'bun:sqlite';
 import { samsDebug } from '../core/debug.js';
 import { tryAcquireSingleFlight, type SingleFlightLease } from '../core/single-flight-registry.js';
-import { claimBackupMarker, newBackupJobId, type BackupConfig, type BackupStep } from './backup.js';
+import { admittedBackupDestination, claimBackupMarker, newBackupJobId, resolveBackupDir, type AdmittedBackupDestination,
+  type BackupConfig, type BackupStep } from './backup.js';
+import { admitDatabaseFrom } from '../core/remote-admission.js';
 import type { BackupJobInput, BackupJobProjectInput, BackupJobFederationInput, BackupJobResult } from './backup-job.js';
 
 /** The part of a Worker the launcher uses (Bun's global Worker satisfies it). */
@@ -62,7 +64,8 @@ export interface BackupLaunchRequest {
   lifetime?: { run: import('../host/v2/activation.js').OwnedRun; waitForClose: true };
 }
 
-export type BackupPartLaunch = 'launched' | 'not_requested' | 'in_flight' | 'marker' | 'backoff' | 'busy' | 'marker_write_failed';
+export type BackupPartLaunch = 'launched' | 'not_requested' | 'in_flight' | 'marker' | 'backoff' | 'busy' | 'marker_write_failed'
+  | 'storage_refused';
 
 export type BackupLaunchStatus =
   | 'started'
@@ -74,6 +77,8 @@ export type BackupLaunchStatus =
   | 'skipped_busy'
   | 'skipped_disposed'
   | 'skipped_marker_write_failed'
+  /** The project's backup folder is outside the storage the host admits (release item D, round 5). */
+  | 'skipped_storage'
   | 'worker_start_failed';
 
 export interface BackupJobOutcome {
@@ -109,11 +114,26 @@ function skippedStatus(parts: BackupLaunch['parts']): BackupLaunchStatus {
   if (reasons.includes('backoff')) return 'skipped_backoff';
   if (reasons.includes('busy')) return 'skipped_busy';
   if (reasons.includes('marker_write_failed')) return 'skipped_marker_write_failed';
+  if (reasons.includes('storage_refused')) return 'skipped_storage';
   return 'skipped_nothing_due';
 }
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+class StorageRefused extends Error {}
+
+/** This project's periodic backup folder, admitted by the storage policy bound to its connection (if any). */
+function periodicDestination(db: Database, config: BackupConfig, projectRoot: string): AdmittedBackupDestination {
+  let uuid: string | null = null;
+  try {
+    const statement = db.prepare("SELECT value FROM project_meta WHERE key = 'project_uuid'");
+    try { uuid = (statement.get() as { value?: string } | null)?.value ?? null; } finally { statement.finalize(); }
+  } catch { /* no project_meta: the root-path digest names the folder */ }
+  const dir = resolveBackupDir(config, projectRoot, uuid);
+  admitDatabaseFrom(db, dir);
+  return admittedBackupDestination(dir);
 }
 
 /** Start a backup job for the due parts and return at once. Never throws. */
@@ -128,6 +148,7 @@ export function launchBackupJob(request: BackupLaunchRequest): BackupLaunch {
   let projectLease: SingleFlightLease | null = null;
   let federationLease: SingleFlightLease | null = null;
 
+  let projectDestination: AdmittedBackupDestination | null = request.project?.destination ?? null;
   try {
     if (request.project) {
       projectLease = tryAcquireSingleFlight('backup', request.project.dbPath, request.owner);
@@ -136,12 +157,25 @@ export function launchBackupJob(request: BackupLaunchRequest): BackupLaunch {
       } else {
         let admission: string;
         try {
+          // Release item D (round 5, review R4-04): a periodic backup's actual folder (under a configured backup_path,
+          // this project's own subfolder) passes the storage policy the host bound to this connection (release item M)
+          // before any marker or file is written; the Worker then writes only while it still resolves there.
+          if (!request.project.premigration && !projectDestination && request.db) {
+            try { projectDestination = periodicDestination(request.db, request.config, request.project.projectRoot); }
+            catch (err) {
+              samsDebug.warn('backup', 'Backup folder outside the admitted storage — project backup not started', { error: errorText(err) });
+              throw new StorageRefused();
+            }
+          }
           if (request.project.premigration) admission = 'admitted';
           else if (!request.db) throw new Error('no connection for the periodic backup marker');
           else admission = claimBackupMarker(request.db, jobId, now);
         } catch (err) {
-          samsDebug.warn('backup', 'Backup marker write failed — project backup not started', { error: errorText(err) });
-          admission = 'marker_write_failed';
+          if (err instanceof StorageRefused) admission = 'storage_refused';
+          else {
+            samsDebug.warn('backup', 'Backup marker write failed — project backup not started', { error: errorText(err) });
+            admission = 'marker_write_failed';
+          }
         }
         if (admission === 'admitted') {
           parts.project = 'launched';
@@ -151,7 +185,8 @@ export function launchBackupJob(request: BackupLaunchRequest): BackupLaunch {
           parts.project = admission === 'in_flight' ? 'marker'
             : admission === 'backoff' ? 'backoff'
               : admission === 'busy' ? 'busy'
-                : 'marker_write_failed';
+                : admission === 'storage_refused' ? 'storage_refused'
+                  : 'marker_write_failed';
         }
       }
     }
@@ -180,6 +215,7 @@ export function launchBackupJob(request: BackupLaunchRequest): BackupLaunch {
       projectRoot: request.project.projectRoot,
       vecAvailable: request.project.vecAvailable,
       ...(request.project.premigration ? { premigration: request.project.premigration } : {}),
+      ...(projectDestination ? { destination: projectDestination } : {}),
     } : null,
     federation: federationLease ? request.federation ?? null : null,
     testExitAfterStep: request.testExitAfterStep ?? null,

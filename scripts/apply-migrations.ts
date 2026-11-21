@@ -50,9 +50,9 @@ import {
   loadExtensions,
 } from '../src/core/database.js';
 import { runMigrations, getMigrationManifest } from '../src/core/migrations.js';
-import { assertMigrationAllowed, grantMigration, migrationPlan, type MigrationPlan } from '../src/core/migration-gate.js';
-import { performBackup } from '../src/lifecycle/backup.js';
-import { premigrationBackupConfig, receiptFor } from '../src/lifecycle/premigration-backup.js';
+import { migrationPlan, type MigrationPlan } from '../src/core/migration-gate.js';
+import { premigrationBackupConfig } from '../src/lifecycle/premigration-backup.js';
+import { upgradeWithBackup } from '../src/lifecycle/premigration-upgrade.js';
 import { runCoverageAction, type CoverageAction } from '../src/lifecycle/coverage-maintenance-job.js';
 import { SEARCH_RANKING_FAMILY, SEARCH_COVERAGE_DEFAULT_MAX_ROWS } from '../src/constants.js';
 
@@ -187,29 +187,26 @@ function readMeta(db: Database, key: string): string | null {
 /**
  * Verify the stamped migrations form a coherent contiguous prefix of the source
  * manifest: matching versions AND names, in order, no gaps, none newer than source.
+ * Returns the first problem, or null. Read-only.
  */
-function preflight(db: Database, args: Args): void {
-  if (!objectExists(db, 'project_meta')) fail('preflight: project_meta table is absent.');
-  if (!objectExists(db, 'schema_migrations')) fail('preflight: schema_migrations table is absent.');
+function preflightProblem(db: Database, args: Args): string | null {
+  if (!objectExists(db, 'project_meta')) return 'preflight: project_meta table is absent.';
+  if (!objectExists(db, 'schema_migrations')) return 'preflight: schema_migrations table is absent.';
 
   const actualId = readMeta(db, 'project_id');
   if (actualId !== args.expectedProjectId) {
-    fail(
-      `preflight: project_id mismatch — expected ${JSON.stringify(args.expectedProjectId)}, ` +
-        `found ${actualId === null ? '<absent>' : JSON.stringify(actualId)}.`,
-    );
+    return `preflight: project_id mismatch — expected ${JSON.stringify(args.expectedProjectId)}, ` +
+      `found ${actualId === null ? '<absent>' : JSON.stringify(actualId)}.`;
   }
 
   const actualUuid = readMeta(db, 'project_uuid');
   if (args.expectUuidAbsent) {
     if (actualUuid !== null) {
-      fail(`preflight: expected project_uuid absent, found ${JSON.stringify(actualUuid)}.`);
+      return `preflight: expected project_uuid absent, found ${JSON.stringify(actualUuid)}.`;
     }
   } else if (actualUuid !== args.expectedProjectUuid) {
-    fail(
-      `preflight: project_uuid mismatch — expected ${JSON.stringify(args.expectedProjectUuid)}, ` +
-        `found ${actualUuid === null ? '<absent>' : JSON.stringify(actualUuid)}.`,
-    );
+    return `preflight: project_uuid mismatch — expected ${JSON.stringify(args.expectedProjectUuid)}, ` +
+      `found ${actualUuid === null ? '<absent>' : JSON.stringify(actualUuid)}.`;
   }
 
   const stamped = db
@@ -220,30 +217,33 @@ function preflight(db: Database, args: Args): void {
   const manifest = getMigrationManifest();
 
   if (stamped.length > manifest.length) {
-    fail(
-      `preflight: database carries ${stamped.length} stamps but source manifest has ` +
-        `${manifest.length} — database is newer than this source.`,
-    );
+    return `preflight: database carries ${stamped.length} stamps but source manifest has ` +
+      `${manifest.length} — database is newer than this source.`;
   }
   for (let i = 0; i < stamped.length; i++) {
     const s = stamped[i]!;
     const m = manifest[i]!;
     if (s.version !== m.version || s.name !== m.name) {
-      fail(
-        `preflight: stamp prefix diverges at position ${i} — database has ` +
-          `(v${s.version}, ${JSON.stringify(s.name)}), source has ` +
-          `(v${m.version}, ${JSON.stringify(m.name)}).`,
-      );
+      return `preflight: stamp prefix diverges at position ${i} — database has ` +
+        `(v${s.version}, ${JSON.stringify(s.name)}), source has ` +
+        `(v${m.version}, ${JSON.stringify(m.name)}).`;
     }
   }
 
   const observed = stamped.length === 0 ? 0 : stamped[stamped.length - 1]!.version;
   if (observed !== args.expectedBeforeVersion) {
-    fail(
-      `preflight: expected-before-version mismatch — operator supplied ` +
-        `${args.expectedBeforeVersion}, database is at ${observed}.`,
-    );
+    return `preflight: expected-before-version mismatch — operator supplied ` +
+      `${args.expectedBeforeVersion}, database is at ${observed}.`;
   }
+  // Release item D (round 5): the migration gate's whole-manifest classification, still before any pragma: a database
+  // whose stamp table is empty while it holds tables is refused here, not after the pragmas.
+  try { migrationPlan(db); } catch (err) { return `preflight: ${err instanceof Error ? err.message : String(err)}`; }
+  return null;
+}
+
+function preflight(db: Database, args: Args): void {
+  const problem = preflightProblem(db, args);
+  if (problem) fail(problem);
 }
 
 // ─── Step 4: Extensions, still before any pragma ────────────
@@ -301,34 +301,63 @@ try {
     fail('schema contains vec0-dependent objects but the sqlite-vec extension failed to load.');
   }
 
-  // Step 5 — only now may anything mutate.
-  applyConnectionPragmas(db);
-
-  // Step 6 — release item D: when a migration is due, back the database up first, in the shared format
-  // (lifecycle/premigration-backup.ts; its only write to the database is the record of that file).
-  // This process is the operator's, so the copy runs here. A failed backup migrates nothing. A database with
-  // tables but no stamps is refused unchanged (the migration gate's plan, core/migration-gate.ts).
-  let plan: MigrationPlan;
-  try { plan = migrationPlan(db); } catch (err) { fail(err instanceof Error ? err.message : String(err)); }
+  // Step 5 — release item D (round 5): a database due a migration is backed up and upgraded in one step, the
+  // backup-and-upgrade sequence (lifecycle/premigration-upgrade.ts): its own connection takes SQLite's exclusive lock,
+  // repeats this preflight on it, backs the database up in the shared format, checks the published backup and only
+  // then migrates. This process is the operator's, so the sequence runs here. A failed backup migrates nothing.
+  const plan: MigrationPlan = migrationPlan(db); // preflight's own classification passed: this does not throw
   if (plan.kind === 'upgrade') {
+    closeDb();
     // A project database (<project>/.state/sams.db) uses its project's own backup folder, as SAMS does; any other
     // file uses a backups/ folder beside it (with the per-project subfolder resolveBackupDir adds there).
     const inProject = basename(dirname(target)) === '.state';
     const config = premigrationBackupConfig(inProject ? null : join(dirname(target), 'backups'));
-    try {
-      const backup = await performBackup(db, 0, config, dirname(dirname(target)), vecLoaded, true, { premigration: plan.step });
-      if (!backup) throw new Error('the backup step returned no file');
-      grantMigration(receiptFor({ dbPath: target, step: plan.step }, backup));
-      console.log(`pre-migration backup: ${backup.path}`);
-    } catch (err) {
-      fail(`pre-migration backup failed; nothing was migrated: ${err instanceof Error ? err.message : String(err)}`);
+    const outcome = await upgradeWithBackup({
+      dbPath: target, projectRoot: dirname(dirname(target)), config, vecAvailable: vecLoaded,
+      preflight: locked => { const problem = preflightProblem(locked, args); if (problem) throw new Error(problem); },
+    });
+    switch (outcome.status) {
+      case 'upgraded':
+        console.log(`pre-migration backup: ${outcome.backup.path}`);
+        if (!outcome.foreignKeys) {
+          console.error('result: fail');
+          console.error(`  committed this invocation: [${outcome.applied.join(', ')}]`);
+          console.error(`  current version (from database): ${outcome.version}`);
+          console.error('  error: PRAGMA foreign_keys did not read back as 1 after migration.');
+          closeDb(); // already closed before the sequence; the one exit choke point (CP-068 F-3)
+          process.exit(1);
+        }
+        console.log(outcome.applied.length === 0 ? 'result: noop' : 'result: applied');
+        if (outcome.applied.length > 0) console.log(`  applied (ordered): [${outcome.applied.join(', ')}]`);
+        console.log(`  current version (from database): ${outcome.version}`);
+        closeDb();
+        process.exit(0);
+        break;
+      case 'not_needed':
+        console.log('result: noop');
+        console.log('  the database needed no migration once it was locked (it was upgraded meanwhile)');
+        closeDb();
+        process.exit(0);
+        break;
+      case 'refused':
+        fail(outcome.stage === 'preflight' ? outcome.reason : `nothing was migrated: ${outcome.reason}`);
+        break;
+      case 'backup_failed':
+        fail(`pre-migration backup failed; nothing was migrated: ${outcome.reason}`);
+        break;
+      case 'migration_failed':
+        console.log(`pre-migration backup: ${outcome.backup.path}`);
+        console.error('result: fail');
+        console.error(`  committed this invocation: [${outcome.applied.join(', ')}]`);
+        console.error(`  current version (from database): ${outcome.version}`);
+        console.error(`  error: ${outcome.reason}`);
+        closeDb();
+        process.exit(1);
     }
   }
 
-  // The gate every migrating path passes, immediately before the runner: the receipt above, for this file and step.
-  try { assertMigrationAllowed(db, target); } catch (err) {
-    fail(`nothing was migrated: ${err instanceof Error ? err.message : String(err)}`);
-  }
+  // At this build's schema: the runner applies nothing and keeps its post-version invariant checks.
+  applyConnectionPragmas(db);
   const result = runMigrations(db);
 
   // NOTE: PRAGMA foreign_keys returns a column literally named `foreign_keys`.

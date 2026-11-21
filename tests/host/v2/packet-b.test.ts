@@ -9,7 +9,7 @@ import { admitDatabase, admitStoredSchemas } from '../../../src/host/v2/admissio
 import { admitRemoteDatabase, setRemoteDatabaseAdmission } from '../../../src/core/remote-admission.js';
 import { CONFIG_DEFAULTS, resolveConfig, type ConfigSource } from '../../../src/plugin/config.js';
 import { initializePlugin, shutdownPlugin } from '../../../src/plugin/index.js';
-import { getMigrationManifest } from '../../../src/core/migrations.js';
+import { getMigrationManifest, initializeProjectDatabase } from '../../../src/core/migrations.js';
 import { enterUnavailable, getEmbeddingAvailability, resetEmbeddingHealthForTests } from '../../../src/core/embedding-health.js';
 import { backfillStateEntryEmbeddings } from '../../../src/lifecycle/state-entry-backfill.js';
 import { backfillFileEmbeddings, processFile } from '../../../src/files/indexer.js';
@@ -131,7 +131,10 @@ test('packet b preserves explicit null provider and does not probe on v1', async
   } finally { probe.mockRestore(); }
 });
 
-test('packet b v1 initializer and routed opener retain their default no-schema-admission behavior', async () => {
+test('packet b default policy installs no schema admission; the initializer and routed opener still refuse a future stamp on their own handle', async () => {
+  // Release item D, round 5 (review R4-02): before, with no admission installed, both opened and wrote a database
+  // carrying a stamp this build does not define. Now the migration gate classifies the file on the handle that would
+  // write it (core/migration-gate.ts), whatever the host installed; the default remote-admission policy stays a no-op.
   setRemoteDatabaseAdmission();
   const f = fixture('packet-b-v1-no-guard');
   const first = initializePlugin({ projectPath: f.directory, environment: f.environment, embeddingProvider: null });
@@ -139,10 +142,12 @@ test('packet b v1 initializer and routed opener retain their default no-schema-a
   await shutdownPlugin(first);
   const writer = new Database(path);
   writer.run('INSERT INTO schema_migrations(version,name) VALUES (999, ?)', ['fixture-future-stamp']); writer.close();
-  const next = initializePlugin({ projectPath: f.directory, environment: f.environment, embeddingProvider: null });
-  cleanups.push(() => shutdownPlugin(next));
-  expect(next.db).not.toBeNull();
-  expect(() => openTargetDb(path)).not.toThrow();
+  expect(() => admitRemoteDatabase(path)).not.toThrow(); // no admission installed
+  const main = readFileSync(path);
+  expect(() => initializePlugin({ projectPath: f.directory, environment: f.environment, embeddingProvider: null }))
+    .toThrow(newerRefusal);
+  expect(() => openTargetDb(path)).toThrow(newerRefusal);
+  expect(readFileSync(path)).toEqual(main);
 });
 
 test('packet b config virtual fill matches successful v1 create/backfill across layers without writes', () => {
@@ -364,7 +369,10 @@ test('packet b admission sees uncheckpointed WAL stamps and preserves existing D
 test('packet b routed write hook checks cache hits and remains installed after activation disposal', async () => {
   const f = fixture('packet-b-route'), cleanup = await setup(fakeHost(f.directory), { environment: f.environment, embeddingProvider: null });
   await cleanup();
-  const path = join(f.root, 'target.db'), db = stamped(path, []); db.close();
+  // A real target at this build's schema (release item D, round 5: the routed opener no longer creates a schema in a
+  // file that has none; it writes only to an existing database already at this build's schema).
+  const path = join(f.root, 'target.db'), db = new Database(path, { create: true });
+  expect(initializeProjectDatabase(db).migrationResult.success).toBe(true); db.close();
   const cached = openTargetDb(path); expect(cached).toBeDefined();
   cached.run('INSERT INTO schema_migrations(version,name) VALUES (999, ?)', ['newer']);
   const main = readFileSync(path), wal = readFileSync(path + '-wal');

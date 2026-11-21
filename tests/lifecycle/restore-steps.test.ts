@@ -115,7 +115,7 @@ describe('CP-stm-092 P1: an opener between the gate closing and the rename', () 
       const out = capture();
       const prepared = prepareRestore(plan(), out);
       expect(prepared).not.toBeNull();
-      expect(readdirSync(join(projectDir, '.state')).sort()).toEqual(['backups', 'sams.db', 'sams.db.restore-tmp']);
+      expect(readdirSync(join(projectDir, '.state')).sort()).toEqual(['backups', 'sams.db', 'sams.db.restore']);
 
       const racer = holder();
       expect((await racer.send(`open-project ${liveDb()}`)).ok).toBe(true);
@@ -123,7 +123,7 @@ describe('CP-stm-092 P1: an opener between the gate closing and the rename', () 
 
       const published = publishRestore(prepared!, out);
       expect(published).toBe(false);
-      expect(existsSync(liveDb() + '.restore-tmp')).toBe(false);
+      expect(existsSync(liveDb() + '.restore')).toBe(false);
       const safety = readdirSync(backupDir()).filter(name => name.startsWith('sams-pre-restore-'));
       expect(safety).toHaveLength(1);
       expect(probeValues(join(backupDir(), safety[0]!))).toEqual(['prestate']);
@@ -187,6 +187,6 @@ describe('CP-stm-092 P1: damaged data, then a window opens before the re-gate', 
     expect(safety).toHaveLength(1);
     expect(text).toContain(`✗ ${liveDb()} is open in another OpenCode window. Close every window using this project, then retry. The safety copy ${safety[0]} was made; nothing else was changed.`);
     expect(readFileSync(liveDb())).toEqual(before);
-    expect(existsSync(liveDb() + '.restore-tmp')).toBe(false);
+    expect(existsSync(liveDb() + '.restore')).toBe(false);
   });
 });

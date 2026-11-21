@@ -17,6 +17,12 @@
  *   removed before the replacement, never touched after it, and a missing database whose sidecars
  *   remain is refused.
  * - The live file is replaced by one rename and never deleted.
+ * - One restore of a database at a time (release item D, review round 4): each restore first reserves its own working
+ *   folder beside the database (`reserveRestoreStage`); a second restore of the same database refuses while it exists.
+ *   The backup is staged, checked and installed from that folder only, and a restore removes only that folder and
+ *   what it put there, never another invocation's files. So the file installed is the one this restore checked, and
+ *   its safety copy is of the database it replaced. A restore that stops without finishing leaves the folder, and the
+ *   next restore says to remove it.
  * - A sidecar present right after the rename shows that another process used the database during
  *   the restore; the restore then fails loudly. A clean result does not prove that no window opened:
  *   a window that writes only after the check is not seen. Starting no window while the restore
@@ -25,7 +31,8 @@
 
 import { Database } from 'bun:sqlite';
 import {
-  closeSync, constants as fsConstants, copyFileSync, existsSync, fsyncSync, openSync, readSync, renameSync, statSync, unlinkSync,
+  closeSync, constants as fsConstants, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync,
+  renameSync, rmdirSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -51,10 +58,13 @@ export interface RestorePlan {
   /** The live database path (it may not exist). */
   dbPath: string;
   /**
-   * The backup to install, already checked by the caller. The script stages it at `restoreStagingPath(dbPath)` and
-   * checks that file, which is then installed as it is; a source elsewhere is copied there first.
+   * The backup to install, already checked by the caller. The script reserves its stage (`reserveRestoreStage`),
+   * stages the backup at `stage.path` and checks that file, which is then installed as it is; a source elsewhere is
+   * copied into the stage first.
    */
   sourcePath: string;
+  /** The caller's reservation; without one, `prepareRestore` makes its own (and releases it on refusal). */
+  stage?: RestoreStage;
   /** Where the pre-restore safety copy is written. */
   backupDir: string;
   /** Restoring federation.db: every window of every project in the workspace holds it. */
@@ -70,6 +80,8 @@ export interface PreparedRestore {
   tmpPath: string;
   /** File name of the pre-restore safety copy, or null when none was made. */
   safetyCopy: string | null;
+  /** This restore's reservation; `publishRestore` releases it. */
+  stage: RestoreStage;
 }
 
 /** The sidecar suffixes present beside `dbPath`, in SIDECAR_SUFFIXES order. */
@@ -239,20 +251,68 @@ export function checkBeforePublication(dbPath: string): { ok: true } | { ok: fal
 }
 
 /**
- * Where a restore stages the backup it installs: beside the live path, so one rename publishes it. The script writes
- * the selected backup's exact bytes here first, checks this file, and installs this file (release item D, review
- * round 3): what is checked is what is installed, whatever happens to the selected backup meanwhile.
+ * One restore's own working folder beside the live database (release item D, review round 4): `<database>.restore`,
+ * created with a plain (non-recursive) mkdir, so it exists for one invocation at a time. It is both the restore's
+ * reservation of that database — a second restore of the same database refuses while it exists, so restores of one
+ * database never overlap and each safety copy is of the database its own restore replaces — and the only place this
+ * restore stages the backup it checks and installs. A restore removes only this folder and the files it put there.
  */
-export function restoreStagingPath(dbPath: string): string {
-  return `${dbPath}.restore-tmp`;
+export interface RestoreStage {
+  /** The reserved folder. */
+  dir: string;
+  /** The staged database inside it: what is checked is this file, and this file is what is installed. */
+  path: string;
+  /** Remove what this restore put in its folder (the staged file unless installed, its sidecars) and the folder. */
+  release(): void;
+}
+
+/** The working folder a restore of `dbPath` reserves (`reserveRestoreStage`). */
+export function restoreStageDir(dbPath: string): string {
+  return `${dbPath}.restore`;
+}
+
+const STAGE_FILE = 'staged.db';
+const STAGE_OWNER = 'restore.json';
+
+/** Thrown when another restore of the same database holds its reservation (or an earlier one did not finish). */
+export class RestoreReservedError extends Error {}
+
+/** Reserve this restore's working folder; throws RestoreReservedError when another restore holds it. */
+export function reserveRestoreStage(dbPath: string): RestoreStage {
+  const dir = restoreStageDir(dbPath);
+  try {
+    mkdirSync(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    let holder = '';
+    try {
+      const owner = JSON.parse(readFileSync(join(dir, STAGE_OWNER), 'utf8')) as { pid?: unknown; started_at?: unknown };
+      holder = ` (process ${String(owner.pid)}, started ${String(owner.started_at)})`;
+    } catch { /* unreadable: named without its owner */ }
+    throw new RestoreReservedError(`another restore of ${dbPath} is running${holder}, or one stopped before it finished: its `
+      + `working folder ${dir} exists. A restore of one database runs alone. If no restore is running, delete that folder `
+      + '(it holds only that restore\'s staged copy, never the live database), then retry. Nothing was changed.');
+  }
+  writeFileSync(join(dir, STAGE_OWNER), JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() }) + '\n', { flag: 'wx' });
+  const path = join(dir, STAGE_FILE);
+  let released = false;
+  return {
+    dir, path,
+    release(): void {
+      if (released) return;
+      released = true;
+      for (const name of [STAGE_FILE, ...SIDECAR_SUFFIXES.map(suffix => STAGE_FILE + suffix), STAGE_OWNER]) removeQuietly(join(dir, name));
+      try { rmdirSync(dir); } catch { /* something else was put there: left in place, never deleted blindly */ }
+    },
+  };
 }
 
 /**
- * The replacement beside the live path, flushed to disk (step 6). A source already staged there (the script's) is
- * installed as it is; any other is copied there first.
+ * The replacement in this restore's own folder, flushed to disk (step 6). A source already staged there (the script's)
+ * is installed as it is; any other is copied there first, create-only.
  */
 function prepareReplacement(sourcePath: string, tmpPath: string): void {
-  if (resolve(sourcePath) !== resolve(tmpPath)) copyFileSync(sourcePath, tmpPath);
+  if (resolve(sourcePath) !== resolve(tmpPath)) copyFileSync(sourcePath, tmpPath, fsConstants.COPYFILE_EXCL);
   else if (!existsSync(tmpPath)) throw new Error(`the staged backup ${tmpPath} is gone`);
   const fd = openSync(tmpPath, 'r+');
   try { fsyncSync(fd); } finally { closeSync(fd); }
@@ -271,13 +331,24 @@ function removeQuietly(path: string): void {
 }
 
 /**
- * Everything up to the publication point: the absent-target check or the gate, the safety copy,
- * the fold and sidecar disposal, the prepared replacement, closing the gate and the final pre-rename
- * checks. Returns null on refusal, after reporting it; the live database is then unreplaced.
+ * Everything up to the publication point: the reservation (unless the caller holds one), the absent-target check or
+ * the gate, the safety copy, the fold and sidecar disposal, the prepared replacement, closing the gate and the final
+ * pre-rename checks. Returns null on refusal, after reporting it; the live database is then unreplaced, and a
+ * reservation made here is released.
  */
 export function prepareRestore(plan: RestorePlan, out: RestoreReporter = consoleReporter): PreparedRestore | null {
   const { dbPath } = plan;
-  const tmpPath = restoreStagingPath(dbPath);
+  let stage: RestoreStage;
+  if (plan.stage) {
+    stage = plan.stage;
+  } else {
+    try { stage = reserveRestoreStage(dbPath); } catch (error) {
+      out.error(`✗ ${messageOf(error)}`);
+      return null;
+    }
+  }
+  const refuse = (): null => { if (!plan.stage) stage.release(); return null; };
+  const tmpPath = stage.path;
   let safetyCopy: string | null = null;
 
   if (!existsSync(dbPath)) {
@@ -286,24 +357,23 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
     const left = presentSidecars(dbPath);
     if (left.length > 0) {
       out.error(`✗ ${dbPath} is missing but its ${left.join(', ')} file(s) remain. They belong to the database that was moved or deleted; move them to the same place, then retry. Nothing was changed.`);
-      return null;
+      return refuse();
     }
     out.info('Step 5: Restoring database...');
     try {
       prepareReplacement(plan.sourcePath, tmpPath);
     } catch (error) {
-      removeQuietly(tmpPath);
       out.error(`  ✗ Restore failed: ${messageOf(error)}`);
-      return null;
+      return refuse();
     }
-    return { dbPath, tmpPath, safetyCopy };
+    return { dbPath, tmpPath, safetyCopy, stage };
   }
 
   out.info('Step 2: Checking that no window has the database open...');
   let opened = openGate(plan, 'Nothing was changed.', out);
   if (!opened.ok) {
     out.error(opened.message);
-    return null;
+    return refuse();
   }
   let gate: Database | null = opened.gate;
 
@@ -316,13 +386,21 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
 
     if (!plan.noSafetyCopy) {
       out.info('Step 3: Creating pre-restore safety copy...');
-      // Create-only (review round 3): a name no file has; VACUUM INTO refuses an existing file, and so does the raw
-      // fallback below, so a safety copy never overwrites anything, the backup being restored included.
+      // Create-only (review rounds 3 and 4): the name is reserved first, by an exclusive create of an empty file this
+      // restore then owns. VACUUM INTO writes into that empty file; if it fails, only that reservation is removed, and
+      // the raw fallback copies create-only too. A safety copy never overwrites anything, the backup being restored
+      // included, and a failure never removes another program's file.
       const safetyFilename = safetyCopyName();
       const safetyPath = join(plan.backupDir, safetyFilename);
-      if (presentSidecars(safetyPath).length > 0 || existsSync(safetyPath)) {
-        out.error(`  ⚠ Safety copy failed: ${safetyPath} already exists. Nothing was changed.`);
-        return null;
+      if (presentSidecars(safetyPath).length > 0) {
+        out.error(`  ⚠ Safety copy failed: files named ${safetyPath}-wal/-shm/-journal already exist. Nothing was changed.`);
+        return refuse();
+      }
+      try {
+        closeSync(openSync(safetyPath, 'wx'));
+      } catch (error) {
+        out.error(`  ⚠ Safety copy failed: ${safetyPath} could not be reserved (${messageOf(error)}). Nothing was changed.`);
+        return refuse();
       }
       try {
         // Through the gate: a second connection would be blocked by the gate's lock, and on POSIX
@@ -338,7 +416,7 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
         out.warn(`  ⚠ VACUUM INTO failed (DB may be corrupt): ${messageOf(vacuumError)}`);
         out.warn('  Falling back to raw file copy for safety...');
         try {
-          // A file at the name now is the failed VACUUM INTO's partial output (the name was free just before).
+          // The file at the name is this restore's own reservation (a failed VACUUM INTO may have written part of it).
           removeQuietly(safetyPath);
           copyFileSync(dbPath, safetyPath, fsConstants.COPYFILE_EXCL);
           for (const suffix of SIDECAR_SUFFIXES) {
@@ -347,14 +425,14 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
         } catch (copyError) {
           out.error(`  ⚠ Safety copy failed: ${messageOf(copyError)}`);
           out.error('  Use --no-safety-copy to skip (not recommended)');
-          return null;
+          return refuse();
         }
         safetyCopy = safetyFilename;
         out.info(`  ✓ Safety copy created (raw copy): ${safetyFilename}`);
         opened = openGate(plan, `The safety copy ${safetyFilename} was made; nothing else was changed.`, out);
         if (!opened.ok) {
           out.error(opened.message);
-          return null;
+          return refuse();
         }
         gate = opened.gate;
       }
@@ -368,16 +446,15 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
       out.info('  ✓ WAL folded into the database; -wal and -shm removed');
     } catch (error) {
       out.error(`✗ Could not fold the live database's WAL into it: ${messageOf(error)}. The live database is intact (it may be left in DELETE mode, which SAMS's next open sets back to WAL). Nothing was replaced; ${safetyPhrase(safetyCopy)}.`);
-      return null;
+      return refuse();
     }
 
     out.info('Step 5: Restoring database...');
     try {
       prepareReplacement(plan.sourcePath, tmpPath);
     } catch (error) {
-      removeQuietly(tmpPath);
       out.error(`  ✗ Restore failed: ${messageOf(error)}. The live database was not replaced; ${safetyPhrase(safetyCopy)}.`);
-      return null;
+      return refuse();
     }
   } finally {
     // Every gate statement is finalized, so this releases the file at once.
@@ -386,59 +463,61 @@ export function prepareRestore(plan: RestorePlan, out: RestoreReporter = console
 
   const checked = checkBeforePublication(dbPath);
   if (!checked.ok) {
-    removeQuietly(tmpPath);
     out.error(checked.message);
-    return null;
+    return refuse();
   }
-  return { dbPath, tmpPath, safetyCopy };
+  return { dbPath, tmpPath, safetyCopy, stage };
 }
 
 /**
- * Publish the prepared replacement with one rename, then verify: the sidecar check first, before
- * any connection of this script opens the restored file, then the integrity check. Returns false
- * on failure, after reporting it. Never removes a sidecar.
+ * Publish the prepared replacement with one rename from this restore's own folder, then verify: the sidecar check
+ * first, before any connection of this script opens the restored file, then the integrity check. Releases the
+ * reservation either way. Returns false on failure, after reporting it. Never removes a sidecar of the live database.
  */
 export function publishRestore(prepared: PreparedRestore, out: RestoreReporter = consoleReporter): boolean {
-  const { dbPath, tmpPath, safetyCopy } = prepared;
+  const { dbPath, tmpPath, safetyCopy, stage } = prepared;
   try {
-    renameSync(tmpPath, dbPath);
-  } catch (error) {
-    removeQuietly(tmpPath);
-    out.error(`  ✗ Restore failed: ${messageOf(error)}. Another window probably opened the database during the restore. The live database was not replaced; ${safetyPhrase(safetyCopy)}.`);
-    return false;
-  }
-  if (process.platform !== 'win32') {
     try {
-      const fd = openSync(dirname(dbPath), 'r');
-      try { fsyncSync(fd); } finally { closeSync(fd); }
+      renameSync(tmpPath, dbPath);
     } catch (error) {
-      out.warn(`  ⚠ Could not flush the directory of ${basename(dbPath)}: ${messageOf(error)}`);
+      out.error(`  ✗ Restore failed: ${messageOf(error)}. Another window probably opened the database during the restore. The live database was not replaced; ${safetyPhrase(safetyCopy)}.`);
+      return false;
     }
-  }
-  out.info('  ✓ Database restored');
-
-  out.info('Step 6: Verifying restored database...');
-  const present = presentSidecars(dbPath);
-  if (present.length > 0) {
-    out.error(`✗ Another process used ${dbPath} during the restore (its ${present.join(', ')} file(s) are present beside the restored database), so the restored data may have been overlaid. Close every window, start none, then run the restore again. ${safetySentence(safetyCopy)}`);
-    return false;
-  }
-  try {
-    const db = new Database(dbPath, { readonly: true });
-    try {
-      const check = db.query<{ integrity_check: string }, []>('PRAGMA integrity_check').get();
-      if (check?.integrity_check === 'ok') {
-        out.info('  ✓ Restored database integrity verified');
-      } else {
-        out.error(`  ✗ Restored database integrity FAILED: ${check?.integrity_check}`);
-        return false;
+    if (process.platform !== 'win32') {
+      try {
+        const fd = openSync(dirname(dbPath), 'r');
+        try { fsyncSync(fd); } finally { closeSync(fd); }
+      } catch (error) {
+        out.warn(`  ⚠ Could not flush the directory of ${basename(dbPath)}: ${messageOf(error)}`);
       }
-    } finally {
-      db.close();
     }
-  } catch (error) {
-    out.error(`  ✗ Cannot verify restored database: ${messageOf(error)}`);
-    return false;
+    out.info('  ✓ Database restored');
+
+    out.info('Step 6: Verifying restored database...');
+    const present = presentSidecars(dbPath);
+    if (present.length > 0) {
+      out.error(`✗ Another process used ${dbPath} during the restore (its ${present.join(', ')} file(s) are present beside the restored database), so the restored data may have been overlaid. Close every window, start none, then run the restore again. ${safetySentence(safetyCopy)}`);
+      return false;
+    }
+    try {
+      const db = new Database(dbPath, { readonly: true });
+      try {
+        const check = db.query<{ integrity_check: string }, []>('PRAGMA integrity_check').get();
+        if (check?.integrity_check === 'ok') {
+          out.info('  ✓ Restored database integrity verified');
+        } else {
+          out.error(`  ✗ Restored database integrity FAILED: ${check?.integrity_check}`);
+          return false;
+        }
+      } finally {
+        db.close();
+      }
+    } catch (error) {
+      out.error(`  ✗ Cannot verify restored database: ${messageOf(error)}`);
+      return false;
+    }
+    return true;
+  } finally {
+    stage.release();
   }
-  return true;
 }

@@ -98,7 +98,7 @@ describe('restore-backup.ts checks a backup\'s schema against this build before 
     const before = readFileSync(join(b.project, '.state', 'sams.db'));
     const restore = run(b.project, ['--backup', b.file, '--confirm-closed', '--no-safety-copy']);
     expect(restore.code).toBe(1);
-    expect(restore.err).toContain('has a -wal file beside it');
+    expect(restore.err).toContain('a -wal file is beside it');
     expect(readFileSync(join(b.project, '.state', 'sams.db')).equals(before)).toBe(true);
   });
 
@@ -124,7 +124,7 @@ describe('restore-backup.ts checks a backup\'s schema against this build before 
       && name.endsWith('.db'));
     expect(safety).toHaveLength(1);
     expect(has(join(backups, safety[0]!))).toBe(false);
-    expect(readdirSync(join(b.project, '.state')).filter(name => name.endsWith('.restore-tmp'))).toEqual([]);
+    expect(readdirSync(join(b.project, '.state')).filter(name => name.endsWith('.restore'))).toEqual([]);
   });
 
   describe('a federation backup is checked by startup admission\'s rule (round 3)', () => {
@@ -185,7 +185,7 @@ describe('restore-backup.ts checks a backup\'s schema against this build before 
       expect(restore.err).toContain('Refused: this SAMS build could not open this backup once restored');
       expect(restore.err).toContain(expected);
       expect(readFileSync(live).equals(before)).toBe(true);
-      expect(readdirSync(join(b.project, '.state')).filter(name => name.includes('safety') || name.endsWith('.restore-tmp'))).toEqual([]);
+      expect(readdirSync(join(b.project, '.state')).filter(name => name.includes('safety') || name.endsWith('.restore'))).toEqual([]);
     });
   }
 });

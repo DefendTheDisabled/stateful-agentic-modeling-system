@@ -19,15 +19,17 @@ import { samsDebug } from '../core/debug.js';
 import { watchStatements } from '../core/slow-statement.js';
 import { ensureBootIndexes } from '../core/boot-indexes.js';
 import {
-  openDatabase,
+  applyConnectionPragmas,
+  openDatabaseUnconfigured,
   openReadonly,
   openInternal,
   loadExtensions,
 } from '../core/database.js';
 import { isSqliteBusy, withShortBusyWait } from '../core/short-busy.js';
-import { applySchema, applyVecSchema, ensureIndexTables } from '../core/schema.js';
+import { applySchema, applyVecSchema } from '../core/schema.js';
 import { initializeProjectDatabase } from '../core/migrations.js';
-import { assertMigrationAllowed } from '../core/migration-gate.js';
+import { assertNoUnbackedUpgrade, MIGRATION_GATE_REFUSALS } from '../core/migration-gate.js';
+import { runProjectMigrations } from '../core/project-migration.js';
 import {
   openFederation, openFederationReadonly, registerProject, deactivateStaleProjects, closeCachedTargetDbs, federationPathKey,
   bindFederationGuard, ownFederationBinding, readProjectIdentity,
@@ -342,16 +344,6 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // handle at acquisition so a health/metadata/constructor failure unwinds the partial setup.
   try {
 
-  // ─── Keep .state/ out of Git (release item M, K-03 a) ──────────
-  // SAMS never edits the user's own .gitignore. It owns .state/ and puts the ignore rule there:
-  // a `*` .gitignore inside .state/ keeps the database, its backups and the rule file itself out
-  // of Git. Exclusive create: an existing .state/.gitignore is never overwritten.
-  try {
-    writeFileSync(join(stateDir, '.gitignore'), STATE_DIR_GITIGNORE, { flag: 'wx' });
-    samsDebug.info('plugin', '.state/.gitignore created');
-  } catch {
-    // Already present (EEXIST) or not writable: non-fatal, as before.
-  }
   samsDebug.info('plugin', 'Database paths resolved', { stateDir, dbPath });
 
   // CP-stm-086 D9: the former startup compaction block (a temporary connection, its sqlite-vec
@@ -361,17 +353,45 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // WAL size stays managed by SQLite's automatic checkpoints, maintenance Task 3's PASSIVE
   // checkpoint and the shutdown TRUNCATE checkpoint.
   // ─── Open databases (3 connections — HM-01-004) ─
+  // Release item D (round 5): the write connection is opened without its pragmas and the file is classified on it
+  // first (core/migration-gate.ts). A database from a newer or other SAMS, one with tables but no stamps, or one below
+  // this build's schema (upgraded only by the backup-and-upgrade sequence, lifecycle/premigration-upgrade.ts, which
+  // the v2 host runs before this) is refused here, before any write-affecting pragma, the other connections or any
+  // project write. Only then do the pragmas, the read and internal connections and .state/.gitignore follow.
   let db: Database;
   let readDb: Database;
   let internalDb: Database;
   try {
-    db = track(openDatabase(dbPath));
+    const candidate = openDatabaseUnconfigured(dbPath);
+    try {
+      assertNoUnbackedUpgrade(candidate, dbPath);
+      applyConnectionPragmas(candidate);
+    } catch (err) {
+      try { candidate.close(); } catch { /* keep the refusal */ }
+      if (err instanceof SAMSError && MIGRATION_GATE_REFUSALS.has(err.code)) {
+        samsDebug.error('plugin', 'Database refused', { error: err.message, code: err.code, dbPath });
+      }
+      throw err;
+    }
+    db = track(candidate);
     readDb = track(openReadonly(dbPath));
     internalDb = track(openInternal(dbPath));
     samsDebug.info('plugin', 'Database connections opened');
   } catch (err) {
     samsDebug.error('plugin', 'Failed to open databases', { error: err instanceof Error ? err.message : String(err), dbPath });
     throw err;
+  }
+
+  // ─── Keep .state/ out of Git (release item M, K-03 a) ──────────
+  // SAMS never edits the user's own .gitignore. It owns .state/ and puts the ignore rule there:
+  // a `*` .gitignore inside .state/ keeps the database, its backups and the rule file itself out
+  // of Git. Exclusive create: an existing .state/.gitignore is never overwritten. After the database is admitted
+  // (release item D): a refused start writes nothing into the project.
+  try {
+    writeFileSync(join(stateDir, '.gitignore'), STATE_DIR_GITIGNORE, { flag: 'wx' });
+    samsDebug.info('plugin', '.state/.gitignore created');
+  } catch {
+    // Already present (EEXIST) or not writable: non-fatal, as before.
   }
 
   // ─── Load sqlite-vec on ALL connections that interact with vec0 tables ─
@@ -392,78 +412,15 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   }
   samsDebug.info('plugin', 'Extensions loaded', { vecAvailable: vecLoaded });
 
-  // ─── Release item D: the migration gate, before the first change below ───
-  // A database with tables but no stamps is refused; one due an upgrade needs the receipt of the backup taken for it
-  // (core/migration-gate.ts). Checked here, on the connection that migrates, so a database replaced or put at the
-  // path after the host's backup is refused, not upgraded. An ordinary start reads its stamps and goes on.
+  // ─── B1 index repair and migrations (core/project-migration.ts) ───
+  // The gate above let through only a new database or one at this build's schema, so the runner here creates the
+  // schema or applies nothing; an existing older database was upgraded by the backup-and-upgrade sequence, with the
+  // same routine, before this ran.
   try {
-    assertMigrationAllowed(db, dbPath);
+    runProjectMigrations(db, { vecLoaded: dbVecLoaded, dbPath });
   } catch (err) {
-    samsDebug.error('plugin', 'Migration refused', { error: err instanceof Error ? err.message : String(err), dbPath });
-    for (const connection of [db, readDb, internalDb]) { try { connection.close(); } catch { /* keep the refusal */ } }
+    for (const connection of [db, readDb, internalDb]) { try { connection.close(); } catch { /* ignore close failure during abort */ } }
     throw err;
-  }
-
-  // ─── CP-stm-086 B1: re-create index tables a restored database lacks ───
-  // A backup copy drops the session- and file-index tables, and only migration 1 creates them; an
-  // older backup (stamps 1-2) even fails migration 3, which names project_files. So this runs
-  // BEFORE the migrations, on an existing database only. An ordinary start reads sqlite_master
-  // once and writes nothing. After a restore, one write transaction re-creates the missing
-  // indexes (and a retained vector table of theirs, empty) and resets the session cursor, so the
-  // background run re-indexes all history and the file index rescans. Without sqlite-vec on this
-  // connection an index whose vector table survived is deferred to a window that has it.
-  const ensuredIndexes = ensureIndexTables(db, { vecLoaded: dbVecLoaded });
-  if (ensuredIndexes.outcome === 'recreated' || ensuredIndexes.outcome === 'deferred') {
-    samsDebug.warn('plugin', 'Index tables re-created or deferred (restored database?); session and file indexes rebuild in the background', {
-      created: ensuredIndexes.created,
-      deferred: ensuredIndexes.deferred,
-      dropped: ensuredIndexes.dropped,
-      vectorTablesRecreated: ensuredIndexes.vectorTablesRecreated,
-      sessionIndexReset: ensuredIndexes.sessionIndexReset,
-    });
-  } else if (ensuredIndexes.outcome === 'failed') {
-    samsDebug.warn('plugin', 'Index table check failed; session and file indexing stay unavailable until a later start', {
-      error: ensuredIndexes.error,
-    });
-  } else if (ensuredIndexes.outcome === 'refused') {
-    // CP-stm-094 audit M-E5: version 16 belongs to another migration; nothing was touched and the
-    // migrations below refuse with the same recovery text.
-    samsDebug.error('plugin', 'Index table check refused: schema slot 16 is stamped by another migration', {
-      error: ensuredIndexes.error,
-    });
-  }
-  // ─── Run migrations (sets page_size if fresh) ──
-  const { migrationResult } = initializeProjectDatabase(db);
-  if (!migrationResult.success) {
-    samsDebug.error('plugin', 'Migration failed', { error: migrationResult.error, deferredIndexTables: ensuredIndexes.deferred });
-    try { db.close(); } catch { /* ignore close failure during abort */ }
-    try { readDb.close(); } catch { /* ignore close failure during abort */ }
-    try { internalDb.close(); } catch { /* ignore close failure during abort */ }
-    // GPT stage-B code audit B-F03: an older restored backup (stamps 1-2) that kept its vector
-    // tables, opened without sqlite-vec, defers its index tables above, and a later migration that
-    // names one of them (migration 3: project_files) then fails. Say what to do instead of a bare
-    // "no such table". Startup still fails closed: no stamp is bypassed, and no metadata table is
-    // created over a retained vector table.
-    const detail = ensuredIndexes.deferred.length > 0
-      ? `this restored database needs a window with sqlite-vec to rebuild its index tables `
-        + `(${ensuredIndexes.deferred.join(', ')}) before its migrations can finish: they kept vector tables, `
-        + `and sqlite-vec did not load in this window. Start SAMS where sqlite-vec loads; that window `
-        + `rebuilds the tables and completes the migrations. (Migration error: ${migrationResult.error})`
-      : migrationResult.error;
-    throw new SAMSError(
-      'MIGRATION_FAILED',
-      `SAMS database migration failed for ${dbPath}: ${detail}`,
-    );
-  } else {
-    samsDebug.debug('plugin', 'Migrations applied', { version: migrationResult.current_version, applied: migrationResult.applied });
-  }
-  // Release item D: a run that applied migration 2 (every new database's does) leaves project_files without its three
-  // query indexes: migration 1 creates them and migration 2 rebuilds the table without them. The check above ran
-  // before the migrations, so run it once more now; with only those indexes missing it adds them and changes nothing
-  // else. Without this a new project lacked them until its second start (found by the upgrade tests, tests/upgrade).
-  if (migrationResult.applied.includes(2)) {
-    const after = ensureIndexTables(db, { vecLoaded: dbVecLoaded });
-    if (after.outcome === 'failed') samsDebug.warn('plugin', 'project_files indexes not added after the migrations', { error: after.error });
   }
 
   // CP-stm-106: full invalidation DEFINITIONS, not names. Repair and checking flags commit
@@ -1926,12 +1883,16 @@ export function registerDevRegistryPseudoProject(fed: Database, workspaceRoot: s
       if (!existsSync(stateDir)) {
         mkdirSync(stateDir, { recursive: true });
       }
-      const devDb = openDatabase(devDbPath);
+      const devDb = openDatabaseUnconfigured(devDbPath);
       try {
-        // Release item D: an existing registry database without an identity is not upgraded here unbacked; the
-        // gate refuses it (logged below, not registered). A new one is created.
-        assertMigrationAllowed(devDb, devDbPath);
-        initializeProjectDatabase(devDb);
+        // Release item D: classified before any pragma or write. An existing registry database without an identity
+        // below this build's schema is not upgraded here unbacked, and a newer or foreign one is not touched; the
+        // gate refuses them (logged below, not registered). A new one is created.
+        assertNoUnbackedUpgrade(devDb, devDbPath);
+        applyConnectionPragmas(devDb);
+        const { migrationResult } = initializeProjectDatabase(devDb);
+        // Review round 4 (SHOULD): no identity is written into a database whose migrations failed.
+        if (!migrationResult.success) throw new SAMSError('MIGRATION_FAILED', `the _dev-registry database's migrations failed: ${migrationResult.error}`);
         writeFixedRegistryIdentity(devDb);
         devDb.query(
           "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('entry_sequence', '0', datetime('now'))"
