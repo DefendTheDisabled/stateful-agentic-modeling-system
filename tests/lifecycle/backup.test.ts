@@ -19,7 +19,7 @@
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdtempSync, rmSync, existsSync, readdirSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, readdirSync, mkdirSync, writeFileSync, readFileSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as zlib from 'node:zlib';
@@ -164,7 +164,8 @@ describe('performBackup', () => {
 
     // Verify filename pattern (CP-027 Rev 5: .db.br Brotli compressed)
     const filename = result!.path.split(/[\\/]/).pop()!;
-    expect(filename).toMatch(/^sams-backup-000025-\d{8}\.db\.br$/);
+    // Release item D, K-01: the UTC time leads, so names order backups by when they were made.
+    expect(filename).toMatch(/^sams-backup-\d{8}T\d{9}Z-s25-[a-z0-9]+\.db\.br$/);
   });
 
   test('skips when no changes since last backup', async () => {
@@ -620,19 +621,17 @@ describe('Brotli compression', () => {
     const backupDir = join(tempDir, '.state', 'backups');
     mkdirSync(backupDir, { recursive: true });
 
-    // Create stale temp files matching what performBackup would create for session 25
-    const paddedIndex = String(25).padStart(6, '0');
-    const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const filename = `sams-backup-${paddedIndex}-${dateStr}.db`;
-    const backupPath = join(backupDir, filename);
-    const staleTmp = `${backupPath}.${process.pid}.tmp`;
-    const staleBrTmp = `${backupPath}.br.${process.pid}.tmp`;
+    // Release item D, K-01: each backup's name is new (its time and a random part), so a failed attempt's temps
+    // never share the next attempt's name. The aged-temp sweep removes them once they are a day old.
+    const failedJob = 'priorjob';
+    const backupPath = join(backupDir, 'sams-backup-20260101T000000000Z-s25-abc123.db');
+    const staleTmp = `${backupPath}.${failedJob}.tmp`;
+    const staleBrTmp = `${backupPath}.br.${failedJob}.tmp`;
 
     writeFileSync(staleTmp, 'stale raw temp');
     writeFileSync(staleBrTmp, 'stale compressed temp');
-
-    expect(existsSync(staleTmp)).toBe(true);
-    expect(existsSync(staleBrTmp)).toBe(true);
+    const dayAndAHourAgo = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    for (const path of [staleTmp, staleBrTmp]) utimesSync(path, dayAndAHourAgo, dayAndAHourAgo);
 
     const result = await performBackup(db, 25, config, tempDir, vecAvailable);
     expect(result).not.toBeNull();
@@ -641,7 +640,6 @@ describe('Brotli compression', () => {
     expect(existsSync(staleTmp)).toBe(false);
     expect(existsSync(staleBrTmp)).toBe(false);
   });
-
   test('rotation handles mixed .db.br and legacy .db files', async () => {
     const backupDir = join(tempDir, '.state', 'backups');
     mkdirSync(backupDir, { recursive: true });

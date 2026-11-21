@@ -14,14 +14,15 @@ import { watchStatements } from './slow-statement.js';
 import { existsSync, mkdirSync, opendirSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { applyFederationPragmas, applyConnectionPragmas, loadExtensions, FinalizingDatabase } from './database.js';
-import { runMigrations } from './migrations.js';
+import { migrationPlan } from './migration-gate.js';
+import { assertPostCp068RoleInvariant, assertPostV10SchemaInvariants, getMigrationManifest } from './migrations.js';
 import { admitDatabaseFrom, admitRemoteDatabase } from './remote-admission.js';
 import { referenceTableDefinition, storedTableDefinition } from './table-definition.js';
 import {
   FEDERATION_REGISTRATION_REQUIRED, FederationIdentityError, FederationRootError, SAMSError, ValidationError,
   type FederationRootProblem,
 } from '../errors.js';
-import { DEV_REGISTRY_PROJECT_ID } from '../constants.js';
+import { BUSY_TIMEOUT, DEV_REGISTRY_PROJECT_ID } from '../constants.js';
 import type { ProjectRegistration, RegistryEntryType } from '../types.js';
 
 /**
@@ -1405,31 +1406,59 @@ export function acquireTargetDb(dbPath: string, source?: Database | null): Targe
 export function openTargetDb(dbPath: string, source?: Database | null): Database {
   admitDatabaseFrom(source, dbPath);
   admitRemoteDatabase(dbPath);
-  // bun:sqlite requires { create: true } to open existing files without error
-  // File existence is already verified by resolveTargetProject()
-  const db = new FinalizingDatabase(dbPath);
+  // Release item D (round 5): an existing file only, and only one already at this build's schema. A registered target
+  // whose database has gone is refused, never created; nothing here migrates or creates a schema.
+  let db: FinalizingDatabase;
+  try {
+    // bun:sqlite needs both options for an existing-only read-write open ({ create: false } alone is SQLITE_MISUSE).
+    db = new FinalizingDatabase(dbPath, { create: false, readwrite: true });
+  } catch (error) {
+    throw new SAMSError('TARGET_DATABASE_MISSING', `Nothing was written. The target project's SAMS database (${dbPath}) `
+      + `could not be opened (${error instanceof Error ? error.message : String(error)}). SAMS does not create a `
+      + "project's database from another project: open that project in OpenCode once, then retry this write.");
+  }
   // Any failure after the open closes the connection before it propagates: no caller holds it yet, so nothing else
   // would, and an unclosed connection keeps the target's file open (a file that is not a database fails at the first
-  // pragma, not at the open).
+  // read, not at the open).
   try {
+    db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT}`);
+    // CP-053 C-07: never write against a not-yet-migrated remote schema. Release item D: nor migrate one here. The
+    // target is classified on this connection before any write-affecting pragma (core/migration-gate.ts): a database
+    // from a newer or other SAMS, or with tables but no stamps, is refused as it is. One below this build's schema is
+    // refused, not upgraded: an upgrade is preceded by a backup that runs in a Worker and can take minutes, which this
+    // synchronous open on OpenCode's thread cannot wait for. The target backs itself up and upgrades the next time
+    // SAMS starts in its project (lifecycle/premigration-upgrade.ts).
+    const plan = migrationPlan(db);
+    if (plan.kind === 'upgrade') {
+      throw new SAMSError(
+        'TARGET_UPGRADE_PENDING',
+        `Nothing was written. The target project's SAMS database (${dbPath}) is at schema ${plan.step.fromVersion}; `
+        + `this SAMS uses schema ${plan.step.toVersion}. SAMS upgrades a database only after backing it up, which `
+        + 'happens the next time SAMS starts in that project. Open that project in OpenCode once, then retry this write.',
+      );
+    }
+    if (plan.kind === 'create') {
+      throw new SAMSError('TARGET_DATABASE_MISSING', `Nothing was written. The target project's file ${dbPath} holds no `
+        + 'SAMS database. SAMS does not create a project\'s database from another project: open that project in '
+        + 'OpenCode once, then retry this write.');
+    }
+    // The runner's read-only post-version checks, which it ran here before (CP-053): a target stamped current whose
+    // schema lacks what this build's code relies on is refused, not written.
+    try {
+      const version = getMigrationManifest().at(-1)!.version;
+      assertPostV10SchemaInvariants(db, version);
+      assertPostCp068RoleInvariant(db, version);
+    } catch (error) {
+      throw new SAMSError('TARGET_MIGRATION_FAILED', `Nothing was written. The target project's SAMS database (${dbPath}) `
+        + `failed this build's schema checks: ${error instanceof Error ? error.message : String(error)}`);
+    }
     // Apply full project DB pragmas (trusted_schema, recursive_triggers, etc.)
     applyConnectionPragmas(db);
     // CP-stm-080 Part C (audit S-2): sqlite-vec is per-connection, and every target_project write —
     // including one naming the writer's own project — writes vectors through THIS connection.
-    // Without vec0 each vector write failed (the false-'complete' population). Loaded before the
-    // migrations, as the plugin's own connections are. loadExtensions never throws: on failure
-    // the target stays usable and a vector write ends 'pending' for the target's backfill.
+    // Without vec0 each vector write failed (the false-'complete' population). loadExtensions never throws: on
+    // failure the target stays usable and a vector write ends 'pending' for the target's backfill.
     loadExtensions(db);
-    // CP-053 C-07: bring the target DB to the current schema BEFORE any cross-project
-    // write, so a migrated local project can never write against a not-yet-migrated
-    // remote schema (closes the staged-rollout window). Migrations are idempotent/guarded.
-    const migrationResult = runMigrations(db);
-    if (!migrationResult.success) {
-      throw new SAMSError(
-        'TARGET_MIGRATION_FAILED',
-        `Target project database migration failed for ${dbPath}: ${migrationResult.error}`,
-      );
-    }
     return db;
   } catch (error) {
     try { db.close(); } catch { /* keep the original error */ }

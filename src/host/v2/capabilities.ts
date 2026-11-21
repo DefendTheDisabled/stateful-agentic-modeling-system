@@ -9,6 +9,8 @@ import { embeddingClaimLease } from './settlement.js';
 import { createOwlCorpusCache, bindOwlCorpusCache, releaseOwlCorpusCache } from '../../read/search-owl-corpus.js';
 import { createPageMemoCache, bindPageMemoCache, releasePageMemoCache } from '../../read/search-page-memo.js';
 import type { FileWatchFactory } from '../../files/watcher.js';
+import type { SourceLocation } from '../../lifecycle/backup.js';
+import type { DirBinding } from '../../core/bound-fs.js';
 import { watchProjectFiles } from './file-watcher.js';
 import { bindSearchReader, type SearchReaderBinding } from './search-reader.js';
 
@@ -36,6 +38,14 @@ export interface SamsHostCapabilities {
   teardownCheckpointNoWait?: true;
   /** No model-free GPU measurement or recovery bookkeeping has a function on the contained v2 lane. */
   modelWork?: boolean;
+  /**
+   * Release item D, round 10 (review R9-01): the project's `.state` folder and database as the host admitted them
+   * (server.ts). initializePlugin opens its connections only on that database (or, when there was none, only in that
+   * folder), and refuses before any pragma or write otherwise. Round 12 (review R11-03): `folder` is the `.state` folder
+   * itself as bound at admission (core/bound-fs.ts), or, when it did not exist, `parent` is the project folder it is
+   * then made in; startup creates, opens and writes there only through that binding.
+   */
+  admittedSource?: { resolved: string; source: SourceLocation | null; folder?: DirBinding | null; parent?: DirBinding | null };
 }
 
 /** Native history readers are separate. Never run the v1 discovery, indexer or tripwire. */

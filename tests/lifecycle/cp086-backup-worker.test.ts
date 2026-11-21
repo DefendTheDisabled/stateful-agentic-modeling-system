@@ -23,6 +23,7 @@ import {
   evaluateBackupAdmission,
   readBackupMarker,
   removeAgedBackupTemps,
+  sourceLocation,
   type BackupConfig,
 } from '../../src/lifecycle/backup.js';
 import {
@@ -195,7 +196,8 @@ function request(p: ProjectFixture, owner: string, extra: Partial<BackupLaunchRe
     db: p.db,
     owner,
     config: backupConfig(),
-    project: { dbPath: p.dbPath, sessionIndex: 25, force: false, projectRoot: p.root, vecAvailable: p.vec },
+    // Release item D, round 10: the binding the plugin's connections pass (its database as they opened it).
+    project: { dbPath: p.dbPath, sessionIndex: 25, force: false, projectRoot: p.root, vecAvailable: p.vec, source: sourceLocation(p.dbPath) },
     ...extra,
   };
 }
@@ -290,7 +292,7 @@ describe('CP-stm-086 D8 - the backup runs in a Worker, off the main thread', () 
     const missing = join(p.root, '.state', 'gone.db');
     const launch = launchBackupJob({
       ...request(p, createOwnerToken('t')),
-      project: { dbPath: missing, sessionIndex: 25, force: true, projectRoot: p.root, vecAvailable: p.vec },
+      project: { dbPath: missing, sessionIndex: 25, force: true, projectRoot: p.root, vecAvailable: p.vec, source: sourceLocation(p.dbPath) },
     });
     const outcome = await settle(launch.done, 25_000);
     expect(outcome?.status).toBe('failed');

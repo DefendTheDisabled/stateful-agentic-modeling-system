@@ -15,6 +15,7 @@ import { Database } from 'bun:sqlite';
 import { mkdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { applySchema, applyVecSchema } from '../../src/core/schema.js';
+import { getMigrationManifest } from '../../src/core/migrations.js';
 import { loadExtensions } from '../../src/core/database.js';
 import { performBackup, getDefaultBackupConfig } from '../../src/lifecycle/backup.js';
 
@@ -28,12 +29,17 @@ db.exec('PRAGMA busy_timeout = 5000');
 db.exec('PRAGMA foreign_keys = ON');
 db.exec('PRAGMA trusted_schema = OFF');
 applySchema(db);
+// applySchema builds this build's schema; stamp it so, as every database SAMS opens is (restore refuses unstamped).
+db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL)');
+for (const m of getMigrationManifest()) db.query('INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (?, ?)').run(m.version, m.name);
 let vecAvailable = false;
 try { vecAvailable = loadExtensions(db).vecLoaded; } catch { /* vec0 not available */ }
 if (vecAvailable) applyVecSchema(db);
 
 for (const [key, value] of [
-  ['project_id', 'restore-test'], ['project_name', 'Restore Test'], ['schema_version', '1'],
+  // Release item D, round 13 (review R12-01): a project UUID, as every database SAMS opens has; a default restore
+  // installs only a backup carrying the restored project's own one.
+  ['project_id', 'restore-test'], ['project_uuid', '7e57c0de-0000-4000-8000-00000000r13'], ['project_name', 'Restore Test'], ['schema_version', '1'],
   ['session_counter', '25'], ['entry_sequence', '100'], ['backup_change_counter', '1'],
   ['backup_count', '0'], ['primary_session_counter', '0'],
 ] as const) {

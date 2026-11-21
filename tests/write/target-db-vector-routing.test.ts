@@ -405,9 +405,14 @@ describe('S-2: a target_project write ends complete with a real, attributed vect
   }
 });
 
-describe('S-2: openTargetDb attempts the load after connection pragmas and before migrations', () => {
+// Release item D, round 5 (review R4-02): openTargetDb classifies the target on its connection (reading its stamps)
+// before any write-affecting pragma, and runs no migration at all; the vec0 load still follows the pragmas, before
+// the write. (Before round 5 the order was pragmas < load < migrations.)
+const isMigrationWrite = (sql: string | null) => sql !== null && /INSERT INTO schema_migrations|^\s*(CREATE|ALTER|DROP) /i.test(sql);
+
+describe('S-2: openTargetDb classifies before its pragmas, then loads vec0 after them, and runs no migration', () => {
   for (const scenario of SCENARIOS) {
-    test(`${scenario}: exactly one successful vec0 load on the target connection, ordered pragmas < load < migrations`, async () => {
+    test(`${scenario}: exactly one successful vec0 load on the target connection, ordered classify < pragmas < load, no migration`, async () => {
       const routed = await routedWrite(scenario, 'write');
       const onTarget = lastEvents.filter(event => event.conn === routed.targetConn);
       const loads = onTarget.filter(event => event.op === 'loadExtension');
@@ -416,12 +421,12 @@ describe('S-2: openTargetDb attempts the load after connection pragmas and befor
       const loadAt = onTarget.indexOf(loads[0]!);
       const firstPragma = onTarget.findIndex(event => event.sql === 'PRAGMA journal_mode = WAL');
       const lastPragma = onTarget.findIndex(event => event.sql === 'PRAGMA optimize = 0x10002');
-      const firstMigration = onTarget.findIndex(event => event.sql !== null && event.sql.includes('schema_migrations'));
-      expect(firstPragma).toBeGreaterThanOrEqual(0);
+      const classifiedAt = onTarget.findIndex(event => event.sql !== null && event.sql.includes('schema_migrations'));
+      expect(classifiedAt).toBeGreaterThanOrEqual(0);
+      expect(firstPragma).toBeGreaterThan(classifiedAt);
       expect(lastPragma).toBeGreaterThan(firstPragma);
-      expect(firstMigration).toBeGreaterThan(0);
       expect(loadAt).toBeGreaterThan(lastPragma);
-      expect(loadAt).toBeLessThan(firstMigration);
+      expect(onTarget.filter(event => isMigrationWrite(event.sql))).toEqual([]);
 
       // The local connection is not where the load happened.
       expect(lastEvents.filter(event => event.conn === local && event.op === 'loadExtension')).toEqual([]);
@@ -563,7 +568,7 @@ describe('S-2: a target whose vec0 load fails stays usable; the write ends pendi
     expect(repaired.vector).toEqual(await mockBytes(routed.content));
   });
 
-  test('the load IS attempted on the target connection, after its pragmas and before migrations, and SQLite genuinely fails it', async () => {
+  test('the load IS attempted on the target connection, after its pragmas, and SQLite genuinely fails it', async () => {
     const routed = await routedWrite('cross-project', 'write', { failLoadPath: missingExtensionPath() });
     const onTarget = lastEvents.filter(event => event.conn === routed.targetConn);
     const loads = onTarget.filter(event => event.op === 'loadExtension');
@@ -573,9 +578,10 @@ describe('S-2: a target whose vec0 load fails stays usable; the write ends pendi
 
     const loadAt = onTarget.indexOf(loads[0]!);
     expect(loadAt).toBeGreaterThan(onTarget.findIndex(event => event.sql === 'PRAGMA optimize = 0x10002'));
-    expect(loadAt).toBeLessThan(onTarget.findIndex(event => event.sql !== null && event.sql.includes('schema_migrations')));
+    // Release item D, round 5: no migration runs on a target connection (above).
+    expect(onTarget.filter(event => isMigrationWrite(event.sql))).toEqual([]);
 
-    // The failed load did not cost the target: migrations ran, the row was written, and the
+    // The failed load did not cost the target: the row was written, and the
     // connection is the cached one routing keeps using.
     expect(onTarget.some(event => event.sql !== null && /INSERT INTO state_entries/.test(event.sql) && event.error === null)).toBe(true);
     expect(physicalState(target, routed.entryId).embedding_status).toBe('pending');

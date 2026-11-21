@@ -46,6 +46,12 @@ function run(argv: string[]): { code: number | null; out: string; err: string } 
 }
 
 const runScript = (args: string[]) => run([SCRIPT, '--project', projectDir, ...args]);
+/**
+ * Release item D, round 13 (review R12-01): a restore whose live database has no project identity SAMS can read (missing,
+ * unreadable, damaged, not a SAMS database), so an explicit import of the folder's backup (--backup-dir): a default
+ * restore installs only a backup it can show is this project's.
+ */
+const runExplicit = (args: string[]) => runScript(['--backup-dir', join(projectDir, '.state', 'backups'), ...args]);
 
 /** JSON-normalized rows, so rows read here compare with rows the child printed. */
 function rows(db: Database, table: string): unknown {
@@ -64,7 +70,7 @@ function backupThenDiverge(): { filename: string; entries: unknown; history: unk
   expect(child.code).toBe(0);
   const fixture = JSON.parse(child.out.trim().split('\n').pop()!) as { filename: string; entries: unknown[]; history: unknown[] };
   // The defect lives on the compressed path only; a raw .db here would make these tests vacuous.
-  expect(fixture.filename).toMatch(/^sams-backup-000025-\d{8}\.db\.br$/);
+  expect(fixture.filename).toMatch(/^sams-backup-\d{8}T\d{9}Z-s25-[a-z0-9]+\.db\.br$/);
   const bytes = readFileSync(join(projectDir, '.state', 'backups', fixture.filename));
   expect(bytes.subarray(0, 15).toString()).not.toBe('SQLite format 3');
   expect(fixture.entries).toHaveLength(2);
@@ -103,7 +109,9 @@ describe('restore-backup.ts on a compressed backup made by performBackup', () =>
 
     expect(result.err).not.toContain('Decompression failed');
     expect(result.err).not.toContain('Restore failed');
-    expect(result.out).toContain('✓ Decompressed to temporary file');
+    // Release item D, review round 3: decompressed straight to the staged file that is checked and installed.
+    expect(result.out).toContain('Step 0: Decompressing the backup beside the database');
+    expect(result.out).toContain('✓ Staged in sams.db.restore');
     expect(result.out).toContain('✓ Restored database integrity verified');
     expect(result.out).toContain('✓ Restore complete!');
     expect(result.code).toBe(0);
@@ -129,7 +137,7 @@ describe('restore-backup.ts on a compressed backup made by performBackup', () =>
     } finally {
       safetyDb.close();
     }
-    expect(readdirSync(join(projectDir, '.state')).filter(name => name.endsWith('.restore-tmp'))).toEqual([]);
+    expect(readdirSync(join(projectDir, '.state')).filter(name => name.endsWith('.restore'))).toEqual([]);
     expect(restoreTempFiles()).toEqual(before);
   });
 });
@@ -196,7 +204,8 @@ function liveDb(): string {
 
 /** An uncompressed backup in .state/backups holding g1_probe = ['restored']. */
 function plainBackup(dir = join(projectDir, '.state', 'backups'), name = BACKUP_NAME): string {
-  makeProbeDb(join(dir, name), 'delete', ['restored']);
+  // Release item D: restore checks the kind of database, so a federation backup carries the federation's tables.
+  makeProbeDb(join(dir, name), 'delete', ['restored'], name.startsWith('federation-backup-') ? 'federation' : 'project');
   return name;
 }
 
@@ -209,7 +218,7 @@ function holder(cwd = projectDir): Holder {
 const output = (r: { out: string; err: string }) => r.out + r.err;
 const safetyCopies = (dir = join(projectDir, '.state', 'backups')) =>
   readdirSync(dir).filter(name => name.startsWith('sams-pre-restore-') && name.endsWith('.db'));
-const leftovers = () => readdirSync(join(projectDir, '.state')).filter(name => name.endsWith('.restore-tmp'));
+const leftovers = () => readdirSync(join(projectDir, '.state')).filter(name => name.endsWith('.restore'));
 const sidecarsBeside = (path: string) => ['-wal', '-shm', '-journal'].filter(suffix => existsSync(path + suffix));
 
 describe('CP-stm-092 P1: restore-backup.ts refuses while a window holds the database', () => {
@@ -221,7 +230,7 @@ describe('CP-stm-092 P1: restore-backup.ts refuses while a window holds the data
     const name = plainBackup();
     writeFileSync(liveDb() + '-wal', Buffer.alloc(4096, 7));
     writeFileSync(liveDb() + '-journal', Buffer.from('d9d505f920a163d7', 'hex'));
-    const result = runScript(['--backup', name]);
+    const result = runExplicit(['--backup', name]);
     expect(output(result)).toContain(`${liveDb()} is missing but its -wal, -journal file(s) remain`);
     expect(output(result)).toContain('Nothing was changed.');
     expect(result.code).toBe(1);
@@ -233,7 +242,7 @@ describe('CP-stm-092 P1: restore-backup.ts refuses while a window holds the data
 
   test('a missing database with no sidecars restores into the empty path', () => {
     const name = plainBackup();
-    const result = runScript(['--backup', name]);
+    const result = runExplicit(['--backup', name]);
     expect(output(result)).toContain('✓ Restore complete!');
     expect(result.code).toBe(0);
     expect(probeValues(liveDb())).toEqual(['restored']);
@@ -317,7 +326,7 @@ describe('CP-stm-092 P1: restore-backup.ts refuses while a window holds the data
     mkdirSync(join(projectDir, '.state'), { recursive: true });
     writeFileSync(liveDb(), Buffer.alloc(8192, 0x41));
     const name = plainBackup();
-    const result = runScript(['--backup', name]);
+    const result = runExplicit(['--backup', name]);
     expect(output(result)).toContain(`✗ ${liveDb()} cannot be read as a database, so this script cannot check it or copy it safely. With every window closed, move it together with its -wal, -shm and -journal files out of this folder, then run the restore again: it restores into the empty path. Nothing was changed.`);
     expect(result.code).toBe(1);
     expect(readFileSync(liveDb())).toEqual(Buffer.alloc(8192, 0x41));
@@ -362,7 +371,7 @@ describe('CP-stm-092 P1: restore-backup.ts refuses while a window holds the data
     makeDamagedDb(liveDb());
     writeFileSync(liveDb() + '-journal', Buffer.alloc(512, 0)); // inactive journal: part of the unit
     const name = plainBackup();
-    const result = runScript(['--backup', name]);
+    const result = runExplicit(['--backup', name]);
     expect(output(result)).toContain('VACUUM INTO failed');
     expect(output(result)).toContain('✓ Safety copy created (raw copy)');
     expect(output(result)).toContain('✓ Restore complete!');
@@ -394,7 +403,7 @@ describe('CP-stm-092 P1: restore-backup.ts refuses while a window holds the data
     expect(readFileSync(liveDb() + '-journal').subarray(0, 8).toString('hex')).not.toBe('0000000000000000');
     const name = plainBackup();
 
-    const result = runScript(['--backup', name, '--confirm-closed']);
+    const result = runExplicit(['--backup', name, '--confirm-closed']);
 
     expect(output(result)).toContain('✓ Restore complete!');
     expect(result.code).toBe(0);

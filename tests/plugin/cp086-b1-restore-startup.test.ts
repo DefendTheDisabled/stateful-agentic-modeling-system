@@ -30,6 +30,7 @@ import { searchFileProject } from '../../src/files/search-snapshot.js';
 import { ProvenanceMockEmbeddingProvider as MockEmbeddingProvider } from '../fixtures/cp106-writer-fixture.js';
 import type { EmbeddingProvider } from '../../src/types.js';
 import { createTestDb, cleanupDb } from '../fixtures/test-helpers.js';
+import { runUpgradeForTests, upgradeForTests } from '../fixtures/migration-receipt.js';
 import { createOpenCodeTestDb, seedOpenCodeData, PROJECT_DIRS, PROJECT_IDS, SESSION_IDS, testOwnership } from '../session/session-test-helpers.js';
 
 const VEC_AVAILABLE = (() => {
@@ -202,7 +203,7 @@ async function restoreCase(label: string, provider: EmbeddingProvider | null): P
 }
 
 describe('CP-stm-086 B1 — restore, then startup', () => {
-  test('an older cleaned backup (stamp 2) starts: the check runs before migration 3, which names project_files', () => {
+  test('an older cleaned backup (stamp 2) starts: the check runs before migration 3, which names project_files', async () => {
     const layout = getCurrentIsolationLayout();
     const projectPath = join(layout.workspace, `cp086-b1-stamp2-${crypto.randomUUID().slice(0, 8)}`);
     mkdirSync(join(projectPath, '.state'), { recursive: true });
@@ -215,7 +216,10 @@ describe('CP-stm-086 B1 — restore, then startup', () => {
     }
     for (const table of INDEX_TABLES) shape.exec(`DROP TABLE ${table}`);
     shape.close();
-    const state = start(projectPath, null); // throws MIGRATION_FAILED if the check ran after migrations
+    // Release item D (round 5): the host's backup-and-upgrade sequence runs the same index check and migrations; it would
+    // fail with MIGRATION_FAILED if the check ran after migrations. Then the start finds the database current.
+    await upgradeForTests(join(projectPath, '.state', 'sams.db'));
+    const state = start(projectPath, null);
     try {
       const names = tableNames(state.db!);
       for (const table of INDEX_TABLES) expect(names.has(table)).toBe(true);
@@ -231,7 +235,7 @@ describe('CP-stm-086 B1 — restore, then startup', () => {
   // vectors), so migration 3 fails and startup stops - with a message saying to use a window with
   // sqlite-vec, not a bare "no such table". The database is left as it was; a window with
   // sqlite-vec then starts and completes the recovery.
-  test.skipIf(!VEC_AVAILABLE)('an older backup that kept its vector tables, in a window without sqlite-vec: startup stops with an actionable message; a window with sqlite-vec completes', () => {
+  test.skipIf(!VEC_AVAILABLE)('an older backup that kept its vector tables, in a window without sqlite-vec: startup stops with an actionable message; a window with sqlite-vec completes', async () => {
     const layout = getCurrentIsolationLayout();
     const projectPath = join(layout.workspace, `cp086-b1-novec-${crypto.randomUUID().slice(0, 8)}`);
     mkdirSync(join(projectPath, '.state'), { recursive: true });
@@ -249,17 +253,15 @@ describe('CP-stm-086 B1 — restore, then startup', () => {
     shape.prepare('INSERT INTO vec_session_messages (rowid, content_embedding) VALUES (1, ?)').run(stale);
     for (const table of INDEX_TABLES) shape.exec(`DROP TABLE ${table}`);
     shape.close();
-
-    // A window where sqlite-vec does not load (every loadExtension call fails).
+    // A window where sqlite-vec does not load (every loadExtension call fails). Release item D (round 5): the upgrade
+    // runs in the backup-and-upgrade sequence, the same index check and migrations a start ran before.
     const proto = Database.prototype as unknown as { loadExtension: (...args: unknown[]) => unknown };
     const original = proto.loadExtension;
     proto.loadExtension = function () { throw new Error('cp086 B-F03 fixture: sqlite-vec unavailable'); };
     let message = '';
     try {
-      const state = start(projectPath, null);
-      shutdownPlugin(state);
-    } catch (err) {
-      message = err instanceof Error ? err.message : String(err);
+      const outcome = await runUpgradeForTests(dbPath);
+      message = outcome.status === 'migration_failed' ? outcome.reason : JSON.stringify(outcome);
     } finally {
       proto.loadExtension = original;
     }
@@ -281,6 +283,7 @@ describe('CP-stm-086 B1 — restore, then startup', () => {
 
     // A window with sqlite-vec: the tables are rebuilt (retained vectors replaced) and every
     // migration finishes.
+    await upgradeForTests(dbPath);
     const state = start(projectPath, null);
     try {
       const db = state.db!;

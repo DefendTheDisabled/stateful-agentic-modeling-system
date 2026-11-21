@@ -34,7 +34,8 @@ export function setupTui(context: TuiContext): () => void {
   const revisions = new Map<string, number>();
   let request = 0;
   const key = (event: Outage) => JSON.stringify([event.location.directory, event.location.workspaceID ?? '', event.scope, event.sessionID ?? '']);
-  const stamp = (event: Outage) => `${event.episode}:${event.selector.split(':')[1]}:${event.selector.startsWith('cleared:')}:${event.invalidOptions?.join(',') ?? ''}`;
+  // setupAction too (release item D): a changed cause or remedy under the same warning is shown again.
+  const stamp = (event: Outage) => `${event.episode}:${event.selector.split(':')[1]}:${event.selector.startsWith('cleared:')}:${event.invalidOptions?.join(',') ?? ''}:${event.setupAction ?? ''}`;
   const accepts = (event: Outage) => sameLocation(context.location, event.location)
     && (event.sessionID === undefined || context.ui.router.current().sessionID === event.sessionID);
   const show = (event: Outage) => {

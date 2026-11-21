@@ -6,7 +6,12 @@ import { SAMSError, ValidationError } from '../../errors.js';
 const absolute = (value: unknown): value is string => typeof value === 'string' && value.length > 0
   && isAbsolute(value) && (process.platform !== 'win32' || !/^[/\\](?![/\\])/.test(value));
 
-/** Resolve existing ancestors too: a not-yet-created DB below a junction must not escape. */
+/**
+ * Resolve existing ancestors too: a not-yet-created DB below a junction must not escape. Release item D (round 5)
+ * exports it so a backup folder admitted here can be checked for drift where the backup is written
+ * (lifecycle/backup.ts); the rule itself is unchanged.
+ */
+export function canonicalStoragePath(path: string): string { return canonical(path); }
 function canonical(path: string): string {
   let current = resolve(path);
   const tail: string[] = [];

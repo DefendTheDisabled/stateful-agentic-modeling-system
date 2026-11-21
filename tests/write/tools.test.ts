@@ -20,6 +20,7 @@ import {
   registerProject,
 } from '../../src/core/federation.js';
 import type { EntryType, InjectionState, MigrationSource, SessionContext } from '../../src/types.js';
+import { stampAsWriteTarget } from '../fixtures/migration-receipt.js';
 
 let db: Database;
 let vecAvailable: boolean;
@@ -315,6 +316,7 @@ describe('writeEntry', () => {
     bootstrapDb.exec('PRAGMA journal_mode = WAL');
     bootstrapDb.exec('PRAGMA foreign_keys = ON');
     applySchema(bootstrapDb);
+    stampAsWriteTarget(bootstrapDb); // release item D: the gate refuses an unstamped target
     seedProjectMeta(bootstrapDb, 'target-project');
     bootstrapDb.close();
     const federationDb = openFederation(root);

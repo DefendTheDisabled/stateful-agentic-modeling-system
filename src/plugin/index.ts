@@ -12,21 +12,24 @@
 
 import type { PluginInput, Hooks } from '@opencode-ai/plugin';
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, writeFileSync, unlinkSync } from 'node:fs';
-import { join, dirname, resolve } from 'node:path';
+import { existsSync, mkdirSync } from 'node:fs';
+import { join, dirname, resolve, basename } from 'node:path';
 import { shouldReadGpuFacts } from '../embedding/mode.js';
 import { samsDebug } from '../core/debug.js';
 import { watchStatements } from '../core/slow-statement.js';
 import { ensureBootIndexes } from '../core/boot-indexes.js';
 import {
-  openDatabase,
-  openReadonly,
-  openInternal,
+  applyConnectionPragmas,
+  applyReadonlyPragmas,
+  openDatabaseUnconfigured,
   loadExtensions,
 } from '../core/database.js';
+import { BoundDir, BoundFsError, samePath } from '../core/bound-fs.js';
 import { isSqliteBusy, withShortBusyWait } from '../core/short-busy.js';
-import { applySchema, applyVecSchema, ensureIndexTables } from '../core/schema.js';
+import { applySchema, applyVecSchema } from '../core/schema.js';
 import { initializeProjectDatabase } from '../core/migrations.js';
+import { assertNoUnbackedUpgrade, MIGRATION_GATE_REFUSALS } from '../core/migration-gate.js';
+import { runProjectMigrations } from '../core/project-migration.js';
 import {
   openFederation, openFederationReadonly, registerProject, deactivateStaleProjects, closeCachedTargetDbs, federationPathKey,
   bindFederationGuard, ownFederationBinding, readProjectIdentity,
@@ -87,6 +90,7 @@ import type { SessionIndexRunner } from '../session/index.js';
 import { createOwnerToken, releaseSingleFlightOwner } from '../core/single-flight-registry.js';
 import { createEmbeddingRecoveryRuntime, prepareVectorRecoveryStartup } from '../lifecycle/embedding-recovery-runtime.js';
 import { canServeHere } from '../lifecycle/space-switch.js';
+import { canonicalFileIn, folderResolution, sameSourceLocation, sourceLocation, sourceProblem, type SourceLocation } from '../lifecycle/backup.js';
 import { getEmbeddingRecovery } from '../lifecycle/embedding-recovery.js';
 import { flushQueryEmbeddingMisses } from '../core/embedding-operational-log.js';
 import { createLivenessState, probeSessionPipeline } from './liveness.js';
@@ -301,11 +305,54 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
 
   // ─── Database paths ────────────────────────────
   const stateDir = join(projectPath, '.state');
-  if (!existsSync(stateDir)) {
-    mkdirSync(stateDir, { recursive: true });
-  }
   const dbPath = join(stateDir, 'sams.db');
   const host = options?.host;
+  // Release item D, round 11 (review R10-01): under the v2 host, .state is created and written only where the host
+  // admitted it (`admittedSource.resolved`).
+  const admittedFolder = host?.admittedSource?.resolved ?? null;
+  const stateFolderProblem = (): string | null => {
+    if (admittedFolder === null) return null;
+    const now = folderResolution(stateDir);
+    return now === admittedFolder ? null
+      : `${stateDir} now leads to ${now ?? 'a place that cannot be resolved'}, not to ${admittedFolder} where SAMS admitted it`;
+  };
+  // Round 12 (review R11-03): .state is bound, and everything this start creates, opens or writes there goes through
+  // that binding (core/bound-fs.ts): under the v2 host the folder the host admitted (or, when it did not exist, the
+  // project folder admitted, in which it is made now); otherwise the folder as it is now. A folder renamed or replaced
+  // at the same name since admission is not the one admitted, and nothing is created or opened in it.
+  const refuseFolder = (problem: string): never => {
+    samsDebug.error('plugin', 'Database refused', { error: problem, code: 'SOURCE_MOVED', stateDir });
+    throw new SAMSError('SOURCE_MOVED', `SAMS did not open ${stateDir}: ${problem}. Nothing was written. `
+      + 'Restart OpenCode once .state is where it belongs.');
+  };
+  let stateFolder: BoundDir;
+  {
+    const boundAdmitted = host?.admittedSource?.folder ?? host?.admittedSource?.source?.folder ?? null;
+    const admittedParent = host?.admittedSource?.parent ?? null;
+    try {
+      if (boundAdmitted) {
+        stateFolder = BoundDir.of(boundAdmitted);
+        const problem = stateFolder.problem();
+        if (problem) refuseFolder(problem);
+      } else if (!admittedParent && existsSync(stateDir)) {
+        // No host binding (v1, direct callers): the folder as it is now.
+        stateFolder = BoundDir.bind(stateDir, { pinned: true });
+      } else {
+        const problem = stateFolderProblem();
+        if (problem) refuseFolder(problem);
+        const parent = admittedParent ? BoundDir.of(admittedParent) : BoundDir.bind(projectPath, { pinned: true });
+        const made = parent.ensureDir(basename(stateDir), { pinned: true });
+        // Made, or found made meanwhile (another window of this project): a real folder in the admitted project folder.
+        if (!samePath(made.dir.real, join(parent.real, basename(stateDir)))) {
+          refuseFolder(`${stateDir} leads to ${made.dir.real}, not to a folder in ${parent.real}`);
+        }
+        stateFolder = made.dir;
+      }
+    } catch (err) {
+      if (err instanceof SAMSError) throw err;
+      refuseFolder(err instanceof Error ? err.message : String(err));
+    }
+  }
   const instanceOwner = host?.owner ?? createOwnerToken('sams-plugin');
   const backgroundAbort = host?.abort ?? new AbortController();
   const startupTimers = host ? new Set<ReturnType<typeof setTimeout>>() : undefined;
@@ -341,16 +388,6 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // handle at acquisition so a health/metadata/constructor failure unwinds the partial setup.
   try {
 
-  // ─── Keep .state/ out of Git (release item M, K-03 a) ──────────
-  // SAMS never edits the user's own .gitignore. It owns .state/ and puts the ignore rule there:
-  // a `*` .gitignore inside .state/ keeps the database, its backups and the rule file itself out
-  // of Git. Exclusive create: an existing .state/.gitignore is never overwritten.
-  try {
-    writeFileSync(join(stateDir, '.gitignore'), STATE_DIR_GITIGNORE, { flag: 'wx' });
-    samsDebug.info('plugin', '.state/.gitignore created');
-  } catch {
-    // Already present (EEXIST) or not writable: non-fatal, as before.
-  }
   samsDebug.info('plugin', 'Database paths resolved', { stateDir, dbPath });
 
   // CP-stm-086 D9: the former startup compaction block (a temporary connection, its sqlite-vec
@@ -360,17 +397,131 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   // WAL size stays managed by SQLite's automatic checkpoints, maintenance Task 3's PASSIVE
   // checkpoint and the shutdown TRUNCATE checkpoint.
   // ─── Open databases (3 connections — HM-01-004) ─
+  // Release item D (round 5): the write connection is opened without its pragmas and the file is classified on it
+  // first (core/migration-gate.ts). A database from a newer or other SAMS, one with tables but no stamps, or one below
+  // this build's schema (upgraded only by the backup-and-upgrade sequence, lifecycle/premigration-upgrade.ts, which
+  // the v2 host runs before this) is refused here, before any write-affecting pragma, the other connections or any
+  // project write. Only then do the pragmas, the read and internal connections and .state/.gitignore follow.
   let db: Database;
   let readDb: Database;
   let internalDb: Database;
+  // Release item D, round 10 (review R9-01): the database these connections are on, read before the first opens and
+  // after the last. Under the v2 host it must be the one the host admitted (or, when there was none, be in the folder
+  // admitted), checked on the write connection before its gate and pragmas and again once all three are open. The
+  // periodic backup Worker later writes only to this same file (lifecycle/backup-job.ts).
+  let source: SourceLocation | null = null;
   try {
-    db = track(openDatabase(dbPath));
-    readDb = track(openReadonly(dbPath));
-    internalDb = track(openInternal(dbPath));
+    const admitted = host?.admittedSource;
+    const before = sourceLocation(dbPath);
+    let opened: SourceLocation | null = null;
+    // Round 11 (review R10-01): which file the path leads to, checked after each connection opens and before that
+    // connection runs anything that can write (its pragmas, the gate's own reads aside): the one this start found
+    // first, and under the v2 host the one the host admitted (or, for a database created by this start, a file in the
+    // folder admitted, not a link to elsewhere).
+    const problemNow = (now: SourceLocation | null): string | null => {
+      const reference = opened ?? before;
+      if (!now || (reference && !sameSourceLocation(reference, now))) return `${dbPath} was moved or replaced while it was opened`;
+      if (admitted?.source) return sourceProblem(admitted.source, now);
+      if (admitted && now.resolved !== admitted.resolved) {
+        return `${stateDir} now leads to ${now.resolved}, not to ${admitted.resolved} where SAMS admitted it`;
+      }
+      if (admitted && now.file !== canonicalFileIn(admitted.resolved, basename(dbPath))) {
+        return `${dbPath} leads to ${now.file}, which is not in ${admitted.resolved} where SAMS admitted it`;
+      }
+      return null;
+    };
+    const bound = (what: string, tail: string): void => {
+      const now = sourceLocation(dbPath);
+      const problem = stateFolder.problem() ?? problemNow(now);
+      if (problem) {
+        samsDebug.error('plugin', 'Database refused', { error: problem, code: 'SOURCE_MOVED', dbPath, connection: what });
+        throw new SAMSError('SOURCE_MOVED', `SAMS did not open ${dbPath} ${what}: it is not the database SAMS admitted for `
+          + `this project (${problem}). ${tail} Restart OpenCode once .state is where it belongs.`);
+      }
+      opened = now;
+      source = now;
+    };
+    // An auxiliary connection: opened on an existing file only, checked, then configured; closed on refusal.
+    const auxiliary = (open: () => Database, what: string, configure: (connection: Database) => void): Database => {
+      const connection = open();
+      try {
+        bound(what, 'Nothing was written to the database it now leads to.');
+        configure(connection);
+      } catch (err) {
+        try { connection.close(); } catch { /* keep the refusal */ }
+        throw err;
+      }
+      return track(connection);
+    };
+    // Round 12: a bound .state that is no longer the folder bound refuses the open itself; that is SOURCE_MOVED.
+    const openThrough = (open: () => Database, what: string): Database => {
+      try { return open(); } catch (err) {
+        if (err instanceof BoundFsError) {
+          samsDebug.error('plugin', 'Database refused', { error: err.message, code: 'SOURCE_MOVED', dbPath, connection: what });
+          throw new SAMSError('SOURCE_MOVED', `SAMS did not open ${dbPath} ${what}: it is not the database SAMS admitted for `
+            + `this project (${err.message}). Nothing was written to the database it now leads to. Restart OpenCode once `
+            + '.state is where it belongs.');
+        }
+        throw err;
+      }
+    };
+    // Round 11: a database this start (or the host's admission) found is opened as an existing file only; only a
+    // fresh project's is created, in the admitted folder.
+    const create = before === null && !admitted?.source;
+    if (create) {
+      const problem = stateFolderProblem();
+      if (problem) {
+        throw new SAMSError('SOURCE_MOVED', `SAMS did not create ${dbPath}: ${problem}. Nothing was written. `
+          + 'Restart OpenCode once .state is where it belongs.');
+      }
+    }
+    // Round 12: every connection is opened through the bound .state (core/bound-fs.ts checks it on both sides).
+    const candidate = openThrough(() => stateFolder.openDatabase(basename(dbPath), { kind: 'project-write', create }),
+      'for writing');
+    try {
+      bound('for writing', 'Nothing was written to it.');
+      assertNoUnbackedUpgrade(candidate, dbPath);
+      applyConnectionPragmas(candidate);
+    } catch (err) {
+      try { candidate.close(); } catch { /* keep the refusal */ }
+      if (err instanceof SAMSError && MIGRATION_GATE_REFUSALS.has(err.code)) {
+        samsDebug.error('plugin', 'Database refused', { error: err.message, code: err.code, dbPath });
+      }
+      throw err;
+    }
+    db = track(candidate);
+    const readWhat = 'with all its connections (its read connection)';
+    const internalWhat = 'with all its connections (its internal connection)';
+    readDb = auxiliary(() => openThrough(() => stateFolder.openDatabase(basename(dbPath), { kind: 'project-read' }), readWhat),
+      readWhat, applyReadonlyPragmas);
+    internalDb = auxiliary(() => openThrough(() => stateFolder.openDatabase(basename(dbPath), { kind: 'project-internal' }),
+      internalWhat), internalWhat, applyConnectionPragmas);
+    // Once all three are open: still the same file (each connection was checked before it could write).
+    bound('with all its connections', 'Each connection had been checked before it wrote; nothing was written to the '
+      + 'database the path now leads to.');
     samsDebug.info('plugin', 'Database connections opened');
   } catch (err) {
     samsDebug.error('plugin', 'Failed to open databases', { error: err instanceof Error ? err.message : String(err), dbPath });
     throw err;
+  }
+
+  // ─── Keep .state/ out of Git (release item M, K-03 a) ──────────
+  // SAMS never edits the user's own .gitignore. It owns .state/ and puts the ignore rule there:
+  // a `*` .gitignore inside .state/ keeps the database, its backups and the rule file itself out
+  // of Git. Exclusive create: an existing .state/.gitignore is never overwritten. After the database is admitted
+  // (release item D): a refused start writes nothing into the project. Round 11: only while .state still resolves to
+  // the folder of the database the connections are on.
+  // Round 12: created through the bound .state (core/bound-fs.ts), so only in the folder the connections were checked in.
+  const boundFolder = (source as SourceLocation | null)?.resolved ?? null;
+  if (boundFolder !== null && folderResolution(stateDir) === boundFolder && stateFolder!.problem() === null) {
+    try {
+      stateFolder!.create('.gitignore', Buffer.from(STATE_DIR_GITIGNORE));
+      samsDebug.info('plugin', '.state/.gitignore created');
+    } catch {
+      // Already present (EEXIST), not writable, or .state no longer the folder bound: non-fatal, as before.
+    }
+  } else {
+    samsDebug.warn('plugin', '.state/.gitignore not written: .state no longer leads to the database folder', { stateDir });
   }
 
   // ─── Load sqlite-vec on ALL connections that interact with vec0 tables ─
@@ -391,58 +542,15 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   }
   samsDebug.info('plugin', 'Extensions loaded', { vecAvailable: vecLoaded });
 
-  // ─── CP-stm-086 B1: re-create index tables a restored database lacks ───
-  // A backup copy drops the session- and file-index tables, and only migration 1 creates them; an
-  // older backup (stamps 1-2) even fails migration 3, which names project_files. So this runs
-  // BEFORE the migrations, on an existing database only. An ordinary start reads sqlite_master
-  // once and writes nothing. After a restore, one write transaction re-creates the missing
-  // indexes (and a retained vector table of theirs, empty) and resets the session cursor, so the
-  // background run re-indexes all history and the file index rescans. Without sqlite-vec on this
-  // connection an index whose vector table survived is deferred to a window that has it.
-  const ensuredIndexes = ensureIndexTables(db, { vecLoaded: dbVecLoaded });
-  if (ensuredIndexes.outcome === 'recreated' || ensuredIndexes.outcome === 'deferred') {
-    samsDebug.warn('plugin', 'Index tables re-created or deferred (restored database?); session and file indexes rebuild in the background', {
-      created: ensuredIndexes.created,
-      deferred: ensuredIndexes.deferred,
-      dropped: ensuredIndexes.dropped,
-      vectorTablesRecreated: ensuredIndexes.vectorTablesRecreated,
-      sessionIndexReset: ensuredIndexes.sessionIndexReset,
-    });
-  } else if (ensuredIndexes.outcome === 'failed') {
-    samsDebug.warn('plugin', 'Index table check failed; session and file indexing stay unavailable until a later start', {
-      error: ensuredIndexes.error,
-    });
-  } else if (ensuredIndexes.outcome === 'refused') {
-    // CP-stm-094 audit M-E5: version 16 belongs to another migration; nothing was touched and the
-    // migrations below refuse with the same recovery text.
-    samsDebug.error('plugin', 'Index table check refused: schema slot 16 is stamped by another migration', {
-      error: ensuredIndexes.error,
-    });
-  }
-  // ─── Run migrations (sets page_size if fresh) ──
-  const { migrationResult } = initializeProjectDatabase(db);
-  if (!migrationResult.success) {
-    samsDebug.error('plugin', 'Migration failed', { error: migrationResult.error, deferredIndexTables: ensuredIndexes.deferred });
-    try { db.close(); } catch { /* ignore close failure during abort */ }
-    try { readDb.close(); } catch { /* ignore close failure during abort */ }
-    try { internalDb.close(); } catch { /* ignore close failure during abort */ }
-    // GPT stage-B code audit B-F03: an older restored backup (stamps 1-2) that kept its vector
-    // tables, opened without sqlite-vec, defers its index tables above, and a later migration that
-    // names one of them (migration 3: project_files) then fails. Say what to do instead of a bare
-    // "no such table". Startup still fails closed: no stamp is bypassed, and no metadata table is
-    // created over a retained vector table.
-    const detail = ensuredIndexes.deferred.length > 0
-      ? `this restored database needs a window with sqlite-vec to rebuild its index tables `
-        + `(${ensuredIndexes.deferred.join(', ')}) before its migrations can finish: they kept vector tables, `
-        + `and sqlite-vec did not load in this window. Start SAMS where sqlite-vec loads; that window `
-        + `rebuilds the tables and completes the migrations. (Migration error: ${migrationResult.error})`
-      : migrationResult.error;
-    throw new SAMSError(
-      'MIGRATION_FAILED',
-      `SAMS database migration failed for ${dbPath}: ${detail}`,
-    );
-  } else {
-    samsDebug.debug('plugin', 'Migrations applied', { version: migrationResult.current_version, applied: migrationResult.applied });
+  // ─── B1 index repair and migrations (core/project-migration.ts) ───
+  // The gate above let through only a new database or one at this build's schema, so the runner here creates the
+  // schema or applies nothing; an existing older database was upgraded by the backup-and-upgrade sequence, with the
+  // same routine, before this ran.
+  try {
+    runProjectMigrations(db, { vecLoaded: dbVecLoaded, dbPath });
+  } catch (err) {
+    for (const connection of [db, readDb, internalDb]) { try { connection.close(); } catch { /* ignore close failure during abort */ } }
+    throw err;
   }
 
   // CP-stm-106: full invalidation DEFINITIONS, not names. Repair and checking flags commit
@@ -649,7 +757,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   const candidatePath = sessionRuntime ? null : resolveOpenCodeDbPath(environment);
   if (candidatePath && existsSync(candidatePath)) {
     try {
-      sessionDb = track(watchStatements(new Database(candidatePath, { readonly: true }), 'opencode-v1-read'));
+      sessionDb = track(watchStatements(new Database(candidatePath, { readonly: true }), 'opencode-v1-read')); // bound-fs: opencode-history
       sessionDb.exec('PRAGMA query_only = ON');
       sessionDb.exec('PRAGMA busy_timeout = 2000');
       sessionDbPath = candidatePath;
@@ -868,6 +976,9 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     backupOwner: instanceOwner,
     backgroundSignal: backgroundAbort.signal,
     backupLifetime: host?.backupLifetime,
+    // Release item D, round 10 (review R9-01): the file this project's connections are on; the periodic backup
+    // Worker writes to, copies and records only that file.
+    source,
     // CP-stm-094 A8: the current work-blocking federation fault, recomputed (with a live binding
     // recheck) at each delivery opportunity, so a self-recovered condition is never reported.
     federationFault: () => {
@@ -1904,11 +2015,18 @@ export function registerDevRegistryPseudoProject(fed: Database, workspaceRoot: s
   if (identity.state === 'absent' || (identity.uuid === null && identity.legacyId === null)) {
     try {
       if (!existsSync(stateDir)) {
-        mkdirSync(stateDir, { recursive: true });
+        mkdirSync(stateDir, { recursive: true }); // bound-fs: dev-registry
       }
-      const devDb = openDatabase(devDbPath);
+      const devDb = openDatabaseUnconfigured(devDbPath); // bound-fs: dev-registry
       try {
-        initializeProjectDatabase(devDb);
+        // Release item D: classified before any pragma or write. An existing registry database without an identity
+        // below this build's schema is not upgraded here unbacked, and a newer or foreign one is not touched; the
+        // gate refuses them (logged below, not registered). A new one is created.
+        assertNoUnbackedUpgrade(devDb, devDbPath);
+        applyConnectionPragmas(devDb);
+        const { migrationResult } = initializeProjectDatabase(devDb);
+        // Review round 4 (SHOULD): no identity is written into a database whose migrations failed.
+        if (!migrationResult.success) throw new SAMSError('MIGRATION_FAILED', `the _dev-registry database's migrations failed: ${migrationResult.error}`);
         writeFixedRegistryIdentity(devDb);
         devDb.query(
           "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('entry_sequence', '0', datetime('now'))"

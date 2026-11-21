@@ -1,0 +1,463 @@
+/**
+ * The backup-and-upgrade sequence (release item D, round 5): the only code that upgrades an existing SAMS project
+ * database. It runs in the backup Worker for the v2 host (premigration-backup.ts launches it) and in-process for the
+ * operator CLI (scripts/apply-migrations.ts).
+ *
+ * One connection does everything, in this order, holding SQLite's exclusive lock from before its first read until it
+ * closes after the last migration:
+ * 1. open the existing file only (never created), with no write-affecting pragma, and require that it is the file the
+ *    caller admitted (`request.source`, round 10, review R9-01: the v2 host's binding from where it admitted the
+ *    project's storage, carried to the Worker; the CLI's from its own preflighted open);
+ * 2. take the exclusive lock (`locking_mode = EXCLUSIVE`, then `BEGIN EXCLUSIVE; COMMIT`), waiting a bounded time
+ *    for other connections to close; from here no other connection can read or write the file; the admitted file must
+ *    still be at its admitted place before anything is written;
+ * 3. classify the file against this build's manifest on that connection (core/migration-gate.ts); anything other
+ *    than an older database with a sound stamp prefix ends the sequence unchanged;
+ * 4. run the caller's preflight (the CLI's identity checks), still before any write; then make sure the database has
+ *    a project UUID, giving it one if it has none (round 9, review R8-02): the one write before the backup, so the
+ *    backup and its approval are tied to a positive identity (a missing UUID never matches another);
+ * 5. back it up (backup.ts performBackup, pre-migration mode): a VACUUM INTO copy through this connection, cleaned,
+ *    then digested, validated (integrity, stamps, this source's project UUID) and digested again, the two digests
+ *    equal (round 7, review R6-01), and published create-only into the admitted folder;
+ * 6. open the published file and hold that descriptor; just before the first migration, require that the published
+ *    name still names that file and re-read all of it through the descriptor for the digest (round 6, review R5-01);
+ * 7. only then approve it (a `.approval.json` beside it, create-only, backup.ts writePremigrationApproval, naming this
+ *    database's project UUID: a restore offers it to that project only, round 8, review R7-01), write
+ *    `last_premigration_backup` into the database and record the backup folder in the project, in the database's
+ *    own folder as found before the open and again under the lock (round 8, review R7-02): before this, the file is
+ *    no recovery point;
+ * 8. set the connection's pragmas and run the migrations (core/project-migration.ts), the same routine activation
+ *    runs;
+ * 9. re-read the backup through the same descriptor once more, and re-read its approval: if either is not as approved,
+ *    withdraw the approval and record and report the upgrade as having no backup (round 7, review S1). Round 13
+ *    (review R12-03): each re-read of the backup is bracketed by a check that its name still leads to the held file;
+ *    the approval is read through the binding of the file this sequence wrote, and the backup's size through the
+ *    published file's; and the name is checked once more after those reads, before the backup is reported.
+ *
+ * Round 13 (review R12-04): with no destination from the caller (the CLI), a backup folder inside the database's own
+ * folder is found through that folder's binding (backup.ts backupDestinationWithin), not by resolving its path again.
+ *
+ * A recovery point is therefore a file this sequence published, whose approved digest is of the bytes it validated,
+ * and which it found unchanged, with its approval in place, both before the first migration and after the last; the
+ * restore script then installs it only if the bytes it stages have the approved digest (scripts/restore-backup.ts).
+ * The remaining window: a change to the file after the last re-read is not seen here, and that restore check refuses
+ * it then (the backup is lost, never wrongly installed).
+ *
+ * SAMS never deletes a pre-migration backup (round 7, reviews R6-02/R6-03): one is made only when a database's schema
+ * is upgraded, so a project gains one per upgrading release. Removing old ones is the user's, by hand, with the
+ * approval beside each (INSTALL). The periodic backups' own rotation (backup.ts enforceRotation) is separate.
+ *
+ * What this makes true by construction: the backup is of the file that is then migrated (the same open connection, so
+ * the same file whatever is put at its path meanwhile), at the stamps that are then migrated (nothing else can write
+ * it between the copy and the migration), and is the exact image the migration starts from (no other writer: the
+ * earlier same-file point-in-time cutoff no longer applies; a database that had no project UUID is imaged with the one
+ * step 4 gave it). Nothing has to be carried to another thread or checked
+ * later against a path. The host's main thread never migrates an existing database (initializePlugin's gate refuses
+ * one below this build's schema): one put at the path after this sequence ran is refused, not upgraded.
+ *
+ * Costs: the file is unavailable to every other connection for the copy and the migrations (the host's waiting
+ * Location already answers 503 for that time); a database another program keeps open is not upgraded (the sequence
+ * waits `lockWaitMs`, then refuses with that cause). The sequence never throws.
+ */
+
+import type { Database } from 'bun:sqlite';
+import { randomUUID } from 'node:crypto';
+import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
+import { BUSY_TIMEOUT } from '../constants.js';
+import { BoundDir, BoundFile, type HeldFile } from '../core/bound-fs.js';
+import { applyConnectionPragmas } from '../core/database.js';
+import { samsDebug } from '../core/debug.js';
+import { migrationPlan, PREMIGRATION_RECORD_KEY, type MigrationStep } from '../core/migration-gate.js';
+import { ProjectMigrationError, runProjectMigrations } from '../core/project-migration.js';
+import { isSqliteBusy } from '../core/short-busy.js';
+import { SAMSError } from '../errors.js';
+import {
+  backupDestinationWithin, openBound, performBackup, premigrationApprovalFor, premigrationApprovalPath, projectIdentityOf,
+  recordProjectBackupLocation, resolveBackupDir, sourceMoved, sourceProblem, withdrawPremigrationApproval, writePremigrationApproval,
+  type AdmittedBackupDestination, type BackupConfig, type BackupStep, type FileIdentity, type SourceLocation,
+} from './backup.js';
+import type { FileBinding } from '../core/bound-fs.js';
+
+/** How long the sequence waits for other connections to the database to close before it refuses. */
+export const UPGRADE_LOCK_WAIT_MS = 30_000;
+
+export interface UpgradeRequest {
+  dbPath: string;
+  /**
+   * The database as its caller admitted it (round 10, review R9-01): where its folder resolved and which file it was
+   * (backup.ts sourceLocation), taken by the v2 host where it admitted the project's storage and read the plan, or by
+   * the operator CLI where it opened and preflighted the file. The sequence migrates, identifies, backs up and records
+   * only that file: the one it opens must be it, and still be it under the lock, or it refuses before any write.
+   */
+  source: SourceLocation;
+  projectRoot: string;
+  /** The backup folder setting (premigration-backup.ts premigrationBackupConfig). */
+  config: BackupConfig;
+  /** The folder the host admitted for the backup (backup.ts AdmittedBackupDestination); null for the operator CLI. */
+  destination?: AdmittedBackupDestination | null;
+  /** Load sqlite-vec on the connection (the backup drops vector tables; migrations may need vec0). */
+  vecAvailable: boolean;
+  /** Runs on the locked connection after classification and before any write; throw to refuse. */
+  preflight?: (db: Database, plan: { kind: 'upgrade'; step: MigrationStep }) => void;
+  /**
+   * The project UUID to give the database if it has none (round 9): the one the host named the admitted backup folder
+   * by. Absent: a new one.
+   */
+  newProjectUuid?: string;
+  lockWaitMs?: number;
+  jobId?: string;
+  protectedJobIds?: readonly string[];
+}
+
+export interface UpgradeHooks {
+  /** Test seam: after each named step (backup.ts BackupStep). */
+  onStep?: (step: BackupStep) => void;
+}
+
+/** An approved pre-migration backup: published by this sequence, its bytes confirmed, its approval written. */
+export interface VerifiedBackup { path: string; sizeBytes: number; sha256: string; contentSha256: string }
+
+/**
+ * `assignedProjectUuid`, on the outcomes after the identity step: the project UUID this sequence gave a database that
+ * had none (round 9, review R8-02), which its backup and approval carry.
+ */
+export type UpgradeOutcome =
+  | { status: 'upgraded'; step: MigrationStep; backup: VerifiedBackup; applied: number[]; version: number;
+    foreignKeys: boolean; assignedProjectUuid?: string }
+  /**
+   * Upgraded, but the backup or its approval changed during the migrations (rounds 6 and 7, reviews R5-01, S1): the
+   * approval and record were withdrawn, so it is not offered for restore.
+   */
+  | { status: 'upgraded_without_backup'; step: MigrationStep; reason: string; applied: number[]; version: number;
+    foreignKeys: boolean; assignedProjectUuid?: string }
+  /** Nothing to upgrade under the lock: a new database, or one already at this build's schema. */
+  | { status: 'not_needed'; plan: 'create' | 'current' }
+  /**
+   * Refused before any write: the file could not be opened or locked, the classifier or preflight refused it, or no
+   * project UUID could be read or given (`identity`).
+   */
+  | { status: 'refused'; stage: 'open' | 'source' | 'lock' | 'classify' | 'preflight' | 'identity'; reason: string; code?: string }
+  /** No backup was made (or its check failed); nothing was migrated. */
+  | { status: 'backup_failed'; step: MigrationStep; reason: string; assignedProjectUuid?: string }
+  /**
+   * The backup was made; the migrations then failed (committed ones stay committed, one transaction each). `backup` is
+   * null when it, too, was found changed afterwards and withdrawn (`backupProblem` says how).
+   */
+  | { status: 'migration_failed'; step: MigrationStep; backup: VerifiedBackup | null; backupProblem?: string;
+    reason: string; applied: number[]; version: number; assignedProjectUuid?: string };
+
+function message(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Take and keep the file's exclusive lock, waiting for other connections to close until the deadline. */
+function lockExclusively(db: Database, waitMs: number): void {
+  db.exec('PRAGMA locking_mode = EXCLUSIVE');
+  const deadline = Date.now() + waitMs;
+  for (let delay = 25; ; delay = Math.min(delay * 2, 500)) {
+    try {
+      db.exec('BEGIN EXCLUSIVE');
+      db.exec('COMMIT');
+      return;
+    } catch (err) {
+      if (!isSqliteBusy(err) || Date.now() >= deadline) throw err;
+      Bun.sleepSync(delay);
+    }
+  }
+}
+
+function loadVec(db: Database): boolean {
+  try {
+    const sqliteVec = require('sqlite-vec');
+    db.loadExtension(sqliteVec.getLoadablePath());
+    return true;
+  } catch { return false; }
+}
+
+/** The published file, held open by the sequence from just after publication until it closes. */
+interface HeldBackup {
+  held: HeldFile;
+  /** The published file, bound (round 13): the approval's eligibility test reads its size by this identity. */
+  file: BoundFile;
+  /** Throws unless the published name still names the held file in its bound folder (an identity check, no read). */
+  named(when: string): void;
+  /**
+   * Throws unless the published name still names the held file in its bound folder (a file renamed over it, or put in
+   * its place, or the folder moved, fails) and all of that file, re-read through the descriptor, has the digest and
+   * size that were checked (round 6, review R5-01: an in-place rewrite keeping size and times fails too; identity and
+   * times are no evidence of bytes).
+   */
+  confirm(when: string): void;
+}
+
+/**
+ * Round 12: held through the binding of the file performBackup published (core/bound-fs.ts). Round 13 (review R12-03):
+ * the name is checked on both sides of the full re-read, so a long read through the descriptor is never taken as a
+ * fresh look at the name: the bytes read are those of the file the name still leads to when the check ends.
+ */
+function holdPublished(backup: VerifiedBackup, published: FileBinding): HeldBackup {
+  const file = BoundFile.of(published);
+  const held = file.hold();
+  const named = (when: string): void => {
+    const problem = held.problem();
+    if (problem) throw new Error(`the backup ${backup.path} was moved, removed or replaced ${when} (${problem})`);
+  };
+  return {
+    held,
+    file,
+    named,
+    confirm(when: string): void {
+      named(when);
+      const { sha256, bytes } = held.hash();
+      if (sha256 !== backup.sha256 || bytes !== backup.sizeBytes) {
+        throw new Error(`the backup ${backup.path} does not hold the bytes that were checked ${when}`);
+      }
+      named(when);
+    },
+  };
+}
+
+/** An approval this sequence wrote, for the locked database's project UUID, and how to take it back. */
+interface Approved { identity: FileIdentity; destination: AdmittedBackupDestination; projectUuid: string | null }
+
+/**
+ * Round 7 (review S1): why the approval this sequence wrote no longer makes its backup a recovery point, or null. The
+ * name must still lead to the approval file written (not one put in its place), and it must pass the restore
+ * script's own eligibility test (backup.ts premigrationApprovalFor), for this database's project (round 8), with this
+ * backup's digests.
+ */
+function approvalProblem(backup: VerifiedBackup, approved: Approved, published: BoundFile): string | null {
+  const path = premigrationApprovalPath(backup.path);
+  // Round 12: read through the admitted folder's binding, the approval by the identity written.
+  let folder: BoundDir;
+  try { folder = BoundDir.of(approved.destination.folder!); } catch (err) { return `its folder is not bound (${message(err)})`; }
+  const written = new BoundFile(folder, basename(path), approved.identity);
+  const problem = written.problem();
+  if (problem) return `its approval ${path} was removed, moved or replaced (${problem})`;
+  // Round 13 (review R12-03): the same eligibility test, reading the approval through the binding of the file this
+  // sequence wrote and the backup's size through the published file's own binding, not by name.
+  const eligible = premigrationApprovalFor(backup.path, approved.projectUuid, folder, { approval: written, backup: published });
+  if ('problem' in eligible) return `its approval no longer makes it a recovery point: ${eligible.problem}`;
+  const a = eligible.approval;
+  if (a.sha256 !== backup.sha256 || a.content_sha256 !== backup.contentSha256 || a.size_bytes !== backup.sizeBytes) {
+    return `its approval ${path} no longer names this backup's bytes`;
+  }
+  return null;
+}
+
+/** Withdraw this sequence's approval and its record; returns what could not be withdrawn, if anything. */
+function withdraw(db: Database, backup: VerifiedBackup, approved: Approved): string | null {
+  const left = withdrawPremigrationApproval(backup.path, approved.identity, approved.destination);
+  let record: string | null = null;
+  try {
+    const q = db.prepare(`DELETE FROM project_meta WHERE key = ? AND json_extract(value, '$.path') = ?`);
+    try { q.run(PREMIGRATION_RECORD_KEY, backup.path); } finally { q.finalize(); }
+  } catch (err) { record = `its record in the database could not be removed (${message(err)})`; }
+  return [left, record].filter(Boolean).join('; ') || null;
+}
+
+/** Run the sequence for the database at `request.dbPath`. Never throws. */
+export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeHooks = {}): Promise<UpgradeOutcome> {
+  let db: Database;
+  // Rounds 8 to 10 (reviews R7-02, R8-03, R9-01): where the database is, read just before and just after it is opened
+  // (backup.ts openBound, which the periodic backup also opens through), must be the database the caller admitted
+  // (`request.source`). The backup-folder record is written only into that database's folder.
+  const source: SourceLocation = request.source;
+  if (!source) {
+    return { status: 'refused', stage: 'source', code: 'SOURCE_MOVED',
+      reason: `no admitted database was named for ${request.dbPath}; nothing was opened or written` };
+  }
+  let opened: SourceLocation | null;
+  try {
+    // Existing only, no pragmas. A connection that finalizes every statement prepared on it when it closes, the
+    // migrations' own included: an unfinalized statement would keep the closed connection, and in exclusive locking
+    // mode the whole file, held until garbage collection (the CLI and tests run the sequence in their own thread).
+    // Round 12 (review R11-03): opened through the database's folder as the caller bound it with the database
+    // (`source.folder`, core/bound-fs.ts): a folder renamed or replaced at the same name since is refused before the open.
+    const folder = BoundDir.of(source.folder);
+    ({ opened: db, source: opened } = openBound(request.dbPath,
+      () => folder.openDatabase(basename(request.dbPath), { kind: 'finalizing' })));
+  } catch (err) {
+    return { status: 'refused', stage: 'open', reason: `${request.dbPath} could not be opened (${message(err)})` };
+  }
+  const notAdmitted = (problem: string) => ({ status: 'refused' as const, stage: 'source' as const, code: 'SOURCE_MOVED',
+    reason: `the database opened is not the one SAMS admitted for this upgrade: ${problem}; nothing was written to it` });
+  let held: HeldBackup | null = null;
+  try {
+    // Round 10 (review R9-01): before anything else on this connection, it must be on the admitted file.
+    const different = sourceProblem(source, opened);
+    if (different) return notAdmitted(different);
+    try {
+      db.exec(`PRAGMA busy_timeout = ${Math.min(BUSY_TIMEOUT, 250)}`);
+      lockExclusively(db, request.lockWaitMs ?? UPGRADE_LOCK_WAIT_MS);
+    } catch (err) {
+      return { status: 'refused', stage: 'lock', reason: isSqliteBusy(err)
+        ? `another program kept ${request.dbPath} open for ${Math.round((request.lockWaitMs ?? UPGRADE_LOCK_WAIT_MS) / 1000)} s, `
+          + 'so it could not be backed up and upgraded alone; close other programs using it (another OpenCode, a '
+          + 'database browser), then restart OpenCode'
+        : `${request.dbPath} could not be locked for its upgrade (${message(err)})` };
+    }
+    // And again under the lock, before the first change: the admitted file, still where it was admitted.
+    const moved = sourceMoved(source);
+    if (moved) return notAdmitted(moved);
+
+    // From here no other connection reads or writes the file. Classified on this connection, before any write.
+    let plan;
+    try { plan = migrationPlan(db); } catch (err) {
+      return { status: 'refused', stage: 'classify', reason: message(err), code: err instanceof SAMSError ? err.code : undefined };
+    }
+    if (plan.kind !== 'upgrade') return { status: 'not_needed', plan: plan.kind };
+    const step = plan.step;
+    try { request.preflight?.(db, plan); } catch (err) {
+      return { status: 'refused', stage: 'preflight', reason: message(err) };
+    }
+
+    // Round 9 (review R8-02): the backup is tied to this project by its project UUID, so the database has a positive
+    // one before anything is copied. One that has none is given one here, on this locked connection: the identity SAMS
+    // gives every database at its first start (CP-028.07), chosen by the host when it admitted the backup folder (whose
+    // name depends on it under a configured backup_path), else new. That row is the one write before the backup, which
+    // then holds it; no schema changes before the backup.
+    let projectUuid: string | null;
+    let assignedProjectUuid: string | undefined;
+    try {
+      projectUuid = projectIdentityOf(db);
+      if (projectUuid === null) {
+        const fresh = request.newProjectUuid ?? randomUUID();
+        const q = db.prepare(`INSERT INTO project_meta (key, value, modified_at) VALUES ('project_uuid', ?, datetime('now'))
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value, modified_at = excluded.modified_at`);
+        try { q.run(fresh); } finally { q.finalize(); }
+        projectUuid = projectIdentityOf(db);
+        if (projectUuid !== fresh) throw new Error('the new project UUID did not read back');
+        assignedProjectUuid = fresh;
+        samsDebug.info('backup', 'Project UUID given to a database that had none, before its backup', {
+          dbPath: request.dbPath, projectUuid: fresh });
+      }
+    } catch (err) {
+      return { status: 'refused', stage: 'identity', reason: `${request.dbPath} has no project UUID SAMS could read or give `
+        + `it (${message(err)}), so its backup could not be tied to it; nothing was migrated` };
+    }
+    const assigned = assignedProjectUuid ? { assignedProjectUuid } : {};
+
+    const vecLoaded = request.vecAvailable ? loadVec(db) : false;
+    let backup!: VerifiedBackup;
+    let approved: Approved | null = null;
+    try {
+      // Round 13 (review R12-04): without a destination admitted by the caller (the operator CLI), a backup folder
+      // inside the database's own folder (the project's .state/backups, or the CLI's backups/ beside the file) is found
+      // through that folder's binding, the one the locked file was opened through: never by resolving its full path
+      // again, which a re-pointed .state would lead to another project's archive. A folder outside it, named by a
+      // caller that admitted none, is bound when the backup reaches it.
+      let destination = request.destination ?? null;
+      if (!destination) {
+        const dir = resolve(resolveBackupDir(request.config, request.projectRoot, projectUuid));
+        const inside = relative(resolve(source.folder.path), dir);
+        if (inside !== '' && !inside.startsWith('..') && !isAbsolute(inside)) {
+          destination = backupDestinationWithin(BoundDir.of(source.folder), dir);
+        }
+      }
+      const made = await performBackup(db, 0, request.config, request.projectRoot, vecLoaded, true, {
+        premigration: step, destination, jobId: request.jobId,
+        protectedJobIds: request.protectedJobIds, onStep: hooks.onStep,
+      });
+      if (!made?.sha256 || !made.contentSha256 || !made.identity || !made.destination || !made.published) {
+        throw new Error('the backup step returned no verified file');
+      }
+      backup = { path: made.path, sizeBytes: made.sizeBytes, sha256: made.sha256, contentSha256: made.contentSha256 };
+      held = holdPublished(backup, made.published);
+      hooks.onStep?.('after_backup_verified');
+      // The last point before the first change: the published name still names the held file, and its bytes are the
+      // checked ones. A file that fails here was never approved or recorded, so nothing offers it for a restore; it
+      // is left where it is (it may no longer be this sequence's bytes to remove).
+      held.confirm('before the upgrade began');
+      const approvedAt = new Date().toISOString();
+      approved = {
+        identity: writePremigrationApproval(backup.path, {
+          kind: 'sams-premigration-approval', format: 1, file: basename(backup.path), size_bytes: backup.sizeBytes,
+          sha256: backup.sha256, content_sha256: backup.contentSha256, from_version: step.fromVersion,
+          to_version: step.toVersion, project_uuid: projectUuid, approved_at: approvedAt,
+        }, made.destination),
+        destination: made.destination,
+        projectUuid,
+      };
+      // Inside the database too, so the backup can be found without a debug log. It binds nothing: the sequence
+      // backs up and migrates the same open file under one lock. A database that cannot take this write could not
+      // take the migration either, so a failed write fails the job (and withdraws the approval).
+      const q = db.prepare(`INSERT INTO project_meta (key, value, modified_at) VALUES (?, ?, datetime('now'))
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, modified_at = excluded.modified_at`);
+      try {
+        q.run(PREMIGRATION_RECORD_KEY, JSON.stringify({
+          path: backup.path, from_version: step.fromVersion, to_version: step.toVersion, created_at: approvedAt,
+          size_bytes: backup.sizeBytes, sha256: backup.sha256, content_sha256: backup.contentSha256,
+          approval: premigrationApprovalPath(backup.path),
+        }));
+      } finally { q.finalize(); }
+      // Where this project's backups are, inside the project (K-12), said only now the backup is a recovery point,
+      // only while the folder is the admitted one (round 7, review S2), and only into the locked database's own
+      // folder as it was admitted and opened (rounds 8 and 10, reviews R7-02, R9-01).
+      recordProjectBackupLocation(source, request.projectRoot, dirname(backup.path), made.destination, projectUuid);
+      // Round 13 (review R12-03): the handoff from approval to migration ends with the name checked once more.
+      held.named('before the upgrade began');
+    } catch (err) {
+      const left = approved ? withdraw(db, backup, approved) : null;
+      return { status: 'backup_failed', step, reason: message(err) + (left ? `; ${left}` : ''), ...assigned };
+    }
+
+    let applied: number[];
+    let version: number;
+    let failure: unknown = null;
+    try {
+      applyConnectionPragmas(db);
+      const { migrationResult } = runProjectMigrations(db, { vecLoaded, dbPath: request.dbPath });
+      applied = migrationResult.applied;
+      version = migrationResult.current_version;
+    } catch (err) {
+      failure = err;
+      const result = err instanceof ProjectMigrationError ? err.migrationResult : null;
+      applied = result?.applied ?? [];
+      version = result?.current_version ?? step.fromVersion;
+    }
+    hooks.onStep?.('after_migrations');
+    // Rounds 6 and 7 (reviews R5-01, S1): the backup is a valid rollback only if, now, after the last migration
+    // committed (or failed), it still has its checked bytes and its approval is still the one this sequence wrote and
+    // still makes it eligible. If not, its approval and record are withdrawn and it is not reported.
+    let changed: string | null = null;
+    try {
+      held!.confirm('during the upgrade');
+      changed = approvalProblem(backup, approved!, held!.file);
+      // Round 13 (review R12-03): last, the name once more: the file reported is the one whose bytes and approval were
+      // just checked (an identity check on the same published binding; no further read).
+      if (changed === null) held!.named('during the upgrade');
+    } catch (err) { changed = message(err); }
+    if (changed !== null) {
+      const left = withdraw(db, backup, approved!);
+      changed = `${changed}; it is not offered for restore${left ? ` (${left})` : ''}`;
+      samsDebug.warn('backup', 'Pre-migration backup changed during the upgrade; approval withdrawn', {
+        dbPath: request.dbPath, backup: backup.path, reason: changed });
+    }
+    if (failure !== null) {
+      return { status: 'migration_failed', step, backup: changed === null ? backup : null,
+        ...(changed === null ? {} : { backupProblem: changed }), reason: message(failure), applied, version, ...assigned };
+    }
+    // From here the database is upgraded: nothing below changes that outcome.
+    let foreignKeys = false;
+    try {
+      const fk = db.prepare('PRAGMA foreign_keys');
+      try { foreignKeys = (fk.get() as { foreign_keys?: number } | null)?.foreign_keys === 1; } finally { fk.finalize(); }
+    } catch (err) {
+      samsDebug.warn('backup', 'Foreign-key setting not read after the upgrade', { error: message(err) });
+    }
+    if (changed !== null) {
+      return { status: 'upgraded_without_backup', step, reason: changed, applied, version, foreignKeys, ...assigned };
+    }
+    // No earlier pre-migration backup is removed (round 7): SAMS never deletes one.
+    samsDebug.info('backup', 'Database backed up and upgraded', {
+      dbPath: request.dbPath, ...step, backup: backup.path, applied, version,
+    });
+    return { status: 'upgraded', step, backup, applied, version, foreignKeys, ...assigned };
+  } catch (err) {
+    return { status: 'refused', stage: 'open', reason: message(err) };
+  } finally {
+    if (held) { try { held.held.close(); } catch { /* the outcome stands */ } }
+    try { db.close(); } catch { /* the outcome stands */ }
+  }
+}

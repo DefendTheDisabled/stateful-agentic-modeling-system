@@ -51,11 +51,13 @@ test('P1-T1/T8/T10: async setup resolves to Cleanup; synchronous memoized shutdo
 test('P1-T2: health validation failure unwinds every acquired handle', () => {
   const f = fixture('cp107-health-unwind');
   const acquired: import('bun:sqlite').Database[] = [];
-  const spies = (['openDatabase', 'openReadonly', 'openInternal'] as const).map(name => {
-    const original = connections[name];
-    return spyOn(connections, name).mockImplementation((path: string) => {
-      const db = original(path); acquired.push(db); return db;
-    });
+  // Release item D, round 5: the write handle is opened unconfigured, classified, then configured; round 11: the read
+  // and internal handles too, each checked before its pragmas.
+  const spies = (['openDatabaseUnconfigured', 'openReadonlyUnconfigured', 'openInternalUnconfigured'] as const).map(name => {
+    const original = connections[name] as (path: string, ...rest: unknown[]) => import('bun:sqlite').Database;
+    return spyOn(connections, name).mockImplementation(((path: string, ...rest: unknown[]) => {
+      const db = original(path, ...rest); acquired.push(db); return db;
+    }) as never);
   });
   const symbol = Symbol.for(EMBEDDING_HEALTH_SYMBOL_KEY);
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, symbol);
