@@ -202,6 +202,35 @@ export function readSourceBytes(path: string, maxBytes: number, expectedBytes = 
   } finally { closeSync(fd); }
 }
 
+/**
+ * K-02 precedence, the one rule every error-recording write takes its record from (processFile's failure path and the
+ * planner's unresolved-scope restamp): a recorded size omission is replaced only by a successful re-admission. A later
+ * error keeps the omission, restamped to the new revision and policy, so its retained chunks stay hidden on every read
+ * arm and the omission's own stat keeps deciding when to retry.
+ */
+export function sourceErrorRecord(current: Pick<FileManifestSnapshot, 'index_status' | 'error_message'> | null,
+  failure: { kind: string; code: string; policy: string; revision: number; stat: [number, number] | null; hash: string | null }): string {
+  const omission = fileSizeOmission(current);
+  return JSON.stringify(omission ? { ...omission, policy: failure.policy, revision: failure.revision } : { v: 1, ...failure });
+}
+
+/**
+ * Whether a recorded error is terminal for this stat; the startup planner and the rename reconcile share it. Only a
+ * validated decode, processing or size record of this policy and revision with a matching stat, the size kind while
+ * still over the limit and the others while within it. An access or any other error always retries.
+ */
+export function terminalSourceError(row: Pick<FileManifestSnapshot, 'index_status' | 'error_message' | 'source_revision'>,
+  stat: { mtimeMs: number; size: number }, policy: string, limit: number): boolean {
+  if (row.index_status !== 'error' || !row.error_message) return false;
+  try {
+    const error = JSON.parse(row.error_message);
+    if (!(error?.v === 1 && ['decode', 'processing', 'size'].includes(error.kind) && error.policy === policy
+      && error.revision === row.source_revision && Array.isArray(error.stat))) return false;
+    return error.stat[0] === stat.mtimeMs && error.stat[1] === stat.size
+      && (error.kind === 'size' ? stat.size > limit : stat.size <= limit);
+  } catch { return false; }
+}
+
 /** The recorded omission of an over-limit file; `null` for any other manifest state. */
 export function fileSizeOmission(manifest: Pick<FileManifestSnapshot, 'index_status' | 'error_message'> | null):
   { policy: string; revision: number; stat: [number, number]; limit: number } | null {
@@ -394,15 +423,12 @@ export function processFile(
     const kind = error instanceof FileSourceDecodeError ? 'decode'
       : ['EACCES', 'EPERM', 'EBUSY', 'ETXTBSY', 'EIO', 'EMFILE', 'ENFILE', 'ENAMETOOLONG'].includes(code) ? 'access'
       : committing ? 'integrity' : 'processing';
-    // K-02: a recorded size omission stands until a successful re-admission replaces it. A later error must not
-    // turn it into an ordinary error, which the legacy read arm admits and the rename reconcile judges by the old
-    // indexed stat. The omission keeps hiding the retained chunks; the next start or event retries.
-    if (kind !== 'integrity' && fileSizeOmission(captured)) return result('error');
     try { fileWrite(db, () => {
       assertFileProducer(db, token); if (!sameSnapshot(captured, snapshot(db, relPath))) return;
       const revision = (captured?.source_revision ?? 0) + 1;
-      const failure = JSON.stringify({ v: 1, kind, code,
-        policy: token.policy_fingerprint, revision, stat: observed ? [observed.mtimeMs, observed.size] : null, hash: hash ?? null });
+      // K-02: through the one precedence rule; a recorded size omission survives this error.
+      const failure = sourceErrorRecord(captured, { kind, code, policy: token.policy_fingerprint, revision,
+        stat: observed ? [observed.mtimeMs, observed.size] : null, hash: hash ?? null });
       if (captured) fileRun(db, `UPDATE project_file_manifest SET index_status='error',error_message=?,source_revision=?,
         file_category=?,write_authority=?,scope_generation=?,parser_type=?,layout_version=? WHERE id=? AND source_revision=?`,
         failure, revision, category, authority, token.scope_generation, parser,

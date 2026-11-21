@@ -47,7 +47,8 @@ export function watchProjectFiles(project: string, scope: FileScope, events: Par
     try { const now = lstatSync(join(project, name)); return now.isDirectory() ? { dev: now.dev, ino: now.ino } : null; }
     catch (error) { return absence(error) ? null : 'unknown'; }
   };
-  const refresh = (name: string, catchExisting: boolean) => {
+  // `recovering`: called by a recovery rescan, whose job is to find what a lost or renamed handle left unwatched.
+  const refresh = (name: string, catchExisting: boolean, recovering = false) => {
     if (stopped || !name || name.includes('/') || name.includes('\\')) return;
     const previous = children.get(name);
     let stat;
@@ -61,8 +62,9 @@ export function watchProjectFiles(project: string, scope: FileScope, events: Par
       if (previous) { closeChild(name); events.removedDirectory(name); }
       if (!absence(error)) {
         failed(name, error);
-        // K-13: a watched subtree that is still there but cannot be inspected is now unwatched.
-        if (previous && !stopped) events.lost?.('child_inspect_failed');
+        // K-13: a subtree that is still there but cannot be inspected is unwatched: one watched until now, or any
+        // selected directory a recovery rescan found (a rename's destination, say).
+        if (!stopped && (previous || (recovering && scope.classify(name, true).selected))) events.lost?.('child_inspect_failed');
       }
       return;
     }
@@ -96,9 +98,10 @@ export function watchProjectFiles(project: string, scope: FileScope, events: Par
       if (!stopped && presentAt(name) !== null) events.lost?.('child_watch_failed');
     }
   };
+  // The first scan arms what is there (catchExisting false); every later scan is a recovery rescan.
   const scanTopLevel = (catchExisting: boolean) => {
     for (const entry of readdirSync(project, { withFileTypes: true })) {
-      if (entry.isDirectory() && !entry.isSymbolicLink()) refresh(entry.name, catchExisting);
+      if (entry.isDirectory() && !entry.isSymbolicLink()) refresh(entry.name, catchExisting, catchExisting);
     }
   };
   const root = watch(project, { recursive: false }, (event, filename) => {

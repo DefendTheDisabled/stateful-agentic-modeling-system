@@ -130,6 +130,30 @@ test('K-13 v2 watch: a child error on a renamed directory arms its destination a
   } finally { owned?.close(); handles.restore(); }
 });
 
+// Re-review round 3, MUST 2: when the recovery rescan cannot inspect a selected directory it found (the rename's
+// destination), that directory is unwatched: a loss. An excluded directory it cannot inspect is not.
+test('K-13 v2 watch: a recovery rescan that cannot inspect the rename destination reports a loss; an excluded directory does not', async () => {
+  const directory = createIsolatedTestDir('k13-dest-');
+  for (const name of ['docs', 'node_modules']) fs.mkdirSync(join(directory, name));
+  const scope = new FileScope({ file_include_patterns: ['**/*.md'] });
+  const handles = countHandles(), lost: string[] = [];
+  let owned: ReturnType<typeof watchProjectFiles> | undefined;
+  try {
+    owned = watchProjectFiles(directory, scope, { changed() {}, removedDirectory() {}, lost: reason => lost.push(reason) });
+    const docs = handles.opened.find(item => item.path === normalize(join(directory, 'docs')))!.watcher;
+    fs.renameSync(join(directory, 'docs'), join(directory, 'docs-renamed'));
+    const denied = new Set([normalize(join(directory, 'docs-renamed')), normalize(join(directory, 'node_modules'))]);
+    const realLstat = fs.lstatSync;
+    const lstat = spyOn(fs, 'lstatSync').mockImplementation(((path: fs.PathLike, ...rest: unknown[]) => {
+      if (denied.has(normalize(String(path)))) throw Object.assign(new Error('synthetic EACCES'), { code: 'EACCES' });
+      return (realLstat as (...values: unknown[]) => fs.Stats)(path, ...rest);
+    }) as typeof fs.lstatSync);
+    try { docs.emit('error', new Error('synthetic: the handle of a renamed directory')); } finally { lstat.mockRestore(); }
+    expect(lost).toEqual(['child_inspect_failed']); // the destination only; node_modules is excluded
+    expect(handles.opened.some(item => item.path === normalize(join(directory, 'docs-renamed')))).toBeFalse();
+  } finally { owned?.close(); handles.restore(); }
+});
+
 function startup(db: ReturnType<typeof createTestDb>['db'], project: string, watchFiles?: FileWatchFactory,
   extra: Partial<Parameters<typeof runFileIndexStartup>[0]> = {}) {
   const abort = new AbortController(), owner = createOwnerToken('k13');
@@ -267,28 +291,55 @@ test('K-13: a busy clear retried while a file is queued does not clear; once set
   } finally { busy.mockRestore(); second.stop(); db.close(); }
 });
 
-// Re-review MUST 3b: startup plans before it arms the watch; after a loss, a change in that gap must be caught
-// before the warning clears. An ordinary start (no recorded loss) does not pay the second walk.
-test('K-13: after a loss, a file created between the plan and the arm is indexed before the warning clears', async () => {
+/**
+ * A fake watch that behaves like a real one in the one way these tests need: it reports a change only if it was armed
+ * when the change happened. `armed()` is true from the factory call (the arm) on.
+ */
+function armedWatch() {
+  let events: Parameters<FileWatchFactory>[2] | null = null;
+  const factory: FileWatchFactory = (_p, _s, callbacks) => { events = callbacks; return fakeRoot(); };
+  return { factory, armed: () => events !== null,
+    changed(path: string) { events?.changed(path, 'change'); },
+    removedDirectory(prefix: string) { events?.removedDirectory(prefix); },
+    lost(reason: string) { events?.lost?.(reason); } };
+}
+async function recordLoss(db: ReturnType<typeof createTestDb>['db'], project: string) {
+  const watch = armedWatch(), first = startup(db, project, watch.factory);
+  try { expect(await first.done).toBe('completed'); watch.lost('root_watch_error'); } finally { first.stop(); }
+  expect(readFileSourceReceipt(db)!.watch).toMatchObject({ reason: 'root_watch_error' });
+}
+
+// Re-review rounds 2 and 3, MUST 3: on the recovery path the watch is armed BEFORE the one full reconciliation, so a
+// change made after the plan's walk (a new file, a deleted subtree) is reported and processed before the warning
+// clears. A loss during that reconciliation keeps the warning.
+test('K-13: after a loss, a file created or a subtree deleted after the plan is handled before the warning clears', async () => {
   const project = createIsolatedTestDir('k13-gap-'), { db } = createTestDb();
   fs.writeFileSync(join(project, 'a.md'), '# A\n');
-  let events!: Parameters<FileWatchFactory>[2];
-  const first = startup(db, project, (_p, _s, callbacks) => { events = callbacks; return fakeRoot(); });
-  try { expect(await first.done).toBe('completed'); events.lost!('root_watch_error'); } finally { first.stop(); }
-  const indexed = (path: string) => db.query<{ index_status: string }, [string]>('SELECT index_status FROM project_file_manifest WHERE file_path=?').get(path)?.index_status;
-  const second = startup(db, project, () => fakeRoot(), { yieldTurn: async point => {
-    if (point === 'after_scan') fs.writeFileSync(join(project, 'late.md'), '# Late\ncreated after the plan\n');
+  fs.mkdirSync(join(project, 'sub')); fs.writeFileSync(join(project, 'sub/x.md'), '# X\nin a subtree\n');
+  await recordLoss(db, project);
+  const row = (path: string) => db.query<{ index_status: string }, [string]>('SELECT index_status FROM project_file_manifest WHERE file_path=?').get(path)?.index_status;
+  expect(row('sub/x.md')).toBe('indexed');
+  const watch = armedWatch();
+  let armedAtGap = false;
+  const second = startup(db, project, watch.factory, { yieldTurn: async point => {
+    if (point !== 'after_scan') return;
+    armedAtGap = watch.armed();
+    fs.writeFileSync(join(project, 'late.md'), '# Late\ncreated after the plan\n'); watch.changed('late.md');
+    fs.rmSync(join(project, 'sub'), { recursive: true }); watch.removedDirectory('sub');
   } });
   try {
     expect(await second.done).toBe('completed');
-    expect(indexed('late.md')).toBe('indexed');
+    expect(row('late.md')).toBe('indexed');
+    expect(row('sub/x.md')).toBeUndefined(); // the deleted subtree's rows are gone
     expect(readFileSourceReceipt(db)!.watch).toBeUndefined();
+    expect(armedAtGap).toBeTrue();
   } finally { second.stop(); }
-  const third = startup(db, project, () => fakeRoot(), { yieldTurn: async point => {
-    if (point === 'after_scan') fs.writeFileSync(join(project, 'later.md'), '# Later\nno loss recorded\n');
-  } });
+  // Confusable negative: the watch is lost during the reconciliation, so the warning stays.
+  await recordLoss(db, project);
+  const lossy = armedWatch();
+  const third = startup(db, project, lossy.factory, { yieldTurn: async point => { if (point === 'after_scan') lossy.lost('child_watch_error'); } });
   try {
     expect(await third.done).toBe('completed');
-    expect(indexed('later.md')).toBeUndefined(); // no recovery walk without a loss: left to its next event or start
+    expect(readFileSourceReceipt(db)!.watch).toMatchObject({ state: 'lost' });
   } finally { third.stop(); db.close(); }
 });

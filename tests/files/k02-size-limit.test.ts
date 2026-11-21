@@ -7,7 +7,7 @@
  */
 import { describe, test, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { appendFileSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { processFile, backfillFileEmbeddings } from '../../src/files/indexer.js';
 import { FileScope } from '../../src/files/scope.js';
@@ -294,6 +294,51 @@ describe('K-02 source-size admission', () => {
       const queued = [...(watcher as unknown as { dirtyFiles: Map<string, unknown> }).dirtyFiles.keys()].sort();
       // big.md (omitted) and other.md (an error row: its old indexed stat is not trusted) are queued; same.md is not.
       expect(queued).toEqual(['big.md', 'other.md']);
+    } finally { watcher.stop(); }
+  });
+
+  // Re-review round 3, item 1: the planner's unresolved-scope restamp is the other error-recording path; it goes
+  // through the same precedence rule (sourceErrorRecord) as processFile's.
+  test('an unreadable subtree at startup keeps an omission inside it; an ordinary file there records the unresolved scope', async () => {
+    if (!vecAvailable) throw new Error('K-02 legacy-arm test requires sqlite-vec');
+    mkdirSync(join(root, 'sub'));
+    writeFileSync(join(root, 'sub/big.md'), '# Big\nalpha quagga\n'); writeFileSync(join(root, 'sub/other.md'), '# Other\nbeta\n');
+    expect(run('sub/big.md').outcome).toBe('indexed'); expect(run('sub/other.md').outcome).toBe('indexed');
+    writeFileSync(join(root, 'sub/big.md'), big('alpha'));
+    expect(run('sub/big.md').outcome).toBe('error');
+    expect(fileSourceState(db).first_reconciled).toBeFalse(); // the legacy read arm is in force
+    const readDirectory = (path: string) => {
+      if (path.replaceAll('\\', '/').endsWith('/sub')) throw Object.assign(new Error('synthetic EACCES'), { code: 'EACCES' });
+      return readdirSync(path, { withFileTypes: true });
+    };
+    const plan = await planFileSourceReconciliation(db, root, scope, { readDirectory } as never);
+    expect(plan.unresolved.map(item => item.path)).toEqual(['sub']);
+    expect(JSON.parse(manifest('sub/big.md')!.error_message!)).toMatchObject({ kind: 'size', revision: manifest('sub/big.md')!.source_revision });
+    expect(JSON.parse(manifest('sub/other.md')!.error_message!)).toMatchObject({ kind: 'access', code: 'unresolved_scope' });
+    const hits = (await executeFileSearchAsync(db, { query: 'quagga' }, new AttributedMockEmbeddingProvider(), 'k02')).results.map(row => row.file_path);
+    expect(hits).not.toContain('sub/big.md');
+  });
+
+  // Re-review round 3, item 2: only certified indexed rows and validated terminal records may skip the rename
+  // reconcile. An access error never does, even with a matching stat: the file may have become readable.
+  test('the rename reconcile requeues an access error whose stat matches; a terminal decode error with a matching stat is skipped', async () => {
+    writeFileSync(join(root, 'new.md'), '# New\nreadable later\n');
+    writeFileSync(join(root, 'bad.md'), `# Bad\n${'x'.repeat(1024)}\0\n`);
+    writeFileSync(join(root, 'same.md'), '# Same\n');
+    const denied = () => { throw Object.assign(new Error('synthetic EACCES'), { code: 'EACCES' }); };
+    expect(run('new.md', { readBytes: denied }).outcome).toBe('error'); // stat taken, then the read failed
+    expect(JSON.parse(manifest('new.md')!.error_message!)).toMatchObject({ kind: 'access', stat: [expect.any(Number), expect.any(Number)] });
+    expect(run('bad.md').outcome).toBe('error');
+    expect(JSON.parse(manifest('bad.md')!.error_message!).kind).toBe('decode');
+    expect(run('same.md').outcome).toBe('indexed');
+    const { FileWatcher } = await import('../../src/files/watcher.js');
+    const watcher = new FileWatcher({ db, projectPath: root, excludePatterns: [], includePatterns: ['**/*.md'], codeExtensions: [],
+      debounceMs: 1, embeddingProvider: null, categorySuffixes: {}, authorityPatterns: {}, renameReconcile: true, scope });
+    try {
+      (watcher as unknown as { handleEvent(n: string, t?: string): void }).handleEvent('.new.md.tmp', 'rename');
+      await Bun.sleep(5);
+      watcher.processQuietFiles();
+      expect([...(watcher as unknown as { dirtyFiles: Map<string, unknown> }).dirtyFiles.keys()]).toEqual(['new.md']);
     } finally { watcher.stop(); }
   });
 

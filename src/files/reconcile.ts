@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { FileScope } from './scope.js';
 import { fileRows, fileRow, fileRun, fileWrite } from './db.js';
 import { assignFileCategory, assignWriteAuthority, inferParserType } from './manifest.js';
-import { processFile, removeIndexedFileWithCounts, type FileManifestSnapshot, type FileSourceFamilyOps, type ProcessFileResult } from './indexer.js';
+import { processFile, removeIndexedFileWithCounts, sourceErrorRecord, terminalSourceError, type FileManifestSnapshot, type FileSourceFamilyOps, type ProcessFileResult } from './indexer.js';
 import { attachFileProducer, assertFileProducer, fileSourceState, failFileSourceRun, publishFileSourceScan, type FileProducerToken,
   type FileIndexRemovals, type FileRemovalReason } from './source-state.js';
 import { FILE_INDEX_LAYOUT_VERSION } from '../constants.js';
@@ -115,7 +115,8 @@ export async function planFileSourceReconciliation(db: Database, projectPath: st
           || current.file_category !== category || current.write_authority !== authority;
         if (!changed && !unknown) return;
         const revision = current.source_revision + 1;
-        const error = unknown ? JSON.stringify({ v: 1, kind: 'access', code: 'unresolved_scope', policy: producer.policy_fingerprint,
+        // K-02: through the one precedence rule; a recorded size omission survives an unresolved scope.
+        const error = unknown ? sourceErrorRecord(current, { kind: 'access', code: 'unresolved_scope', policy: producer.policy_fingerprint,
           revision, stat: null, hash: null }) : current.error_message;
         fileRun(db, `UPDATE project_file_manifest SET parser_type=?,file_category=?,write_authority=?,scope_generation=?,
           source_revision=?,layout_version=?,index_status=?,error_message=? WHERE id=? AND source_revision=?`,
@@ -133,18 +134,11 @@ export async function planFileSourceReconciliation(db: Database, projectPath: st
     stopped(); if (unresolvedFile(path)) continue;
     const current = fileRow<FileManifestSnapshot>(db, 'SELECT * FROM project_file_manifest WHERE file_path=?', path);
     let terminal = false;
-    if (current?.index_status === 'error' && current.error_message) {
-      try { const error = JSON.parse(current.error_message);
-        terminal = error.v === 1 && ['decode','processing','size'].includes(error.kind) && error.policy === scope.fingerprint
-          && error.revision === current.source_revision && Array.isArray(error.stat);
-        if (terminal) {
-          const stat = statSync(join(projectPath, path));
-          // An omitted file is re-admitted once it changes or the limit rises above its size. A decode or processing
-          // error stays terminal only while the file is within the limit: over it, processFile records the omission.
-          terminal = error.stat[0] === stat.mtimeMs && error.stat[1] === stat.size
-            && (error.kind === 'size' ? stat.size > limit : stat.size <= limit);
-        }
-      } catch { terminal = false; }
+    // An omitted file is re-admitted once it changes or the limit rises above its size. A decode or processing error
+    // stays terminal only while the file is within the limit: over it, processFile records the omission.
+    if (current?.index_status === 'error') {
+      try { terminal = terminalSourceError(current, statSync(join(projectPath, path)), scope.fingerprint, limit); }
+      catch { terminal = false; }
     }
     if (!terminal && current?.layout_version === FILE_INDEX_LAYOUT_VERSION && current.scope_generation === producer.scope_generation
       && current.index_status === 'indexed') {
