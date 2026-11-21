@@ -1,5 +1,5 @@
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join, relative, isAbsolute } from 'node:path';
+import { join, relative, isAbsolute, resolve } from 'node:path';
 import type { SAMSPluginState } from '../../plugin/index.js';
 import { normalizeRegistryPath, singleFlightHolder } from '../../core/single-flight-registry.js';
 import { getEmbeddingRealmGuard } from '../../write/embedding-process-guard.js';
@@ -10,6 +10,8 @@ import { activeBackupJobIds } from '../../lifecycle/backup-launcher.js';
 import { BrokerClient } from '../../embedding/broker/client.js';
 import { runtimeDirectoryIdentity } from '../../embedding/broker/discovery.js';
 import type { Activation } from './activation.js';
+import { SEARCH_READER_SLOT, type SearchReader } from './search-reader.js';
+import type { seedSearchReaderPeer } from './cotenancy-search-reader.js';
 
 type Predicate = (stage: string) => boolean | 'UNESTABLISHED' | Promise<boolean | 'UNESTABLISHED'>;
 type Assertions = Map<string, Map<string, Predicate>>;
@@ -25,18 +27,23 @@ type Shared = { facts: Map<Activation, Facts>; slots: ReadonlyArray<readonly [sy
   brokerConnections: WeakMap<object, string>; instrumentBroken?: boolean;
   readiness: unknown; roots: Map<string, boolean>; initial?: Map<string, Activation>;
   readinessInitial?: Map<string, Activation>; readinessStage?: string;
-  readinessLast?: Map<string, PeerReadiness>; readinessBefore?: Map<string, PeerReadiness> };
+  readinessLast?: Map<string, PeerReadiness>; readinessBefore?: Map<string, PeerReadiness>;
+  reader?: { peer: ReturnType<typeof seedSearchReaderPeer>; worker: NonNullable<SearchReader['worker']>; protocol: number; closure: string };
+  readerSeed?: Promise<boolean> };
 const FACTS = Symbol.for('dtd.sams.v2.cotenancy.facts');
 const SLOTS = ['dtd.sams.embedding-health.v1', 'dtd.sams.embedding-realm-guard.v1',
   'dtd.sams.single-flight-registry', 'dtd.sams.v2.settlement.v1', 'dtd.sams.v2.outage-router.v1',
-  'dtd.sams.owl-corpus-registry.v1'];
+  'dtd.sams.owl-corpus-registry.v1', Symbol.keyFor(SEARCH_READER_SLOT)!];
 
 /** Test-only observations. No Map means no slots, timers, files, registrations or log writes. */
-export function registerCotenancyProbe(activation: Activation, state: SAMSPluginState, home: string): void {
+export function registerCotenancyProbe(activation: Activation, state: SAMSPluginState, home: string, readerFixture?: boolean): void {
   const realm = globalThis as unknown as Record<symbol, unknown>;
   const assertions = realm[Symbol.for('acf.cotenancy.assert')];
   if (!(assertions instanceof Map)) return;
   const registry = assertions as Assertions;
+  const harnessHome = process.env.ACF_COTENANCY_HOME;
+  const observeReader = readerFixture ?? (!!harnessHome && resolve(harnessHome) === resolve(home));
+  const readerSlot = () => realm[SEARCH_READER_SLOT] as SearchReader | undefined;
   // These accessors install-if-absent at SETUP, never on replacement-module import.
   singleFlightHolder('file-index', state.projectPath);
   getEmbeddingRealmGuard();
@@ -151,8 +158,26 @@ export function registerCotenancyProbe(activation: Activation, state: SAMSPlugin
     }
     return true;
   });
-  add('singleton', stage => {
+  add('singleton', async stage => {
     let value: boolean | 'UNESTABLISHED' = first.slots.every(([key, prior]) => realm[key] === prior);
+    if (observeReader) {
+      const a = [...(first.initial?.keys() ?? [])].sort()[0];
+      if (stage === 'activated' && state.projectPath === a && activation.admitting) first.readerSeed ??= (async () => {
+        const peer = (await import('./cotenancy-search-reader.js')).seedSearchReaderPeer(ledgerRoot);
+        const searched = await peer.search(activation, state);
+        observe('reader-peer', { path: peer.path, searched });
+        const slot = readerSlot();
+        if (!searched || !slot?.worker) return false;
+        first.reader = { peer, worker: slot.worker, protocol: slot.protocol, closure: slot.closure };
+        return true;
+      })().catch(error => { observe('reader-fixture-failed', { error: String(error) }); return false; });
+      const seeded = await first.readerSeed;
+      const slot = readerSlot(), reader = first.reader;
+      const same = !!reader && slot?.worker === reader.worker && slot.protocol === reader.protocol && slot.closure === reader.closure;
+      const fact = seeded === undefined ? 'UNESTABLISHED' : seeded && same && value === true;
+      observe('reader-singleton', { stage, value: fact, seeded, same });
+      if (fact !== true && value !== false) value = fact;
+    }
     for (const [key, object] of first.brokerObjects) if (typeof key === 'symbol' && realm[key] !== object) value = false;
     const clients: BrokerClient[] = [];
     const retain = (key: unknown, object: unknown) => {
@@ -204,7 +229,23 @@ export function registerCotenancyProbe(activation: Activation, state: SAMSPlugin
     }
     return [...flights.entries.values()].every(entry => entry.owner !== mine.owner);
   });
-  add('resources', async () => {
+  add('resources', async stage => {
+    if (observeReader) {
+      const slot = readerSlot();
+      const waiting = slot?.queue.filter(job => job.activation.owner === mine.owner).length ?? 0;
+      const running = slot?.running?.pending.activation.owner === mine.owner;
+      const custody = [...activation.operations.values(), ...residuals()].some(op => op.kind === 'search-read');
+      const released = !waiting && !running && !custody;
+      observe('reader-resources', { stage, waiting, running, custody, released, disposed: activation.disposed });
+      if (!activation.admitting && (waiting > 0 || activation.disposed && !released || running && !custody)) return false;
+      if (!activation.admitting && !released) return 'UNESTABLISHED';
+      const b = [...(first.initial?.keys() ?? [])].sort()[1];
+      if (stage.startsWith('reload-') && state.projectPath === b && activation.admitting) {
+        const answered = first.reader ? await first.reader.peer.search(activation, state).catch(() => false) : 'UNESTABLISHED';
+        observe('reader-peer-continuity', { stage, value: answered });
+        if (answered !== true) return answered;
+      }
+    }
     if (state.fileWatcher && !mine.watcher) {
       mine.watcher = state.fileWatcher as unknown as Watcher;
       mine.watcher.watcher?.on('change', () => { mine.changes++; });

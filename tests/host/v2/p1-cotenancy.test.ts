@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +10,7 @@ import { registerWork } from '../../../src/host/v2/work.js';
 import type { SessionPrompt } from '@sams/opencode-v2';
 import { fakeHost } from './fake-host.js';
 import { registerCotenancyProbe } from '../../../src/host/v2/cotenancy-probe.js';
+import { SEARCH_READER_SLOT, type SearchReader } from '../../../src/host/v2/search-reader.js';
 import { setup } from '../../../src/host/v2/server.js';
 import { initializePlugin, shutdownPlugin } from '../../../src/plugin/index.js';
 import { releaseSingleFlightOwner, tryAcquireSingleFlight } from '../../../src/core/single-flight-registry.js';
@@ -60,7 +62,8 @@ async function wait(check: () => boolean) {
   const end = Date.now() + 2000;
   while (!check()) { if (Date.now() > end) throw new Error('watcher startup did not settle'); await Bun.sleep(10); }
 }
-async function activate(f: ReturnType<typeof fixture>, directory: string, pid = false, ready = false, initializer = false) {
+async function activate(f: ReturnType<typeof fixture>, directory: string, pid = false, ready = false, initializer = false,
+  readerFixture = false, waitForWatcher = true) {
   mkdirSync(directory, { recursive: true });
   writeFileSync(join(directory, 'sams.json'), JSON.stringify({ federation_root: false, file_include_patterns: ['**/*.md'] }));
   const activation = new Activation(directory, () => {}, 5);
@@ -72,8 +75,8 @@ async function activate(f: ReturnType<typeof fixture>, directory: string, pid = 
   cleanups.push(activation.cleanup);
   if (ready) publishSamsRuntimeReadiness(directory);
   if (initializer) activation.publishReady('authority');
-  registerCotenancyProbe(activation, state, f.root);
-  await wait(() => !!state.fileWatcher && state.backgroundTasks?.size === 0);
+  registerCotenancyProbe(activation, state, f.root, readerFixture);
+  if (waitForWatcher) await wait(() => !!state.fileWatcher && state.backgroundTasks?.size === 0);
   return { activation, state };
 }
 const check = (key: string, a: Activation, stage = 'activated') => registry.get(key)!.get(a.owner)!(stage);
@@ -113,6 +116,88 @@ async function sample(stage: string) {
   }));
   return results;
 }
+
+h4Test('H4 reader: seeded peer, actual slot and Worker, owner drain and B continuity', async () => {
+  const f = fixture('cp107-h4-reader-');
+  const aDir = join(f.root, 'project-a'), bDir = join(f.root, 'project-b');
+  const open = (path: string) => activate(f, path, false, false, false, true);
+  const a = await open(aDir), b = await open(bDir);
+  const ledger = join(f.root, 'cp107-h4', 'observations.jsonl');
+  const latest = (event: string, stage?: string) => readFileSync(ledger, 'utf8').trim().split(/\r?\n/)
+    .map(line => JSON.parse(line)).findLast(row => row.event === event && (stage === undefined || row.stage === stage));
+  const activated = await sample('activated');
+  if (latest('reader-fixture-failed')) throw new Error(JSON.stringify(latest('reader-fixture-failed')));
+  expect(latest('reader-peer')).toMatchObject({ searched: true });
+  expect(activated.singleton.every(row => row.value === 'UNESTABLISHED')).toBe(true); // Broker limb is separately unproven.
+  const peer = latest('reader-peer');
+  expect(peer).toMatchObject({ owner: a.activation.owner, searched: true });
+  const slot = Reflect.get(globalThis, SEARCH_READER_SLOT) as SearchReader;
+  const worker = slot.worker;
+  expect(worker).toBeDefined();
+  expect(latest('reader-singleton', 'activated')).toMatchObject({ same: true, value: true });
+
+  // A structurally identical realm slot or a replacement Worker is not the same retained reader.
+  const clone = Object.assign(Object.create(Object.getPrototypeOf(slot)), slot);
+  try {
+    Reflect.set(globalThis, SEARCH_READER_SLOT, clone);
+    receipt('reader-replaced-with-clone', 'singleton', false, await check('singleton', b.activation));
+  } finally { Reflect.set(globalThis, SEARCH_READER_SLOT, slot); }
+  try {
+    slot.worker = undefined;
+    receipt('reader-worker-reset', 'singleton', false, await check('singleton', b.activation));
+  } finally { slot.worker = worker; }
+
+  // Supplement to the pinned native walk: its child does not enable controlled test jobs.
+  // A real WAL mark is held in a synthetic Worker job while A disposes. Never use C as a Location.
+  const writer = new Database(peer.path);
+  writer.exec('PRAGMA busy_timeout=0; PRAGMA wal_autocheckpoint=0; CREATE TABLE h4_reader_mark(v); INSERT INTO h4_reader_mark VALUES(0)');
+  const checkpoint = () => writer.query<{ busy: number; log: number; checkpointed: number }, []>('PRAGMA wal_checkpoint(TRUNCATE)').get()!;
+  expect(checkpoint().busy).toBe(0);
+  const reader = a.state.host!.searchReader!;
+  const job = { kind: 'test-hold', db: { path: peer.path, route: 'file-peer' }, input: { projectId: 'h4-peer', ms: 3_200 } } as const;
+  const submit = () => reader.read(job, a.activation.abort.signal, () => {}).then(() => 'unexpected success', String);
+  const held = submit();
+  try {
+    await wait(() => {
+      if (slot.running?.pending.activation !== a.activation) return false;
+      writer.exec('INSERT INTO h4_reader_mark VALUES(1)');
+      return checkpoint().busy === 1;
+    });
+    const queued = submit();
+    const waiting = slot.queue.at(-1)!;
+    expect(waiting.activation).toBe(a.activation);
+    await a.activation.cleanup();
+    expect(await queued).toContain('SEARCH_READER_DISPOSED');
+    expect(checkpoint().busy).toBe(1);
+    receipt('reader-real-held-mark', 'resources', 'UNESTABLISHED', await check('resources', a.activation, 'disposed'));
+
+    slot.queue.push(waiting);
+    try { receipt('reader-queue-not-cleared', 'resources', false, await check('resources', a.activation, 'disposed')); }
+    finally { slot.queue.pop(); }
+    const op = [...a.activation.operations.values()].find(value => value.kind === 'search-read')!;
+    expect(op).toBeTruthy();
+    const retained = a.activation.registry.residuals.get(op.id)!;
+    expect(retained).toBeTruthy();
+    a.activation.operations.delete(op.id); a.activation.registry.residuals.delete(op.id);
+    try { receipt('reader-custody-reported-complete-too-early', 'resources', false, await check('resources', a.activation, 'disposed')); }
+    finally { a.activation.operations.set(op.id, op); a.activation.registry.residuals.set(op.id, retained); }
+
+    // The predecessor still holds its file-index single flight during the residual.
+    // Reopening the Location need not and must not wait for its watcher to publish.
+    const replacement = await activate(f, aDir, false, false, false, true, false);
+    expect(replacement.activation.admitting).toBe(true);
+    expect(await held).toContain('SEARCH_READER_DISPOSED');
+    await wait(() => a.activation.disposed);
+    expect(checkpoint()).toEqual({ busy: 0, log: 0, checkpointed: 0 });
+  } finally { await held; writer.close(true); }
+  const reloaded = await sample('reload-1');
+  expect(reloaded.singleton.every(row => row.value === 'UNESTABLISHED')).toBe(true);
+  expect(latest('reader-singleton', 'reload-1')).toMatchObject({ same: true, value: true });
+  expect(latest('reader-peer-continuity', 'reload-1')).toMatchObject({ owner: b.activation.owner, value: true });
+  expect(reloaded.resources.find(row => row.id === a.activation.owner)?.value).toBe('PASS');
+  expect(Reflect.get(globalThis, SEARCH_READER_SLOT)).toBe(slot);
+  expect(slot.worker).toBe(worker);
+});
 
 h4Test('H4 probe: absent harness Map remains inert', async () => {
   const f = fixture('cp107-h4-inert');
