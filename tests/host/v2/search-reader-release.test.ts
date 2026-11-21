@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { renameSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Activation } from '../../../src/host/v2/activation.js';
 import { SearchReader, bindSearchReader } from '../../../src/host/v2/search-reader.js';
 import type { SearchReaderJob } from '../../../src/host/v2/search-reader-worker.js';
@@ -40,7 +40,7 @@ test('T6/T7/T8: retained operation, real WAL mark and Windows lease; noisy v2 ch
   owner.own('admitted-source', () => source.close());
   const slot = new SearchReader(), binding = bindSearchReader(owner, slot);
   const job: SearchReaderJob = { kind: 'test-hold', db: { path, route: 'file-peer' }, input: { projectId: 'peer', ms: 3500 } };
-  let callerDone = false, elapsed: number | undefined, timeout: number | undefined;
+  let callerDone = false, elapsed: number | undefined, timeout: number | undefined, busy: number | undefined;
   const result = owner.run('tool:file_search', () => binding.read(job, owner.abort.signal, () => {})).then(
     () => { callerDone = true; return 'unexpected success'; }, error => { callerDone = true; return String(error); });
   try {
@@ -67,14 +67,18 @@ test('T6/T7/T8: retained operation, real WAL mark and Windows lease; noisy v2 ch
         if (!sql.includes('wal_checkpoint')) return originalExec(sql);
         timeout = contender.query<{ timeout: number }, []>('PRAGMA busy_timeout').get()!.timeout;
         const at = performance.now();
-        try { return originalExec(sql); } finally { elapsed = performance.now() - at; }
+        const outcome = originalExec(sql);
+        elapsed = performance.now() - at;
+        busy = checkpoint(contender).busy; // Raw busy row; exec itself discards it.
+        return outcome;
       };
       // Actual shared shutdown body, narrow v2 capability; replace only unrelated session flusher.
-      await shutdownPlugin({ db: contender, host: { teardownCheckpointNoWait: true },
+      await shutdownPlugin({ initialized: true, projectPath: dirname(path), db: contender, host: { teardownCheckpointNoWait: true },
         sessionManager: { shutdownSessions: () => {} } } as unknown as SAMSPluginState);
     } finally { contender.close(); }
     expect(timeout).toBe(0);
     expect(elapsed).toBeDefined();
+    expect(busy).toBe(1);
     expect(callerDone).toBe(false); // the competing checkpoint did not wait for the reader.
 
     expect(await result).toContain('SEARCH_READER_DISPOSED');
@@ -92,10 +96,18 @@ test('T6/T7/T8: retained operation, real WAL mark and Windows lease; noisy v2 ch
 
 test('T8: host-absent shutdown retains the flush/checkpoint order and original busy timeout', async () => {
   const db = new Database(':memory:');
+  db.exec('PRAGMA busy_timeout = 5000');
   const trace: string[] = [], originalExec = db.exec.bind(db);
-  db.exec = (sql: string) => { trace.push(sql); return originalExec(sql); };
-  await shutdownPlugin({ db, sessionManager: { shutdownSessions: () => trace.push('flush') } } as unknown as SAMSPluginState);
+  let timeout: number | undefined;
+  db.exec = (sql: string) => {
+    trace.push(sql);
+    if (sql.includes('wal_checkpoint')) timeout = db.query<{ timeout: number }, []>('PRAGMA busy_timeout').get()!.timeout;
+    return originalExec(sql);
+  };
+  await shutdownPlugin({ initialized: true, projectPath: createIsolatedTestDir('cp107-checkpoint-host-absent'),
+    db, sessionManager: { shutdownSessions: () => trace.push('flush') } } as unknown as SAMSPluginState);
   expect(trace).toEqual(['flush', 'PRAGMA wal_checkpoint(TRUNCATE)']);
+  expect(timeout).toBe(5000);
 });
 
 test('T14: killing the isolated reader-owning process during its read mark leaves committed WAL intact', async () => {
