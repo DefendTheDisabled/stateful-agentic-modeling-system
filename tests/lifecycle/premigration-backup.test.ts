@@ -9,10 +9,12 @@ import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { brotliDecompressSync } from 'node:zlib';
-import { getMigrationManifest, initializeProjectDatabase } from '../../src/core/migrations.js';
-import { ENTRY_LINKS_MIGRATION_VERSION } from '../../src/core/entry-links-schema.js';
+import { getMigrationManifest, initializeProjectDatabase, pendingMigrationStep } from '../../src/core/migrations.js';
 import { openTargetDb } from '../../src/core/federation.js';
-import { enforceRotation, performBackup, setFreeSpaceProbeForTests } from '../../src/lifecycle/backup.js';
+import { admitDatabase } from '../../src/host/v2/admission.js';
+import { attachOutageRoute } from '../../src/host/v2/outage.js';
+import type { Outage } from '../../src/host/v2/rpc.js';
+import { enforceRotation, performBackup, readBackupLocation, setFreeSpaceProbeForTests } from '../../src/lifecycle/backup.js';
 import type { BackupWorkerLike } from '../../src/lifecycle/backup-launcher.js';
 import { backupBeforeMigration, migrationStepFrom, premigrationBackupConfig, prunePremigrationBackups }
   from '../../src/lifecycle/premigration-backup.js';
@@ -29,20 +31,25 @@ afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) { try { cl
 const stamps = (db: Database) => db.query<{ version: number; name: string }, []>('SELECT version, name FROM schema_migrations ORDER BY version').all();
 const premigrationFiles = (dir: string) => existsSync(dir) ? readdirSync(dir).filter(name => name.startsWith('sams-premigration-')) : [];
 
-/** A project database as a build without migration 23 leaves it, holding one entry. Returns its path, closed. */
+/** The real schema-22 database the upgrade tests use (tests/upgrade/fixtures; made by SAMS at c5cb9206). */
+const S22_FIXTURE = resolve(import.meta.dir, '../upgrade/fixtures/pre-3.0.0-s22.db.br');
+
+/**
+ * A project database as SAMS at schema 22 left it (the saved fixture, not a tip database with 23 taken off, which
+ * stops being 22 once a later migration exists), named for these tests and holding one more entry. Closed.
+ */
 function projectAt22(label: string): { project: string; dbPath: string; backups: string } {
   const project = createIsolatedTestDir(label);
   mkdirSync(join(project, '.state'), { recursive: true });
   const dbPath = join(project, '.state', 'sams.db');
+  writeFileSync(dbPath, brotliDecompressSync(readFileSync(S22_FIXTURE)));
   const db = new Database(dbPath);
   try {
-    expect(initializeProjectDatabase(db).migrationResult.success).toBe(true);
-    for (const [key, value] of Object.entries({ project_id: 'item-d', project_name: 'item-d', project_uuid: UUID, entry_sequence: '1' })) {
+    expect(stamps(db).at(-1)!.version).toBe(22);
+    for (const [key, value] of Object.entries({ project_id: 'item-d', project_name: 'item-d', project_uuid: UUID })) {
       db.query('INSERT OR REPLACE INTO project_meta (key, value) VALUES (?, ?)').run(key, value);
     }
     db.exec(`INSERT INTO state_entries (entry_id, type, content, actor_type) VALUES ('item-d:1', 'observation', 'A made-up entry.', 'agent')`);
-    db.exec(`DROP INDEX idx_entries_links_current; ALTER TABLE state_entries DROP COLUMN links;
-      DELETE FROM schema_migrations WHERE version = ${ENTRY_LINKS_MIGRATION_VERSION};`);
   } finally { db.close(); }
   return { project, dbPath, backups: join(project, '.state', 'backups') };
 }
@@ -61,8 +68,10 @@ describe('performBackup with the premigration option', () => {
       { premigration: { fromVersion: 22, toVersion: tip } });
     expect(result).not.toBeNull();
     const [name] = premigrationFiles(p.backups);
-    expect(name).toMatch(new RegExp(`^sams-premigration-\\d{8}T\\d{6}Z-v22-v${tip}\\.db\\.br$`));
+    expect(name).toMatch(new RegExp(`^sams-premigration-\\d{8}T\\d{9}Z-v22-v${tip}-[a-z0-9]{6}\\.db\\.br$`));
     expect(result!.path).toBe(join(p.backups, name!));
+    // Where the restore script will look (K-12): recorded inside the project.
+    expect(readBackupLocation(p.project)).toBe(resolve(p.backups));
 
     const plain = join(p.project, 'inspect.db');
     writeFileSync(plain, brotliDecompressSync(readFileSync(result!.path)));
@@ -89,6 +98,60 @@ describe('performBackup with the premigration option', () => {
     await expect(performBackup(db, 0, premigrationBackupConfig(null), p.project, false, true,
       { premigration: { fromVersion: 22, toVersion: tip } })).rejects.toThrow(/not enough free space in .+: about \d+ MB needed, 1 MB free/);
     expect(readdirSync(p.backups)).toEqual([]);
+  });
+
+  test('a copy that does not hold the expected schema is refused, not published (review D-02)', async () => {
+    const p = projectAt22('pmb-stamps');
+    const db = new Database(p.dbPath); cleanups.push(() => db.close());
+    // The caller expected 21: the database was changed (here: is newer) since its stamps were read.
+    await expect(performBackup(db, 0, premigrationBackupConfig(null), p.project, false, true,
+      { premigration: { fromVersion: 21, toVersion: tip } })).rejects.toThrow(/changed while it was being backed up: expected schema 21, the copy holds schema 22/);
+    expect(premigrationFiles(p.backups)).toEqual([]);
+  });
+
+  test('short of room after the first copy: compaction and compression are skipped, and the copy is still published (K-05)', async () => {
+    const p = projectAt22('pmb-staged-space');
+    const db = new Database(p.dbPath); cleanups.push(() => db.close());
+    let calls = 0;
+    // Room for the first full copy only; every later check finds the folder nearly full.
+    setFreeSpaceProbeForTests(() => (++calls === 1 ? 64 * 1024 ** 3 : 1024));
+    cleanups.push(() => setFreeSpaceProbeForTests(null));
+    const result = await performBackup(db, 0, premigrationBackupConfig(null), p.project, false, true,
+      { premigration: { fromVersion: 22, toVersion: tip } });
+    expect(calls).toBe(3);
+    expect(result!.path.endsWith('.db')).toBe(true); // stored uncompressed
+    const copy = new Database(result!.path, { readonly: true }); cleanups.push(() => copy.close());
+    expect(copy.query<{ quick_check: string }, []>('PRAGMA quick_check').get()?.quick_check).toBe('ok');
+    expect(stamps(copy).at(-1)!.version).toBe(22);
+  });
+});
+
+describe('a database with content but no stamps is not treated as new (review D-01)', () => {
+  function unstamped(label: string, withContent: boolean): string {
+    const project = createIsolatedTestDir(label);
+    mkdirSync(join(project, '.state'), { recursive: true });
+    const path = join(project, '.state', 'sams.db');
+    const db = new Database(path);
+    if (withContent) db.exec("CREATE TABLE state_entries (entry_id TEXT); INSERT INTO state_entries VALUES ('kept:1')");
+    else db.exec('CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT)');
+    db.close();
+    return path;
+  }
+
+  test('admission reports it at 0, so setup backs it up before migrating from 1; an empty file stays new', () => {
+    expect(admitDatabase(unstamped('pmb-unstamped', true))).toBe(0);
+    expect(migrationStepFrom(0)).toEqual({ fromVersion: 0, toVersion: tip });
+    expect(admitDatabase(unstamped('pmb-unstamped-empty', false))).toBeUndefined();
+  });
+
+  test('pendingMigrationStep: the operator CLI counts it as a step from 0; the cross-project path keeps the default', () => {
+    const db = new Database(unstamped('pmb-unstamped-step', true)); cleanups.push(() => db.close());
+    expect(pendingMigrationStep(db, { unstamped: 'step' })).toEqual({ fromVersion: 0, toVersion: tip });
+    // Residual, by decision (item D report): SAMS stamps every database it opens, so an unstamped target is not one
+    // it made, and tests build targets from applySchema without stamps.
+    expect(pendingMigrationStep(db)).toBeNull();
+    const empty = new Database(unstamped('pmb-unstamped-empty-step', false)); cleanups.push(() => empty.close());
+    expect(pendingMigrationStep(empty, { unstamped: 'step' })).toBeNull();
   });
 });
 
@@ -149,20 +212,54 @@ describe('backupBeforeMigration', () => {
     expect(await waiting).toMatchObject({ ok: false, reason: expect.stringContaining('shutting down') });
     expect(started).toHaveLength(1);
   });
+
+  test('a caller that goes away ends only its own wait; the job runs on for the caller still waiting (review D-09)', async () => {
+    const { started, factory } = controlledWorkers();
+    const root = createIsolatedTestDir('pmb-leader-gone');
+    const a = join(root, 'a', '.state', 'sams.db');
+    const leaderAbort = new AbortController();
+    const leader = backupBeforeMigration({ ...request(a, factory), signal: leaderAbort.signal });
+    const joiner = backupBeforeMigration({ ...request(a, factory), signal: new AbortController().signal });
+    await tick();
+    expect(started).toHaveLength(1);
+    leaderAbort.abort();
+    expect(await leader).toMatchObject({ ok: false, reason: expect.stringContaining('shutting down') });
+    started[0]!.finish();
+    expect(await joiner).toEqual({ ok: true, path: `${a}.backup`, sizeBytes: 1 });
+  });
+
+  test('a Worker that cannot start says why', async () => {
+    const root = createIsolatedTestDir('pmb-no-worker');
+    const outcome = await backupBeforeMigration(request(join(root, 'a', '.state', 'sams.db'), () => { throw new Error('no threads left'); }));
+    expect(outcome).toMatchObject({ ok: false, reason: expect.stringContaining('no threads left') });
+  });
 });
 
-test('prunePremigrationBackups keeps the newest three and touches nothing else', async () => {
+test('prunePremigrationBackups keeps the newest three and touches nothing else, nor a name it cannot date', async () => {
   const dir = createIsolatedTestDir('pmb-prune');
-  const names = ['20260101T000000Z-v20-v21', '20260201T000000Z-v21-v22', '20260301T000000Z-v22-v23', '20260401T000000Z-v23-v24',
-    '20260501T000000Z-v24-v25'].map(stem => `sams-premigration-${stem}.db.br`);
-  for (const name of [...names, 'sams-backup-000001-20260101.db', 'notes.txt']) writeFileSync(join(dir, name), '');
+  const names = ['20260101T000000000Z-v20-v21', '20260201T000000000Z-v21-v22', '20260301T000000000Z-v22-v23',
+    '20260401T000000000Z-v23-v24', '20260501T000000000Z-v24-v25'].map(stem => `sams-premigration-${stem}-abc123.db.br`);
+  const others = ['sams-backup-000001-20260101.db', 'notes.txt', 'sams-premigration-copied-by-hand.db'];
+  for (const name of [...names, ...others]) writeFileSync(join(dir, name), '');
   expect(await prunePremigrationBackups(dir)).toEqual(names.slice(0, 2));
-  expect(readdirSync(dir).sort()).toEqual([...names.slice(2), 'notes.txt', 'sams-backup-000001-20260101.db'].sort());
+  expect(readdirSync(dir).sort()).toEqual([...names.slice(2), ...others].sort());
 });
 
-test('migrationStepFrom: only a stamped database below this build is due', () => {
+test('a backup refusal with a changed cause is shown again; an identical one is not (review D-11)', async () => {
+  const events: Outage[] = [];
+  const route = attachOutageRoute(`item-d-${Date.now()}`, { directory: 'project-d' }, async event => { events.push(event); }, false);
+  cleanups.push(() => route.detach());
+  route.refuseUnbackedMigration('not enough free space');
+  route.refuseUnbackedMigration('not enough free space');
+  route.refuseUnbackedMigration('permission denied');
+  await Promise.resolve();
+  expect(events.map(event => event.setupAction)).toEqual(['not enough free space', 'permission denied']);
+  expect(events.every(event => event.selector === 'disabled:backup_failed')).toBe(true);
+});
+
+test('migrationStepFrom: a database below this build is due, an unstamped one with content included (0)', () => {
   expect(migrationStepFrom(undefined)).toBeNull();
-  expect(migrationStepFrom(0)).toBeNull();
+  expect(migrationStepFrom(0)).toEqual({ fromVersion: 0, toVersion: tip });
   expect(migrationStepFrom(tip)).toBeNull();
   expect(migrationStepFrom(22)).toEqual({ fromVersion: 22, toVersion: tip });
 });

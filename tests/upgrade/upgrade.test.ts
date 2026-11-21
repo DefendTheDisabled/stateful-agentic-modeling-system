@@ -7,8 +7,8 @@
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { brotliDecompressSync } from 'node:zlib';
 import { setup } from '../../src/host/v2/server.js';
@@ -85,7 +85,7 @@ const premigrationFiles = (w: World) => existsSync(w.backups)
  */
 function premigrationBackupProblems(w: World, meta: FixtureMeta, before: PreservedState): string[] {
   const files = premigrationFiles(w);
-  const expected = new RegExp(`^sams-premigration-\\d{8}T\\d{6}Z-v${meta.schema}-v${tip}\\.db(\\.br)?$`);
+  const expected = new RegExp(`^sams-premigration-\\d{8}T\\d{9}Z-v${meta.schema}-v${tip}-[a-z0-9]{6}\\.db(\\.br)?$`);
   if (files.length !== 1 || !expected.test(files[0]!)) return [`expected one pre-migration backup for ${meta.schema} -> ${tip}, found [${files.join(', ')}]`];
   const file = join(w.backups, files[0]!);
   const plain = join(w.root, 'premigration-inspect.db');
@@ -120,6 +120,10 @@ describe('fresh install at the tip', () => {
     expect(stampsOf(db)).toEqual(manifest);
     expect(premigrationFiles(w)).toEqual([]);
     expect(schemaOf(db)).toEqual(await freshSchema());
+    // Straight after the first start, not only once a second start has repaired them (commit 64eaad28).
+    const indexes = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'project_files'")
+      .all().map(row => row.name);
+    expect(indexes).toEqual(expect.arrayContaining(['idx_files_file_id', 'idx_files_section', 'idx_files_embedding_status']));
 
     // The seed a release fixture uses still runs at the tip, links included, and leaves nothing private.
     const writer = new Database(w.dbPath);
@@ -180,6 +184,51 @@ describe('every saved fixture upgrades to the tip', () => {
 
 const oldest = fixtures.filter(meta => meta.schema < tip).sort((a, b) => a.schema - b.schema)[0];
 
+describe('the pre-migration backup is a working recovery point', () => {
+  test('restored with restore-backup.ts over another database, it upgrades again to the same state', async () => {
+    const first = world('upgrade-recover-source');
+    placeFixture(first, oldest!);
+    const fixtureDb = open(first.dbPath);
+    const before = preservedState(fixtureDb);
+    fixtureDb.close();
+    expect((await startAndStop(first)).error).toBeUndefined();
+    const [backup] = premigrationFiles(first);
+    expect(backup).toBeDefined();
+
+    // A second project whose (closed, unrelated) database the restore replaces.
+    const second = world('upgrade-recover-target');
+    const stale = new Database(second.dbPath);
+    stale.exec('CREATE TABLE replaced_by_restore (x INTEGER)');
+    stale.close();
+    mkdirSync(second.backups, { recursive: true });
+    copyFileSync(join(first.backups, backup!), join(second.backups, backup!));
+    const restore = Bun.spawnSync([process.execPath, '--no-env-file', resolve(import.meta.dir, '../../scripts/restore-backup.ts'),
+      '--project', second.project, '--backup-dir', second.backups, '--backup', backup!, '--confirm-closed', '--no-safety-copy'],
+    { env: second.environment, stdout: 'pipe', stderr: 'pipe' });
+    expect(restore.stderr.toString()).toBe('');
+    expect(restore.exitCode).toBe(0);
+    expect(stampsOf(open(second.dbPath))).toEqual(oldest!.stamps);
+
+    const { state, error } = await startAndStop(second);
+    expect(error).toBeUndefined();
+    expect(state).toBeDefined();
+    const recovered = open(second.dbPath);
+    expect(stampsOf(recovered)).toEqual(manifest);
+    // Backups leave out the session and file indexes; startup's restore repair (ensureIndexTables) re-creates those
+    // tables from its own DDL, which differs from the migrations' in index names and text. The unique-state schema
+    // must match a fresh install exactly; the re-created index tables are compared by name only.
+    const regenerable = new Set(['session_message_embeddings', 'project_files', 'project_file_manifest']);
+    const split = (rows: ReturnType<typeof schemaOf>) => ({
+      unique: rows.filter(row => !regenerable.has(row.tbl_name) && !/^(session_content_fts|project_files_fts)/.test(row.tbl_name)),
+      tables: rows.filter(row => row.type === 'table' && regenerable.has(row.name)).map(row => row.name),
+    });
+    const got = split(schemaOf(recovered)), want = split(await freshSchema());
+    expect(got.unique).toEqual(want.unique);
+    expect(got.tables).toEqual(want.tables);
+    expect(preservationProblems(before, preservedState(recovered, before))).toEqual([]);
+  });
+});
+
 describe('refusals', () => {
   test('a database stamped newer than this build is refused and left byte-for-byte unchanged', async () => {
     const w = world('upgrade-newer');
@@ -209,7 +258,7 @@ describe('refusals', () => {
     expect(warnings.map(event => event.selector)).toEqual(['disabled:backup_failed']);
     const message = outageToast(warnings[0]!).message;
     expect(message).toContain(`from schema ${oldest!.schema} to ${tip}`);
-    expect(message).toContain('Nothing was changed');
+    expect(message).toContain('The database was not upgraded');
     expect(message).toMatch(/needs about \d+(\.\d)? (MB|GB) free/);
     expect(message).toContain('"backup_path"');
     expect(stampsOf(open(w.dbPath))).toEqual(oldest!.stamps);

@@ -63,13 +63,21 @@ export function waitForFileSync(path: string, timeoutMs = 20_000): string {
   return readFileSync(path, 'utf8');
 }
 
-/** A database whose g1_probe table holds `values`, in the given journal mode. */
-export function makeProbeDb(path: string, mode: 'wal' | 'delete', values: string[]): string {
+/**
+ * A database whose g1_probe table holds `values`, in the given journal mode. It also has the empty tables that tell
+ * restore-backup.ts which kind of SAMS database it is (release item D checks the kind): `project_meta` and
+ * `state_entries` for a project, `projects` and `user_preferences` for a federation.
+ */
+export function makeProbeDb(path: string, mode: 'wal' | 'delete', values: string[],
+  kind: 'project' | 'federation' = 'project'): string {
   mkdirSync(dirname(path), { recursive: true });
   const db = new Database(path, { create: true });
   try {
     db.exec(`PRAGMA journal_mode = ${mode}`);
     db.exec('CREATE TABLE g1_probe(x TEXT)');
+    db.exec(kind === 'project'
+      ? 'CREATE TABLE project_meta(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE state_entries(entry_id TEXT PRIMARY KEY, invalid_at TEXT)'
+      : 'CREATE TABLE projects(id TEXT PRIMARY KEY); CREATE TABLE user_preferences(key TEXT PRIMARY KEY, value TEXT)');
     const insert = db.prepare('INSERT INTO g1_probe VALUES (?)');
     try { for (const value of values) insert.run(value); } finally { insert.finalize(); }
     if (mode === 'wal') db.exec('PRAGMA wal_checkpoint(TRUNCATE)');

@@ -90,6 +90,8 @@ export interface BackupLaunch {
   parts: { project: BackupPartLaunch; federation: BackupPartLaunch };
   /** Resolves when the job settles (null when none started). Nothing in the plugin awaits it. */
   done: Promise<BackupJobOutcome | null>;
+  /** Why the Worker could not start (`worker_start_failed`). */
+  error?: string;
 }
 
 /** Job ids of backup jobs running in this module copy (their temps are never swept). */
@@ -192,7 +194,7 @@ export function launchBackupJob(request: BackupLaunchRequest): BackupLaunch {
     projectLease?.release();
     federationLease?.release();
     samsDebug.error('backup', 'Backup Worker could not start — backup skipped', { jobId, error: errorText(err) });
-    return { status: 'worker_start_failed', jobId, parts, done: Promise.resolve(null) };
+    return { status: 'worker_start_failed', jobId, parts, done: Promise.resolve(null), error: errorText(err) };
   }
 
   activeJobIds.add(jobId);

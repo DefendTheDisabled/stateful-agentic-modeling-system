@@ -196,7 +196,8 @@ function liveDb(): string {
 
 /** An uncompressed backup in .state/backups holding g1_probe = ['restored']. */
 function plainBackup(dir = join(projectDir, '.state', 'backups'), name = BACKUP_NAME): string {
-  makeProbeDb(join(dir, name), 'delete', ['restored']);
+  // Release item D: restore checks the kind of database, so a federation backup carries the federation's tables.
+  makeProbeDb(join(dir, name), 'delete', ['restored'], name.startsWith('federation-backup-') ? 'federation' : 'project');
   return name;
 }
 

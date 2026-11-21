@@ -26,8 +26,8 @@ import { join, resolve } from 'node:path';
 import { getMigrationManifest } from '../core/migrations.js';
 import { samsDebug } from '../core/debug.js';
 import { SAMSError } from '../errors.js';
-import { backupSpaceNeededFor, describeSize, getDefaultBackupConfig, PREMIGRATION_BACKUP_PREFIX, type BackupConfig,
-  type PremigrationStep } from './backup.js';
+import { backupSpaceNeededFor, describeSize, getDefaultBackupConfig, PREMIGRATION_BACKUP_PREFIX, sortBackupNames,
+  type BackupConfig, type PremigrationStep } from './backup.js';
 import { launchBackupJob, type BackupLaunchRequest } from './backup-launcher.js';
 
 /** Pre-migration backups kept in a folder after a successful migration: the latest few upgrades. */
@@ -35,12 +35,12 @@ export const PREMIGRATION_BACKUPS_KEPT = 3;
 
 /**
  * The step a migration run would take from a database whose highest stamp is `version` (the runner applies every
- * manifest migration above it), or null: none is due, or the database holds nothing to protect (no stamp table,
- * or no stamp).
+ * manifest migration above it), or null: none is due, or there is no database to protect (`undefined`: no file, or
+ * one with no tables). Version 0 is an existing database without stamps (admission.ts); it is backed up too.
  */
 export function migrationStepFrom(version: number | undefined): PremigrationStep | null {
   const tip = getMigrationManifest().at(-1)!.version;
-  return version !== undefined && version > 0 && version < tip ? { fromVersion: version, toVersion: tip } : null;
+  return version !== undefined && version < tip ? { fromVersion: version, toVersion: tip } : null;
 }
 
 /** The project's own backup folder setting, with the shipped defaults for the rest. */
@@ -76,19 +76,28 @@ export type PremigrationBackupOutcome =
  * the tail of the one-at-a-time queue, and the job each database is already waiting on.
  */
 interface PremigrationRealm {
-  version: 1;
+  version: 2;
   tail: Promise<unknown>;
-  waiting: Map<string, Promise<PremigrationBackupOutcome>>;
+  waiting: Map<string, QueuedBackup>;
 }
-const REALM = Symbol.for('dtd.sams.premigration-backup.v1');
+/** One database's job, shared by every caller waiting on it; it is cancelled only when all of them have gone. */
+interface QueuedBackup {
+  job: Promise<PremigrationBackupOutcome>;
+  controller: AbortController;
+  waiters: number;
+}
+const REALM = Symbol.for('dtd.sams.premigration-backup.v2');
 function realm(): PremigrationRealm {
   const slot = globalThis as unknown as Record<symbol, PremigrationRealm | undefined>;
   const existing = slot[REALM];
-  if (existing?.version === 1 && existing.waiting instanceof Map) return existing;
-  const created: PremigrationRealm = { version: 1, tail: Promise.resolve(), waiting: new Map() };
+  if (existing?.version === 2 && existing.waiting instanceof Map) return existing;
+  const created: PremigrationRealm = { version: 2, tail: Promise.resolve(), waiting: new Map() };
   slot[REALM] = created;
   return created;
 }
+
+/** A fresh object each time: each caller owns the outcome it receives. */
+const shuttingDown = (): PremigrationBackupOutcome => ({ ok: false, reason: 'SAMS was shutting down before the backup finished' });
 
 function pathKey(path: string): string {
   const normalized = resolve(path).replace(/[\\/]+/g, '/');
@@ -97,21 +106,37 @@ function pathKey(path: string): string {
 
 /**
  * Take the pre-migration backup in the backup Worker and wait for it, after any earlier one in this process has
- * finished. A second request for a database already waiting or running joins that job. Never throws; a failure,
- * or a disposal while it waits, is the outcome.
+ * finished. A second request for a database already waiting or running joins that job. Each caller's own disposal
+ * ends only its own wait (with a shutting-down outcome); the job is cancelled once every caller waiting on it has
+ * gone (review D-09). Never throws.
  */
 export function backupBeforeMigration(request: PremigrationBackupRequest): Promise<PremigrationBackupOutcome> {
   const shared = realm();
   const key = pathKey(request.dbPath);
-  const joined = shared.waiting.get(key);
-  if (joined) return joined;
-  const job = shared.tail.then(() => request.signal?.aborted
-    ? { ok: false as const, reason: 'SAMS was shutting down before the backup could start' }
-    : runBackup(request));
-  shared.tail = job.catch(() => undefined);
-  const settled = job.finally(() => { if (shared.waiting.get(key) === settled) shared.waiting.delete(key); });
-  shared.waiting.set(key, settled);
-  return settled;
+  let entry = shared.waiting.get(key);
+  if (!entry) {
+    const controller = new AbortController();
+    const queued: QueuedBackup = { controller, waiters: 0, job: undefined as unknown as Promise<PremigrationBackupOutcome> };
+    const job = shared.tail.then(() => controller.signal.aborted ? shuttingDown()
+      : runBackup({ ...request, signal: controller.signal }));
+    shared.tail = job.catch(() => undefined);
+    queued.job = job.finally(() => { if (shared.waiting.get(key) === queued) shared.waiting.delete(key); });
+    shared.waiting.set(key, queued);
+    entry = queued;
+  }
+  return waitFor(entry, request.signal ?? null);
+}
+
+function waitFor(entry: QueuedBackup, signal: AbortSignal | null): Promise<PremigrationBackupOutcome> {
+  const leave = () => { if (--entry.waiters === 0) entry.controller.abort(); };
+  entry.waiters++;
+  if (!signal) return entry.job;
+  if (signal.aborted) { leave(); return Promise.resolve(shuttingDown()); }
+  return new Promise(resolve => {
+    const onAbort = () => { leave(); resolve(shuttingDown()); };
+    signal.addEventListener('abort', onAbort, { once: true });
+    void entry.job.then(outcome => { signal.removeEventListener('abort', onAbort); resolve(outcome); });
+  });
 }
 
 async function runBackup(request: PremigrationBackupRequest): Promise<PremigrationBackupOutcome> {
@@ -134,7 +159,7 @@ async function runBackup(request: PremigrationBackupRequest): Promise<Premigrati
     if (launch.status !== 'started') {
       return { ok: false, reason: launch.status === 'skipped_in_flight'
         ? 'another backup of this database is running in this process; start SAMS again once it has finished'
-        : `the backup job did not start (${launch.status})` };
+        : `the backup job did not start (${launch.status}${launch.error ? `: ${launch.error}` : ''})` };
     }
     const outcome = await launch.done;
     const project = outcome?.result?.project;
@@ -156,9 +181,8 @@ export async function prunePremigrationBackups(backupDir: string, keep: number =
   if (keep <= 0) return [];
   let names: string[];
   try { names = await readdir(backupDir); } catch { return []; }
-  const backups = names
-    .filter(name => name.startsWith(PREMIGRATION_BACKUP_PREFIX) && (name.endsWith('.db.br') || name.endsWith('.db')))
-    .sort(); // the UTC time leads the name
+  // Oldest first by the time in the name; a name this build cannot date is never removed (review D-10).
+  const backups = sortBackupNames(names.filter(name => name.startsWith(PREMIGRATION_BACKUP_PREFIX)));
   const removed: string[] = [];
   for (const name of backups.slice(0, Math.max(0, backups.length - keep))) {
     try { await unlink(join(backupDir, name)); removed.push(name); } catch (err) {
@@ -176,10 +200,11 @@ export class PremigrationBackupError extends SAMSError {
   constructor(readonly dbPath: string, readonly step: PremigrationStep, readonly backupDir: string, readonly reason: string,
     readonly neededBytes: number) {
     super('MIGRATION_BACKUP_FAILED', `SAMS did not upgrade ${dbPath} from schema ${step.fromVersion} to ${step.toVersion}. `
-      + `SAMS backs a database up before it upgrades it, and that backup failed: ${reason}. Nothing was changed. While `
-      + `it is made, the backup needs about ${describeSize(neededBytes)} free in ${backupDir} `
-      + '(the finished file is smaller). Free that space, or set "backup_path" in sams.json to a folder on another '
-      + 'drive, then restart OpenCode.');
+      + `SAMS backs a database up before it upgrades it, and that backup failed: ${reason}. The database was not `
+      + `upgraded. To start, the backup needs about ${describeSize(neededBytes)} free in ${backupDir} `
+      + '(the finished file is smaller). Free that space, or set "backup_path" in the sams.json of your OpenCode '
+      + 'configuration folder to a folder with room (when SAMS is limited to project roots, one inside them), then '
+      + 'restart OpenCode.');
     this.name = 'PremigrationBackupError';
   }
 }

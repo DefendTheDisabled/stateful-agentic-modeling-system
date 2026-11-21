@@ -69,7 +69,8 @@ export function attachOutageRoute(owner: string, location: LocationRef, emit: Em
       if (router.routes.get(owner) !== route) return;
       route.shared = false; route.refused = true;
       const prior = route.local.get('');
-      if (prior?.selector === selector && JSON.stringify(prior.invalidOptions) === JSON.stringify(invalidOptions)) return;
+      if (prior?.selector === selector && JSON.stringify(prior.invalidOptions) === JSON.stringify(invalidOptions)
+        && prior.setupAction === setupAction) return;
       const event: Outage = Object.freeze({ location: route.location, scope: 'local',
         // Stable across an owner reload: one warning per selected Location, also
         // discoverable by late clients through currentAvailability.

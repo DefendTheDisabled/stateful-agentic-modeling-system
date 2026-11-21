@@ -306,7 +306,8 @@ try {
   // Step 6 — release item D: when a migration is due, back the database up first, in the shared format
   // (lifecycle/premigration-backup.ts; its only write to the database is the record of that file).
   // This process is the operator's, so the copy runs here. A failed backup migrates nothing.
-  const pending = pendingMigrationStep(db);
+  // An existing database without stamps is backed up too before the runner applies migrations from 1.
+  const pending = pendingMigrationStep(db, { unstamped: 'step' });
   if (pending) {
     // A project database (<project>/.state/sams.db) uses its project's own backup folder, as SAMS does; any other
     // file uses a backups/ folder beside it (with the per-project subfolder resolveBackupDir adds there).

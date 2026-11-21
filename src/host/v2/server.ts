@@ -76,6 +76,8 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     host.resolvedConfig = resolveConfig(paths.project, paths.environment, { persist: false, sources,
       homeOnlyPaths: roots.contained, ignoredKeys });
     if (roots.contained) host.resolvedConfig.federation_root = federationRoot;
+    // The debug setting is known now; the pre-migration backup's record below needs it before initializePlugin.
+    sink = debugSink(paths.config, host.resolvedConfig.debug || host.resolvedConfig.debug_verbose);
     let projectVersion: number | undefined;
     try { projectVersion = admitStoredSchemas(paths.project, host.resolvedConfig, paths.environment, roots.contained ? roots.admit : undefined); }
     catch (error) {
@@ -87,15 +89,15 @@ export async function setup(context: Context, options: SetupOptions = {}) {
       // No initializer, provider, tools, work handlers or project writes run.
       return activation.cleanup;
     }
-    outage.admit();
     // Release item D: before initializePlugin migrates an existing database, back it up in the backup Worker and
     // wait; the copy never runs on this thread. Admission above already read the stamps: an ordinary start, with
     // nothing to migrate, does no further work here. A backup that cannot be made leaves SAMS off in this project,
-    // with the cause and remedy in a warning, as a database from a newer SAMS does.
-    const projectDb = join(paths.project, '.state', 'sams.db');
+    // with the cause and remedy in a warning, as a database from a newer SAMS does. Shared outage warnings reach
+    // this Location only once SAMS will serve it (admit, after the backup).
     const migration = migrationStepFrom(projectVersion);
     let backupFolder: string | undefined;
     if (migration) {
+      const projectDb = join(paths.project, '.state', 'sams.db');
       const backupConfig = premigrationBackupConfig(host.resolvedConfig.backup_path);
       const backup = await backupBeforeMigration({ dbPath: projectDb, projectRoot: paths.project, step: migration,
         config: backupConfig, owner: activation.owner, signal: activation.abort.signal, lifetime: host.backupLifetime });
@@ -110,6 +112,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
       backupFolder = dirname(backup.path);
       sink('premigration-backup', { path: backup.path, sizeBytes: backup.sizeBytes, ...migration });
     }
+    outage.admit();
     await registerTemplates(context, activation, pluginOptions.stateManager, host.resolvedConfig.state_manager_definition);
     const availability = options.embeddingProvider === undefined ? configuredModelAbsence(host.resolvedConfig)
       : { provider: options.embeddingProvider, modelWork: options.embeddingProvider !== null };

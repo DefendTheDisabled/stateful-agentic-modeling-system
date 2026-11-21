@@ -6,10 +6,11 @@
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { brotliDecompressSync } from 'node:zlib';
 import { getMigrationManifest, initializeProjectDatabase } from '../../src/core/migrations.js';
-import { ENTRY_LINKS_MIGRATION_VERSION } from '../../src/core/entry-links-schema.js';
+import { FEDERATION_DDL } from '../../src/core/federation.js';
 import { stampManifestProblem } from '../../src/core/stamp-check.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
@@ -20,17 +21,12 @@ const tip = manifest.at(-1)!.version;
 const cleanups: Array<() => unknown> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) { try { cleanup(); } catch { /* keep the test's own failure */ } } });
 
-/** A live project database as a build without migration 23 leaves it. */
+/** A live project database: the saved schema-22 fixture (tests/upgrade/fixtures), closed and not in WAL use. */
 function projectAt22(label: string): { project: string; dbPath: string; backups: string } {
   const project = createIsolatedTestDir(label);
   mkdirSync(join(project, '.state'), { recursive: true });
   const dbPath = join(project, '.state', 'sams.db');
-  const db = new Database(dbPath);
-  try {
-    expect(initializeProjectDatabase(db).migrationResult.success).toBe(true);
-    db.exec(`DROP INDEX idx_entries_links_current; ALTER TABLE state_entries DROP COLUMN links;
-      DELETE FROM schema_migrations WHERE version = ${ENTRY_LINKS_MIGRATION_VERSION};`);
-  } finally { db.close(); }
+  writeFileSync(dbPath, brotliDecompressSync(readFileSync(resolve(import.meta.dir, '../upgrade/fixtures/pre-3.0.0-s22.db.br'))));
   return { project, dbPath, backups: join(project, '.state', 'backups') };
 }
 test('stampManifestProblem accepts this build and any older unbroken run; names a newer, foreign or skipped stamp', () => {
@@ -60,12 +56,48 @@ describe('restore-backup.ts checks a backup\'s schema against this build before 
     return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
   };
 
-  test('an older unbroken run is accepted', () => {
+  test('an older unbroken run is accepted, and a current backup restores past the window gate (the control)', () => {
     const b = backupWith('restore-older', db => db.exec(`DELETE FROM schema_migrations WHERE version = ${tip}`));
     const r = run(b.project, ['--verify', b.file]);
     expect(r.code).toBe(0);
     expect(r.out).toContain(`Schema version: ${tip - 1}`);
     expect(r.out).toContain('✓ Schema fits this SAMS build');
+    // The same arguments the refusal cases use do restore an acceptable backup: those refusals are the stamp check's.
+    const current = backupWith('restore-current', () => {});
+    const live = join(current.project, '.state', 'sams.db');
+    const before = readFileSync(live);
+    const restore = run(current.project, ['--backup', current.file, '--confirm-closed', '--no-safety-copy']);
+    expect(restore.err).toBe('');
+    expect(restore.code).toBe(0);
+    expect(readFileSync(live).equals(before)).toBe(false);
+  });
+
+  test('a backup of the wrong kind is refused: another SQLite file, or a federation database', () => {
+    for (const [label, make] of [
+      ['other', (db: Database) => db.exec('CREATE TABLE notes (x TEXT)')],
+      ['federation', (db: Database) => db.exec(FEDERATION_DDL)],
+    ] as const) {
+      const p = projectAt22(`restore-kind-${label}`);
+      mkdirSync(p.backups, { recursive: true });
+      const file = `sams-backup-20260101T000000000Z-s1-${label.slice(0, 6).padEnd(6, 'x')}.db`;
+      const db = new Database(join(p.backups, file)); make(db); db.close();
+      const before = readFileSync(p.dbPath);
+      const restore = run(p.project, ['--backup', file, '--confirm-closed', '--no-safety-copy']);
+      expect(restore.code).toBe(1);
+      expect(restore.err).toContain('this is not a SAMS project database');
+      expect(readFileSync(p.dbPath).equals(before)).toBe(true);
+    }
+  });
+
+  test('a raw backup with a -wal file beside it is refused', () => {
+    const b = backupWith('restore-sidecar', () => {});
+    const path = join(b.project, '.state', 'backups', b.file);
+    writeFileSync(`${path}-wal`, 'not empty');
+    const before = readFileSync(join(b.project, '.state', 'sams.db'));
+    const restore = run(b.project, ['--backup', b.file, '--confirm-closed', '--no-safety-copy']);
+    expect(restore.code).toBe(1);
+    expect(restore.err).toContain('has a -wal file beside it');
+    expect(readFileSync(join(b.project, '.state', 'sams.db')).equals(before)).toBe(true);
   });
 
   for (const [label, edit, expected] of [
@@ -80,7 +112,8 @@ describe('restore-backup.ts checks a backup\'s schema against this build before 
       const verify = run(b.project, ['--verify', b.file]);
       expect(verify.code).toBe(1);
       expect(verify.err).toContain(expected);
-      const restore = run(b.project, ['--backup', b.file]);
+      // --confirm-closed and --no-safety-copy, as in the control above: only the stamp check can refuse.
+      const restore = run(b.project, ['--backup', b.file, '--confirm-closed', '--no-safety-copy']);
       expect(restore.code).toBe(1);
       expect(restore.err).toContain('Refused: this SAMS build could not open this backup once restored');
       expect(restore.err).toContain(expected);

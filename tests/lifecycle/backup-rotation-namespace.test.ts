@@ -10,14 +10,14 @@
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { applySchema } from '../../src/core/schema.js';
 import { loadExtensions } from '../../src/core/database.js';
 import {
-  backupNamespace, enforceRotation, getDefaultBackupConfig, performBackup, resolveBackupDir, sortBackupNames,
-  type BackupConfig,
+  backupNamespace, enforceRotation, getDefaultBackupConfig, performBackup, periodicBackupFileName, resolveBackupDir,
+  setBackupNonceForTests, sortBackupNames, type BackupConfig,
 } from '../../src/lifecycle/backup.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 
@@ -61,7 +61,7 @@ describe('backup order (K-01)', () => {
     const names = [
       'sams-backup-20261104T090000000Z-s3-aaaaaa.db.br',
       'sams-backup-002173-20261014.db',
-      'sams-premigration-20261104T080000Z-v22-v23.db.br',
+      'sams-premigration-20261104T080000000Z-v22-v23-pppppp.db.br',
       'sams-backup-002141-20261104.db',
       'sams-backup-001812-20261011.db.br',
       'sams-backup-000900-20261104.db',
@@ -72,7 +72,7 @@ describe('backup order (K-01)', () => {
       'sams-backup-002173-20261014.db',
       'sams-backup-000900-20261104.db',
       'sams-backup-002141-20261104.db',
-      'sams-premigration-20261104T080000Z-v22-v23.db.br',
+      'sams-premigration-20261104T080000000Z-v22-v23-pppppp.db.br',
       'sams-backup-20261104T090000000Z-s3-aaaaaa.db.br',
     ]);
   });
@@ -104,16 +104,18 @@ describe('backup order (K-01)', () => {
     expect(readdirSync(dir).sort()).toEqual(names.slice(1));
   });
 
-  test('two backups in the same millisecond get different names', async () => {
-    const root = tempRoot('same-ms');
-    const { db, vec } = project(root, null);
-    const config: BackupConfig = { ...getDefaultBackupConfig(), maxCount: 10 };
-    changed(db);
-    const first = await performBackup(db, 7, config, root, vec, true, { now: at(20) });
-    changed(db);
-    const second = await performBackup(db, 8, config, root, vec, true, { now: at(20) });
-    expect(first!.path).not.toBe(second!.path);
-    expect(existsSync(first!.path) && existsSync(second!.path)).toBe(true);
+  test('the same session index at the same millisecond still gets two names (the random part)', () => {
+    let draw = 0;
+    setBackupNonceForTests(() => ['aaaaaa', 'bbbbbb'][draw++]!);
+    cleanups.push(() => setBackupNonceForTests(null));
+    const now = at(20)();
+    const names = [periodicBackupFileName(7, now), periodicBackupFileName(7, now)];
+    expect(names).toEqual(['sams-backup-20261120T120000000Z-s7-aaaaaa.db', 'sams-backup-20261120T120000000Z-s7-bbbbbb.db']);
+  });
+
+  test('legacy session indexes past six digits order as numbers, not text', () => {
+    expect(sortBackupNames(['sams-backup-1000000-20261101.db', 'sams-backup-999999-20261101.db']))
+      .toEqual(['sams-backup-999999-20261101.db', 'sams-backup-1000000-20261101.db']);
   });
 });
 
@@ -134,12 +136,28 @@ describe('a shared backup_path (K-12)', () => {
         made[p.uuid].push(result!.path);
       }
     }
-    expect(readdirSync(shared).sort()).toEqual([a.uuid, b.uuid]);
+    expect(readdirSync(shared).sort()).toEqual([backupNamespace(a.root, a.uuid), backupNamespace(b.root, b.uuid)].sort());
     for (const p of [a, b]) {
-      const folder = join(shared, p.uuid);
+      const folder = join(shared, backupNamespace(p.root, p.uuid));
+      expect(folder.includes(p.uuid)).toBe(true);
       expect(made[p.uuid].every(path => dirname(path) === folder)).toBe(true);
       expect(readdirSync(folder).sort()).toEqual(made[p.uuid].slice(1).map(path => basename(path)).sort());
     }
+  });
+
+  test('a project folder copied with its .state (same UUID) gets its own folder too (review D-04)', async () => {
+    const shared = tempRoot('shared-copied');
+    const config: BackupConfig = { ...getDefaultBackupConfig(), backupPath: shared, maxCount: 1 };
+    const uuid = '44444444-4444-4444-8444-444444444444';
+    const original = tempRoot('original'), copy = tempRoot('copy');
+    const paths: string[] = [];
+    for (const root of [original, copy]) {
+      const { db, vec } = project(root, uuid);
+      changed(db);
+      paths.push((await performBackup(db, 1, config, root, vec, true, { now: at(1) }))!.path);
+    }
+    expect(dirname(paths[0]!)).not.toBe(dirname(paths[1]!));
+    expect(paths.every(path => existsSync(path))).toBe(true); // a maxCount of 1 removed neither
   });
 
   test('a project without a UUID is named by its root; the default folder is unchanged', () => {
@@ -161,19 +179,22 @@ describe('restore-backup.ts finds the backups SAMS wrote (K-12)', () => {
     return result.stdout.toString();
   }
 
-  test('a configured backup_path is followed to this project\'s folder; --backup-dir overrides it', async () => {
+  test('the folder SAMS last wrote to is found, with the database gone; --backup-dir overrides it', async () => {
     const root = tempRoot('restore');
     const shared = tempRoot('restore-shared');
     const uuid = '33333333-3333-4333-8333-333333333333';
     const { db, vec } = project(root, uuid);
-    writeFileSync(join(root, 'sams.json'), JSON.stringify({ backup_path: shared }));
     changed(db);
     const made = await performBackup(db, 5, { ...getDefaultBackupConfig(), backupPath: shared }, root, vec, true,
       { now: at(4) });
-    db.close();
     const out = list(root);
-    expect(out).toContain(`Backup folder: ${join(shared, uuid)}`);
+    expect(out).toContain(`Backup folder: ${join(shared, backupNamespace(root, uuid))}`);
     expect(out).toContain(basename(made!.path));
+    // A lost database: the record alone, in a .state with no database, still says where the backups are.
+    const lost = tempRoot('restore-lost');
+    mkdirSync(join(lost, '.state'));
+    copyFileSync(join(root, '.state', 'backup-location.json'), join(lost, '.state', 'backup-location.json'));
+    expect(list(lost)).toContain(basename(made!.path));
 
     const elsewhere = tempRoot('restore-elsewhere');
     writeFileSync(join(elsewhere, 'sams-backup-20261105T000000000Z-s9-zzzzzz.db'), '');

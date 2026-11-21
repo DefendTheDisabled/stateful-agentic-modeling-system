@@ -1025,19 +1025,28 @@ export function getMigrationManifest(): readonly Readonly<{ version: number; nam
 
 /**
  * The step `runMigrations` would take on this connection: from MAX(version) to this build's last migration (it
- * applies every manifest migration above MAX). Null for an unstamped database, which holds nothing a migration could
- * damage, and for one already at the last migration. Read-only; finalizes its statements, so it is safe on a
- * short-lived connection.
+ * applies every manifest migration above MAX), or null when the database is already at the last migration.
+ *
+ * A database without stamps: by default null, as for a new database. With `unstamped: 'step'` (the operator CLI),
+ * one that has tables is a step from 0 (release item D, review D-01). The cross-project write path keeps the
+ * default: every database SAMS has opened is stamped, so an unstamped target is not one SAMS made (residual noted
+ * in the item D report). Read-only; finalizes its statements, so it is safe on a short-lived connection.
  */
-export function pendingMigrationStep(db: Database): { fromVersion: number; toVersion: number } | null {
+export function pendingMigrationStep(db: Database, options: { unstamped?: 'skip' | 'step' } = {}):
+  { fromVersion: number; toVersion: number } | null {
   const read = <T>(sql: string): T | null => {
     const statement = db.prepare(sql);
     try { return statement.get() as T | null; } finally { statement.finalize(); }
   };
-  if (!read("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'")) return null;
-  const from = read<{ version: number | null }>('SELECT MAX(version) AS version FROM schema_migrations')?.version ?? 0;
+  const stamped = !!read("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'");
+  const from = stamped ? read<{ version: number | null }>('SELECT MAX(version) AS version FROM schema_migrations')?.version ?? 0 : 0;
   const to = MIGRATIONS.at(-1)!.version;
-  return from > 0 && from < to ? { fromVersion: from, toVersion: to } : null;
+  if (from >= to) return null;
+  if (from === 0 && (options.unstamped !== 'step'
+    || !read("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations' LIMIT 1"))) {
+    return null;
+  }
+  return { fromVersion: from, toVersion: to };
 }
 
 /**

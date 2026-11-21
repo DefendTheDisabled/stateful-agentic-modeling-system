@@ -37,8 +37,7 @@ import * as zlib from 'node:zlib';
 import { prepareRestore, publishRestore } from './restore-steps.js';
 import { getMigrationManifest } from '../src/core/migrations.js';
 import { stampManifestProblem } from '../src/core/stamp-check.js';
-import { getDefaultBackupConfig, resolveBackupDir as sharedBackupDir, sortBackupNames } from '../src/lifecycle/backup.js';
-import { hostXdgDir } from '../src/plugin/config.js';
+import { BACKUP_LOCATION_FILE, readBackupLocation, sortBackupNames } from '../src/lifecycle/backup.js';
 
 // ─── Argument Parsing ───────────────────────────────────────
 
@@ -201,47 +200,26 @@ function assertBackupFileName(name: string, backupDir: string): void {
 }
 
 /**
- * The last `backup_path` the sams.json layers set, read the way SAMS layers them (installation, OPENCODE_CONFIG_DIR,
- * project), without the rest of configuration resolution (which probes the GPU). Null when none sets it.
- */
-function configuredBackupPath(projectPath: string): { path: string; source: string } | null {
-  const layers = [join(hostXdgDir('config', process.env), 'opencode', 'sams.json'),
-    process.env.OPENCODE_CONFIG_DIR ? join(process.env.OPENCODE_CONFIG_DIR, 'sams.json') : null, join(projectPath, 'sams.json')];
-  let found: { path: string; source: string } | null = null;
-  for (const file of layers) {
-    if (!file || !existsSync(file)) continue;
-    try {
-      const value = (JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>).backup_path;
-      if (typeof value === 'string' && value.length > 0) found = { path: value, source: file };
-      else if (value === null) found = null;
-    } catch { /* an unreadable layer is skipped, as SAMS skips it */ }
-  }
-  return found;
-}
-
-/** The project's UUID from its live database, read-only; null when the database or the key cannot be read. */
-function liveProjectUuid(projectPath: string): string | null {
-  const path = resolveDbPath(projectPath);
-  if (!existsSync(path)) return null;
-  try {
-    const db = new Database(path, { readonly: true });
-    try {
-      const statement = db.prepare("SELECT value FROM project_meta WHERE key = 'project_uuid'");
-      try { return (statement.get() as { value: string } | null)?.value ?? null; } finally { statement.finalize(); }
-    } finally { db.close(); }
-  } catch { return null; }
-}
-
-/**
  * The folder SAMS writes this project's backups to (release item D, design review K-12): `--backup-dir` when given;
- * else, when a `backup_path` is configured, this project's own subfolder under it; else `<project>/.state/backups`.
+ * else the folder SAMS recorded in `.state/backup-location.json` when it last made a backup (it records it every
+ * time, so a configured `backup_path` and this project's subfolder under it are found without reading the
+ * configuration again, and without the database); else `<project>/.state/backups`.
  */
 function resolveBackupDir(projectPath: string, explicit: string | null): { dir: string; note: string } {
   if (explicit) return { dir: resolve(explicit), note: 'from --backup-dir' };
-  const configured = configuredBackupPath(projectPath);
-  if (!configured) return { dir: join(projectPath, '.state', 'backups'), note: "the project's own backup folder" };
-  const dir = sharedBackupDir({ ...getDefaultBackupConfig(), backupPath: configured.path }, projectPath, liveProjectUuid(projectPath));
-  return { dir, note: `this project's folder under backup_path (set in ${configured.source}); if your backups are elsewhere, pass --backup-dir` };
+  const recorded = readBackupLocation(projectPath);
+  if (recorded) {
+    return { dir: recorded, note: `recorded in .state/${BACKUP_LOCATION_FILE} by SAMS's last backup; if backup_path `
+      + 'changed since, older backups are in the earlier folder (pass --backup-dir)' };
+  }
+  return { dir: join(projectPath, '.state', 'backups'),
+    note: "the project's own backup folder; if SAMS was set to back up elsewhere, pass --backup-dir" };
+}
+
+/** A raw backup with a non-empty `-wal` file beside it (a `.db.br` is self-contained). */
+function hasSidecar(backupPath: string): boolean {
+  if (backupPath.endsWith('.br')) return false;
+  try { return statSync(`${backupPath}-wal`).size > 0; } catch { return false; }
 }
 
 function resolveDbPath(projectPath: string): string {
@@ -328,17 +306,26 @@ function schemaProblem(db: Database, federation: boolean): { problem: string | n
     const statement = db.prepare(sql);
     try { return statement.all() as T[]; } finally { statement.finalize(); }
   };
-  // No stamp table, or no stamp: nothing to check, as before (SAMS treats such a file as not yet migrated).
-  if (all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").length === 0) {
-    return { problem: null, version: 'none (no schema_migrations table)' };
+  const tables = new Set(all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'").map(row => row.name));
+  // The right kind of database first (review D-06): a federation backup, or any other SQLite file, is not a project
+  // backup, and the reverse.
+  const kind = tables.has('state_entries') && tables.has('project_meta') ? 'project'
+    : tables.has('projects') && tables.has('user_preferences') && !tables.has('state_entries') ? 'federation' : 'other';
+  const wanted = federation ? 'federation' : 'project';
+  if (kind !== wanted) {
+    return { problem: `this is not a SAMS ${wanted} database (${kind === 'other' ? 'it has neither kind\'s tables' : `it is a ${kind} database`})`,
+      version: 'N/A' };
   }
-  const stamps = all<{ version: number; name: string }>('SELECT version, name FROM schema_migrations ORDER BY version');
+  const stamps = tables.has('schema_migrations')
+    ? all<{ version: number; name: string }>('SELECT version, name FROM schema_migrations ORDER BY version') : [];
   if (federation) {
     return stamps.length === 0 ? { problem: null, version: 'none (federation)' }
       : { problem: `a federation database carries no migration stamps, and this one has ${stamps.length}`, version: 'N/A' };
   }
+  // A project database without stamps is accepted: SAMS backs it up and migrates it from the start when it opens it.
   const top = stamps.at(-1);
-  const version = top ? `${top.version} (${top.name}); this SAMS build: ${getMigrationManifest().at(-1)!.version}` : 'none';
+  const version = top ? `${top.version} (${top.name}); this SAMS build: ${getMigrationManifest().at(-1)!.version}`
+    : 'none (no migration stamps)';
   return { problem: stamps.length === 0 ? null : stampManifestProblem(stamps), version };
 }
 
@@ -352,6 +339,10 @@ function verifyBackup(backupDir: string, filename: string, federation: boolean):
   }
 
   console.log(`Verifying: ${filename}`);
+  if (hasSidecar(fullPath)) {
+    console.error('  ✗ A -wal file is beside this backup; SAMS\'s own backups never have one, and a restore refuses it');
+    return false;
+  }
 
   // CP-027 Rev 5: Decompress .db.br files before verification
   let decompTempFile: string | null = null;
@@ -427,6 +418,15 @@ function restoreBackup(
   // 1. Verify backup exists
   if (!existsSync(backupPath)) {
     console.error(`Backup file not found: ${backupPath}`);
+    return false;
+  }
+
+  // SAMS's backups are closed single files. One with a write-ahead log beside it may hold changes this script would
+  // not check and would not copy (review D-06).
+  if (hasSidecar(backupPath)) {
+    console.error(`Refused: ${backupPath} has a -wal file beside it, which SAMS's own backups never have; it may hold `
+      + 'changes this restore would neither check nor copy. Nothing was changed. Open and close that database once '
+      + 'with SQLite (which folds the -wal into it), or choose another backup.');
     return false;
   }
 

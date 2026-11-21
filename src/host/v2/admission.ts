@@ -45,7 +45,8 @@ function admitFederationShape(db: Database): void {
 
 /**
  * Read WAL too: immutable=1 would silently miss another window's migration stamps. Returns the highest admitted stamp
- * (0 when there are none), or undefined when the file or its `schema_migrations` table is absent.
+ * (0 when there are none, or when a project database has tables but no stamp table), or undefined when the file is
+ * absent or holds no tables.
  */
 export function admitDatabase(path: string, federation = false): number | undefined {
   try { statSync(path); } catch (error) {
@@ -59,7 +60,13 @@ export function admitDatabase(path: string, federation = false): number | undefi
     const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'");
     let exists: unknown;
     try { exists = table.get(); } finally { table.finalize(); }
-    if (!exists) return undefined;
+    if (!exists) {
+      // Release item D (review D-01): tables but no stamp table is an existing database whose stamps are lost or
+      // predate them, not a new one: 0, so it is backed up before the runner applies migrations from 1.
+      if (federation) return undefined;
+      const content = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1");
+      try { return content.get() ? 0 : undefined; } finally { content.finalize(); }
+    }
     const statement = db.prepare('SELECT version, name FROM schema_migrations');
     let highest = 0;
     try {
@@ -70,6 +77,11 @@ export function admitDatabase(path: string, federation = false): number | undefi
         highest = Math.max(highest, row.version);
       }
     } finally { statement.finalize(); }
+    if (highest === 0 && !federation) {
+      // An empty stamp table and nothing else: an initialization that stopped before its first migration.
+      const content = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations' LIMIT 1");
+      try { if (!content.get()) return undefined; } finally { content.finalize(); }
+    }
     return highest;
   } finally { db.close(); }
 }
