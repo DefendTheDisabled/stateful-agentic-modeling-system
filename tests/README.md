@@ -1,7 +1,7 @@
 # Running the SAMS tests
 Author: Partner-Opus 2026-11-20T16:44-06:00
 
-You need Git and Bun. The suite is qualified on Windows with Bun 1.4.4 and 1.4.2.
+You need Git, Bun and a clone with its full history (not `--depth`): a few tests read an earlier version of SAMS's own source from Git. The suite is qualified on Windows with Bun 1.4.4 and 1.4.2.
 
 ```
 bun install --frozen-lockfile
@@ -30,6 +30,8 @@ Some tests need something that does not come with this repository. Without it th
 ```
 [SAMS internal-only] tests/static/cp068-propagation-parity.test.ts: staging-mirror comparisons skipped: needs the private SAMS parent repository (set SAMS_TEST_PRIVATE_PARENT); it does not ship with SAMS
 ```
+
+Two other kinds of skip print no line of their own. Tests written for another operating system are counted as skipped on yours (about 150 tests are specific to Windows or to Linux). A few measurement and one-time capture tests run only when a maintainer starts them; the measurements print why they did not run, and the capture test's name says it is a maintainer's entry.
 
 A skip is never a pass. The variables below are passed through the supervisor; each names an absolute path. A variable that is set but names the wrong kind of folder is an error, not a skip.
 

@@ -21,11 +21,22 @@ test('packet-f2 source closure: static relative production imports stay under sr
   expect(found).toEqual([]);
 });
 
+// The import block of src/plugin/file-search-regime.ts at commit fc6517bb, verbatim: the actual escape the guard
+// was written for. Kept here rather than read from Git, so the test needs no particular history.
+const FC6517BB_IMPORTS = `import type { Database } from 'bun:sqlite';
+import { version } from '../../package.json';
+import { SEARCH_RANKING_FAMILY } from '../constants.js';
+import { openRegisteredReadDb, resolveRegisteredReadProject } from '../core/federation.js';
+import { readFileSourceReceipt } from '../files/source-state.js';
+import type { FileRequestSpace } from '../files/search.js';
+import { consumerActiveIn8B, consumerReadTable } from '../embedding/space-readers.js';
+import type { FileSearchOutput } from '../types.js';
+import { observationErrorCode } from './search-observations.js';
+`;
+
 test('packet-f2 source closure discriminates the actual fc6517bb import, internal paths and commented lookalikes', () => {
   const file = resolve(src, 'plugin/file-search-regime.ts');
-  const old = Bun.spawnSync(['git', 'show', 'fc6517bbb62ea58cbe3339a98f1c41991f4a57ab:src/plugin/file-search-regime.ts'], { cwd: root });
-  expect(old.exitCode).toBe(0);
-  expect(escapes(file, old.stdout.toString()).map(row => row.import)).toEqual(['../../package.json']);
+  expect(escapes(file, FC6517BB_IMPORTS).map(row => row.import)).toEqual(['../../package.json']);
   expect(escapes(file, "import { x } from '../constants.js'; // import z from '../../package.json'\n")).toEqual([]);
   for (const text of ["export { x } from '../../package.json'", "const x = import('../../package.json')", "const x = require('../../package.json')"])
     expect(escapes(file, text).map(row => row.import)).toEqual(['../../package.json']);

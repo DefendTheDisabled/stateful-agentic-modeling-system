@@ -1,6 +1,7 @@
 /** CP-stm-107 n21: new field behavior at the native ownership/admission/observation seams. */
 import { expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { acquireTargetDb } from '../../../src/core/federation.js';
@@ -98,10 +99,12 @@ test('n21: the native sams_search writer records JSON payload version 5 without 
 test('n21 D4: assessment sections keep CP-126 wording, not the v1 transitional notes-prefix protocol', () => {
   const root = resolve(import.meta.dir, '../../..');
   const source = (path: string) => readFileSync(join(root, path), 'utf8');
-  const original = (path: string) => {
-    const result = Bun.spawnSync(['git', 'show', `b7659fe7:${path}`], { cwd: root });
-    expect(result.exitCode).toBe(0); return result.stdout.toString();
+  // SHA-256 of each section as it stood at commit b7659fe7, so the test needs no particular history.
+  const B7659FE7 = {
+    assessment: '7fb491310baba0d8249bc373b415e811be5ffb5e9084a73415afaccfee7405f3',
+    patterns: '40cc8f5a5a4fbf4dd5c887e07d5d4f3a78bd614a187c4c0268c346c3ef427ec2',
   };
+  const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
   const between = (text: string, start: string, end: string) => {
     const from = text.indexOf(start), to = text.indexOf(end, from);
     expect(from).toBeGreaterThanOrEqual(0); expect(to).toBeGreaterThan(from);
@@ -109,12 +112,12 @@ test('n21 D4: assessment sections keep CP-126 wording, not the v1 transitional n
   };
   const update = 'src/templates/skills/sams-state-update/SKILL.md';
   const assessment = (text: string) => between(text, 'For each agent assessed in the session', '## Request Template');
-  expect(assessment(source(update))).toBe(assessment(original(update)));
+  expect(sha256(assessment(source(update)))).toBe(B7659FE7.assessment);
   expect(assessment(source(update)).length).toBeGreaterThan(500);
-  expect(assessment(source(update).replace('from which SAMS reads', 'from which SAMS can later read'))).not.toBe(assessment(original(update)));
+  expect(sha256(assessment(source(update).replace('from which SAMS reads', 'from which SAMS can later read')))).not.toBe(B7659FE7.assessment);
   const schema = 'src/templates/skills/sams-schema/SKILL.md';
   const patterns = (text: string) => between(text, '### 9. Record an assessment', '### 12. Recent produced file searches');
-  expect(patterns(source(schema))).toBe(patterns(original(schema)));
+  expect(sha256(patterns(source(schema)))).toBe(B7659FE7.patterns);
   expect(patterns(source(schema))).toContain('sams_assessment');
   expect(patterns(source(schema))).not.toContain('begin `notes` with');
 });
