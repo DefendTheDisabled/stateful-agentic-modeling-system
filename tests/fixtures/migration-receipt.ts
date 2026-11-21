@@ -33,7 +33,8 @@ export function stampAsWriteTarget(db: Database): void {
  */
 export function admittedSourceForTests(dbPath: string): SourceLocation {
   return sourceLocation(dbPath) ?? { dbPath: resolve(dbPath), stateDir: dirname(resolve(dbPath)), resolved: '', file: '',
-    identity: { dev: -1n, ino: -1n } };
+    identity: { dev: -1n, ino: -1n },
+    folder: { kind: 'sams-bound-dir', path: dirname(resolve(dbPath)), real: '', dev: -1n, ino: -1n, pinned: true } };
 }
 
 /** The sequence's outcome for `<project>/.state/sams.db` (or any database: its backups go beside its folder's parent). */

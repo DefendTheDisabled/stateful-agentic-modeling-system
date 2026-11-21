@@ -43,6 +43,11 @@
  * `audit-release-d-round10.test.ts`, lines 229, 268 and 295) and the journal-removal SHOULD: each regression fails on
  * the round-10 member (f602d590) and passes on round 11, each control on both.
  *
+ * Round 12 adds the round-11 review's witnesses (`2026-11-21T05-55_review_sams-release-d-round11.md`; source
+ * `audit-release-d-round11.test.ts`, lines 194, 234 and 265) and the undo-location SHOULD: each regression fails on the
+ * round-11 member (270686d1) and passes on round 12, each control on both. The enumeration itself is enforced by
+ * tests/static/release-d-bound-fs.test.ts.
+ *
  * Author: Partner-Opus 2026-11-20 (ses_e0390f4a9ffe), SAMS release item D round 5; round 6 2026-11-21.
  */
 import { expect, spyOn, test } from 'bun:test';
@@ -1382,3 +1387,129 @@ test('R10 SHOULD regression: an inactive journal is removed only after the reser
   // Confusable control: the same check confirmed removes the inactive journal (both builds, the old one ignoring it).
   expect({ ok: checkBeforePublication(db, () => null).ok, kept: existsSync(db + '-journal') }).toEqual({ ok: true, kept: false });
 });
+
+// ─── Round 12: the round-11 review's witnesses ─────────────
+
+/** The old-style periodic name: a session counter and a date only, so two archives can naturally share it. */
+const legacyName = 'sams-backup-000001-20260101.db';
+
+/** An upgraded project whose `.state/backups` is a junction to `original-backups`, holding a closed legacy image of it. */
+async function aliasedSource(label: string) {
+  const p = project(label), q = project(`${label}-other`, 'b');
+  const physical = join(p.directory, 'original-backups');
+  renameSync(p.backups, physical);
+  symlinkSync(physical, p.backups, 'junction');
+  copyFileSync(p.path, join(physical, legacyName));
+  copyFileSync(q.path, join(q.backups, legacyName));
+  await upgraded(p);
+  expect(restoreCli(p, '--verify', legacyName).exit).toBe(0);
+  return { p, q, physical, qFiles: readdirSync(q.backups), qBytes: digest(q.path) };
+}
+
+test('R11-01 regression: a default restore installs the backup it selected, from the folder it chose, after that folder\'s alias moves', async () => {
+  const { p, q, physical, qFiles, qBytes } = await aliasedSource('r12-source');
+  try {
+    const r = restoreDuring(p, legacyName, `
+      fs.rmdirSync(${JSON.stringify(p.backups)});
+      fs.symlinkSync(${JSON.stringify(q.backups)}, ${JSON.stringify(p.backups)}, 'junction');
+      original('archive re-pointed');`);
+    expect(r.out).toContain('archive re-pointed');
+    // The safe outcomes the review names: A's own image from the folder chosen (this build), or a refusal leaving A.
+    expect({ exit: r.exit, marker: entry(p.path), uuid: liveUuidOf(p.path), stamp: version(p.path), other: digest(q.path) === qBytes,
+      addedInOther: readdirSync(q.backups).filter(name => !qFiles.includes(name)),
+      undo: readdirSync(physical).filter(name => name.startsWith('sams-pre-restore-')).length })
+      .toEqual({ exit: 0, marker: 'value-a', uuid: uuid('a'), stamp: 22, other: true, addedInOther: [], undo: 1 });
+  } finally { rmdirSync(p.backups); }
+}, 60_000);
+
+test('R11-01 control: with the alias left in place, the same default restore installs the same image on both builds', async () => {
+  const { p, physical } = await aliasedSource('r12-source-control');
+  try {
+    const r = restoreCli(p, '--backup', legacyName);
+    expect({ exit: r.exit, marker: entry(p.path), stamp: version(p.path),
+      undo: readdirSync(physical).filter(name => name.startsWith('sams-pre-restore-')).length })
+      .toEqual({ exit: 0, marker: 'value-a', stamp: 22, undo: 1 });
+  } finally { rmdirSync(p.backups); }
+}, 60_000);
+
+test('R11 SHOULD regression: a restore prints the physical folder its undo copy went to', async () => {
+  const { p, physical } = await aliasedSource('r12-undo-place');
+  try {
+    const r = restoreCli(p, '--backup', legacyName);
+    expect(r.exit).toBe(0);
+    expect(r.out.toLowerCase()).toContain(`in ${physical.toLowerCase()}`);
+  } finally { rmdirSync(p.backups); }
+}, 60_000);
+
+/** A periodic backup job of `p` as the Worker runs it, bound and admitted as the host does. */
+function periodicJob(p: Project, index: number, maxCount: number, onStep?: (step: string) => void) {
+  return runBackupJob({ jobId: `r12-${index}`, config: { ...rawConfig(), enabled: true, maxCount }, protectedJobIds: [],
+    project: { dbPath: p.path, projectRoot: p.directory, sessionIndex: index, force: true, vecAvailable: false,
+      source: bindSource(p.path), destination: admittedBackupDestination(p.backups) }, federation: null }, { onStep });
+}
+
+test('R11-02 regression: rotation deletes nothing in another project\'s folder put at the admitted folder\'s name', async () => {
+  const p = project('r12-rotation'), q = project('r12-rotation-other', 'b');
+  await upgraded(p); await upgraded(q);
+  const first = (await periodicJob(q, 21, 10)).project, second = (await periodicJob(q, 22, 10)).project;
+  expect([first?.status, second?.status]).toEqual(['created', 'created']);
+  const originals = readdirSync(q.backups).sort();
+  const parked = join(p.directory, 'parked-archive');
+  let moved = false;
+  // After A published and recorded its success, before rotation lists anything: two ordinary renames.
+  await periodicJob(p, 31, 1, step => {
+    if (step !== 'after_metadata' || moved) return;
+    renameSync(p.backups, parked);
+    renameSync(q.backups, p.backups);
+    moved = true;
+  });
+  expect(moved).toBe(true);
+  const saved = readdirSync(parked).filter(name => name.startsWith('sams-backup-'));
+  expect({ gone: originals.filter(name => !existsSync(join(p.backups, name))), saved: saved.length,
+    holds: saved.length === 1 ? entry(join(parked, saved[0]!)) : null })
+    .toEqual({ gone: [], saved: 1, holds: 'value-a' });
+}, 60_000);
+
+test('R11-02 control: rotation in the folder left in place removes only that project\'s own older periodic backup on both builds', async () => {
+  const p = project('r12-rotation-control'), q = project('r12-rotation-control-other', 'b');
+  await upgraded(p); await upgraded(q);
+  expect((await periodicJob(p, 21, 10)).project?.status).toBe('created');
+  const older = readdirSync(p.backups).filter(name => name.startsWith('sams-backup-'));
+  const qFiles = readdirSync(q.backups).sort();
+  expect((await periodicJob(p, 22, 1)).project?.status).toBe('created');
+  const now = readdirSync(p.backups).filter(name => name.startsWith('sams-backup-'));
+  expect({ olderGone: older.every(name => !now.includes(name)), kept: now.length, other: readdirSync(q.backups).sort() })
+    .toEqual({ olderGone: true, kept: 1, other: qFiles });
+}, 60_000);
+
+test('R11-03 regression: a fresh start does not serve another project\'s .state put at the admitted empty folder\'s name', async () => {
+  const p = project('r12-fresh'), q = project('r12-fresh-other', 'b');
+  await upgraded(q);
+  sql(q.path, 'PRAGMA journal_mode=DELETE');
+  renameSync(p.stateDir, join(p.directory, 'held-original'));
+  mkdirSync(p.stateDir); // a real, empty .state: admitted with no database in it
+  const qBytes = digest(q.path);
+  let moved = false;
+  const started = await start(p, () => {
+    if (moved) return;
+    renameSync(p.stateDir, join(p.directory, 'empty-state'));
+    renameSync(q.stateDir, p.stateDir);
+    moved = true;
+  });
+  expect(moved).toBe(true);
+  expect({ opened: started.opened, mode: row<{ journal_mode: string }>(p.path, 'PRAGMA journal_mode').journal_mode,
+    stamp: version(p.path), marker: entry(p.path), uuid: liveUuidOf(p.path), unchanged: digest(p.path) === qBytes,
+    gitignore: existsSync(join(p.stateDir, '.gitignore')) })
+    .toEqual({ opened: false, mode: 'delete', stamp: tip, marker: 'value-b', uuid: uuid('b'), unchanged: true, gitignore: false });
+}, 30_000);
+
+test('R11-03 control: a fresh start in an empty .state, or with none, creates and serves the project\'s own database on both builds', async () => {
+  for (const mode of ['empty', 'absent'] as const) {
+    const p = project(`r12-fresh-control-${mode}`);
+    rmSync(p.stateDir, { recursive: true, force: true });
+    if (mode === 'empty') mkdirSync(p.stateDir);
+    const started = await start(p);
+    expect({ mode, opened: started.opened, stamp: version(p.path), gitignore: existsSync(join(p.stateDir, '.gitignore')) })
+      .toEqual({ mode, opened: true, stamp: tip, gitignore: true });
+  }
+}, 60_000);

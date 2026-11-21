@@ -259,10 +259,12 @@ describe('initializePlugin', () => {
     }
     pre.close();
 
+    // Release item D (round 6, review R5-S1): a database stamped at this build's schema whose shape is not this build's
+    // is refused by the read-only shape check on the write connection, before any pragma or migration runs.
     expect(() => initializeTestPlugin({
       projectPath: tempDir,
       embeddingProvider: new MockEmbeddingProvider(),
-    })).toThrow(/MIGRATION_FAILED/);
+    })).toThrow(/SAMS_SCHEMA_CONFLICT/);
     expect(getPluginState()).toBeNull();
   });
 
