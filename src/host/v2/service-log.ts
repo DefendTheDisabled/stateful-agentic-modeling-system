@@ -54,11 +54,11 @@ export async function samsOffLogSettled(): Promise<void> {
 }
 
 export const SAMS_OFF_LOG = {
-  unset: (folder: string) => `SAMS is off in ${folder}: no projectRoots are configured, so SAMS is off in every folder; see INSTALL`,
-  outside: (folder: string) => `SAMS is off in ${folder}: not inside projectRoots; see INSTALL`,
-  excluded: (folder: string) => `SAMS is off in ${folder}: it is inside projectRoots but under projectRootsExclude; see INSTALL`,
-  unsafe: (folder: string) => `SAMS is off in ${folder}: a home folder or the top of a drive is never a SAMS project; see INSTALL`,
-  storageOutside: (folder: string) => `SAMS is off in ${folder}: a database or backup it would use (its .state folder, backup_path or a federation peer) is outside projectRoots or under projectRootsExclude; see INSTALL`,
-  storageUnsafe: (folder: string) => `SAMS is off in ${folder}: a database or backup it would use (its .state folder, backup_path or a federation peer) is in a home folder or at the top of a drive; see INSTALL`,
-  invalid: (folder: string, options: readonly string[]) => `SAMS is off in ${folder}: its plugin options are not valid (${options.join(', ')}); see INSTALL`,
+  unset: (folder: string) => `SAMS is off in ${folder}: no projectRoots are configured, so SAMS is off in every folder; see docs/requirements-and-setup.md`,
+  outside: (folder: string) => `SAMS is off in ${folder}: not inside projectRoots; see docs/requirements-and-setup.md`,
+  excluded: (folder: string) => `SAMS is off in ${folder}: it is inside projectRoots but under projectRootsExclude; see docs/requirements-and-setup.md`,
+  unsafe: (folder: string) => `SAMS is off in ${folder}: a home folder or the top of a drive is never a SAMS project; see docs/requirements-and-setup.md`,
+  storageOutside: (folder: string) => `SAMS is off in ${folder}: a database or backup it would use (its .state folder, backup_path or a federation peer) is outside projectRoots or under projectRootsExclude; see docs/requirements-and-setup.md`,
+  storageUnsafe: (folder: string) => `SAMS is off in ${folder}: a database or backup it would use (its .state folder, backup_path or a federation peer) is in a home folder or at the top of a drive; see docs/requirements-and-setup.md`,
+  invalid: (folder: string, options: readonly string[]) => `SAMS is off in ${folder}: its plugin options are not valid (${options.join(', ')}); see docs/requirements-and-setup.md`,
 } as const;
