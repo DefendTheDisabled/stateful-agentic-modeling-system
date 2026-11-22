@@ -35,7 +35,7 @@ SAMS is designed for one user on one machine. It aims to add no exposure beyond 
 
 ## Setting up and checking your work
 
-Supported platforms are listed in [Requirements and platform status](docs/requirements-and-setup.md#requirements-and-platform-status). Use Bun 1.4.4, the version `package.json` declares for this release and acf-opencode v2.2.5-acf.1 requires. The test suite has also been qualified on Windows with Bun 1.4.2; Bun 1.3.14 is outside this release's support. You need Git and a clone with its full history (not `--depth`), because a few tests read an earlier version of SAMS's source from Git.
+Supported platforms are listed in [Requirements and platform status](docs/requirements-and-setup.md#requirements-and-platform-status). Use Bun 1.4.4, the version `package.json` declares for this release. The test suite has also been qualified on Windows with Bun 1.4.2; Bun 1.3.14 is outside this release's support. You need Git and a clone with its full history (not `--depth`), because a few tests read an earlier version of SAMS's source from Git.
 
 The whole suite runs from a clone of this repository. Tests that need something that does not ship with it skip and print an `[SAMS internal-only]` line for each missing requirement in that file; a skip is never a pass. A variable that is set but names the wrong kind of folder is an error, not a skip, and tests for another operating system, or that a maintainer must start, skip without such a line. [tests/README.md](tests/README.md) lists what each needs, given as absolute paths in these variables:
 
@@ -167,10 +167,10 @@ A pull request that does any of these will be declined, however good the rest of
 
 **Always include** the SAMS release, the acf-opencode release, and your OS and version. Give the SAMS release tag or, for another checkout, what `git describe --tags --always --dirty` prints; you can also include the `version` in its `package.json`.
 
-SAMS's own logs are in `opencode/logs/sams/` under the configuration folder (`XDG_CONFIG_HOME`, otherwise `~/.config`); under acf-opencode's launcher that is `<launcher home>/config/opencode/logs/sams/`. The embedding service's log is `embedding-operational.log`, and the log of database statements that took longer than a second is `sams-slow-statements.log` (an older one is kept as `.1`). GPU incidents are recorded in `gpu-incidents.jsonl` in the embedding service's runtime folder; `sams_status` shows its path. The slow-statement log records the start of each slow statement, which can include stored text or file paths, so share only the relevant lines, with those removed.
+SAMS's own logs are in `opencode/logs/sams/` under the configuration folder (`XDG_CONFIG_HOME`, otherwise `~/.config`); under acf-opencode's launcher that is `<launcher home>/config/opencode/logs/sams/`. The embedding service's log is `embedding-operational.log`, and the log of database statements that took longer than a second is `sams-slow-statements.log` (an older one is kept as `.1`). GPU incidents are recorded in `gpu-incidents.jsonl` in the embedding service's runtime folder; the `sams_status` tool shows its path. The slow-statement log records the start of each slow statement, which can include stored text or file paths, so share only the relevant lines, with those removed.
 
 **Include when they bear on the problem:**
-- **Search, embedding or performance:** your GPU and driver; the embedding models `sams_status` shows; whether workspace federation is on.
+- **Search, embedding or performance:** your GPU and driver; the embedding models the `sams_status` tool shows; whether workspace federation is on.
 - **A problem that might be the host's:** whether it still happens with SAMS turned off, if you can test that.
 - **Search results:** the query, or a stand-in for it; the entry you expected, described; what came back and at what ranks; whether the result said semantic search was unavailable.
 - **Session start:** which section was wrong or missing, and the footer's token figures.

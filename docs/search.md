@@ -26,7 +26,7 @@ Embeddings from different models cannot be compared, so SAMS never changes a pro
 ## Project files and conversation history
 
 - **Files.** SAMS indexes files in the project folder that match configured patterns — Markdown and plain text by default; code files only if configured — in chunks that follow the document's sections. Files larger than 4 MiB are not read (the limit is configurable), and an empty include list turns file indexing off ([settings](requirements-and-setup.md#the-settings-file-on-opencode-v2)). A file watcher and a check at startup keep the index current. Results give the path, section heading and line range. Files matching patterns you configure as user-authored are labelled, so agents route changes to them through you.
-- **Conversations.** SAMS indexes the text of OpenCode conversations — not tool calls or tool results — for `session_search`. Semantic search covers the current project's conversations; other projects' conversations are searched by words only. `session_read` reads a conversation directly from OpenCode's own history.
+- **Conversations.** SAMS indexes the text of OpenCode conversations — not tool calls or tool results — for the `session_search` tool. Semantic search covers the current project's conversations; other projects' conversations are searched by words only. The `session_read` tool reads a conversation directly from OpenCode's own history.
 
 ## Across projects: federation
 

@@ -2,7 +2,7 @@
 
 *Developer notes on how SAMS launches, recovers and isolates its local embedding service (the broker). Identifiers such as CP-stm-093 or CP-stm-107 name SAMS's internal design records, which are not published. To install and run SAMS, see [Requirements and setup](requirements-and-setup.md) and [Model setup](model-setup.md); to diagnose a GPU embedding incident, see [GPU embedding incident diagnosis](gpu-incident-diagnosis.md).*
 
-**Historical development record.** Sections describing earlier builds, such as the Linux CPU stage and in-process rollback, record those builds' mechanisms and evidence; they are not setup or recovery instructions for SAMS 3.0.0. On OpenCode v2, embeddings run only in the separate broker, and turning it off leaves keyword search. SAMS can be set up to use the CPU model on supported machines, but never switches a failing GPU model to the CPU.
+**Historical development record.** Sections describing earlier builds, such as the Linux CPU stage and in-process rollback, record those builds' mechanisms and evidence; they are not setup or recovery instructions for any public release of SAMS. On OpenCode v2, embeddings run only in the separate broker, and turning it off leaves keyword search. SAMS can be set up to use the CPU model on supported machines, but never switches a failing GPU model to the CPU.
 
 These notes began with CP-stm-093 Parts A1/A2 and the Linux CPU broker (Part B). The broker computes
 embeddings; project database authority stays with the plugin. Existing queue, public

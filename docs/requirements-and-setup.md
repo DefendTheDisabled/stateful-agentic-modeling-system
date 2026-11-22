@@ -4,7 +4,7 @@
 
 ## Requirements and platform status
 
-**SAMS 3.0.0 runs only as a plugin for acf-opencode, ACF's build of OpenCode v2.** It was tested on acf-opencode v2.2.5-acf.1, which runs on Bun 1.4.4; install SAMS's dependencies with the same Bun. The host and how to install SAMS on it are in [Running SAMS on OpenCode v2](#running-sams-on-opencode-v2).
+**SAMS runs only as a plugin for acf-opencode, ACF's build of OpenCode v2, v2.2.5-acf.1 at minimum.** The notes of each [SAMS release](https://github.com/DefendTheDisabled/stateful-agentic-modeling-system/releases) give the acf-opencode release it was tested on. Install SAMS's dependencies with Bun 1.4.4, the version SAMS's `package.json` declares. The host and how to install SAMS on it are in [Running SAMS on OpenCode v2](#running-sams-on-opencode-v2).
 
 | Platform | Status |
 |---|---|
@@ -30,7 +30,7 @@
 
 ### Which OpenCode
 
-**SAMS 3.0.0 needs ACF's OpenCode v2 build, [acf-opencode](https://github.com/DefendTheDisabled/acf-opencode/tree/v2.2.5-acf.1). Stock OpenCode v2 is not supported.** SAMS relies on host features that ACF added to OpenCode v2 and that stock OpenCode v2 does not have:
+**SAMS needs ACF's OpenCode v2 build, [acf-opencode](https://github.com/DefendTheDisabled/acf-opencode), v2.2.5-acf.1 at minimum. Stock OpenCode v2 is not supported.** SAMS relies on host features that ACF added to OpenCode v2 and that stock OpenCode v2 does not have:
 
 - **Stored notices.** These are messages a plugin can place in a conversation without starting a turn. SAMS's session start and its change notices use them.
 - **Conversation history for plugins.** SAMS reads a session's messages, plus a feed of what changed since its last read, so that its conversation index, and its record of what each session received in its session-start state, stay correct as conversations grow, are compacted or are rewound.
@@ -39,7 +39,7 @@
 - **An instruction-refresh event.** ACF's build lets an agent reload its instructions during a long session; SAMS can then give it a fresh session-start state, so its view of the project is current. This is best effort; the fresh state supersedes the earlier one, which stays in the conversation.
 - **Per-agent model profiles**, used for the state-manager agent's model choices.
 
-SAMS has not been run on stock OpenCode v2. Without these features its session start and conversation tools cannot work, so treat that combination as unsupported. SAMS 3.0.0 was tested on acf-opencode v2.2.5-acf.1, the release to install with it.
+SAMS has not been run on stock OpenCode v2. Without these features its session start and conversation tools cannot work, so treat that combination as unsupported. Each SAMS release's notes give the acf-opencode release it was tested on, the one to install with it.
 
 No other AI coding tool is supported. Each project does have an internal ID, generated and stored by SAMS rather than taken from OpenCode, so that other AI coding tools could later share a project's records; entry IDs show the project's name instead.
 
@@ -61,10 +61,10 @@ These steps add SAMS to an acf-opencode installation that runs through acf-openc
 
 SAMS adds what the guide does not describe: naming the folders where SAMS runs (`projectRoots`), and choosing an embedding model with SAMS's model setup.
 
-1. **Get SAMS.** Clone SAMS at its release tag, outside any project you will use it in, and install its dependencies with Bun 1.4.4, the version acf-opencode v2.2.5-acf.1 requires:
+1. **Get SAMS.** Clone SAMS at the tag of its [latest release](https://github.com/DefendTheDisabled/stateful-agentic-modeling-system/releases/latest), putting that tag (for example `v3.0.0`) in place of `<tag>`, outside any project you will use it in, and install its dependencies with Bun 1.4.4, the version SAMS's `package.json` declares:
 
    ```bash
-   git clone --branch v3.0.0 https://github.com/DefendTheDisabled/stateful-agentic-modeling-system.git
+   git clone --branch <tag> https://github.com/DefendTheDisabled/stateful-agentic-modeling-system.git
    cd stateful-agentic-modeling-system
    bun install --frozen-lockfile
    ```
@@ -103,7 +103,7 @@ bun src/cli/model-setup.ts check --models-root "<launcher home>/cache/sams/model
 bun src/cli/model-setup.ts install <option> --models-root "<launcher home>/cache/sams/models" --runtime-root "<launcher home>/state/sams/broker"
 ```
 
-`check` also prints the plugin entry for step 2. The options are there to match the service's folders: the launcher points OpenCode's cache and state folders into the launcher home, so ACF's service looks for models in `<launcher home>/cache/sams/models`, while a terminal outside ACF resolves other folders (on Windows `%LOCALAPPDATA%\sams\models`, on Linux `~/.cache/sams/models`). Pass whichever of `--models-root` and `--runtime-root` your terminal resolves differently; if the service's environment sets `SAMS_MODELS_ROOT` or `SAMS_BROKER_RUNTIME_DIR`, use those folders. The first start can use the installed model when its files, and any GPU measurement needed to choose a GPU model, are where the service looks and the service's settings select it: apply any configuration change `check` names before that start. The terminal's check also reads SAMS's settings as that terminal finds them, so its recommendation can differ from the service's; inside ACF, `sams_model_setup`'s check is authoritative. Interrupted downloads resume when you run the same install again.
+`check` also prints the plugin entry for step 2. The options are there to match the service's folders: the launcher points OpenCode's cache and state folders into the launcher home, so ACF's service looks for models in `<launcher home>/cache/sams/models`, while a terminal outside ACF resolves other folders (on Windows `%LOCALAPPDATA%\sams\models`, on Linux `~/.cache/sams/models`). Pass whichever of `--models-root` and `--runtime-root` your terminal resolves differently; if the service's environment sets `SAMS_MODELS_ROOT` or `SAMS_BROKER_RUNTIME_DIR`, use those folders. The first start can use the installed model when its files, and any GPU measurement needed to choose a GPU model, are where the service looks and the service's settings select it: apply any configuration change `check` names before that start. The terminal's check also reads SAMS's settings as that terminal finds them, so its recommendation can differ from the service's; inside ACF, the check of the `sams_model_setup` tool is authoritative. Interrupted downloads resume when you run the same install again.
 
 **Without the launcher.** On acf-opencode's manual first-run route, `<config directory>` is the configuration folder `acf debug paths` shows. That route sets OpenCode's folders in the shell you start ACF from; run model setup from a terminal in that same shell and its default folders match the service's, so the two options are not needed. Stop and start the service as that route's guide describes.
 
@@ -130,7 +130,7 @@ Headless runs (OpenCode's `run` command) show no notice in the session, only the
 
 SAMS's other settings live in `sams.json`: one in the OpenCode configuration directory for the whole home (`<config directory>/sams.json`), and optionally one in a project's root. **On OpenCode v2, SAMS reads `sams.json` but never writes it.** Create and edit it yourself, or let your agent edit it with your consent; missing keys take their defaults. Because SAMS runs only under named project roots, settings that choose locations or bound the file index (`backup_path`, `file_include_patterns`, `file_exclude_patterns`, `file_authority_patterns`, `file_index_max_bytes` and `dev_registry`) are taken only from the home's file, and a project's own file cannot override them. The workspace is chosen with the plugin's `federationRoot` option; a `federation_root` value in `sams.json` does not choose it on OpenCode v2. `sams_status` (an agent tool) shows which files were read and reports home-only settings it ignored elsewhere.
 
-**Indexing project files.** SAMS indexes files in each project for `file_search`:
+**Indexing project files.** SAMS indexes files in each project for the `file_search` tool:
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -138,7 +138,7 @@ SAMS's other settings live in `sams.json`: one in the OpenCode configuration dir
 | `file_index_code_extensions` | none | Code file extensions to index as well. |
 | `file_exclude_patterns` | `.git`, `node_modules`, `.state`, `.env` and `*.sams-export.md` files | Further files never to index; your list adds to the built-in one. |
 | `file_scope_exclude_patterns` | folders such as `logs`, `tmp`, `build` and `dist`, and run-output text files | Further files left out of search scope; your list adds to the built-in one. |
-| `file_index_max_bytes` | 4 MiB (`4194304`), between 64 KiB and 512 MiB | A larger file is not read; `file_search` reports how many files were skipped as oversize. |
+| `file_index_max_bytes` | 4 MiB (`4194304`), between 64 KiB and 512 MiB | A larger file is not read; the `file_search` tool reports how many files were skipped as oversize. |
 | `dev_registry` | `false` | Registers a workspace's `_dev-registry` folder as a shared registry project, a convention of ACF's own development; leave it off otherwise. |
 
 ### Embedding service and model files

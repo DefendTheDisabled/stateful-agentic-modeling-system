@@ -47,7 +47,7 @@ The `sams_links` tool follows links in either direction — what an entry rests 
 
 ## Session-start state
 
-**In an adopted project, a session normally begins with a session-start state: a selection from the whole project's entries, composed by fixed rules, not just the results of a query.** When a new session of an agent that receives SAMS's state gets its first message, SAMS composes the session-start state from the database and stores it in the conversation as a message, in this order:
+**In an adopted project, a session normally begins with a session-start state: a selection from the whole project's entries, composed by fixed rules, not just the results of a query.** When a new session of an agent that receives SAMS's state (every agent except those the `sams_excluded_agents` setting names; see [The agent workflow](tools-and-workflow.md#the-agent-workflow)) gets its first message, SAMS composes the session-start state from the database and stores it in the conversation as a message, in this order. A subagent's session is a new session like any other: its first message is the task it was given, and its session-start state is composed from the records as they stand at that moment.
 
 1. **Entries named in the opening message** — a user, or an agent handing work over, can name entries by ID in a session's first message to point the new session at them. For entries of this project named by ID, a line each saying whether the entry is still current (and its successor or location, where recorded) and, as space allows, a summary and its size, so the agent can fetch what it needs; a standing limit named there is shown in full when it applies to the work.
 2. **The project** — identity and purpose; current status and open workstreams.

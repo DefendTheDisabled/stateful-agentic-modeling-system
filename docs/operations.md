@@ -5,8 +5,8 @@
 ## Maintenance
 
 - **Automatic.** About every 20th session start, SAMS runs bounded maintenance that needs no language model: a database checkpoint, embedding of entries and files still waiting for it, removal of orphaned index rows, and removal of long-absent projects from the federation database.
-- **Curation by state-manager.** `sams_status` lists candidates for review — entries waiting for a summary, oversized entries, identical entries, clusters of small fragments on one subject, entries re-merged many times — and state-manager decides what, if anything, to do. It also combines fragments into lasting models and does proportionate upkeep after each request.
-- **Recovery mode.** `sams_sql` has a maintenance mode for correcting metadata and other recoverable data. It refuses content edits (those go through the write tools) and refuses to touch the audit trail, version history, identity or schema; every operation is logged with a copy of what it changed. Whether it runs, asks you first or is refused follows your OpenCode permission rule for `sams_sql:maintenance`.
+- **Curation by state-manager.** The `sams_status` tool lists candidates for review — entries waiting for a summary, oversized entries, identical entries, clusters of small fragments on one subject, entries re-merged many times — and state-manager decides what, if anything, to do. It also combines fragments into lasting models and does proportionate upkeep after each request.
+- **Recovery mode.** The `sams_sql` tool has a maintenance mode for correcting metadata and other recoverable data. It refuses content edits (those go through the write tools) and refuses to touch the audit trail, version history, identity or schema; every operation is logged with a copy of what it changed. Whether it runs, asks you first or is refused follows your OpenCode permission rule for `sams_sql:maintenance`.
 - **Heavier operations**, such as applying migrations offline or rebuilding the keyword index, run through standalone scripts in the `scripts/` folder, not agent tools.
 
 ## Backup
