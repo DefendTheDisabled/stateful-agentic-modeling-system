@@ -290,7 +290,7 @@ SAMS is added to an acf-opencode installation. Install acf-opencode first, throu
 
 ## Contributing
 
-[Issues](https://github.com/DefendTheDisabled/stateful-agentic-modeling-system/issues) are welcome: bug reports, questions about the design, errors in the documentation, use cases and platform needs. Pull requests are not open yet; please start with an issue. Report a security problem privately to defendthedisabled@gmail.com, not in a public issue. Help is particularly welcome on support for AMD and other non-NVIDIA GPUs, on native Linux, and on macOS.
+[Issues](https://github.com/DefendTheDisabled/stateful-agentic-modeling-system/issues) are welcome: bug reports, questions about the design, errors in the documentation, use cases and platform needs. Contributions follow ACF's shared [contribution policy](https://github.com/DefendTheDisabled/agentic-collaboration-framework/blob/main/CONTRIBUTING.md), with what is specific to SAMS in [CONTRIBUTING.md](CONTRIBUTING.md). Start with an issue, unless your change is a documentation fix or a small, tested bug fix of the kind those two files let go straight to a pull request. Report a security problem privately to defendthedisabled@gmail.com, never in a public issue. Help is particularly welcome on support for AMD and other non-NVIDIA GPUs, on native Linux, and on macOS.
 
 ## Contact
 
