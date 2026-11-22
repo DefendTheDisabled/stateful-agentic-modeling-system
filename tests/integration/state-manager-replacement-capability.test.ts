@@ -971,7 +971,10 @@ describe('historical CP-061 state-manager replacement capability evidence', () =
     for (const required of ['C-01', 'C-02', 'C-04', 'C-12', 'T-09', 'T-18', 'T-33']) {
       expect(CONTRACT.requirementMap[required]?.length).toBeGreaterThan(0);
     }
-    for (const source of CONTRACT.exactSourceInventory) expect(existsSync(join(ROOT, source.path))).toBe(true);
+    for (const source of CONTRACT.exactSourceInventory) {
+      // Preserve the historical fixture; E1-B retires this v1 hook, not the native permission contract.
+      expect(existsSync(join(ROOT, source.path))).toBe(source.path !== 'src/plugin/config-hook.ts');
+    }
   });
 
   test('structured preflight is mandatory and cannot synthesize a missing baseline', async () => {

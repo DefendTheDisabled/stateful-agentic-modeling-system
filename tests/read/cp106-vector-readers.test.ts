@@ -13,6 +13,7 @@ import { meaningCue } from '../../src/embedding/visibility.js';
 import { hybridSearch, type SearchTrace } from '../../src/read/search.js';
 import { executeFileSearchAsync } from '../../src/files/search.js';
 import { sessionSearchDetailed, sessionSearchWithProject } from '../../src/session/session-access.js';
+import { SESSION_SCOPE_OVERFETCH } from '../../src/session/session-search-snapshot.js';
 import { readStartIndexEvidence } from '../../src/injection/start-index.js';
 import { readSnapshotData } from '../../src/injection/snapshot-data.js';
 import { applyGates } from '../../src/activation/scoring.js';
@@ -222,6 +223,24 @@ describe('G-QUERY: native cuts and physical B2c populations', () => {
     session(db, 'foreign', 0.9999, 'aubergine specimen', false); // ownership-only neighbour, not provenance-only
     expect((await sessionSearchDetailed(db, db, p, { query: QUERY, limit: 1 })).results[0]?.session_id).toBe('target');
     expect((await sessionSearchDetailed(db, db, p, { query: QUERY, limit: 1, session_id: 'target' })).results[0]?.session_id).toBe('target');
+  });
+
+  test('real orphan vectors exceed the overfetch margin but cannot displace an eligible session row', async () => {
+    const db = fixture(), { p } = provider();
+    const valid = session(db, 'target', 0.8, 'admitted content');
+    const first = valid + 1, count = SESSION_SCOPE_OVERFETCH + 3;
+    const insert = db.query('INSERT INTO vec_session_messages(rowid, content_embedding) VALUES (?, ?)');
+    db.transaction(() => { for (let i = 0; i < count; i++) insert.run(first + i, unit()); })();
+    // Control: physical nearest rows have no metadata or provenance, not simply a competing space.
+    const nearest = db.query<{ rowid: number }, [Float32Array]>(
+      'SELECT rowid FROM vec_session_messages WHERE content_embedding MATCH ? AND k = 1',
+    ).get(unit())!.rowid;
+    expect(nearest).toBeGreaterThanOrEqual(first);
+    expect(nearest).toBeLessThan(first + count);
+    for (const allOwnVariant of ['boundary', 'filter', 'overfetch'] as const) {
+      const result = await sessionSearchDetailed(db, db, p, { query: 'noiseprobe', limit: 1 }, undefined, { allOwnVariant });
+      expect(result.results.map(row => row.session_id)).toEqual(['target']);
+    }
   });
 
   test('start lookup excludes stale/off-space retained vectors; no-query evaluation remains ordinary', () => {
