@@ -1,6 +1,6 @@
 # SAMS — Stateful Agentic Modeling System
 
-> **Status: being finalized for a later release.** This repository holds only this README and the documentation in docs/ for now. It describes SAMS as it will be published; the code, its specification and its full reference documentation are being finalized and are not public yet, so there is nothing to install from here. SAMS 3.x is pre-release; earlier versions ran only internally. Watch this repository to hear when the code is released.
+> **Status: SAMS 3.0.0**, the first public release of SAMS's code, under the MIT licence. SAMS runs as a plugin for [acf-opencode](https://github.com/DefendTheDisabled/acf-opencode/tree/v2.2.5-acf.1) and was tested on its v2.2.5-acf.1 release. It is developed and used on Windows; its Linux support is experimental, tested only under WSL2. [Installing](#installing) shows how to add it.
 
 SAMS gives the AI agents working on a project a shared *working model* of it: their understanding of the work, its purpose, evidence, decisions and open questions. ACF (the Agentic Collaboration Framework, which SAMS is part of) and its parts share the term: its context manager, [ICM](https://github.com/DefendTheDisabled/intelligent-context-management) (Intelligent Context Management), uses it for what an agent holds in its context window during a session, and SAMS for what a project keeps across sessions. What an agent works out in one session is not in the next session's context window unless something records it and puts it back. SAMS keeps it: agents record what they conclude, each new session starts from it, and agents revise it as they learn.
 
@@ -12,7 +12,7 @@ When a new session receives its first message (your prompt, or a director's task
 
 The design follows a premise that SAMS's designer, Sean P. Smith, sets out in his Stateful System Thesis (excerpt below): what a system knows is not a store of past events or facts to be fetched back, but a model it has built from them, which it uses in the present and whose usefulness depends on its accuracy.
 
-SAMS is the state system of [ACF](https://github.com/DefendTheDisabled/agentic-collaboration-framework): the part that keeps each project's working model, in a framework where directors lead other agents through long-running projects. Both are published by [DefendTheDisabled](https://github.com/DefendTheDisabled), and the ACF README explains [why ACF exists](https://github.com/DefendTheDisabled/agentic-collaboration-framework#why-acf-exists). SAMS is a plugin for [acf-opencode](https://github.com/DefendTheDisabled/acf-opencode), ACF's modified build of version 2 of OpenCode, the open-source AI coding agent; stock OpenCode is not supported. SAMS has been developed since March 2026 and is in daily use across ACF's projects, including the one that builds SAMS. Changes to SAMS are tested before they are adopted, and [Evidence so far](#evidence-so-far) reports failed results beside the passes. Its designer has found in daily use that agents work clearly better with a record of project state than without one, first with the `project-state.md` files that ACF projects kept before SAMS existed and now with SAMS; this has not yet been quantitatively measured.
+SAMS is the state system of [ACF](https://github.com/DefendTheDisabled/agentic-collaboration-framework): the part that keeps each project's working model, in a framework where directors lead other agents through long-running projects. Both are published by [DefendTheDisabled](https://github.com/DefendTheDisabled), and the ACF README explains [why ACF exists](https://github.com/DefendTheDisabled/agentic-collaboration-framework#why-acf-exists). SAMS is a plugin for [acf-opencode](https://github.com/DefendTheDisabled/acf-opencode/tree/v2.2.5-acf.1), ACF's modified build of version 2 of OpenCode, the open-source AI coding agent; stock OpenCode is not supported. SAMS has been developed since March 2026 and is in daily use across ACF's projects, including the one that builds SAMS. Changes to SAMS are tested before they are adopted, and [Evidence so far](#evidence-so-far) reports failed results beside the passes. Its designer has found in daily use that agents work clearly better with a record of project state than without one, first with the `project-state.md` files that ACF projects kept before SAMS existed and now with SAMS; this has not yet been quantitatively measured.
 
 ## Contents
 
@@ -24,6 +24,7 @@ SAMS is the state system of [ACF](https://github.com/DefendTheDisabled/agentic-c
 - [How SAMS works](#how-sams-works)
 - [Documentation](#documentation)
 - [Will SAMS work for me?](#will-sams-work-for-me)
+- [Installing](#installing)
 - [Privacy and security](#privacy-and-security)
 - [Known limits](#known-limits)
 - [Project status](#project-status)
@@ -165,7 +166,7 @@ SAMS shares parts with many agent memory systems and does not set out to replace
 **Not yet measured.**
 
 - Whether starting from the session-start state makes agents reason, collaborate or avoid repeated work better on complex projects, by any quantitative measure: the claim SAMS is built on, observed in daily use but not yet tested by measurement.
-- Public benchmarks: the survey found no public benchmark that measures how well a system carries a project's complete working model (its purpose, standing rules and evolving understanding) across independent sessions and agents through long-running work. Existing suites test parts of the problem; LoCoMo and LongMemEval, for example, mainly test answering questions about long conversation histories. A benchmark of one part would not test the system as a whole. SAMS has not been evaluated on any of them ([survey of benchmarks](docs/comparison.md#benchmarks)). SAMS's designer expects the most telling test to be the experience of people who use SAMS in their own work for a few weeks; once the code is released, reports of that experience are welcome in [Issues](https://github.com/DefendTheDisabled/stateful-agentic-modeling-system/issues).
+- Public benchmarks: the survey found no public benchmark that measures how well a system carries a project's complete working model (its purpose, standing rules and evolving understanding) across independent sessions and agents through long-running work. Existing suites test parts of the problem; LoCoMo and LongMemEval, for example, mainly test answering questions about long conversation histories. A benchmark of one part would not test the system as a whole. SAMS has not been evaluated on any of them ([survey of benchmarks](docs/comparison.md#benchmarks)). SAMS's designer expects the most telling test to be the experience of people who use SAMS in their own work for a few weeks; reports of that experience are welcome in [Issues](https://github.com/DefendTheDisabled/stateful-agentic-modeling-system/issues).
 - The cost of each update, and how well complex work is served when the session-start state, at its size limit, shows some entries only as one-line summaries.
 - Use beyond ACF's own projects: every result above comes from one Windows environment and ACF's agents.
 
@@ -193,9 +194,10 @@ The federation database (`federation.db`) is optional and holds no entries; the 
 
 - [Core concepts](docs/concepts.md)
 - [Search](docs/search.md)
-- [The agent workflow and tools](docs/tools-and-workflow.md): directors, state-manager, skills and the 18 tools
+- [The agent workflow and tools](docs/tools-and-workflow.md): directors, state-manager, skills and the 20 tools
 - [Maintenance, backup and restore](docs/operations.md)
-- [Requirements and setup](docs/requirements-and-setup.md), including installation once the code is released
+- [Requirements and setup](docs/requirements-and-setup.md): platforms, installing, updating and settings
+- [Model setup](docs/model-setup.md): the embedding-model options and their sizes, and installing, updating and removing models
 - [How SAMS compares](docs/comparison.md): the survey and its sources
 - [The Stateful System Thesis](docs/stateful-system-thesis.md) and [The Dimensionality of Complex State Systems](docs/dimensionality-of-complex-state-systems.md), in full
 
@@ -204,24 +206,51 @@ The federation database (`federation.db`) is optional and holds no entries; the 
 | | |
 |---|---|
 | **What it is** | Versioned records of a project's understanding, written and read by AI agents |
-| **Host** | ACF's build of OpenCode v2, [acf-opencode](https://github.com/DefendTheDisabled/acf-opencode) (plugin); stock OpenCode is not supported ([why](docs/requirements-and-setup.md#running-sams-on-opencode-v2)) |
+| **Host** | ACF's build of OpenCode v2, [acf-opencode](https://github.com/DefendTheDisabled/acf-opencode/tree/v2.2.5-acf.1) (plugin); stock OpenCode is not supported ([why](docs/requirements-and-setup.md#running-sams-on-opencode-v2)) |
 | **Storage** | One SQLite database per project, inside the project folder; an optional federation database lets projects be searched together |
 | **Search** | Hybrid search (keyword and semantic) over entries, project files and past conversations, computed on your machine; other projects' conversations by keyword only |
-| **Platforms** | Windows x64 primary; Linux x64 tested only under WSL2; macOS untested |
-| **Licence** | To be announced with the code release |
-| **Status** | SAMS 3.x, pre-release; code not yet public |
+| **Platforms** | Windows x64; Linux x64 experimental, tested only under WSL2 with Ubuntu 24.04; macOS untested |
+| **Licence** | MIT ([LICENSE](LICENSE)); the models and runtimes that model setup downloads keep their own licences ([notices](THIRD-PARTY-NOTICES.md)) |
+| **Status** | SAMS 3.0.0, tested on acf-opencode v2.2.5-acf.1 |
 
 - **Do I need the rest of ACF?** Only ACF's build of OpenCode. SAMS brings its own state-manager agent and its *skills* (instruction files an agent loads when a task calls for them). You choose the directors with the `state_update_agents` setting in `sams.json` (in OpenCode's configuration folder, or a project's root), for example `"primary"` (the agents you talk to directly) or a list of agent names; until it is set, SAMS asks your agent to talk the choice through with you. SAMS does not need ACF's other agents or ICM. Its instructions use ACF's terms, and it has not yet been tested without the rest of ACF.
-- **Embedding models.** SAMS does not download its embedding models. Today you install them yourself in SAMS's model folder: the files of the smaller nomic model, which SAMS starts with and runs on the CPU when there is no suitable GPU, and, for GPU use, the Qwen3-Embedding model files and the llama.cpp runtime; then restart the OpenCode service. SAMS verifies the Qwen files and the runtime against their pinned sizes and SHA-256 digests, measures the GPU and its memory in the background, and from the next start uses a Qwen3-Embedding model (8B, 4B or 0.6B) chosen by the card's memory and measured speed. Until the files are in place, keyword search works and new entries wait to be embedded. A setup step that downloads and verifies them is planned ([setup](docs/requirements-and-setup.md#embedding-service-and-model-files)).
-- **Hardware.** Semantic search runs on the GPU when SAMS finds a suitable one. On Windows that means NVIDIA cards (through CUDA), and discrete AMD, Intel or other cards (through Vulkan: supported but not optimized; its output has been checked so far only on one integrated AMD GPU in testing, and in use integrated graphics get the CPU model). On Linux it means NVIDIA cards with memory for the 8B model, about 9.6 GiB. Without a suitable GPU, SAMS is set up to use the smaller nomic model on the CPU, a choice made at setup rather than a fallback when a GPU model fails; with no embedding model installed it searches by keywords alone ([requirements](docs/requirements-and-setup.md#requirements-and-platform-status)).
+- **Embedding models.** Model files are not bundled. SAMS's model setup reads your computer, lists the embedding models it can use with their download and disk sizes, and recommends one; it downloads the one you choose from its publishers (llama.cpp's GitHub releases and Hugging Face) and checks every file against a SHA-256 digest pinned in SAMS's code. Your agent runs it with you through the `sams_model_setup` tool, or you run it from a terminal. The largest download, the 8B model for an NVIDIA card on Windows, is 8.91 GB. From the next service start, SAMS uses the model installed: a Qwen3-Embedding model (8B, 4B or 0.6B) chosen by the card's memory and measured speed, or the smaller nomic model on the CPU. Until a model is installed, keyword search works and new entries wait to be embedded ([model setup](docs/model-setup.md)).
+- **Hardware.** Semantic search runs on the GPU when SAMS finds a suitable one. On Windows that means NVIDIA cards (through CUDA), and discrete AMD, Intel or other cards (through Vulkan: supported but not optimized; its output has been checked so far only on one integrated AMD GPU in testing, and in use integrated graphics get the CPU model). On Linux it means NVIDIA cards: the 8B model on cards with about 9.6 GiB of memory, otherwise the 0.6B on cards with about 2.3 GiB; the 4B is not yet enabled on Linux. Without a suitable GPU, SAMS is set up to use the smaller nomic model on the CPU, a choice made at setup rather than a fallback when a GPU model fails; with no embedding model installed it searches by keywords alone ([requirements](docs/requirements-and-setup.md#requirements-and-platform-status)).
 - **Cost to run.** *Context:* about 33,000 tokens of each session's context window by default, subagents' sessions included, by design: a firm 8,000 for the index and for notes on entries that a user or director names by ID in the first message (so a new session can be pointed at them), and about 25,000 for the rest, which can run over because the project's identity, status and standing rules are never shortened ([details](docs/concepts.md#session-start-state)). *AI model usage:* each update is a state-manager task, which can take several calls to the AI model you choose; in one measured week of ACF's daily use, state-manager accounted for about 6% of ACF's GPT usage, by a credit-weighted proxy ([Evidence so far](#evidence-so-far)). *Machine:* the embedding service holds GPU or system memory while a model is loaded, and unloads it when idle ([details](docs/requirements-and-setup.md#embedding-service-and-model-files)).
 - **Your data and leaving.** A project's records are an ordinary SQLite file, `<project>/.state/sams.db`, kept out of Git because it changes with every write (SAMS puts its own `.gitignore` inside `.state/` and never edits yours). It moves with the project folder, and the automatic backups beside it in `.state/backups/` move too. If you stop using SAMS, any SQLite tool can read the file; the code's numbered schema migrations define its tables. There is no export or import command yet.
+
+## Installing
+
+SAMS is added to an acf-opencode installation. Install acf-opencode first, through its launcher, as ACF's [installation guide](https://github.com/DefendTheDisabled/agentic-collaboration-framework/blob/main/INSTALL.md#2-install-acf-opencode) describes; that guide also covers starting and stopping it and finding its configuration. Then, with Bun 1.4.4, the version acf-opencode v2.2.5-acf.1 requires:
+
+1. Clone SAMS at its release tag and install its dependencies in the clone:
+
+   ```bash
+   git clone --branch v3.0.0 https://github.com/DefendTheDisabled/stateful-agentic-modeling-system.git
+   cd stateful-agentic-modeling-system
+   bun install --frozen-lockfile
+   ```
+
+2. With ACF stopped (`acf-update stop`), add SAMS to the `plugins` list in the `opencode.jsonc` that `acf-update status` names, keeping the entries already there. Name the clone's folder and the folders that hold your projects, as absolute paths:
+
+   ```jsonc
+   {
+     "package": "/absolute/path/to/stateful-agentic-modeling-system",
+     "options": { "projectRoots": ["/absolute/path/to/your/projects"] }
+   }
+   ```
+
+   SAMS is off until you name at least one project root, and then runs only in folders inside the roots. A home folder or the top of a drive is never a project.
+
+3. Start ACF again in a project folder under your roots. In the first session your agent walks you through choosing the director agents, an optional workspace for cross-project search, and an embedding model, and makes each change only with your consent (a new model takes effect at the next restart); then it sets the project up to use SAMS.
+
+[Requirements and setup](docs/requirements-and-setup.md#installing) gives the full steps, including installing a model from a terminal, updating and removing SAMS, and every setting.
 
 ## Privacy and security
 
 **SAMS stores everything on your machine and sends no telemetry.**
 
-- **Local only.** Records, the federation database and backups are local files. SAMS has no hosted server, account, cloud component, analytics or remote logging; its only network traffic runs between SAMS and its embedding service, on your machine.
+- **Local only.** Records, the federation database and backups are local files. SAMS has no hosted server, account, cloud component, analytics or remote logging. Its only network traffic runs between SAMS and its embedding service, on your machine, plus model setup's downloads when you ask it to install a model: from llama.cpp's GitHub releases and from Hugging Face, each file checked against a pinned SHA-256 digest.
 - **Your AI model provider sees what agents read.** SAMS itself makes no calls to your AI model provider, and its embedding requests stay on your machine; state-manager, like every agent, runs on the provider you configure in OpenCode. The session-start state, and anything an agent retrieves, enters its context window and goes to that provider, as all context does.
 - **No security boundary beyond your user account.** SAMS is designed for one user on one machine. Nothing it adds is meant to let anyone read more than your account already can; the embedding service, for example, is designed not to log or store the text it receives. It does not protect data from other programs running under your account; access follows the project folder's permissions. Multi-user machines and remote deployment are outside this design.
 - **Local logs.** Debug logging is off by default. A log of database statements slower than one second is always on, to find slow work, which delays every session because all sessions share one OpenCode service; it can include fragments of stored text or file paths, so treat it like the database ([details](docs/operations.md#logs)).
@@ -232,7 +261,8 @@ The federation database (`federation.db`) is optional and holds no entries; the 
 - **Benefit not yet quantitatively measured.** Its designer observes in daily use that agents work better with SAMS, but this has not been quantitatively measured, and SAMS has no public benchmark results ([Evidence so far](#evidence-so-far)).
 - **Search is not exhaustive.** A search returns a short ranked list, which can miss a relevant entry.
 - **Ranking is rule-based.** It uses fixed rules tuned on test searches, not a ranking learned from use; a learned ranking is a goal, not yet built.
-- **Embedding models are installed by hand.** SAMS does not download them yet; until they are installed, search uses keywords only.
+- **Linux is experimental.** It has been tested only under WSL2 with Ubuntu 24.04, not on native Linux ([requirements](docs/requirements-and-setup.md#requirements-and-platform-status)).
+- **An upgrade backs up first, one project at a time.** After an update that changes the database schema, SAMS backs each project's database up before upgrading it, the first time it opens that project. For a large database this takes tens of seconds (about 20 seconds for 3 GB), and meanwhile that project's window may report that its plugins have not finished activating ([details](docs/operations.md#backups-before-an-upgrade)).
 - **Embeddings are tied to the model that made them.** Entries embedded with a model the current machine cannot run (for example, after moving a project to a machine without a suitable GPU) are found by keywords only until they are re-embedded.
 - **No GPU-to-CPU failover.** If a project's GPU embedding model becomes unavailable, SAMS does not run it on the CPU; a search uses vectors from the smaller model the project used before, if it still keeps them, and otherwise keywords alone.
 - **Indexing takes time.** Embedding a large project for the first time, or after a restore (backups leave out search indexes and embeddings), can take hours.
@@ -243,25 +273,24 @@ The federation database (`federation.db`) is optional and holds no entries; the 
 
 ## Project status
 
-**SAMS 3.x is pre-release.** Some upgrades change the database so that an older release can no longer open it; going back then means restoring a backup taken before the upgrade ([details](docs/operations.md#going-back-to-an-older-release)).
+**SAMS 3.0.0 is the first public release;** earlier versions ran only in ACF's own projects. Some upgrades change the database so that an older release can no longer open it; going back then means restoring the backup SAMS takes before the upgrade ([details](docs/operations.md#going-back-to-an-older-release)).
 
-**Built in SAMS 3.x:** everything this README and its documentation describe, within the platform limits under [Requirements](docs/requirements-and-setup.md#requirements-and-platform-status), except what is listed below as off by default or not built.
+**Built in SAMS 3.0.0:** everything this README and its documentation describe, within the platform limits under [Requirements](docs/requirements-and-setup.md#requirements-and-platform-status), except what is listed below as off by default or not built.
 
 **Built but off by default:** adding relevant entries to a running session when the conversation turns to their subject (by semantic similarity).
 
 **Planned:**
 
-- an installer that downloads and verifies the embedding models and their runtime (an earlier design needs revising for the current models);
 - search that follows chains of links between entries (today an agent follows them with `sams_links`; search does not use links);
 - a session-start state written as a connected narrative of the project rather than a list of entries, reaching related entries through their connections to those already selected, and chosen for the work the session is about to do;
-- the 4B and 0.6B models on Linux NVIDIA GPUs: on Windows SAMS uses them on cards too small for the 8B, but on Linux only the 8B has been checked and enabled so far, so a smaller card uses the CPU model;
+- the 4B model on Linux NVIDIA GPUs: on Linux the 8B and the 0.6B are enabled, and the 4B waits for its own check, so a card between their needs uses the 0.6B;
 - GPU embedding on Linux for AMD, Intel and other non-NVIDIA cards;
 - support for other AI coding tools, including an MCP server;
 - export and import of entries between SAMS databases with their history, links and IDs intact; team sharing; and cross-machine sync.
 
 ## Contributing
 
-[Issues](https://github.com/DefendTheDisabled/stateful-agentic-modeling-system/issues) are welcome now for questions about the design, errors in this README, use cases and platform needs. Pull requests are not accepted while the code is unpublished and its licence undecided, and bug reports wait for the code release, which will bring contribution guidelines. Help will then be particularly welcome on support for AMD and other non-NVIDIA GPUs, and on macOS.
+[Issues](https://github.com/DefendTheDisabled/stateful-agentic-modeling-system/issues) are welcome: bug reports, questions about the design, errors in the documentation, use cases and platform needs. Contributions follow the [contribution policy](https://github.com/DefendTheDisabled/agentic-collaboration-framework/blob/main/CONTRIBUTING.md) shared by all of ACF's repositories. Help is particularly welcome on support for AMD and other non-NVIDIA GPUs, on native Linux, and on macOS.
 
 ## Contact
 
@@ -269,4 +298,4 @@ For anything about the project, use [GitHub Issues](https://github.com/DefendThe
 
 ## Licence
 
-The licence will be announced with the code release.
+SAMS is released under the [MIT License](LICENSE), copyright (c) 2026 Sean P. Smith. Model setup downloads third-party components (the llama.cpp runtime with NVIDIA's CUDA libraries, and the Qwen3-Embedding and nomic-embed-text models) under their own licences; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

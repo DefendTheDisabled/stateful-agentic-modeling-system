@@ -1,6 +1,6 @@
 # The Stateful System Thesis
 
-*Part of the documentation for [SAMS, the Stateful Agentic Modeling System](../README.md). The code is not yet public; this page describes SAMS 3.x as it will be published.*
+*Part of the documentation for [SAMS, the Stateful Agentic Modeling System](../README.md).*
 
 By Sean P. Smith (2026). The first principle behind SAMS, and the reason it is named for state rather than memory. The full text follows, exactly as written.
 

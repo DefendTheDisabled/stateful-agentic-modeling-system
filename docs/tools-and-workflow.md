@@ -1,6 +1,6 @@
 # The agent workflow and tools
 
-*Part of the documentation for [SAMS, the Stateful Agentic Modeling System](../README.md). The code is not yet public; this page describes SAMS 3.x as it will be published.*
+*Part of the documentation for [SAMS, the Stateful Agentic Modeling System](../README.md).*
 
 ## The agent workflow
 
@@ -11,15 +11,15 @@
 - **Every other agent** reads state through the read tools, with instructions SAMS adds on when and how to use them.
 - **Skills** carry the longer procedures: recognizing and writing up state-worthy understanding (`sams-state-update`), SQL schema and query patterns (`sams-schema`), backup and restore (`sams-backup-restore`), careful changes to SAMS's stored data, such as repairs and corrections (`sams-calibrated-sqlite-migration`), writing entries from a project's existing state files or conversation history (`state-migration`), and keeping a project's state in Markdown files where it is still kept there (not yet moved to SAMS, or kept alongside by explicit choice) or in an emergency when SAMS cannot be used (`fallback-state-update`).
 
-**Setup and adoption.** You choose the director agents and whether the project joins a federation (a workspace of projects that can be searched together) in `sams.json` and the plugin entry; on a fresh installation, SAMS's instructions have your agents walk you through those choices (see [Running SAMS on OpenCode v2](requirements-and-setup.md#running-sams-on-opencode-v2)). The state-manager agent comes with built-in model choices, which the plugin entry can replace. A project then needs *adopting*, that is, setting up to use SAMS: for a new project, state-manager checks for existing state files and conversation history, asks you when the evidence is unclear, and initializes the database; for a project with existing state files or substantial conversation history, state-manager first writes entries from them (`state-migration`). Until a project is adopted, SAMS gives agents setup guidance instead of project state.
+**Setup and adoption.** You choose the director agents in `sams.json`, and whether projects join a federation (a workspace of projects that can be searched together) and which embedding model to use through the plugin entry and model setup; on a fresh installation, SAMS's instructions have your main agent walk you through those choices (see [Installing](requirements-and-setup.md#installing)). The state-manager agent comes with built-in model choices, which the plugin entry can replace. A project then needs *adopting*, that is, setting up to use SAMS. Your agent first takes stock of any earlier state, such as notes files and conversation history, and asks you when it is unclear. For a project starting empty, state-manager adopts it with `sams_adopt`, which refuses if it finds earlier state; for a project with earlier state, state-manager first writes entries from it (`state-migration`). Until a project is adopted, SAMS gives agents setup guidance instead of project state.
 
 Configuration can exclude particular agents from SAMS's instructions and session-start state, for example a reviewer agent meant to judge work without the project's accumulated view.
 
 ## Tools
 
-SAMS adds 18 tools to OpenCode. Nine read tools are available to every agent; nine write and curation tools are reserved for state-manager, and SAMS removes them from the list of tools offered to every other agent. This separates roles; it is not a security boundary, since any program running as your user can open the database file.
+SAMS adds 20 tools to OpenCode. Ten are available to every agent: nine that only read, and `sams_model_setup`, which installs embedding models after a permission check. Ten write and curation tools are reserved for state-manager, and SAMS removes them from the list of tools offered to every other agent. This separates roles; it is not a security boundary, since any program running as your user can open the database file.
 
-**Read tools — every agent**
+**Tools for every agent**
 
 | Tool | What it does |
 |---|---|
@@ -32,6 +32,7 @@ SAMS adds 18 tools to OpenCode. Nine read tools are available to every agent; ni
 | `session_read` | Read messages from an OpenCode session. |
 | `session_search` | Search conversation text: keyword and semantic search in this project's sessions, keyword only in other projects'. |
 | `session_info` | Metadata and statistics for one session. |
+| `sams_model_setup` | Embedding-model setup. `check` reads the computer and lists the models it can use, with their download and disk sizes and a recommendation; `install` downloads and verifies the chosen one in the background, after OpenCode's permission check for `sams_model_install`; `cancel` stops an install. See [Model setup](model-setup.md). |
 
 **Write and curation tools — state-manager only**
 
@@ -46,5 +47,6 @@ SAMS adds 18 tools to OpenCode. Nine read tools are available to every agent; ni
 | `sams_citers` | Find current entries whose text cites given entry IDs (recorded links are followed with `sams_links`), to review what a change affects. |
 | `sams_finding` | Record and resolve reports of stale or misleading entries. |
 | `sams_assessment` | Record, correct or delete performance assessments of agents, with the AI model that did the work. Assessments are kept in their own records, separate from entries; unlike entries, they can be deleted. |
+| `sams_adopt` | Adopt a project that starts with no earlier state, so that SAMS serves it project state from the next request. It refuses, changing nothing, where it finds earlier state. |
 
-Full tool documentation ships with the code.
+Each tool's full description, as agents see it, is in [`src/plugin/tools.ts`](../src/plugin/tools.ts).

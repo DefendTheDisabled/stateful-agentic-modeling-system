@@ -1,6 +1,6 @@
 # How SAMS compares
 
-*Part of the documentation for [SAMS, the Stateful Agentic Modeling System](../README.md). The code is not yet public; this page describes SAMS 3.x as it will be published.*
+*Part of the documentation for [SAMS, the Stateful Agentic Modeling System](../README.md).*
 
 **As of 2026-11-19; to be rechecked before the code release.** These products change quickly.
 
@@ -8,7 +8,7 @@ This page is the survey behind the README's [How SAMS compares](../README.md#how
 
 ## SAMS, for comparison
 
-Each project keeps a local SQLite database of typed entries (decisions, working models, constraints, observations and others), each with an epistemic status kept separate from its confidence, its origin and its history. Directors (the agents leading the work) request changes; one writing agent, state-manager, checks and writes them and reports changes to what entries claim. Entries are revised in place with their history kept, or superseded with the predecessor kept readable. In a project set up to use SAMS, every new session starts from a session-start state covering the whole project, plus a ranked index, unless its agent is configured to work without the project's records; resuming a session does not recompose it. Use is counted only from agents' explicit reports that an entry contributed. Embeddings are computed locally. SAMS runs only on ACF's build of OpenCode v2, for one user on one machine, and is pre-release.
+Each project keeps a local SQLite database of typed entries (decisions, working models, constraints, observations and others), each with an epistemic status kept separate from its confidence, its origin and its history. Directors (the agents leading the work) request changes; one writing agent, state-manager, checks and writes them and reports changes to what entries claim. Entries are revised in place with their history kept, or superseded with the predecessor kept readable. In a project set up to use SAMS, every new session starts from a session-start state covering the whole project, plus a ranked index, unless its agent is configured to work without the project's records; resuming a session does not recompose it. Use is counted only from agents' explicit reports that an entry contributed. Embeddings are computed locally. SAMS runs only on ACF's build of OpenCode v2, for one user on one machine; version 3.0.0 is its first public release.
 
 ## Approaches
 

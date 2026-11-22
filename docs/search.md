@@ -1,6 +1,6 @@
 # Search
 
-*Part of the documentation for [SAMS, the Stateful Agentic Modeling System](../README.md). The code is not yet public; this page describes SAMS 3.x as it will be published.*
+*Part of the documentation for [SAMS, the Stateful Agentic Modeling System](../README.md).*
 
 **SAMS searches three kinds of material, each with its own tool:** curated state entries (`sams_search`), project files (`file_search`) and OpenCode conversation history (`session_search`). All three combine keyword search (SQLite FTS5) with semantic search over embeddings computed on your machine (sqlite-vec).
 
@@ -19,13 +19,13 @@ Either way, a query that is exactly one double-quoted phrase returns the entries
 
 ## Semantic search
 
-Embeddings are made on your machine by a separate local embedding service shared by your OpenCode windows. SAMS chooses the model from the machine's GPU: one of three Qwen3-Embedding sizes on an NVIDIA GPU, chosen by the card's memory and measured speed, or nomic-embed-text v1.5 on the CPU; see [Requirements and platform status](requirements-and-setup.md#requirements-and-platform-status).
+Embeddings are made on your machine by a separate local embedding service shared by your OpenCode windows. SAMS chooses the model from the machine's GPU: a Qwen3-Embedding model on a suitable GPU, its size chosen by the card's memory and measured speed, or nomic-embed-text v1.5 on the CPU; see [Requirements and platform status](requirements-and-setup.md#requirements-and-platform-status).
 
 Embeddings from different models cannot be compared, so SAMS never changes a project's embedding model on its own when something fails, and never moves GPU work to the CPU. If the large model cannot serve a search, the search uses the project's earlier model where the project still keeps vectors from it; otherwise semantic search pauses with a stated reason and keyword search continues. New text is embedded when the service returns.
 
 ## Project files and conversation history
 
-- **Files.** SAMS indexes files in the project folder that match configured patterns — Markdown and plain text by default; code files only if configured — in chunks that follow the document's sections. A file watcher and a check at startup keep the index current. Results give the path, section heading and line range. Files matching patterns you configure as user-authored are labelled, so agents route changes to them through you.
+- **Files.** SAMS indexes files in the project folder that match configured patterns — Markdown and plain text by default; code files only if configured — in chunks that follow the document's sections. Files larger than 4 MiB are not read (the limit is configurable), and an empty include list turns file indexing off ([settings](requirements-and-setup.md#the-settings-file-on-opencode-v2)). A file watcher and a check at startup keep the index current. Results give the path, section heading and line range. Files matching patterns you configure as user-authored are labelled, so agents route changes to them through you.
 - **Conversations.** SAMS indexes the text of OpenCode conversations — not tool calls or tool results — for `session_search`. Semantic search covers the current project's conversations; other projects' conversations are searched by words only. `session_read` reads a conversation directly from OpenCode's own history.
 
 ## Across projects: federation

@@ -1,6 +1,6 @@
 # Core concepts
 
-*Part of the documentation for [SAMS, the Stateful Agentic Modeling System](../README.md). The code is not yet public; this page describes SAMS 3.x as it will be published.*
+*Part of the documentation for [SAMS, the Stateful Agentic Modeling System](../README.md).*
 
 ## Entry types, status and confidence
 

@@ -1,6 +1,6 @@
 # The Dimensionality of Complex State Systems
 
-*Part of the documentation for [SAMS, the Stateful Agentic Modeling System](../README.md). The code is not yet public; this page describes SAMS 3.x as it will be published.*
+*Part of the documentation for [SAMS, the Stateful Agentic Modeling System](../README.md).*
 
 Concept by Sean P. Smith. Written by ACF's AI agents in his voice, from his notes and with his feedback, until he adopted it (2026). It sets out why a state system is not a memory, and what a state modelling system such as SAMS is for. The full text follows, with its notes.
 
