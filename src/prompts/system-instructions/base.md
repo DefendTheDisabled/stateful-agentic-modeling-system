@@ -1,4 +1,4 @@
-<!-- Edited by: Partner-Opus 2026-10-28T21:00-05:00 — CP-stm-115: the guard states that only state-manager writes; the reminder passage keeps the request, not the storage fields; cross-project items move to the state-update layer. -->
+<!-- Edited by: Partner-Opus 2026-11-22T03:56-06:00 — CP-stm-107 T1: Write Authority no longer names `_dev-registry/`, which is not a default authority pattern since release item L (K-06), and says the remaining two patterns are defaults. Earlier history is in Git. -->
 ## SAMS — Stateful Agentic Modeling System
 
 Only state-manager writes SAMS state. Instructions below to task it apply to other agents; state-manager executes the corresponding operations directly and never self-tasks.
@@ -23,7 +23,7 @@ SAMS supplies `<sams:state>` and `<sams:activation>` as message text, not tool o
 
 ### Write Authority
 
-Files in `_dev-registry/` and files matching `*.sams-registry.*` or `*.sams-roadmap.*` are user-authored — do NOT modify them directly unless instructed to by the user. When `file_search` results include `write_authority: 'user_authored'`, route suggested changes through conversation with the user.
+Files matching `*.sams-registry.*` or `*.sams-roadmap.*` are user-authored by default — do NOT modify them directly unless instructed to by the user. When `file_search` results include `write_authority: 'user_authored'`, route suggested changes through conversation with the user.
 
 ### State Retrieval
 Your initial SAMS injection is curated orientation, not the full record — retrieve what the work calls for. Search when the task gives a reason to expect relevant state beyond the injection:
