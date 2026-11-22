@@ -1743,14 +1743,19 @@ describe.skipIf(noParent)('CP-061 hermetic machine-readable traceability contrac
     expect(contextScope.dirtyDisposition).toContain('BOM and line-ending byte identity are not required');
     expect(fixture.projectTargetBaselines.filter(record => record.normalizedTextPreservation)).toEqual([contextTarget]);
     expect(JSON.stringify(fixture)).not.toContain('approvedFinalCommit');
-    expect(fixture.primaryLitigationPreservation).toEqual({
-      canonicalRoot: 'C:/ai-work/DTD/primary-litigation',
+    // The preserved project's root is a private workspace path, so the record's value is checked by its digest.
+    const preserved = fixture.primaryLitigationPreservation;
+    expect(createHash('sha256').update(preserved.canonicalRoot, 'utf8').digest('hex'))
+      .toBe('ff31650eeb722d6bb1aa48c178d7c65ca3a05bcce46529e88ef6527e4ae1403e');
+    expect(preserved).toEqual({
+      canonicalRoot: preserved.canonicalRoot,
       disposition: 'preserve-no-cp061-edit-separate-onboarding',
       populationOwner: 'parent-audit',
       safeBaselineInventory: null,
       nestedDereferenceAllowed: false,
     });
-    expect(fixture.projectTargetBaselines.some(record => record.project === 'primary-litigation')).toBe(false);
+    const preservedProject = preserved.canonicalRoot.split('/').at(-1);
+    expect(fixture.projectTargetBaselines.some(record => record.project === preservedProject)).toBe(false);
   });
 
   test('makes PreSync immutable and requires concrete pre-final-commit evidence independently of row status', () => {
