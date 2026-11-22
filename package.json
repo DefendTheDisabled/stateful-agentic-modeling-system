@@ -1,7 +1,8 @@
 {
   "name": "sams",
-  "version": "0.1.0",
+  "version": "3.0.0",
   "description": "Stateful Agentic Modeling System — persistent state management for ACF projects",
+  "license": "MIT",
   "type": "module",
   "main": "server.ts",
   "scripts": {
