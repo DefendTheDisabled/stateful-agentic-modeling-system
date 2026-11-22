@@ -87,7 +87,7 @@ describe('CP-stm-111 §8.1 — the native file_search texts and the typed catego
       expect(checked).not.toBeNull(); // the parser found the constraint, so the comparison below is not vacuous
       const fromDdl = [...checked![1]!.matchAll(/'([^']+)'/g)].map(match => match[1]);
       expect(fromDdl).toHaveLength(5);
-      const categories = [...FILE_CATEGORIES];
+      const categories: string[] = [...FILE_CATEGORIES];
       expect(categories).toEqual(fromDdl);
       expect(categories).toContain('spec');
       expect(categories).not.toContain('sams_export');

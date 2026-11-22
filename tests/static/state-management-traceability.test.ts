@@ -535,6 +535,11 @@ const releaseE1BRetiredNested = new Set([
   'src/migration/bootstrap.ts',
   'src/migration/agent-identity.ts',
   'src/cli/agent-identity-migration.ts',
+  'src/cli/agent-identity-structured-only.ts',
+  'src/cli/internal/agent-identity-production-console.ts',
+  'src/migration/agent-identity-structured-only.ts',
+  'src/migration/agent-identity-semantic-executor.ts',
+  'src/migration/agent-identity-production.ts',
   'src/plugin/config-hook.ts',
   'src/templates/plugin/acf-compaction.ts',
   'tests/integration/agent-identity-cli.test.ts',
@@ -2076,8 +2081,8 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
   });
 
   test('retains fresh-no-markdown and exact focused C-01/C-02/C-11/T-33 surfaces', () => {
-    expect(read(resolve(ROOT, 'tests/migration/bootstrap.test.ts')))
-      .toContain('AGENTS.md presence is never the freshness classifier and bootstrap creates no markdown state');
+    expect(read(resolve(ROOT, 'tests/host/v2/release-m.test.ts')))
+      .toContain('AGENTS.md alone does not adopt or create markdown state');
     expect(read(resolve(ROOT, 'src/prompts/system-instructions/onboarding.md')))
       .toContain('Do not create markdown state for an explicitly fresh project');
     expect(rowsById.get('C-02')!.reverseGovernedFiles)
@@ -2092,7 +2097,7 @@ describe.skipIf(noParent)('CP-061 canonical-to-staging synchronization contract'
     { alias: 'gpt-6.1-sol', model: 'openai/gpt-6.1-sol', variant: 'xhigh' },
     { alias: 'opus-5-5', model: 'anthropic/opus-5-5', variant: 'high' },
   ];
-  test('four system layers and all fixture-declared managed assets are byte-identical in staging', () => {
+  test('four system layers and the surviving managed assets are byte-identical in staging', () => {
     for (const layer of ['base', 'state-update', 'setup', 'onboarding']) {
       const canonical = resolve(ROOT, 'src', 'prompts', 'system-instructions', `${layer}.md`);
       const staging = resolve(PARENT_ROOT, 'sams-opencode-config', 'system-instructions', `${layer}.md`);
@@ -2108,6 +2113,10 @@ describe.skipIf(noParent)('CP-061 canonical-to-staging synchronization contract'
       expect(asset.staging.startsWith('parent:')).toBe(true);
       const canonical = localQualifiedPath(asset.canonical);
       const staging = localQualifiedPath(asset.staging);
+      if (asset.id === 'acf-compaction') {
+        expect(existsSync(canonical)).toBe(false); // native compaction no longer uses this v1 asset
+        continue;
+      }
       expect(existsSync(canonical)).toBe(true);
       expect(existsSync(staging)).toBe(true);
       expect(Buffer.compare(readFileSync(canonical), readFileSync(staging))).toBe(0);

@@ -28,7 +28,7 @@ describe('CP-061 canonical state-management transition contract', () => {
     expect(retired.test('ICM-protected <sams:retrieved>')).toBe(true);
     expect(retired.test('SAMS sends state as message text.')).toBe(false);
     // This is a shipped-source tripwire, not a scan of archived or deployed DTD tiers.
-    expect(readdirSync(resolve(ROOT, 'src'), { recursive: true }).filter(path => /\.(?:md|ts)$/.test(path)
+    expect(readdirSync(resolve(ROOT, 'src'), { recursive: true, encoding: 'utf8' }).filter(path => /\.(?:md|ts)$/.test(path)
       && retired.test(read(`src/${path}`)))).toEqual([]);
   });
   test('directors decide while state-manager executes and alone writes markdown', () => {

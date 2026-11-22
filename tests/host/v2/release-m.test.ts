@@ -89,7 +89,10 @@ const status = (state: SAMSPluginState) => state.db!.query<{ value: string }, []
 // ─── K-11 ───────────────────────────────────────────────────
 
 test('M K-11: a fresh project adopts through sams_adopt and the next session start selects its first entry', async () => {
-  const f = home('m-k11-fresh'), { h, state } = await start(f, f.directory, { projectRoots: [f.root] });
+  const f = home('m-k11-fresh');
+  // AGENTS.md alone does not adopt or create markdown state.
+  writeFileSync(join(f.directory, 'AGENTS.md'), '# Existing project instructions\n');
+  const { h, state } = await start(f, f.directory, { projectRoots: [f.root] });
   expect(status(state!)).toBe('not_started');
   const first = await admit(h, 'ses_first');
   // Before adoption, a start carries no project state.
@@ -99,6 +102,9 @@ test('M K-11: a fresh project adopts through sams_adopt and the next session sta
   expect(adopted).toMatchObject({ adopted: true, previous_status: 'not_started' });
   expect(adopted.write_audit_id).toMatch(/^wlog:\d+$/);
   expect(status(state!)).toBe('adopted');
+  for (const file of ['project-state.md', 'project-state-archive.md', 'agent-state.md', 'working-model.md']) {
+    expect(existsSync(join(f.directory, file))).toBe(false);
+  }
   const audit = state!.db!.query<{ tool_name: string; target_table: string; reason: string; actor_id: string; session_id: string }, []>(
     "SELECT tool_name,target_table,reason,actor_id,session_id FROM tool_write_log WHERE tool_name='sams_adopt'").all();
   expect(audit).toEqual([{ tool_name: 'sams_adopt', target_table: 'project_meta', reason: 'user confirmed a new project',

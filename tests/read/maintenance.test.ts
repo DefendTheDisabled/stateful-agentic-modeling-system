@@ -1117,7 +1117,7 @@ describe('CP-070: maintenance state references and the retired physical column',
     // A new live graph route requires re-evaluating the physical-only exclusion.
     expect(graphUse.test('INSERT INTO state_nodes (name) VALUES (?)')).toBe(true);
     expect(graphUse.test('UPDATE state_edges SET is_dormant = 1')).toBe(false);
-    expect(readdirSync(src, { recursive: true }).filter(path => path.endsWith('.ts')
+    expect(readdirSync(src, { recursive: true, encoding: 'utf8' }).filter(path => path.endsWith('.ts')
       && graphUse.test(readFileSync(join(src, path), 'utf8')))).toEqual([]);
   });
 

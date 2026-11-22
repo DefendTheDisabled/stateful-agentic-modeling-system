@@ -26,7 +26,7 @@ import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 let state: SAMSPluginState | null = null;
 
 afterEach(() => {
-  shutdownPlugin(state ?? undefined);
+  if (state) shutdownPlugin(state);
   state = null;
 });
 
