@@ -156,7 +156,7 @@ export function renderPlan(plan: SetupPlan, detail?: SetupOptionId, job?: string
   const vulkan = m.facts?.vulkanRecord?.state === 'ok' ? m.facts.vulkanRecord.value.devices : [];
   lines.push(`Detection: ${cuda ? `CUDA0 ${cuda.name ?? ''} ${cuda.totalMiB.toLocaleString('en-US')} MiB` : 'no CUDA0 record'}`
     + (m.platform === 'win32' ? `; ${vulkan.length ? `Vulkan ${vulkan.map(d => `${d.name ?? 'device'} (${d.deviceType ?? 'unknown type'})`).join(', ')}` : 'no Vulkan record'}` : ''));
-  if (m.linux) lines.push(`Linux: glibc ${m.linux.glibc?.toFixed(2) ?? 'not read'}; /etc/llama.cpp/config.ini ${m.linux.systemConfig}${m.linux.wsl ? '; WSL (the start-time free-memory check cannot see Windows-side GPU use)' : ''}`);
+  if (m.linux) lines.push(`Linux: glibc ${m.linux.glibc?.toFixed(2) ?? 'not read'}; /etc/llama.cpp/config.ini ${m.linux.systemConfig}${m.linux.wsl ? '; WSL' : ''}`);
   if (plan.current) lines.push(`Selection now: ${plan.current.mode === 'cpu_only' ? 'processor mode' : plan.current.gpuSpace}`
     + ` (mode key ${plan.current.modeKey} from ${plan.current.modeSource}, file ${plan.current.modeFile}${plan.current.spaceExplicit ? `; embedding_gpu_space set in ${plan.current.spaceFile}` : ''})`);
   else lines.push('Selection now: not computed (the CLI cannot see the service\'s configuration; outcomes are provision-only).');

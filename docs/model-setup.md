@@ -1,6 +1,6 @@
 # SAMS model setup
 <!-- Author: Partner-Opus 2026-11-20T15:18-06:00 - CP-stm-097 Part B operator guide. -->
-<!-- Edited by: Partner-Opus 2026-11-20T21:05-06:00 - command-line outcomes from the shell's settings (fresh-install finding). -->
+<!-- Edited by: Partner-Opus 2026-11-22T03:56-06:00 - CP-stm-107 T1: Linux admits the 8B and 0.6B (4B held); the WSL start check reads the whole GPU. -->
 
 SAMS's semantic search needs an embedding model on the computer; keyword search works without one. Model setup reads
 the computer, lists the options it can use, and installs the one the user chooses. It never runs by itself: an agent
@@ -37,7 +37,8 @@ would run after it, any configuration change it needs, and a recommendation. Col
 | `qwen3-4b-cuda` (Windows) | 4B GGUF + CUDA engine + nomic GPU set | 5.14 GB | 5.31 GB |
 | `qwen3-0.6b-cuda` (Windows) | 0.6B GGUF + CUDA engine + nomic GPU set | 1.50 GB | 1.67 GB |
 | `qwen3-8b-cuda` (Linux x86-64) | 8B GGUF + Linux CUDA engine (36 names) | 8.65 GB | 8.86 GB |
-| `qwen3-4b-cuda`, `-0.6b-` (Linux x86-64, once admitted) | GGUF + Linux CUDA engine | 4.88 / 1.24 GB | 5.09 / 1.45 GB |
+| `qwen3-0.6b-cuda` (Linux x86-64) | 0.6B GGUF + Linux CUDA engine | 1.24 GB | 1.45 GB |
+| `qwen3-4b-cuda` (Linux x86-64, once admitted) | 4B GGUF + Linux CUDA engine | 4.88 GB | 5.09 GB |
 | `qwen3-8b-vulkan`, `-4b-`, `-0.6b-` (Windows) | GGUF + Vulkan engine + nomic GPU set | 8.36 / 4.59 / 0.95 GB | 8.43 / 4.66 / 1.02 GB |
 | `vulkan-measure` (Windows) | Vulkan engine only, then Vulkan detection | 0.04 GB | 0.10 GB |
 | `nomic-gpu` (Windows) | nomic-embed-text-v1.5 fp16 ONNX set | 0.27 GB | 0.27 GB |
@@ -45,17 +46,18 @@ would run after it, any configuration change it needs, and a recommendation. Col
 
 Every Windows Qwen option includes the nomic GPU set: the Windows service runs no embedding work without it
 (`vulkan-measure` installs only the Vulkan engine, to measure). On Linux,
-`check` offers the CUDA tiers this SAMS version admits there (the 8B today; the 4B and 0.6B once admitted) and has no
-nomic GPU path; a card below every admitted tier's need uses processor mode, which is a separate vector space and the
-user's choice, never a remedy for a failing GPU. macOS and Linux arm64 have no
+`check` offers the CUDA tiers this SAMS version admits there (the 8B and the 0.6B; the 4B once admitted) and has no
+nomic GPU path; a card below every admitted tier's need defaults to processor mode, which is a separate vector space
+and the user's choice, never a remedy for a failing GPU. macOS and Linux arm64 have no
 options. Shared files reduce later installs: the tiers of one engine share it, the CUDA and Vulkan options of one tier
 share the GGUF, and the nomic sets share their three small files.
 
 CUDA options need an NVIDIA card of compute capability 7.5 or later and driver 580 or later. Cards that run the engine's
 PTX code (capability 7.5, 8.0, 9.0 and architectures without compiled code) should update to driver R615 or later
 first. On Linux the CUDA option also needs glibc 2.38 or later and no `/etc/llama.cpp/config.ini`; only the engine's own
-start can confirm GLIBCXX_3.4.32, `libgomp1`, OpenSSL 3 and the NVIDIA driver library. Under WSL the start-time
-free-memory check cannot see Windows-side GPU use.
+start can confirm GLIBCXX_3.4.32, `libgomp1`, OpenSSL 3 and the NVIDIA driver library. Under WSL each start also
+needs the model's whole memory requirement free on the GPU, Windows-side use included, which it reads with the
+Windows driver's `/usr/lib/wsl/lib/nvidia-smi`.
 
 ## What happens during an install
 

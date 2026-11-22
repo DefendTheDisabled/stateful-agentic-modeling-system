@@ -191,7 +191,7 @@ function analyse(option: SetupOption, machine: PlanMachine, layers: EmbeddingCon
         if (linux?.systemConfig !== 'absent') return unavailable(`system_config: ${linuxGpuSetupAction('system_config')}`);
         if (linux.glibc != null && linux.glibc < GLIBC_FLOOR) return unavailable(`system_libraries: ${linuxGpuSetupAction('runtime_library')}`);
         notes.push('Only the engine\'s own start can confirm GLIBCXX_3.4.32, libgomp1, OpenSSL 3 and the NVIDIA driver library.');
-        if (linux.wsl) notes.push('Under WSL the start-time free-memory check cannot see Windows-side GPU use.');
+        if (linux.wsl) notes.push('Under WSL each start needs the model\'s whole memory requirement free on the GPU, Windows-side use included.');
       }
       if (!cuda0 && vulkan && !vulkan.devices.some(isNvidia) && !card0) return unavailable('no NVIDIA card: Vulkan detection lists none and nvidia-smi read none');
       if (cuda0) factsAfter = machine.facts;
