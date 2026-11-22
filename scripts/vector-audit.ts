@@ -50,8 +50,11 @@ export async function runVectorAuditCli(args = process.argv.slice(2)): Promise<n
   const stop = () => abort.abort();
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
   let db: Database | undefined;
+  const closeOnExit = () => db?.close(true);
   try {
     db = new Database(parsed.database, parsed.repair ? { create: false, readwrite: true } : { readonly: true });
+    // Explicit exit does not unwind finally; Bun can checkpoint an open reader at shutdown.
+    process.on('exit', closeOnExit);
     db.exec('PRAGMA busy_timeout=2000');
     if (!parsed.repair) db.exec('PRAGMA query_only=ON');
     // Extension absence is not permission to manufacture vector results. The audit still
@@ -80,7 +83,8 @@ export async function runVectorAuditCli(args = process.argv.slice(2)): Promise<n
     return 1;
   } finally {
     process.off('SIGINT', stop); process.off('SIGTERM', stop);
-    db?.close();
+    closeOnExit();
+    process.off('exit', closeOnExit);
   }
 }
 

@@ -117,10 +117,22 @@ export function computerSpaceSettings(environment: NodeJS.ProcessEnv = process.e
 function existingFile(path: string): boolean {
   try { return existsSync(path) && statSync(path).isFile(); } catch { return false; }
 }
-function openReadOnly(path: string): Database {
-  const db = new Database(path, { readonly: true });
-  try { db.exec('PRAGMA busy_timeout=2000'); db.exec('PRAGMA query_only=ON'); loadExtensions(db); return db; }
-  catch (error) { db.close(); throw error; }
+function openForCommand(path: string, options: { readonly: true } | { create: false; readwrite: true }) {
+  const db = new Database(path, options);
+  // Guard each open connection, and detach when it closes (status --all opens one project at a time).
+  const close = () => {
+    db.close(true);
+    process.off('exit', close);
+  };
+  process.on('exit', close);
+  return { db, close };
+}
+
+function openReadOnly(path: string) {
+  const opened = openForCommand(path, { readonly: true });
+  const { db } = opened;
+  try { db.exec('PRAGMA busy_timeout=2000'); db.exec('PRAGMA query_only=ON'); loadExtensions(db); return opened; }
+  catch (error) { opened.close(); throw error; }
 }
 function selectionView(settings: ReturnType<typeof computerSpaceSettings>) {
   return { gpu_space: settings.selection.gpuSpace, retired_spaces: settings.selection.retiredSpaces, mode: settings.mode };
@@ -140,17 +152,19 @@ export async function runVectorSpaceCli(args = process.argv.slice(2), environmen
   }
   const settings = computerSpaceSettings(environment);
   if (parsed.command === 'status' && parsed.all) return statusAll(parsed.federation!, settings);
-  let db: Database | undefined;
+  let opened: ReturnType<typeof openForCommand> | undefined;
   try {
     if (parsed.command === 'status') {
-      db = openReadOnly(parsed.database!);
+      opened = openReadOnly(parsed.database!);
+      const { db } = opened;
       const report = consumerSpaceReport(db, { selection: settings.selection, mode: settings.mode, local: false });
       console.log(JSON.stringify({ database: parsed.database, this_computer: selectionView(settings),
         ...(report ? { consumers: report.consumers, ...(report.anomalies.length ? { anomalies: report.anomalies } : {}) }
           : { consumers: 'not_migrated: this database is not yet at migration 21; it is opened by a current build first' }) }, null, 2));
       return 0;
     }
-    db = new Database(parsed.database!, { create: false, readwrite: true });
+    opened = openForCommand(parsed.database!, { create: false, readwrite: true });
+    const { db } = opened;
     db.exec('PRAGMA busy_timeout=2000');
     const vecLoaded = loadExtensions(db).vecLoaded;
     const env: SpaceSwitchEnvironment = { selection: settings.selection, mode: settings.mode, canServe: () => false, vecLoaded,
@@ -171,27 +185,29 @@ export async function runVectorSpaceCli(args = process.argv.slice(2), environmen
     console.error(JSON.stringify({ error: error instanceof Error ? error.message : 'vector-space command failed',
       boundary: 'No embedding, migration or primary-content change is attempted.' }));
     return 1;
-  } finally { db?.close(); }
+  } finally { opened?.close(); }
 }
 
 function statusAll(federationPath: string, settings: ReturnType<typeof computerSpaceSettings>): number {
-  let fed: Database | undefined;
+  let federation: ReturnType<typeof openForCommand> | undefined;
   try {
-    fed = new Database(federationPath, { readonly: true });
+    federation = openForCommand(federationPath, { readonly: true });
+    const fed = federation.db;
     fed.exec('PRAGMA busy_timeout=2000'); fed.exec('PRAGMA query_only=ON');
     const projects = getRegisteredProjects(fed).filter(project => project.active);
     const out: Record<string, unknown>[] = [];
     for (const project of projects) {
       const path = join(project.path, project.db_relative);
-      let db: Database | undefined;
+      let opened: ReturnType<typeof openForCommand> | undefined;
       try {
         if (!existingFile(path)) { out.push({ project: project.name, unavailable: 'database not found' }); continue; }
-        db = openReadOnly(path);
+        opened = openReadOnly(path);
+        const { db } = opened;
         const report = consumerSpaceReport(db, { selection: settings.selection, mode: settings.mode, local: false });
         out.push({ project: project.name, ...(report ? { consumers: report.consumers } : { consumers: 'not_migrated' }) });
       } catch (error) {
         out.push({ project: project.name, unavailable: error instanceof Error ? error.message : 'unreadable' });
-      } finally { db?.close(); }
+      } finally { opened?.close(); }
     }
     console.log(JSON.stringify({ federation: federationPath, this_computer: selectionView(settings), projects: out,
       observation: 'Each project moves only while a window on it is open; a project rarely opened stays on its old model longer.' }, null, 2));
@@ -199,7 +215,7 @@ function statusAll(federationPath: string, settings: ReturnType<typeof computerS
   } catch (error) {
     console.error(JSON.stringify({ error: error instanceof Error ? error.message : 'Federation unreadable' }));
     return 1;
-  } finally { fed?.close(); }
+  } finally { federation?.close(); }
 }
 
 if (import.meta.main) process.exitCode = await runVectorSpaceCli();
