@@ -8,6 +8,7 @@ import { setup } from '../../../src/host/v2/server.js';
 import { fixture, deferred } from './p1-fixtures.js';
 import { fakeHost } from './fake-host.js';
 import { world, call, text } from './p2-fixtures.js';
+import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';
 
 test('P2-T1: all nineteen direct definitions (the N+2.1 sixteen, CP-stm-126 sams_assessment, CP-stm-128 sams_links, release item M sams_adopt) share schemas/descriptions and round-trip text', async () => {
   const { host, definitions, activation } = await world();
@@ -141,7 +142,7 @@ test('P2: session tools explicitly report unavailable, never empty-success; obse
 
 test('CP-stm-097 B T-BOOT (run time): a fresh composed activation registers sams_model_setup and loads no setup module', () => {
   const child = Bun.spawnSync([process.execPath, '--no-env-file', fileURLToPath(new URL('../../fixtures/cp097b/boot-child.ts', import.meta.url))],
-    { stdout: 'pipe', stderr: 'pipe', env: process.env });
+    { stdout: 'pipe', stderr: 'pipe', env: buildCurrentIsolatedChildEnvironment() });
   const line = child.stdout.toString().trim().split('\n').at(-1) ?? '';
   expect(child.exitCode, child.stderr.toString().slice(-2000)).toBe(0);
   expect(JSON.parse(line)).toEqual({ before: false, after: false, tool: true, tools: 20, control: true });

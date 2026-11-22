@@ -271,6 +271,37 @@ describe('T-FETCH-2 responses the pins do not allow', () => {
     expect(sleeps).toEqual([]);
   });
 
+  // Bun 1.4.4 throws a proxy's refused CONNECT instead of returning it as a response (Bun 1.4.2, covered just above
+  // and by T-FETCH-6): an Error with code ERR_PROXY_TUNNEL, the numeric status, statusText and headers, observed on
+  // 1.4.4 for 407, 403 and 502. It is classified by that status exactly as the response would be.
+  const tunnelError = (status: number, code: unknown = 'ERR_PROXY_TUNNEL') =>
+    Object.assign(new Error(`Proxy refused to open a tunnel: ${status}`), { code, status, statusText: '', headers: new Headers() });
+  test.each([[407, 'proxy_refused'], [403, 'source_unavailable']] as const)('a thrown tunnel refusal with status %d (Bun 1.4.4) is %s without a retry', async (status, cause) => {
+    let calls = 0;
+    expect(await causeOf(run({ fetchImpl: fakeFetch(() => { calls++; throw tunnelError(status); }) }))).toBe(cause);
+    expect(calls).toBe(1);
+    expect(sleeps).toEqual([]);
+  });
+
+  test('a thrown tunnel failure with status 502 (Bun 1.4.4) is retried, and the next attempt succeeds', async () => {
+    let calls = 0;
+    await run({ fetchImpl: fakeFetch((u, init) => calls++ === 0 ? Promise.reject(tunnelError(502)) : fetch(u, init)) });
+    expect(calls).toBe(2);
+    expect(sleeps).toEqual([11]);
+    downloaded();
+  });
+
+  test.each([
+    ['the tunnel code without a numeric status', () => Object.assign(new Error('Proxy refused to open a tunnel'), { code: 'ERR_PROXY_TUNNEL' })],
+    ['a 407 status on another error code', () => tunnelError(407, 'ECONNRESET')],
+    ['the tunnel message alone', () => new Error('Proxy refused to open a tunnel: 407 Proxy Authentication Required')],
+  ] as const)('control: %s is a connection failure (network after the retries), not a refusal', async (_label, make) => {
+    let calls = 0;
+    expect(await causeOf(run({ fetchImpl: fakeFetch(() => { calls++; throw make(); }) }))).toBe('network');
+    expect(calls).toBe(4);
+    expect(sleeps).toEqual([11, 22, 33]);
+  });
+
   test.each([408, 429, 500, 503])('status %d is retried and the next attempt succeeds', async status => {
     origin.handler = (req, io, n) => n === 0 ? (io.head(status, { 'Content-Length': 0 }), io.end()) : serveRanged(req, io, n);
     await run();
@@ -724,7 +755,7 @@ describe('T-FETCH-6 proxy (Bun reads HTTPS_PROXY / NO_PROXY itself; credentials 
     expectNoSecret(output);
   }, 30_000);
 
-  test('a proxy that refuses the credential answers CONNECT with 407, which Bun returns as an ordinary response: proxy_refused at once (one CONNECT, no retry), and the secret is nowhere', async () => {
+  test('a proxy that refuses the credential answers CONNECT with 407 (a response on Bun 1.4.2, a thrown ERR_PROXY_TUNNEL on 1.4.4): proxy_refused at once (one CONNECT, no retry), and the secret is nowhere', async () => {
     proxy.password = 'a-different-password';
     const output = await child(proxyEnv(), `https://origin.test:${origin.port}/file.bin`);
     expect(output.result.ok).toBe(false);

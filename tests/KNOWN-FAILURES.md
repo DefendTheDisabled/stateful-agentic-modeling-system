@@ -1,6 +1,7 @@
 # Known test failures
 Author: Partner-Opus 2026-11-20T19:40-06:00
 Edited by: Partner-GPT 2026-11-21T16:05-06:00 - retain remaining known failures after moving private packet checks and retiring the prebuild CLI.
+Edited by: Partner-Opus 2026-11-22T02:54-06:00 - release item A's two setup-test findings fixed (proxy refusal on Bun 1.4.4; isolated T-BOOT child); entries and the before-publication bullet removed.
 
 This lists every test that fails, or may fail, on a clean clone of this repository for a reason we know, with the cause. Compare a run's failures with it: a failure listed here, on a Bun it names, is expected; any other failure is new, so please report it (tests/README.md, *Known failures*).
 
@@ -12,14 +13,11 @@ The list was made from a clone with its full history, outside any other checkout
 | 1.4.2 | 78ad4dec | 9,193 | 8,912 | 11 | 270 |
 | 1.4.4 | 5f9017b8 | 9,197 | 8,917 | 10 | 270 |
 
-These runs predate the root-entry move. They included the private packet checks since moved out of the product suite; their counts are historical. Item A’s distinct setup failures remain below.
+These runs predate the root-entry move. They included the private packet checks since moved out of the product suite; their counts are historical. Release item A's two setup-test failures counted in them (the proxy refusal on Bun 1.4.4 and the T-30 child-environment guard) have since been fixed.
 
 ## Failures on a clean clone
 
-### Release item A's setup tests, found at its landing (to fix)
-
-- `tests/embedding/setup/cp097b-fetch.test.ts`, on Bun 1.4.4 only: "T-FETCH-6 proxy > a proxy that refuses the credential answers CONNECT with 407 ..." and "T-FETCH-6 proxy > job boundary: a whole install job whose proxy refuses the credential ...". Bun 1.4.4 reports a proxy's 407 refusal of CONNECT as a network error, not as an ordinary response, so the download's cause is `network` instead of `proxy_refused`. Both pass on Bun 1.4.2.
-- `tests/integration/state-management-transition.test.ts`, "CP-061 T-30 nested test-environment boundary > tests use DI rather than mutating protected process.env values or leaking production config to children": `tests/host/v2/p2-tools.test.ts:143` starts a child with `env: process.env` instead of an isolated child environment.
+None known.
 
 ## Tests that can fail when the machine is heavily loaded
 
@@ -34,5 +32,3 @@ Each of these has a time limit or a timing bound that heavy load (several test s
 ## Before publication
 
 Maintainers: this section must be empty when the code is published.
-
-- **Release item A's setup-test findings** (above): either the setup's proxy-refusal classification holds on Bun 1.4.4 or the test states what 1.4.4 reports; and `p2-tools` uses an isolated child environment.

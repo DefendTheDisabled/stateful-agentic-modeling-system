@@ -1,12 +1,14 @@
 /** One pinned download (CP-stm-097 §5.6): streamed to `<destination>.part`, resumable, redirect-checked, then verified
  * and renamed. The pinned size and digest — not the host — authenticate the bytes, so there is no host allow-list.
  *
- * Proxy: this module passes no `proxy` option and reads no environment variable. On the service's Bun (1.4.2) `fetch`
+ * Proxy: this module passes no `proxy` option and reads no environment variable. Bun's `fetch` (1.4.2 and 1.4.4)
  * itself applies HTTPS_PROXY to https URLs and NO_PROXY (host, .suffix or *) from the environment the process started
  * with — each hop of our manual redirects, HTTP CONNECT, Basic credentials from the proxy URL sent to the proxy only
  * (T-FETCH-6). HTTP_PROXY, ALL_PROXY and later `process.env` changes are not applied to https requests. A refused tunnel
- * arrives as an ordinary 407/502 response and an unreachable or unsupported (socks) proxy as a TypeError that names a
- * code, never the proxy URL; this module maps every one of them to a fixed cause and never reads or logs a credential. */
+ * arrives on Bun 1.4.2 as an ordinary response carrying the proxy's status (407, 403, 502 …) and on Bun 1.4.4 as a thrown
+ * Error with code ERR_PROXY_TUNNEL and that status; both are classified by the status alone (`refusal`). An unreachable or
+ * unsupported (socks) proxy is a TypeError that names a code, never the proxy URL. Every one of them maps to a fixed
+ * cause; this module never reads or logs a credential. */
 import { open, rename, stat, unlink, type FileHandle } from 'node:fs/promises';
 
 export type FetchFailureCause = 'source_mismatch' | 'source_unavailable' | 'proxy_refused' | 'network' | 'insufficient_space' | 'integrity_mismatch';
@@ -93,6 +95,21 @@ async function release(body: { cancel(): Promise<void> } | null | undefined): Pr
   try { await Promise.race([cancelled, bound]); } finally { clearTimeout(timer); }
 }
 
+/** A status that refuses the request, from the origin or from a proxy's CONNECT answer. Only 407 is the proxy's own
+ * refusal; 408/429/5xx retry; anything else means the source will not give the file. */
+function refusal(status: number): 'retry' {
+  if (status === 408 || status === 429 || status >= 500) return 'retry';
+  // Wrong Basic credentials, or an NTLM/Negotiate proxy. Not retried.
+  if (status === 407) throw new SetupFetchError('proxy_refused');
+  throw new SetupFetchError('source_unavailable');
+}
+/** Bun 1.4.4 throws a refused tunnel instead of returning it: `code` ERR_PROXY_TUNNEL with the proxy's numeric `status`.
+ * Both fields are required, so no other error, and no message text, can be taken for a refusal. */
+function tunnelStatus(error: unknown): number | null {
+  const e = error as { code?: unknown; status?: unknown } | null | undefined;
+  return e?.code === 'ERR_PROXY_TUNNEL' && typeof e.status === 'number' ? e.status : null;
+}
+
 interface Attempt {
   readonly target: DownloadTarget;
   readonly partial: string;
@@ -141,7 +158,8 @@ async function attempt(a: Attempt): Promise<Outcome> {
   const failed = (error: unknown): 'retry' => {
     if (signal?.aborted) throw signal.reason;
     if (error instanceof SetupFetchError) throw error;
-    return 'retry';
+    const tunnel = tunnelStatus(error);
+    return tunnel === null ? 'retry' : refusal(tunnel);
   };
   try {
     let response: Response;
@@ -152,10 +170,7 @@ async function attempt(a: Attempt): Promise<Outcome> {
     if (status !== 200 && status !== 206) {
       await release(response.body);
       if (status === 416) return 'unsatisfiable';
-      if (status === 408 || status === 429 || status >= 500) return 'retry';
-      // A refused CONNECT arrives as a 407 response: wrong Basic credentials, or an NTLM/Negotiate proxy. Not retried.
-      if (status === 407) throw new SetupFetchError('proxy_refused');
-      throw new SetupFetchError('source_unavailable');
+      return refusal(status);
     }
     const encoding = headers.get('content-encoding')?.trim().toLowerCase();
     if (encoding && encoding !== 'identity') await refuse(mismatch());
