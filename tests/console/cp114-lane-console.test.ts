@@ -1,6 +1,5 @@
 /**
- * CP-stm-114 holder-lane rows (A2 payload v3) in the two console consumers that read search records, and the copied-DB
- * runtime fixture that reads their versions.
+ * CP-stm-114 holder-lane rows (A2 payload v3) in the two console consumers that read search records.
  *  - Q-empty, zero-match and Q-hidden are defined on the rows the ranked list owes (CP-stm-104 §3.2): lane rows enter none
  *    of them. What the output held of the lane is counted apart (`search.lane`), from each row's `delivered` flag; a row
  *    the ranker selected and the output omitted is not delivered; no figure carries a rank for a lane row.
@@ -12,13 +11,11 @@
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { writeEntry, updateEntry } from '../../src/write/tools.js';
 import type { SessionContext, WriteInput } from '../../src/types.js';
 import { createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
 import { meta } from '../fixtures/cp084.js';
-import { applySearchObservationSchema, SEARCH_OBSERVATION_PAYLOAD_VERSION } from '../../src/core/search-observation-schema.js';
+import { applySearchObservationSchema } from '../../src/core/search-observation-schema.js';
 import { projectConsole } from '../../src/console/console.js';
 import { laneRowsOf, verifyRepair } from '../../src/console/verify.js';
 import { executeFinding, parseNotes, readFinding, type FindingCaller } from '../../src/repair/findings.js';
@@ -177,26 +174,5 @@ describe('CP-114 repair verification: a lane row presents the target only when t
     // a truthy but non-boolean flag is not delivery
     expect(laneRowsOf({ owl: { lane: { rows: [{ canonical_id: 'x:1', delivered: 'true' }, { canonical_id: 3, delivered: true }] } } }).rows)
       .toEqual([{ canonical_id: 'x:1', delivered: false }, { canonical_id: null, delivered: true }]);
-  });
-});
-
-describe('CP-114 copied-DB runtime fixture: the payload versions it accepts', () => {
-  /** The versions `tests/fixtures/cp106-runtime/prepare.ts` accepts for a search record (its `[...].includes(row.payload_version)`). */
-  const accepted = (text: string): number[] | null => {
-    const m = /\[([0-9,\s]+)\]\.includes\(row\.payload_version\)/.exec(text);
-    return m ? m[1]!.split(',').map(v => Number(v.trim())) : null;
-  };
-  const supported = Array.from({ length: SEARCH_OBSERVATION_PAYLOAD_VERSION }, (_, i) => i + 1);
-
-  test('it accepts every supported payload version, v3 included, with no schema stamp', () => {
-    const text = readFileSync(join(import.meta.dir, '../fixtures/cp106-runtime/prepare.ts'), 'utf8');
-    expect(accepted(text)).toEqual(supported);
-    expect(text).not.toMatch(/search_observation_meta/);
-  });
-
-  test('the check discriminates: the earlier list [1, 2] does not cover the supported versions', () => {
-    expect(accepted('assert([1, 2].includes(row.payload_version) && ok);')).toEqual([1, 2]);
-    expect(accepted('assert([1, 2].includes(row.payload_version) && ok);')).not.toEqual(supported);
-    expect(accepted('no list here')).toBeNull();
   });
 });

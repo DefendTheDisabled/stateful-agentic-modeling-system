@@ -1,35 +1,23 @@
 /** D5m: execute the real framed worker/native path against a recording fetch-boundary fake server.
  * No executable is launched. Only artifact verification, random aliases/ports and process handles are substituted.
- * Capture mode reads the owner's two frozen sources and the read-only 06ad77ce checkout once.
+ * The base observation is read-only here; its original one-time generator stays with the capture evidence.
  */
 import { plugin } from 'bun';
 import ts from 'typescript';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 import { resolve, join, basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const fixturePath = join(import.meta.dir, 'cp122-d5m.json');
-const capture = process.argv[2] === 'base';
 const selectionMode = process.argv[2]?.startsWith('selection') === true, wrongName = process.argv[2] === 'selection-name';
 const timingMode = process.argv[2]?.startsWith('timing-') === true || selectionMode, failSentinel = process.argv[2] === 'timing-fail';
 const failWarm = process.argv[2] === 'timing-warm-fail';
-const root = capture ? 'C:/ai-work/DTD/_agent-worktrees/state-model/state-model/cp122-n2/base/sams' : resolve(import.meta.dir, '../..');
+const root = resolve(import.meta.dir, '../..');
 const sha = (bytes: string | Uint8Array) => createHash('sha256').update(bytes).digest('hex');
-const inputPath = 'C:/Users/Sean/AppData/Local/Temp/opencode/embedding-bakeoff-g1-20261024-2121/inputs.json';
-const rawPath = 'C:/Users/Sean/AppData/Local/Temp/opencode/cp108-gpar-r1/grid/Q8_0/scalar.f32';
-const source = capture ? (() => {
-  const input = readFileSync(inputPath), raw = readFileSync(rawPath);
-  const rows = JSON.parse(input.toString('utf8')).parity_texts.slice(0, 20);
-  const texts = rows.map((row: any) => typeof row === 'string' ? row : row.text);
-  assert.equal(texts.length, 20); assert(texts.every((text: unknown) => typeof text === 'string'), `parity record keys: ${Object.keys(rows[0])}`);
-  assert.equal(raw.byteLength, 200 * 4096 * 4);
-  return { schema: 'cp122-d5m/1', baseCommit: '06ad77cebdee1ea367679f9ac6b256e3d9bc4508',
-    sources: { inputPath, inputSha256: sha(input), rawPath, rawSha256: sha(raw), indices: Array.from({ length: 20 }, (_, i) => i) },
-    texts, rawNativeBase64: raw.subarray(0, 20 * 4096 * 4).toString('base64') };
-})() : JSON.parse(readFileSync(fixturePath, 'utf8'));
+const source = JSON.parse(readFileSync(fixturePath, 'utf8'));
 const raw = Buffer.from(source.rawNativeBase64, 'base64'); assert.equal(raw.length, 20 * 4096 * 4);
 const nativeRows = Array.from({ length: 20 }, (_, row) => Array.from({ length: 4096 }, (_, col) => raw.readFloatLE((row * 4096 + col) * 4)));
 const sourceHashes: Record<string, string> = {};
@@ -159,13 +147,12 @@ try {
      assert.equal(sentinelCalls, 9);
    } else assert.equal(sentinelCalls, 8);
    const observed = { profile: ready.executionProfile, serverArgv: launches[2], requests: originalRequests, storedVectorsBase64: vectors };
-  if (capture) writeFileSync(fixturePath, JSON.stringify({ ...source, baseSourceHashes: sourceHashes, captureSha256: sha(JSON.stringify(observed)), capture: observed }, null, 2) + '\n');
-  else { assert.equal(sha(JSON.stringify(source.capture)), source.captureSha256); assert.deepEqual(observed, source.capture); }
+   assert.equal(sha(JSON.stringify(source.capture)), source.captureSha256); assert.deepEqual(observed, source.capture);
    if (selectionMode) {
      const timing = JSON.parse(readFileSync(join(gpuTimingRoot, 'gpu-timing-CUDA-Qwen3-Embedding-8B.json'), 'utf8'));
      assert.equal(timing.documentBarMs, 325); assert.equal(timing.queryBarMs, 262); assert.equal(timing.backend, 'CUDA');
      assert.equal(timing.deviceName, deviceName); assert.equal(timing.verdict, 'fast_enough');
    }
-   realWrite(JSON.stringify({ d5m: 'PASS', capture, texts: canned, httpRequests: requests.length, addedWarmRequests: requests.length - originalRequests.length, sourceHashes }) + '\n');
+    realWrite(JSON.stringify({ d5m: 'PASS', texts: canned, httpRequests: requests.length, addedWarmRequests: requests.length - originalRequests.length, sourceHashes }) + '\n');
   }
 } finally { input.emit('end'); await running.catch((error: unknown) => { if (!failSentinel && !failWarm && !wrongName) throw error; }); }

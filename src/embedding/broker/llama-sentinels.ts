@@ -1,6 +1,6 @@
 /** CP-stm-108 binding admission. Public synthetic texts only: no project/user content is shipped.
  * Source: frozen G-PAR HTTP helper e1c2f401..., Q8_0, U1/4096, native4096 -> first1024 -> L2/f32.
- * Captured packet e349e979... (2026-10-31), via tests/fixtures/cp108-make-sentinels.py.
+ * Captured packet e349e979... (2026-10-31); the one-time sentinel generator is archived with the capture evidence.
  */
 import data from './llama-sentinels-data.json';
 import data4b from './llama-sentinels-4b-data.json';

@@ -1,7 +1,7 @@
 /**
  * CP-stm-128 A4: the write results of calls that give no links, as key-order shapes. The golden file
  * (tests/fixtures/cp128/result-shapes-golden.json) was generated from sams-3.x c4dd84d1, before any CP-128 change,
- * by tests/fixtures/cp128/make-result-golden.ts; cp128-result-golden.test.ts compares every later build with it.
+ * with the archived golden generator; cp128-result-golden.test.ts compares every later build with it.
  * A shape keeps each object's keys in order and replaces every leaf with its type, so it pins the key order and the
  * keys present, not the values. Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
  */
