@@ -1,12 +1,10 @@
 # SAMS - Embedding Incident Containment (Developer Contract)
-Author: Partner-Opus 2026-08-27T05:47-05:00
-Edited by: Associate-GPT 2026-10-24T23:13-05:00 — CP-stm-106 GPU-only recovery and narrowly scoped incident-time amendment.
 
 ---
 
 ## Purpose
 
-Developer-facing contract for the WebGPU embedding containment and visibility path (CP-062). This is a **research/design source for developers working on SAMS**, not a runtime template and not an installed prompt or skill asset. For operator procedures, see [GPU embedding incident diagnosis](gpu-incident-diagnosis.md).
+Developer-facing contract for the WebGPU embedding containment and visibility path (CP-062). This is a **research/design source for developers working on SAMS**, not a runtime template and not an installed prompt or skill asset. Identifiers such as CP-062, CP-stm-106, DD-22 or Rev 33 name SAMS's internal design records and revisions, which are not published. Parts of this contract describe the in-process WebGPU path of earlier builds; they are a historical record, not setup or recovery instructions for SAMS 3.0.0, whose embeddings run only in the separate broker on OpenCode v2. For current setup see [Requirements and setup](requirements-and-setup.md) and [Model setup](model-setup.md). For operator procedures, see [GPU embedding incident diagnosis](gpu-incident-diagnosis.md).
 
 Read this before changing anything under `src/write/embedding*.ts`, `src/core/embedding-health.ts`, or `src/core/embedding-operational-log.ts`.
 
@@ -159,7 +157,7 @@ Embedding diagnostics may contain only closed enumerations, opaque realm-local I
 
 **CP-stm-106 amendment.** `R/gpu-incidents.jsonl` alone may carry absolute `at` and `bootEpochMs` for read-only OS event-log matching. It carries closed cause/phase/exit classes, bucketed durations/request counts/free memory and the in-flight request's kind, bounded item count and length class; never stderr payload. The classifier drains continuously, retains at most 256 transient carry bytes, and persists only its classes. The log rotates at 256 KiB to one `.1` file (512 KiB total). `sams_status` and the stored session-start line may carry absolute incident/retry times with the machine's UTC offset; search payloads still contain **no time value of any kind**. A vector-provenance input fingerprint is project data, not a diagnostic: it is never logged, emitted or reported (status exposes counts only).
 
-GPU mode is the default on every platform; CPU-only requires an explicit computer-layer CPU setting. A GPU failure never changes mode. The broker keeps one immediate GPU replacement episode (up to three fully unwound attempts); service failure exits with `gpu_context_lost`. The election-lock holder counts that generation once and enforces 30-second, 2-minute, then repeating 10-minute waits. Reboot retries immediately. The in-process rollback provider has no CPU tail and retains its restart-required terminal state. See [GPU incident diagnosis](gpu-incident-diagnosis.md) for operator roles and evidence limits.
+*(Historical: this described the build before release 3.0.0. In 3.0.0, Linux defaults to the CPU model when it has no qualifying GPU record.)* GPU mode is the default on every platform; CPU-only requires an explicit computer-layer CPU setting. A GPU failure never changes mode. The broker keeps one immediate GPU replacement episode (up to three fully unwound attempts); service failure exits with `gpu_context_lost`. The election-lock holder counts that generation once and enforces 30-second, 2-minute, then repeating 10-minute waits. Reboot retries immediately. The in-process rollback provider has no CPU tail and retains its restart-required terminal state. See [GPU incident diagnosis](gpu-incident-diagnosis.md) for operator roles and evidence limits.
 
 Two layers, deliberately separate. Conflating them is what produced a check that could not fail.
 
@@ -251,7 +249,7 @@ The durable fix is to **calibrate the instrument before trusting its result**: p
 
 The supervisor's existing `cacheRoot` is the actual model root **M**, containing `<model-id>/...`, not an XDG base. The worker receives required private `--models-root <absolute-path>` alongside `--profile`; it uses M for both its actual closure digests and its absolute SDK load. Broker mode is local-files-only, with remote access and SDK model-cache substitution disabled and read back before construction. Child `XDG_CACHE_HOME` is retained for compatibility, not used to reconstruct the model root. Public model ID, profile fields, prefixes, pooling, normalization, attribution, native lifecycle and failure accounting remain unchanged. The explicitly selected in-process rollback retains its existing default cache/download behavior.
 
-This part supplies no downloader, cache migration or cleanup. Missing canonical files fail rather than falling back to a nested cache or mutable remote `main`. A WebGPU-only canonical cache remains usable on WebGPU, but a later CPU replacement needs its CPU file; without it ordinary counted start failures remain possible. Part A adds no supervisor pre-start hash and does not remove the existing synchronous host expected-profile hash.
+*(Historical: SAMS 3.0.0 has model setup, which downloads and verifies models; see [Model setup](model-setup.md).)* This part supplies no downloader, cache migration or cleanup. Missing canonical files fail rather than falling back to a nested cache or mutable remote `main`. A WebGPU-only canonical cache remains usable on WebGPU, but a later CPU replacement needs its CPU file; without it ordinary counted start failures remain possible. Part A adds no supervisor pre-start hash and does not remove the existing synchronous host expected-profile hash.
 
 ### Canonical merge and code rollback precondition (§4.2.1)
 

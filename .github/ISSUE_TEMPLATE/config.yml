@@ -1,0 +1,14 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a vulnerability privately
+    url: https://github.com/DefendTheDisabled/stateful-agentic-modeling-system/security/advisories/new
+    about: Never in a public issue. Report it here, or by email to defendthedisabled@gmail.com. Data loss from ordinary use is an ordinary bug report.
+  - name: What counts as a vulnerability in SAMS
+    url: https://github.com/DefendTheDisabled/stateful-agentic-modeling-system/blob/main/CONTRIBUTING.md#what-counts-as-a-vulnerability-in-sams
+    about: SAMS is designed for one user on one machine; this says what to report privately and what to report publicly.
+  - name: How to contribute to SAMS
+    url: https://github.com/DefendTheDisabled/stateful-agentic-modeling-system/blob/main/CONTRIBUTING.md
+    about: What may go straight to a pull request, the design-first areas, the checks, and what a pull request must never do.
+  - name: acf-opencode, ICM, ISC and the rest of ACF
+    url: https://github.com/DefendTheDisabled/agentic-collaboration-framework
+    about: The ACF hub links every repository. A problem that still happens with SAMS turned off may belong to acf-opencode.

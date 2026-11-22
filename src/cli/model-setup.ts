@@ -55,7 +55,12 @@ export function firstRunText(cloneRoot: string = resolve(dirname(fileURLToPath(i
       + 'or the file OPENCODE_CONFIG names if your launcher sets it). '
       + 'Replace the placeholder with the folders that hold your projects; projectRootsExclude lists folders inside them to leave out:',
     `   ${JSON.stringify(entry)}`,
-    '3. Restart OpenCode once. That restart applies the entry, the roots and a model installed with this command.',
+    '3. Restart OpenCode once to apply the entry and the roots. A model installed with this command is used from that start only if '
+      + 'it went to the folders the OpenCode service uses and the service\'s settings select it: under the acf-opencode launcher\'s '
+      + 'default layout, run check and install with --models-root <launcher home>/cache/sams/models and --runtime-root '
+      + '<launcher home>/state/sams/broker (absolute paths; or the service\'s SAMS_MODELS_ROOT and SAMS_BROKER_RUNTIME_DIR if it sets them), '
+      + 'and apply any configuration change check names. Or install inside OpenCode with sams_model_setup after this start and '
+      + 'restart once more. docs/requirements-and-setup.md (Installing) describes both.',
     'Then, in OpenCode, sams_model_setup check names any configuration change the installed option needs. '
       + 'The first session in a new project asks whether it has earlier state before adopting it.'].join('\n');
 }

@@ -1,10 +1,10 @@
 # Embedding broker launch and recovery
-Author: Partner-GPT 2026-10-20T19:42-05:00
-Edited by: Partner-GPT 2026-11-09T15:00-06:00 — CP-stm-107 M2/M3 common-line custody and authenticated protocol-skew safety; no deployment claim.
 
-This document covers CP-stm-093 Parts A1/A2 and the **candidate Part-B Linux CPU broker**.
-Built code is not field or publication acceptance. Linux GPU support (Part C) and automatic
-cold-install model supply (CP-stm-097 Part B) have separate gates. The broker computes
+*Developer notes on how SAMS launches, recovers and isolates its local embedding service (the broker). Identifiers such as CP-stm-093 or CP-stm-107 name SAMS's internal design records, which are not published. To install and run SAMS, see [Requirements and setup](requirements-and-setup.md) and [Model setup](model-setup.md); to diagnose a GPU embedding incident, see [GPU embedding incident diagnosis](gpu-incident-diagnosis.md).*
+
+**Historical development record.** Sections describing earlier builds, such as the Linux CPU stage and in-process rollback, record those builds' mechanisms and evidence; they are not setup or recovery instructions for SAMS 3.0.0. On OpenCode v2, embeddings run only in the separate broker, and turning it off leaves keyword search. SAMS can be set up to use the CPU model on supported machines, but never switches a failing GPU model to the CPU.
+
+These notes began with CP-stm-093 Parts A1/A2 and the Linux CPU broker (Part B). The broker computes
 embeddings; project database authority stays with the plugin. Existing queue, public
 protocol, profile and availability contracts remain in force.
 
@@ -54,7 +54,7 @@ unverified old-tree death still blocks a successor.
 
 The external category remains `broker_unavailable`. In the stuck-draining >75-second path,
 a failed election now retains pre-repair `unavailable` instead of the old post-poll
-`unreachable` per-call value (Principal ISC 3581). Removing the poll can increase repeated-
+`unreachable` per-call value. Removing the poll can increase repeated-
 failure lease occupancy: crash/cooldown bounds issued generations, not monitor attempts;
 the existing per-attempt waits are finite but add no cross-call pacing cap.
 

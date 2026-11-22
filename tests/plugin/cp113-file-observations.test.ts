@@ -157,7 +157,7 @@ describe('CP113 regime and calibration', () => {
     registerProject(fed, REMOTE, dir, 'remote');
     const raw = output(); raw.sources = { mode: 'all', searched: [{ project: 'remote', project_id: REMOTE, search: 'keyword' }] };
     const regime = fileSearchRegime(db, fed, UUID, raw) as any;
-    expect(regime.plugin_version).toBe('0.1.0'); expect(regime.sampled).toBe('after_output');
+    expect(regime.plugin_version).toBe('3.0.0'); expect(regime.sampled).toBe('after_output');
     // CP-stm-125 F (payload 2): the table's space records carry the table's name, not `embedding`.
     expect(regime.projects[0]).toMatchObject({ project_id: REMOTE,
       vec_project_files_space_records: { declaration: { space_id: null, legacy_label: 'legacy-file-space' } },

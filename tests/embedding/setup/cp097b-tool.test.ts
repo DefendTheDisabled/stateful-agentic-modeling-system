@@ -317,6 +317,10 @@ describe('Release K-03: first-run entry and project roots, printed rather than w
     expect(text).toContain('bun install --frozen-lockfile');
     expect(text).toContain('SAMS is off until you name your project folders');
     expect(text).toMatch(/Restart OpenCode once/);
+    // Release G: the restart applies a CLI-installed model only where the service looks; the launcher route needs both roots.
+    expect(text).not.toContain('applies the entry, the roots and a model installed with this command');
+    expect(text).toContain('--models-root <launcher home>/cache/sams/models');
+    expect(text).toContain('--runtime-root <launcher home>/state/sams/broker');
     expect(firstRunText('C:\\x\\sams')).toContain('{"package":"C:/x/sams",');
   });
   test('the tool\'s check reports this service\'s roots and how a folder is added; check <option> and the CLI omit it', async () => {

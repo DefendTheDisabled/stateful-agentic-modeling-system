@@ -1,6 +1,4 @@
 # SAMS model setup
-<!-- Author: Partner-Opus 2026-11-20T15:18-06:00 - CP-stm-097 Part B operator guide. -->
-<!-- Edited by: Partner-Opus 2026-11-22T03:56-06:00 - CP-stm-107 T1: Linux admits the 8B and 0.6B (4B held); the WSL start check reads the whole GPU. -->
 
 SAMS's semantic search needs an embedding model on the computer; keyword search works without one. Model setup reads
 the computer, lists the options it can use, and installs the one the user chooses. It never runs by itself: an agent
@@ -16,19 +14,23 @@ runs it with the user, or an operator runs the command line.
   environment reads its own, so inside OpenCode the tool's `check` is authoritative.
 
 **First run.** With no SAMS entry in the OpenCode config, or no `projectRoots`, SAMS is off and the tool does not
-exist, so a new installation starts with the command line, run from the clone after `bun install --frozen-lockfile`.
-`check` also prints the plugin entry to add to the `plugins` array of the OpenCode config: the clone's root folder with
-`projectRoots` (the folders that hold your projects) and `projectRootsExclude`. Setup writes no OpenCode
-configuration; the user or an agent adds the entry. One OpenCode restart then applies the entry, the roots and a model
-installed by the command line. Later changes go through the tool, whose `check` also shows the service's roots.
+exist. Follow [Installing](requirements-and-setup.md#installing) to add the entry and name the project roots; the command
+line's `check`, run from the clone after `bun install --frozen-lockfile`, prints that entry and writes no OpenCode
+configuration. Once SAMS is running in an admitted project (inside the roots, set up without a refusal), `sams_model_setup` can install a model there;
+apply any configuration change it names, and restart the service after the install finishes. To install before the
+first start instead, use the command line, passing whichever of `--models-root` and `--runtime-root` the shell resolves
+differently from the service (under the acf-opencode launcher's default layout, the launcher home's model and broker
+folders). The first start can use that install when the model files and any GPU measurement needed to choose a GPU model
+are where the service looks and the service's settings select that option. Later changes go through the tool, whose `check` also shows the service's roots.
 
 Files go to the shared model folder **M** (`SAMS_MODELS_ROOT`, otherwise `<XDG_CACHE_HOME or %LOCALAPPDATA%>/sams/models`).
-Several OpenCode homes can share one M. Setup writes only under `M/.sams-setup/` until a file is verified, then places
-it at its pinned path without replacing anything.
+Several OpenCode homes can share one M. Setup stages and verifies files under `M/.sams-setup/`, then places each at its
+pinned path without replacing anything; on Linux it also creates the engine's pinned relative library links. GPU
+detection records go in the broker runtime folder.
 
 ## Options and sizes
 
-`check` lists only the options this computer can use, each with its remaining download, the disk it adds, what SAMS
+`check` lists the options, with the reason for any this computer cannot use, and for each one it can, its remaining download, the disk it adds, what SAMS
 would run after it, any configuration change it needs, and a recommendation. Cold-install sizes (GB = 10⁹ bytes):
 
 | Option | Contents | Download | Disk |
@@ -44,8 +46,8 @@ would run after it, any configuration change it needs, and a recommendation. Col
 | `nomic-gpu` (Windows) | nomic-embed-text-v1.5 fp16 ONNX set | 0.27 GB | 0.27 GB |
 | `nomic-cpu` (Windows, Linux x86-64) | nomic-embed-text-v1.5 quantized ONNX set (processor mode) | 0.14 GB | 0.14 GB |
 
-Every Windows Qwen option includes the nomic GPU set: the Windows service runs no embedding work without it
-(`vulkan-measure` installs only the Vulkan engine, to measure). On Linux,
+Every Windows Qwen option includes the nomic GPU set: a Windows service in GPU mode runs no embedding work without it
+(`vulkan-measure` installs only the Vulkan engine, to measure; the processor option, `nomic-cpu`, uses its own files). On Linux,
 `check` offers the CUDA tiers this SAMS version admits there (the 8B and the 0.6B; the 4B once admitted) and has no
 nomic GPU path; a card below every admitted tier's need defaults to processor mode, which is a separate vector space
 and the user's choice, never a remedy for a failing GPU. macOS and Linux arm64 have no
@@ -70,8 +72,8 @@ Windows driver's `/usr/lib/wsl/lib/nvidia-smi`.
    chosen option, the job stops in `needs_decision` before the model download. On Linux each archive is extracted by
    a short-lived child process, which holds the archive in memory (about 0.9 GB for the larger one) so the OpenCode
    service is not slowed.
-4. It downloads the model files, verifies them, and places each by hard link, which never replaces an existing file.
-5. For Qwen options it writes the receipt the service reads, so the first start does not hash the files again.
+4. It downloads the model files, verifies them, and places each regular file by hard link, which never replaces an existing file.
+5. For Qwen options it writes the receipt the service reads, so a later start need not hash unchanged files again.
 6. A coordinated OpenCode service restart applies the new files. A non-default option also needs the configuration
    change `check` names, written only with the user's consent.
 
@@ -108,8 +110,8 @@ that model folder anywhere, create an empty file `claim-<n>.released` beside the
 
 ## When the disk cannot make hard links (`no_safe_placement`)
 
-Setup places files only by hard link, so it never replaces a file. On file systems without hard links (FAT, exFAT) it
-stops with `no_safe_placement` and writes nothing in M. Either point M (`SAMS_MODELS_ROOT`) at an NTFS, ext4 or similar
+Setup places regular files only by hard link, so it never replaces a file. On file systems without hard links (FAT, exFAT) it
+stops with `no_safe_placement` and installs nothing in M (its staging folder under `M/.sams-setup/` can remain). Either point M (`SAMS_MODELS_ROOT`) at an NTFS, ext4 or similar
 volume, or place the files by hand: obtain them (`check <option>` lists them), check each SHA-256, stop the OpenCode
 services and any model service using M, copy each file to its pinned path under M (the same listing gives each model
 file's path and the engine directory for the archives' members; on Linux that directory must hold exactly the 36 pinned
@@ -123,8 +125,8 @@ tool action. `check` reports which options are installed.
 
 1. While the services run, list the homes and projects known to use M, with their pins and selected models
    (`sams_status` shows one home's view, not a census).
-2. Stop setups, the OpenCode services and any model service still running from M; an old model generation can outlive a
-   restart by up to about 34 minutes.
+2. Stop setups, the OpenCode services and any model service still running from M. Confirm that each embedding service using
+   M has stopped; do not infer it from a restart or an idle period, because a service another home uses can keep running.
 3. Move only the identified unused files into a dated quarantine folder. Never move unknown or shared files or another
    option's receipt. Receipts sit beside each GGUF: `M/Qwen/Qwen3-Embedding-<size>-GGUF/sams-artifact-receipt.json`
    (CUDA) and `sams-artifact-receipt-vulkan.json` (Vulkan); move a tier's receipt with its GGUF only when no option of
@@ -157,7 +159,7 @@ update SAMS.
 | `no_safe_placement` | M's file system cannot make hard links. See above. |
 | `detection_failed:<cause>` | Device detection failed after the engine install; the engine is kept. |
 | `needs_decision` | The measured computer will not run the choice. Run check and install the option chosen; partial downloads stay for the same install. |
-| `interrupted` / `cancelled` | A restart or `cancel` stopped the job. Run install again to resume. A cancel during placement stops before the next file; files already placed are verified and stay. Once every file is placed, a cancel is too late: the job finishes its receipt and cleanup and reports its result (normally installed). |
+| `interrupted` / `cancelled` | A restart or `cancel` stopped the job. Run install again to resume. A cancel during placement stops before the next file; files already placed are verified and stay. Once every file is placed and the job has moved on to its receipt and cleanup, a cancel is too late: the job finishes its receipt and cleanup and reports its result (normally installed). |
 | `receipt_unwritten` | Files are placed but the receipt was not written; the first start hashes once. |
 | `record_unwritten` | The job's final record could not be written, after retries. The CLI exits non-zero; this service reports the result, while other processes see the model folder as busy until this one exits. Run check afterwards. |
 
