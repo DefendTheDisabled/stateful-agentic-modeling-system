@@ -27,22 +27,12 @@ Each of these has a time limit or a timing bound that heavy load (several test s
 
 | File and test | Error under load | Alone |
 |---|---|---|
-| `tests/integration/agent-identity-cli.test.ts` (several tests) | test timeout | Pass; the file takes about 7 minutes |
 | `tests/integration/embedding-broker-lifecycle-process.test.ts`, "served frames are COUNTED" | test timeout | Pass (40 of 40), about 105 seconds |
 | `tests/integration/embedding-broker-lifecycle-process.test.ts`, "CENSUS: a live supervisor at its cap survives 20 repair-capable clients > DECISIVE" | ENOENT reading a client's result file: after all 20 client processes had exited, one had written no result | Pass, about 10 seconds |
 | `tests/session/cp086-busy-writes.test.ts`, "Opus recheck M1: a give-up at the default pass size releases its claims in one statement" | the measured event-loop gap exceeds its 300 ms bound (483 ms seen; the defect it guards took about 7,300 ms) | Pass |
-
-## Internal-only tests that fail when their private material is supplied
-
-On a clean clone these skip (they print why). They fail only for maintainers who supply the private parent repository (`SAMS_TEST_PRIVATE_PARENT`):
-
-| File | Cause |
-|---|---|
-| `tests/static/cp070-retirement-census.test.ts` | The census still reads a retired deployed configuration tier that no longer exists, so the file fails to load; and it requires this checkout to sit at `<parent>/sams`, which a separate worktree cannot. The census is being reworked. |
 
 ## Before publication
 
 Maintainers: this section must be empty when the code is published.
 
 - **Release item A's setup-test findings** (above): either the setup's proxy-refusal classification holds on Bun 1.4.4 or the test states what 1.4.4 reports; and `p2-tools` uses an isolated child environment.
-- **Tests retired with the v1 tooling.** `tests/integration/agent-identity-cli.test.ts` and the other tests of the retired v1 agent-identity migration go with that tooling; until then they run, and that file is also load-sensitive (above).

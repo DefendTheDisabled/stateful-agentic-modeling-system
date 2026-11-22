@@ -182,6 +182,40 @@ describe('T5–T6 retirement rows', () => {
     expect(reconstruct(row, b)).toEqual(snap);
   });
 
+  // CP-stm-091 C7: keep the governed history cases independently of the retired CP-060 operator.
+  const ordinaryFields = ['epistemic_status', 'invalid_at', 'expired_at', 'injection_priority', 'confidence', 'confidence_source'];
+  const variants = [
+    { name: 'ordinary predecessor', setup: null, fields: ordinaryFields },
+    { name: 'bayesian source', setup: "confidence_source = 'bayesian'", fields: ordinaryFields.slice(0, 5) },
+    { name: 'zero confidence', setup: 'confidence = 0', fields: ordinaryFields.filter(f => f !== 'confidence') },
+    { name: 'already ARCHIVE', setup: "injection_priority = 'ARCHIVE'", fields: ordinaryFields.filter(f => f !== 'injection_priority') },
+    { name: 'already superseded status with no invalid_at', setup: "epistemic_status = 'superseded'", fields: ordinaryFields.slice(1) },
+  ];
+  for (const { name, setup, fields } of variants) {
+    test(`C7 predecessor history (${name}) and a tags-only successor follow-up`, async () => {
+      const id = await create({ type: 'agent_state', injection_priority: 'SEARCH_AVAILABLE',
+        confidence: 0.9, confidence_source: 'explicit' });
+      if (setup) db.query(`UPDATE state_entries SET ${setup} WHERE entry_id = ?`).run(id);
+      const row = rowId(id); const b = boundary(); const snap = snapshot(row);
+      const out = await supersedeEntry(db, { entry_id: id, new_content: LONG('successor'), reason: 'C7 reason' }, null);
+      const next = rowId(out.new_entry_id);
+      const retired = rowsAfter(row, b);
+      expect(retired.map(r => r.field_changed)).toEqual(fields);
+      expect(retired.map(r => r.change_reason)).toEqual(fields.map(field => field === 'epistemic_status'
+        ? 'C7 reason' : `superseded by ${out.new_entry_id}`));
+      if (fields.includes('confidence')) {
+        expect(retired.find(r => r.field_changed === 'confidence')).toMatchObject({ old_value: '0.9', new_value: '0.45' });
+      }
+      expect(reconstruct(row, b)).toEqual(snap);
+      expect(rowsAfter(next, b)).toEqual([expect.objectContaining({ field_changed: 'content', old_value: null })]);
+      const afterSupersede = boundary();
+      await updateEntry(db, { entry_id: out.new_entry_id, version: 1, tags: ['follow-up'], reason: 'C7 follow-up' }, null);
+      expect(rowsAfter(row, b)).toEqual(retired);
+      expect(fieldsAfter(next, afterSupersede)).toEqual(['tags']);
+      expect(db.query('SELECT COUNT(*) AS n FROM state_history WHERE id > ?').get(b)).toEqual({ n: fields.length + 2 });
+    });
+  }
+
   test('T6 merge: each source gets status, times and priority rows, no confidence row, at the merged creation time', async () => {
     const a = await create({ content: LONG('mergeone') }); const c = await create({ content: LONG('mergetwo') });
     const rows = [rowId(a), rowId(c)]; const b = boundary(); const snaps = rows.map(snapshot);

@@ -529,6 +529,22 @@ const normalize = (value: string): string => value.replace(/\r\n/gu, '\n');
 const read = (path: string): string => normalize(readFileSync(path, 'utf8'));
 const fixture = JSON.parse(read(FIXTURE_PATH)) as Fixture;
 
+// CP-061's fixture records the historical change, not the current shipping tree.
+// Account explicitly for later, reviewed E1-B cuts without rewriting that record.
+const releaseE1BRetiredNested = new Set([
+  'src/migration/bootstrap.ts',
+  'src/migration/agent-identity.ts',
+  'src/cli/agent-identity-migration.ts',
+  'src/plugin/config-hook.ts',
+  'src/templates/plugin/acf-compaction.ts',
+  'tests/integration/agent-identity-cli.test.ts',
+  'tests/integration/agent-identity-retirement.test.ts',
+  'tests/migration/agent-identity.test.ts',
+  'tests/migration/bootstrap.test.ts',
+  'tests/static/agent-identity-docs.test.ts',
+  'tests/static/cp060-retirement-surfaces.test.ts',
+]);
+
 const expectedIds = {
   change: Array.from({ length: 20 }, (_, i) => `C-${String(i + 1).padStart(2, '0')}`),
   test: Array.from({ length: 33 }, (_, i) => `T-${String(i + 1).padStart(2, '0')}`),
@@ -1144,7 +1160,7 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
         const local = nestedPath(ref);
         if (local && (row.status === 'implemented' || row.status === 'inherited-reverified')) {
           const relativePath = parseQualifiedRef(ref).path;
-          const deleted = fixture.partition1.deletedPaths.nested.includes(relativePath);
+          const deleted = fixture.partition1.deletedPaths.nested.includes(relativePath) || releaseE1BRetiredNested.has(relativePath);
           expect(existsSync(local)).toBe(!deleted);
         }
       }
@@ -1191,7 +1207,7 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
         expect(declaredIds).toEqual(rowIdsForRef(`${repo}:${path}`));
         for (const id of declaredIds) expect(rowsById.has(id)).toBe(true);
         if (repo === 'nested') {
-          expect(existsSync(resolve(ROOT, path))).toBe(!deleted.has(path));
+          expect(existsSync(resolve(ROOT, path))).toBe(!deleted.has(path) && !releaseE1BRetiredNested.has(path));
         }
       }
     }
@@ -1594,7 +1610,7 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
     for (const asset of fixture.managedAssetThreeLocationMap) {
       const canonical = nestedPath(asset.canonical);
       expect(canonical).not.toBeNull();
-      expect(existsSync(canonical!)).toBe(true);
+      expect(existsSync(canonical!)).toBe(!releaseE1BRetiredNested.has(parseQualifiedRef(asset.canonical).path));
       expect(parseQualifiedRef(asset.staging).repo).toBe('parent');
       expect(parseQualifiedRef(asset.deployed).repo).toBe('deployed');
     }
@@ -1605,7 +1621,7 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
       expect(item.allowed.length).toBeGreaterThan(0);
       expect(item.reason.trim().length).toBeGreaterThan(0);
       const local = nestedPath(item.path);
-      if (local) expect(existsSync(local)).toBe(true);
+      if (local) expect(existsSync(local)).toBe(!releaseE1BRetiredNested.has(parseQualifiedRef(item.path).path));
     }
     for (const ref of fixture.identitySkillAbsence) {
       const local = nestedPath(ref);

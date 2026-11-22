@@ -12,7 +12,8 @@
  *   catalog-only change makes a non-forced backup due, and the copy carries it. No-ops do not.
  * - S-E1: a catalog with another definition (not STRICT, no CHECK) is incompatible, and refuses
  *   migration 16 before its cursor reset.
- * - S-E2: the gone-legacy operator does not report completion when a store became unreadable.
+ * - S-E2: the gone-legacy operator's outcome after a store became unreadable. Retired with the operator script
+ *   (E1-B); not covered here.
  * - M-E4 (re-audit): the native current-project `session_list` uses the running project's own
  *   ownership object, so a selected-but-unavailable federation withholds there exactly as in the
  *   indexer instead of falling into the deliberately-local rule.
@@ -39,9 +40,9 @@ import {
   processSessionBatch,
   fetchSessionBatchPage,
   indexSessionPageSync,
+  indexSessionBatchSync,
   SESSION_EMBEDDING_CURSOR_KEY,
 } from '../../src/session/session-embeddings.js';
-import { createSessionIndexRunner, SESSION_INDEX_LAST_RUN_KEY, type SessionIndexRunSummary } from '../../src/session/session-index-run.js';
 import { classifyIndexedSessionsSliced, evidenceDigest } from '../../src/session/session-classification.js';
 import { readScopeProgress, SESSION_SCOPE_PROGRESS_KEY } from '../../src/session/session-directory.js';
 import * as sessionDirectory from '../../src/session/session-directory.js';
@@ -61,7 +62,6 @@ import * as schemaModule from '../../src/core/schema.js';
 import { initializeProjectDatabase, runMigrations } from '../../src/core/migrations.js';
 import { loadExtensions } from '../../src/core/database.js';
 import { evaluateProjectBackupTriggers, getDefaultBackupConfig, performBackup } from '../../src/lifecycle/backup.js';
-import { createOwnerToken } from '../../src/core/single-flight-registry.js';
 import { createOpenCodeTools, type ToolRegistrationDeps } from '../../src/plugin/tools.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
@@ -71,8 +71,7 @@ import { shutdownPlugin } from '../../src/plugin/index.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { initializeTestPlugin } from '../fixtures/plugin-test-helpers.js';
 import { getCurrentIsolationLayout } from '../isolation/harness.js';
-import type { BusyBackoff, SliceController } from '../../src/session/background-slice.js';
-import { runGoneLegacyCleanup } from '../../scripts/session-scope-legacy.js';
+import { createBusyBackoff, createSliceController, type BusyBackoff, type SliceController } from '../../src/session/background-slice.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { upgradeForTests } from '../fixtures/migration-receipt.js';
 import { createOpenCodeTestDb, ensureSessionFTS, PROJECT_DIRS, TEST_SOURCE_KEY } from './session-test-helpers.js';
@@ -182,20 +181,16 @@ describe('audit M-E1: unreadable expected tenure evidence admits nothing and los
     expect(indexed(samsDb, 'ses_est')).toBe(2);
   });
 
-  test('the background run reports the deferral (not complete) and classifies nothing from ignorance', async () => {
+  test('classification reports the deferral (evidence unavailable) and the batch consumes nothing: no row is classified from ignorance', async () => {
     samsDb.exec(`INSERT INTO session_message_embeddings (session_id, message_index, chunk_index, role, content_hash, embedding_status)
                  VALUES ('ses_new', 0, 0, 'user', 'legacy', 'skipped')`);
-    const runner = createSessionIndexRunner({
-      samsDb, sessionDb: host, dbPath: `C:\\cp094-audit\\${crypto.randomUUID()}\\.state\\sams.db`, ownership,
-      vecAvailable: false, embeddingProvider: null, owner: createOwnerToken('m-e1'), signal: new AbortController().signal,
-    });
-    expect(runner.start('startup')).toBe('background_started');
-    await runner.whenIdle();
-    const summary = JSON.parse(samsDb.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?')
-      .get(SESSION_INDEX_LAST_RUN_KEY)!.value) as SessionIndexRunSummary;
-    expect(summary.outcome).toBe('error');
-    expect(summary.error).toContain('tenure evidence unavailable');
-    expect(summary.batch.consumed).toBe(0);
+    // The retired v1 run composed these two retained steps, classification then catch-up; its run summary is gone.
+    const slicer = createSliceController({ sleep: async () => {} });
+    const classified = await classifyIndexedSessionsSliced({ samsDb, sessionDb: host, ownership, slicer, backoff: createBusyBackoff(slicer) });
+    expect(classified).toMatchObject({ examined: 0, admitted: 0, withheld: 0, busyGaveUp: false });
+    expect(classified.progress?.state).toBe('evidence_unavailable');
+    const batch = indexSessionBatchSync({ sessionDb: host, samsDb, embeddingProvider: null, ownership, batchSize: 50 });
+    expect(batch).toMatchObject({ evidenceUnavailable: true, consumed: 0, processed: 0 });
     expect(cursor(samsDb)).toBeNull();
     expect(readScopeProgress(samsDb)?.state).toBe('evidence_unavailable');
     expect(readCatalogRow(samsDb, 'ses_new')).toBeNull(); // neither certified nor withheld
@@ -643,40 +638,5 @@ describe('audit M-E5: a foreign stamp at 16 is refused before B1 drops, deletes 
   });
 });
 
-// ─── S-E2 ──────────────────────────────────────────────────────
-
-describe('audit S-E2: a store unreadable after applying is not a completion', () => {
-  test('the re-plan after apply sees an unreadable store: incomplete, not complete', async () => {
-    const db = new Database(':memory:');
-    const store = new Database(':memory:');
-    try {
-      expect(initializeProjectDatabase(db).migrationResult.success).toBe(true);
-      const vec = (() => { try { return loadExtensions(db).vecLoaded; } catch { return false; } })();
-      db.exec(`INSERT INTO session_message_embeddings (session_id, message_index, chunk_index, role, content_hash, embedding_status)
-               VALUES ('ses_gone', 0, 0, 'user', 'h', 'pending')`);
-      store.exec('CREATE TABLE session (id TEXT PRIMARY KEY)');
-      // The store answers the plan and the apply, then becomes unreadable for the verification re-plan.
-      let probes = 0;
-      const flaky = new Proxy(store, {
-        get(target, prop, receiver) {
-          if (prop === 'query') {
-            return (sql: string) => {
-              if (/SELECT 1 FROM session LIMIT 1/.test(sql) && ++probes >= 2) throw new Error('disk I/O error');
-              return target.query(sql);
-            };
-          }
-          const value = Reflect.get(target, prop, receiver);
-          return typeof value === 'function' ? value.bind(target) : value;
-        },
-      }) as Database;
-      const report = await runGoneLegacyCleanup(db, [{ sourceKey: TEST_SOURCE_KEY, db: flaky, file: 'flaky.db' }], { apply: true, vecLoaded: vec });
-      if (!vec) {
-        expect(report.outcome).toBe('refused'); // no sqlite-vec: apply refuses before any deletion
-        return;
-      }
-      expect(report.applied?.deletedSessions).toBe(1);
-      expect(report.outcome).toBe('incomplete');
-      expect(report.unreadable.length).toBe(1);
-    } finally { store.close(); db.close(); }
-  });
-});
+// audit S-E2 (the gone-legacy operator's complete/incomplete outcome after a store became unreadable) is retired with
+// scripts/session-scope-legacy.ts. Nothing here replaces it: the operator's outcomes and guards have no core equivalent.

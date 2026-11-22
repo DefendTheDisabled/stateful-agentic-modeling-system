@@ -42,12 +42,11 @@ test('CP-stm-081 static: injection CTE (CP-stm-085 A8 bound only), scoring helpe
     .toBe('8ac35f701a71a563ea26fc8c2a8bea29ed426ab1b9b43f7d2da3dc3aed0036b7');
 });
 
-test('CP-stm-083 static: full native/bridge state/file descriptions and input surfaces are pinned without exposing tuning', () => {
+test('CP-stm-083 static: full native state/file descriptions and input surfaces are pinned without exposing tuning', () => {
+  // E1-B: the MCP scaffold's two descriptor pins (sams_search, file_search) were retired with src/plugin/mcp-bridge.ts.
   const input = block('types.ts', /export interface SearchInput \{[\s\S]*?\n\}/);
   const native = text('plugin/tools.ts').split('  tools.sams_search = {')[1].split('    execute:')[0];
-  const bridge = text('plugin/mcp-bridge.ts').split("      name: 'sams_search',")[1].split('      handler:')[0];
   const nativeFile = text('plugin/tools.ts').split('  tools.file_search = {')[1].split('    execute:')[0];
-  const bridgeFile = text('plugin/mcp-bridge.ts').split("      name: 'file_search',")[1].split('      handler:')[0];
   // CP-stm-107 §16.30 adds only the bound Worker's request envelope to this description.
   // Retain the old pin after reversing exactly that one line; all other edits still fail.
   const workerDescription = '    description: deps.fileSearchReader ? `${FILE_SEARCH_DESCRIPTION} max_results must be a whole number from 1 to 200.` : FILE_SEARCH_DESCRIPTION,\n';
@@ -55,7 +54,7 @@ test('CP-stm-083 static: full native/bridge state/file descriptions and input su
   const nativeFileBeforeEnvelope = nativeFile.replace(workerDescription, '    description: FILE_SEARCH_DESCRIPTION,\n');
   // Fix B deliberately replaces the old description-excluding pins with complete descriptor-block pins.
   // Generated after exact SPEC/source warning parity passed; names/types and CTE/helper pins stay fixed.
-  expect([hash(input), hash(native), hash(bridge), hash(nativeFileBeforeEnvelope), hash(bridgeFile)])
+  expect([hash(input), hash(native), hash(nativeFileBeforeEnvelope)])
     // CP-stm-099 re-pin (Partner-Opus 2026-10-24): SearchInput gains `offset` and both sams_search descriptors gain the
     // `offset` argument (CP Appendix A.1/A.2), without a description (prompt-craft A5, G-T1 v2), verified by line diff
     // against d75a812 to be the only change in each surface
@@ -67,15 +66,12 @@ test('CP-stm-083 static: full native/bridge state/file descriptions and input su
       // descriptor args/schemas, SearchInput/file_search and every other preservation pin are unchanged.
       // CP-stm-128 C9 re-pin (stage 5): session 3's clause (SEARCH_LINKS_CLAUSE, ISC 18323) inserted after the ID-lookup
       // sentence of the native description; line diff against c5cb9206 shows that one insertion and nothing else.
-      // Previous pin 0c9a052b.. The bridge pin below moves with the scaffold's one CP-128 change, by the same insertion
-      // and nothing else (line diff against c5cb9206). Previous pin 5deab0a0..
+      // Previous pin 0c9a052b.. (The scaffold's own pin, which moved with it, was retired with src/plugin/mcp-bridge.ts, E1-B.)
       'cd5286b74e191fd7b0d00cd738278b8fdc805629255f609cf5d88d5c0e5613fb',
-      '82b5852a24b9c607868bf0c0b0fb70bcd49269290b56e1ca4ea086a6c2cbf4fd',
-      // CP-stm-111 8.1 re-pin (branch Full, 2026-10-28): both file_search descriptors now take FILE_SEARCH_DESCRIPTION and
-      // the path/heading descriptions from read-output-text.ts (text pinned verbatim in tests/plugin/cp111-adapters.test.ts),
-      // and the bridge enum comes from FILE_CATEGORIES. Previous pins 096052cf.., 5377f42a..
-      '085ed746edcaa6a4747f7ed3d6a11403025c16b14486a3146f470c967ea9874c',
-      '7733c10acb9cc4182630d55d23a7b03520316f322eb6f003cb9a98d5922fbecf']);
+      // CP-stm-111 8.1 re-pin (branch Full, 2026-10-28): the file_search descriptor now takes FILE_SEARCH_DESCRIPTION and
+      // the path/heading descriptions from read-output-text.ts (text pinned verbatim in tests/plugin/cp111-adapters.test.ts).
+      // Previous pin 096052cf..
+      '085ed746edcaa6a4747f7ed3d6a11403025c16b14486a3146f470c967ea9874c']);
   // CP-stm-099: the single home of the read tools' model-visible strings (descriptions' offset/parts text, notes, cues,
   // page and part text, hints). Any wording change there is deliberate and re-pins here.
   // CP-stm-100 C-R4 re-pin: READ_NOTE_CITED_CURRENCY and READ_NOTE_UNVERIFIED_CURRENCY (CP Appendix A.3) added.
@@ -88,7 +84,7 @@ test('CP-stm-083 static: full native/bridge state/file descriptions and input su
   // words, added before READ_HOW_MESSAGES; nothing else changed. Previous pin 874435f6..
   expect(hash(text('plugin/read-output-text.ts'))).toBe('d7436203c11b816e73164c6500053f58efac0578d9a3e807ab0e0588c41adb67');
   for (const setting of ['idLookup', 'kFts', 'kVector', 'kImportance', 'importanceCredit', 'candidateSource', 'typeBoost', 'minListDepth', 'asOf', 'expectedEntryIds', 'SearchTuning', 'forceCoverageUncached', 'family:']) {
-    for (const surface of [input, native, bridge, nativeFile, bridgeFile, text('plugin/config.ts')]) expect(surface.includes(setting)).toBe(false);
+    for (const surface of [input, native, nativeFile, text('plugin/config.ts')]) expect(surface.includes(setting)).toBe(false);
   }
 });
 

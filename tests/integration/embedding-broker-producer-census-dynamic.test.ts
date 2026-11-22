@@ -260,9 +260,8 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     }
 
     // §7.2c: "startup and watcher use background". Each of these is one caller→drain edge, and
-    // each reaches it through a differently-named local alias. CP-stm-086 D12/D7: the startup
-    // batch loop and reconciliation edges became ONE edge — the session-index background run,
-    // which the startup timer and maintenance Task 5 both start through its starter.
+    // each reaches it through a differently-named local alias. The retired v1 session runner
+    // is not an edge here; the dedicated P7 check below pins the native background provider.
     // CP-stm-086 D15: the file watcher and the startup file backfill moved into
     // files/startup.ts; plugin/index.ts hands that module ONE provider (the edge below), and
     // files/startup.ts forwards it class-agnostically (asserted in its own test).
@@ -270,7 +269,6 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     // the embedding recovery runtime, which plugin/index.ts constructs with ONE handle; the runtime
     // forwards it class-agnostically (asserted in its own test below).
     for (const callee of [
-      'createSessionIndexRunner',
       'createEmbeddingRecoveryRuntime',
       'runFileIndexStartup',
     ]) {
@@ -289,7 +287,7 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
     expect(byCallee.get('reconcileMissingSessionMessages') ?? []).toHaveLength(0);
 
     // Anti-vacuity: the edge set is not empty and not silently narrowed.
-    expect(edges.length).toBeGreaterThanOrEqual(5);
+    expect(edges.length).toBeGreaterThanOrEqual(3);
   });
 
   test('files/startup.ts - the watcher and startup file backfill forward the provider they are handed', () => {

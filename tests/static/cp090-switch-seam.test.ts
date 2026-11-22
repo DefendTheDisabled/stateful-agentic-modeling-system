@@ -1,7 +1,8 @@
 /**
  * CP-stm-090 B-S: the rating-carry switch is a compiled constant read only through ratingCarryEnabled(), per call. Its
- * test-only setter is defined in constants.ts and called from no source file; no tool input, bridge schema, config
- * key or package export reaches either.
+ * test-only setter is defined in constants.ts and called from no source file; no tool input, config key or package
+ * export reaches either. (E1-B: the package index `src/index.ts` and the MCP bridge schema this once also named were
+ * retired; the check on the first is now on the root entries the host loads, the second on the native tool source.)
  * CP-stm-102 §7.4: the one warranted second reader is the `carried_unrenewed` curation class inside
  * getMaintenanceCandidates (it returns an empty class without reading when carry is off). Nothing else may read the
  * switch, and the carried life (CARRIED_RATING_LIFE_ACTIVE_DAYS) is a compiled constant with the same privacy.
@@ -20,6 +21,8 @@ function files(dir: string): string[] {
   });
 }
 const sources = files(SRC).map(path => ({ path: path.slice(SRC.length + 1).replaceAll('\\', '/'), text: readFileSync(path, 'utf8') }));
+/** The package's public entries: the root shims the v2 host loads, beside `src`. */
+const entries = ['server.ts', 'tui.ts', 'rpc.ts'].map(name => ({ name, text: readFileSync(join(SRC, '..', name), 'utf8') }));
 const users = (needle: RegExp) => sources.filter(s => needle.test(s.text)).map(s => s.path).sort();
 
 describe('CP-090 rating-carry switch stays private', () => {
@@ -44,10 +47,10 @@ describe('CP-090 rating-carry switch stays private', () => {
     expect(calls.every(index => index > candidates)).toBe(true);
   });
 
-  test('no package export, config key or bridge schema exposes the switch', () => {
-    expect(sources.find(s => s.path === 'index.ts')!.text).not.toMatch(/RATING_CARRY|ratingCarryEnabled|__testOnlySetRatingCarry/);
+  test('no package entry, config key or tool definition exposes the switch', () => {
+    for (const entry of entries) expect(entry.text).not.toMatch(/RATING_CARRY|ratingCarryEnabled|__testOnlySetRatingCarry/);
     expect(sources.find(s => s.path === 'plugin/config.ts')!.text).not.toMatch(/rating_carry|RATING_CARRY/i);
-    expect(sources.find(s => s.path === 'plugin/mcp-bridge.ts')!.text).not.toMatch(/rating_carry|ratingCarry/i);
+    expect(sources.find(s => s.path === 'plugin/tools.ts')!.text).not.toMatch(/rating_carry|ratingCarry/i);
   });
 });
 
@@ -58,10 +61,10 @@ describe('CP-102 C-1 the carried life is one compiled constant with no public su
     expect(users(/\bCARRIED_RATING_LIFE_ACTIVE_DAYS\s*=/)).toEqual(['constants.ts']);
   });
 
-  test('no package export, config key or bridge schema exposes the life', () => {
+  test('no package entry, config key or tool definition exposes the life', () => {
     const exposure = /CARRIED_RATING_LIFE|carried_rating_life|carry_life|carried_life/i;
-    expect(sources.find(s => s.path === 'index.ts')!.text).not.toMatch(exposure);
+    for (const entry of entries) expect(entry.text).not.toMatch(exposure);
     expect(sources.find(s => s.path === 'plugin/config.ts')!.text).not.toMatch(exposure);
-    expect(sources.find(s => s.path === 'plugin/mcp-bridge.ts')!.text).not.toMatch(exposure);
+    expect(sources.find(s => s.path === 'plugin/tools.ts')!.text).not.toMatch(exposure);
   });
 });

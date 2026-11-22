@@ -34,7 +34,7 @@ import { ensureIndexTables, SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION } from '
 import { initializeProjectDatabase, runMigrations } from '../../src/core/migrations.js';
 import { loadExtensions } from '../../src/core/database.js';
 import { performBackup, getDefaultBackupConfig } from '../../src/lifecycle/backup.js';
-import { SESSION_INDEX_LAST_RUN_KEY, SESSION_INDEX_LAST_FULL_RUN_KEY } from '../../src/session/session-index-run.js';
+import { SESSION_INDEX_LAST_RUN_KEY, SESSION_INDEX_LAST_FULL_RUN_KEY } from '../../src/session/session-index-contract.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { createOpenCodeTestDb, ensureSessionFTS, PROJECT_DIRS, TEST_SOURCE_KEY, testOwnership } from './session-test-helpers.js';
 
@@ -401,71 +401,6 @@ describe('CP-stm-094 E3.5 - migration 16, catalog reconstruction and unique-data
   });
 });
 
-// ─── E3.2 operator script ──────────────────────────────────────
-
-describe('CP-stm-094 E3.2 - scripts/session-scope-legacy.ts', () => {
-  let dir: string;
-  let samsPath: string;
-  let storePath: string;
-
-  beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'cp094-legacy-'));
-    samsPath = join(dir, 'sams.db');
-    storePath = join(dir, 'opencode.db');
-    const sams = new Database(samsPath);
-    sams.exec('PRAGMA journal_mode = WAL');
-    expect(initializeProjectDatabase(sams).migrationResult.success).toBe(true);
-    for (const [i, id] of ['ses_present', 'ses_gone'].entries()) {
-      sams.prepare(`INSERT INTO session_message_embeddings (session_id, message_index, chunk_index, role, content_hash, embedding_status)
-                    VALUES (?, 0, 0, 'user', ?, 'pending')`).run(id, `h${i}`);
-    }
-    sams.close();
-    const host = new Database(storePath);
-    host.exec("CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT NOT NULL DEFAULT '', time_created INTEGER)");
-    host.exec("INSERT INTO session (id) VALUES ('ses_present')");
-    host.close();
-  });
-  afterEach(() => {
-    try { rmSync(dir, { recursive: true, force: true }); } catch { /* supervisor cleanup */ }
-  });
-
-  const run = (...args: string[]) => {
-    const r = Bun.spawnSync([process.execPath, join(import.meta.dir, '..', '..', 'scripts', 'session-scope-legacy.ts'), ...args], { stdout: 'pipe', stderr: 'pipe' });
-    return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
-  };
-
-  test('report-only binds the store set, plans the gone session and writes nothing; --apply removes it; report again is empty', () => {
-    const fileHash = () => readFileSync(samsPath).toString('base64');
-    const before = fileHash();
-    const report = run('--database', samsPath, '--store', storePath);
-    expect(report.code).toBe(0);
-    const parsed = JSON.parse(report.out);
-    expect(parsed.mode).toBe('report');
-    expect(parsed.stores).toEqual([{ file: storePath, source_key: directoryKey(storePath) }]);
-    expect(parsed.planned).toEqual({ sessions: 1, rows: 1, listed: ['ses_gone'] });
-    expect(fileHash()).toBe(before);
-
-    const applied = run('--database', samsPath, '--store', storePath, '--apply');
-    const result = JSON.parse(applied.out || '{}');
-    if (result.sqlite_vec) {
-      expect(applied.code).toBe(0);
-      expect(result.outcome).toBe('complete');
-      expect(result.applied).toEqual(expect.objectContaining({ deletedSessions: 1, deletedRows: 1, keptChanged: 0 }));
-      const again = JSON.parse(run('--database', samsPath, '--store', storePath).out);
-      expect(again.planned.sessions).toBe(0);
-    } else {
-      expect([applied.code, result.outcome]).toEqual([1, 'refused']); // no sqlite-vec: refuses to strand vectors
-    }
-  });
-
-  test('refusals: no store, relative paths, a database without the catalog', () => {
-    expect(run('--database', samsPath).code).toBe(1);
-    expect(run('--database', 'sams.db', '--store', storePath).err).toContain('absolute');
-    const sams = new Database(samsPath);
-    sams.exec('DROP TABLE session_index_directories');
-    sams.close();
-    const r = run('--database', samsPath, '--store', storePath);
-    expect(r.code).toBe(1);
-    expect(JSON.parse(r.out).reason).toContain('ownership catalog is missing');
-  });
-});
+// The E3.2 operator script (scripts/session-scope-legacy.ts) and its CLI tests are retired with E1-B. The describe above
+// tests the plan/apply functions themselves. The script's own guards (no --store, relative paths, missing catalog,
+// missing sqlite-vec) and its report/apply outcomes are NOT covered by any test here.

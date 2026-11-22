@@ -4,7 +4,6 @@ import { Database } from 'bun:sqlite';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { sessionList, sessionRead, sessionSearch, sessionSearchWithProject, sessionInfo } from '../../src/session/session-access.js';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { createOpenCodeTestDb, seedOpenCodeData, SESSION_IDS, PROJECT_PATHS, certifyTestSessions } from './session-test-helpers.js';
 import { fixture, tools, ctx, meta, UUID, OTHER, federationFixture, provider } from '../fixtures/cp084.js';
 import { resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
@@ -53,7 +52,7 @@ test('[CHANGE T-E3] named missing file and corrupt target raise errors instead o
     }
   } finally {fed.close();}
 });
-test('[CHANGE T-E3] all-project missing/corrupt failures survive JSON, zero-hit notice, stale and semantic annotations and MCP', async()=>{
+test('[CHANGE T-E3] all-project missing/corrupt failures survive JSON, zero-hit notice, stale and semantic annotations', async()=>{
   const fed=federationFixture(); const remote=fed.project('other',OTHER);remote.db.close();
   fed.fed.run('UPDATE projects SET db_relative=? WHERE id=?',['missing.db',OTHER]);
   const corrupt=join(fed.root,'corrupt.db');writeFileSync(corrupt,'not SQLite');
@@ -65,8 +64,6 @@ test('[CHANGE T-E3] all-project missing/corrupt failures survive JSON, zero-hit 
     const response=JSON.parse(await tools(db,extras).session_search.execute({query:'unique_widget',session_id:SESSION_IDS.S1,project:'all'},ctx));
     expect(response).toHaveProperty('data');expect(response.data).toHaveProperty('partial_failures');
     expect(response.data.results).toEqual([]);expect(response.data.partial_failures.map((row:any)=>row.project)).toEqual(expected);expect(response.data.semantic_unavailable.reason).toBe('broker_composition_refused');expect(response.stale_session_pipeline).toBe(true);
-    const mcp=createMCPTools({db,readDb:db,sessionDb,projectPath:'C:/cp084-fixture',embeddingProvider:null,federationDb:fed.fed,sessionPipeline:extras.sessionPipeline as any}).find(tool=>tool.name==='session_search')!;
-    const scaffold:any=await mcp.handler({query:'unique_widget',project:'all'});expect(scaffold.data.partial_failures.map((row:any)=>row.project)).toEqual(expected);expect(scaffold.stale_session_pipeline).toBe(true);
   } finally {fed.close();}
 });
 test('[CHANGE T-E3] no-federation all-project payload explicitly reports the unsearched scope',async()=>{

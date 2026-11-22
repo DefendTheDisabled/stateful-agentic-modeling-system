@@ -1,10 +1,6 @@
 /**
- * CP-061 Partition D — deployed-shape compaction backend selection.
- *
- * The production compaction template cannot import the SAMS source tree after
- * installation. These tests copy that exact template to a disposable deployed
- * path, append test-only exports there, and exercise both the resolver and the
- * real plugin hook against temporary project/SQLite fixtures.
+ * CP-061 Partition D lifecycle and sidecar predicates, exercised on the native
+ * resolver and native hook instead of the retired deployed template.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
@@ -19,21 +15,14 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import {
-  clearAllSamsRuntimeReadiness,
-  clearSamsRuntimeReadiness,
-  publishSamsRuntimeReadiness,
-} from '../../src/plugin/runtime-readiness.js';
-
-const TEMPLATE = join(import.meta.dir, '..', '..', 'src', 'templates', 'plugin', 'acf-compaction.ts');
+import type { SessionCompaction } from '@sams/opencode-v2';
+import { Activation } from '../../src/host/v2/activation.js';
+import { registerCompaction, selectCompactionPrompt } from '../../src/host/v2/compaction.js';
+import * as prompts from '../../src/host/v2/compaction-prompts.js';
+import { fakeHost } from '../host/v2/fake-host.js';
 
 type Backend = 'sams' | 'legacy' | 'diagnostic' | 'neutral';
-type TemplateModule = {
-  ACFCompactionPlugin: (input: any) => Promise<Record<string, (...args: any[]) => any>>;
-  __testResolveCompactionBackend: (directory?: string, worktree?: string) => Backend;
-  __testShouldApplyACFCompactionHook: (directory?: string, worktree?: string) => boolean;
-};
+const ready = new Set<string>();
 
 let testRoot = '';
 
@@ -73,7 +62,7 @@ function writeClosedWalLifecycleDb(root: string, status: string): string {
     db.close();
   `;
   const result = Bun.spawnSync({
-    cmd: [process.execPath, '-e', script],
+    cmd: [process.execPath, '--no-env-file', '-e', script],
     stdout: 'pipe',
     stderr: 'pipe',
   });
@@ -85,83 +74,61 @@ function writeClosedWalLifecycleDb(root: string, status: string): string {
   return dbPath;
 }
 
-async function loadTemplate(): Promise<TemplateModule> {
-  const deployedDir = makeDir(`deployed-${Math.random().toString(36).slice(2)}`);
-  const deployedPath = join(deployedDir, 'acf-compaction.ts');
-  const source = readFileSync(TEMPLATE, 'utf8');
-  writeFileSync(
-    deployedPath,
-    `${source}\nexport {\n  resolveCompactionBackend as __testResolveCompactionBackend,\n  shouldApplyACFCompactionHook as __testShouldApplyACFCompactionHook,\n};\n`,
-    'utf8',
-  );
-  return await import(`${pathToFileURL(deployedPath).href}?test=${Date.now()}-${Math.random()}`) as TemplateModule;
+const select = (root: string) => selectCompactionPrompt(root, '/', 'build', path => ready.has(path));
+const promptBackends = new Map<string, Backend>([
+  [prompts.SAMS_ACF_COMPACTION_PROMPT, 'sams'], [prompts.STANDARD_ACF_COMPACTION_PROMPT, 'legacy'],
+  [prompts.DIAGNOSTIC_ACF_COMPACTION_PROMPT, 'diagnostic'], [prompts.NEUTRAL_ACF_COMPACTION_PROMPT, 'neutral'],
+]);
+function backend(root: string): Backend | undefined {
+  const prompt = select(root);
+  return prompt === undefined ? undefined : promptBackends.get(prompt);
 }
 
-function fakeClient(agent = 'build') {
-  return {
-    app: { log: async () => ({}) },
-    session: {
-      messages: async () => ({
-        data: [{ info: { role: 'user', agent }, parts: [] }],
-      }),
-    },
-  };
-}
-
-async function compactPrompt(
-  mod: TemplateModule,
-  root: string,
-  agent = 'build',
-  initialPrompt = 'OPEN_CODE_DEFAULT',
-): Promise<string> {
-  const hooks = await mod.ACFCompactionPlugin({
-    directory: root,
-    worktree: '/',
-    client: fakeClient(agent),
-  });
-  const output = { context: [] as string[], prompt: initialPrompt };
-  await hooks['experimental.session.compacting']({ sessionID: `ses-${Math.random()}` }, output);
-  return output.prompt;
+async function compactPrompt(root: string, agent = 'build'): Promise<string> {
+  const host = fakeHost(root), activation = new Activation(root);
+  activation.ready = ready.has(root);
+  const request: SessionCompaction = { sessionID: 'ses_compaction_backend', agent,
+    model: { providerID: 'fixture', id: 'fake' }, system: [], messages: [], tail: [], options: {}, tools: {},
+    summary: { kind: 'initial', instruction: 'OPEN_CODE_DEFAULT', accept: { lines: ['## Objective'] } } };
+  try {
+    await registerCompaction(host, activation);
+    await host.dispatch('compaction', request);
+    return request.summary!.instruction;
+  } finally { await activation.cleanup(); }
 }
 
 beforeEach(() => {
   testRoot = join(tmpdir(), `sams-compaction-backend-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   mkdirSync(testRoot, { recursive: true });
-  clearAllSamsRuntimeReadiness();
+  ready.clear();
 });
 
 afterEach(() => {
-  clearAllSamsRuntimeReadiness();
-  // Bun keeps dynamically imported TypeScript modules open on Windows until
-  // process exit. Cleanup is best-effort; every fixture remains under OS temp.
+  ready.clear();
   try {
     if (testRoot && existsSync(testRoot)) rmSync(testRoot, { recursive: true, force: true });
-  } catch { /* imported temp module may still be locked */ }
+  } catch { /* the supervisor still owns this disposable root */ }
 });
 
-describe('deployed compaction backend resolver', () => {
+describe('native compaction backend resolver', () => {
   test('positive control: exact adopted + same-root readiness selects SAMS-aware continuation', async () => {
-    const mod = await loadTemplate();
     const root = makeDir('adopted-ready');
     writeLifecycleDb(root, 'adopted');
-    publishSamsRuntimeReadiness(root);
+    ready.add(root);
 
-    expect(mod.__testShouldApplyACFCompactionHook(root, '/')).toBe(true);
-    expect(mod.__testResolveCompactionBackend(root, '/')).toBe('sams');
-    expect(await compactPrompt(mod, root)).toContain('SAMS will automatically re-inject project state');
+    expect(backend(root)).toBe('sams');
+    expect(await compactPrompt(root)).toContain('SAMS will automatically re-inject project state');
   });
 
   test('DB existence and exact adopted without readiness never select SAMS', async () => {
-    const mod = await loadTemplate();
     const root = makeDir('adopted-not-ready');
     writeLifecycleDb(root, 'adopted');
 
-    expect(mod.__testResolveCompactionBackend(root, '/')).toBe('neutral');
-    expect(await compactPrompt(mod, root)).toContain('Do not create markdown state files');
+    expect(backend(root)).toBe('neutral');
+    expect(await compactPrompt(root)).toContain('Do not create markdown state files');
   });
 
   test('all non-exact lifecycle values fail closed even when a readiness marker remains', async () => {
-    const mod = await loadTemplate();
     const statuses: Array<string | null> = [
       'not_started', 'in_progress', 'opted_out', 'verified',
       '"adopted"', "'adopted'", ' adopted ', 'unknown', '', null,
@@ -170,110 +137,103 @@ describe('deployed compaction backend resolver', () => {
     for (const [i, status] of statuses.entries()) {
       const root = makeDir(`negative-${i}`);
       writeLifecycleDb(root, status);
-      publishSamsRuntimeReadiness(root);
-      expect(mod.__testResolveCompactionBackend(root, '/')).toBe('neutral');
+      ready.add(root);
+      expect(backend(root)).toBe('neutral');
     }
   });
 
   test('readiness is root-isolated and clear immediately removes selection evidence', async () => {
-    const mod = await loadTemplate();
     const rootA = makeDir('root-a');
     const rootB = makeDir('root-b');
     writeLifecycleDb(rootA, 'adopted');
     writeLifecycleDb(rootB, 'adopted');
-    publishSamsRuntimeReadiness(rootA);
+    ready.add(rootA);
 
-    expect(mod.__testResolveCompactionBackend(rootA, '/')).toBe('sams');
-    expect(mod.__testResolveCompactionBackend(rootB, '/')).toBe('neutral');
-    clearSamsRuntimeReadiness(rootA);
-    expect(mod.__testResolveCompactionBackend(rootA, '/')).toBe('neutral');
+    expect(backend(rootA)).toBe('sams');
+    expect(backend(rootB)).toBe('neutral');
+    ready.delete(rootA);
+    expect(backend(rootA)).toBe('neutral');
   });
 
   test('legacy files route through state-manager markdown_legacy continuation only while non-adopted', async () => {
-    const mod = await loadTemplate();
     const legacy = makeDir('legacy');
     writeLifecycleDb(legacy, 'in_progress');
     writeFileSync(join(legacy, 'project-state.md'), '# Legacy state\n');
 
-    expect(mod.__testResolveCompactionBackend(legacy, '/')).toBe('legacy');
-    const prompt = await compactPrompt(mod, legacy);
+    expect(backend(legacy)).toBe('legacy');
+    const prompt = await compactPrompt(legacy);
     expect(prompt).toContain('state-manager');
     expect(prompt).toContain('markdown_legacy');
 
     const adoptedFrozen = makeDir('adopted-frozen-markdown');
     writeLifecycleDb(adoptedFrozen, 'adopted');
     writeFileSync(join(adoptedFrozen, 'project-state.md'), '# Frozen legacy state\n');
-    expect(mod.__testResolveCompactionBackend(adoptedFrozen, '/')).toBe('neutral');
+    expect(backend(adoptedFrozen)).toBe('neutral');
   });
 
   test('missing, malformed, and unreadable DBs choose legacy only from explicit legacy-file presence', async () => {
-    const mod = await loadTemplate();
-
     const noDbLegacy = makeDir('no-db-legacy');
     writeFileSync(join(noDbLegacy, 'project-state.md'), '# Legacy\n');
-    expect(mod.__testResolveCompactionBackend(noDbLegacy, '/')).toBe('legacy');
+    expect(backend(noDbLegacy)).toBe('legacy');
 
     const badDbLegacy = makeDir('bad-db-legacy');
     mkdirSync(join(badDbLegacy, '.state'), { recursive: true });
     writeFileSync(join(badDbLegacy, '.state', 'sams.db'), 'not sqlite');
     writeFileSync(join(badDbLegacy, 'working-model.md'), '# Legacy working model\n');
-    expect(mod.__testResolveCompactionBackend(badDbLegacy, '/')).toBe('diagnostic');
-    const diagnostic = await compactPrompt(mod, badDbLegacy);
+    expect(backend(badDbLegacy)).toBe('diagnostic');
+    const diagnostic = await compactPrompt(badDbLegacy);
     expect(diagnostic).toContain('diagnose lifecycle authority');
     expect(diagnostic).toContain('markdown_emergency');
 
     const missingStatusLegacy = makeDir('missing-status-legacy');
     writeLifecycleDb(missingStatusLegacy, null);
     writeFileSync(join(missingStatusLegacy, 'project-state.md'), '# Frozen or legacy evidence\n');
-    expect(mod.__testResolveCompactionBackend(missingStatusLegacy, '/')).toBe('diagnostic');
+    expect(backend(missingStatusLegacy)).toBe('diagnostic');
 
     for (const [name, status] of [['quoted-status', '"adopted"'], ['opted-out', 'opted_out']] as const) {
       const ambiguous = makeDir(name);
       writeLifecycleDb(ambiguous, status);
       writeFileSync(join(ambiguous, 'agent-state.md'), '# Legacy evidence\n');
-      expect(mod.__testResolveCompactionBackend(ambiguous, '/')).toBe('diagnostic');
+      expect(backend(ambiguous)).toBe('diagnostic');
     }
 
     const onboarding = makeDir('onboarding-no-legacy');
     writeFileSync(join(onboarding, 'sams.json'), '{"hook_enabled":false}\n');
-    expect(mod.__testResolveCompactionBackend(onboarding, '/')).toBe('neutral');
-    expect(await compactPrompt(mod, onboarding)).toContain('Do not create markdown state files');
+    expect(backend(onboarding)).toBe('neutral');
+    expect(await compactPrompt(onboarding)).toContain('Do not create markdown state files');
   });
 
   test('state_source compatibility metadata never selects SAMS', async () => {
-    const mod = await loadTemplate();
     const root = makeDir('state-source-only');
     const dbPath = writeLifecycleDb(root, 'not_started');
     const db = new Database(dbPath);
     db.prepare('INSERT INTO project_meta (key, value) VALUES (?, ?)').run('state_source', 'sams');
     db.close();
-    publishSamsRuntimeReadiness(root);
+    ready.add(root);
 
-    expect(mod.__testResolveCompactionBackend(root, '/')).toBe('neutral');
+    expect(backend(root)).toBe('neutral');
   });
 
   test('read-only/query-only lifecycle probe creates no DB, WAL, SHM, or journal sidecar', async () => {
-    const mod = await loadTemplate();
     const root = makeDir('sidecar-proof');
     writeClosedWalLifecycleDb(root, 'adopted');
     // Model a closed WAL-mode database whose checkpoint sidecars have been
     // cleaned up.  The resolver must inspect the main database without
     // recreating either sidecar.
-    publishSamsRuntimeReadiness(root);
+    ready.add(root);
     const stateDir = join(root, '.state');
     const beforeBytes = readFileSync(join(stateDir, 'sams.db'));
     const before = readdirSync(stateDir).sort();
 
     expect(beforeBytes[18]).toBe(2);
     expect(beforeBytes[19]).toBe(2);
-    expect(mod.__testResolveCompactionBackend(root, '/')).toBe('sams');
+    expect(backend(root)).toBe('sams');
     expect(readdirSync(stateDir).sort()).toEqual(before);
     expect(readFileSync(join(stateDir, 'sams.db'))).toEqual(beforeBytes);
     expect(before).toEqual(['sams.db']);
   });
 
   test('live WAL status is observed through existing sidecars without creating new files', async () => {
-    const mod = await loadTemplate();
     const root = makeDir('live-wal-proof');
     const stateDir = join(root, '.state');
     mkdirSync(stateDir, { recursive: true });
@@ -283,12 +243,12 @@ describe('deployed compaction backend resolver', () => {
       writer.exec('PRAGMA journal_mode = WAL');
       writer.exec('CREATE TABLE project_meta (key TEXT PRIMARY KEY, value TEXT)');
       writer.prepare('INSERT INTO project_meta (key, value) VALUES (?, ?)').run('migration_status', 'adopted');
-      publishSamsRuntimeReadiness(root);
+      ready.add(root);
       const before = readdirSync(stateDir).sort();
       expect(before).toContain('sams.db-wal');
       expect(before).toContain('sams.db-shm');
 
-      expect(mod.__testResolveCompactionBackend(root, '/')).toBe('sams');
+      expect(backend(root)).toBe('sams');
       expect(readdirSync(stateDir).sort()).toEqual(before);
     } finally {
       writer.close();
@@ -296,46 +256,42 @@ describe('deployed compaction backend resolver', () => {
   });
 
   test('rollback journal and incomplete WAL topology fail closed without creating files', async () => {
-    const mod = await loadTemplate();
-
     const journalRoot = makeDir('rollback-journal-proof');
     const journalDb = writeClosedWalLifecycleDb(journalRoot, 'adopted');
     writeFileSync(`${journalDb}-journal`, 'pending rollback transaction');
-    publishSamsRuntimeReadiness(journalRoot);
+    ready.add(journalRoot);
     const journalStateDir = join(journalRoot, '.state');
     const journalBefore = readdirSync(journalStateDir).sort();
-    expect(mod.__testResolveCompactionBackend(journalRoot, '/')).toBe('neutral');
+    expect(backend(journalRoot)).toBe('neutral');
     writeFileSync(join(journalRoot, 'project-state.md'), '# Frozen evidence\n');
-    expect(mod.__testResolveCompactionBackend(journalRoot, '/')).toBe('diagnostic');
+    expect(backend(journalRoot)).toBe('diagnostic');
     expect(readdirSync(journalStateDir).sort()).toEqual(journalBefore);
 
     const walOnlyRoot = makeDir('wal-without-shm-proof');
     const walOnlyDb = writeClosedWalLifecycleDb(walOnlyRoot, 'adopted');
     writeFileSync(`${walOnlyDb}-wal`, 'incomplete WAL topology');
     writeFileSync(join(walOnlyRoot, 'agent-state.md'), '# Legacy evidence\n');
-    publishSamsRuntimeReadiness(walOnlyRoot);
+    ready.add(walOnlyRoot);
     const walOnlyStateDir = join(walOnlyRoot, '.state');
     const walOnlyBefore = readdirSync(walOnlyStateDir).sort();
-    expect(mod.__testResolveCompactionBackend(walOnlyRoot, '/')).toBe('diagnostic');
+    expect(backend(walOnlyRoot)).toBe('diagnostic');
     expect(readdirSync(walOnlyStateDir).sort()).toEqual(walOnlyBefore);
     expect(existsSync(`${walOnlyDb}-shm`)).toBe(false);
   });
 
   test('broader applicability gate preserves default OpenCode prompt outside ACF/SAMS scope', async () => {
-    const mod = await loadTemplate();
     const root = makeDir('ordinary-project');
 
-    expect(mod.__testShouldApplyACFCompactionHook(root, '/')).toBe(false);
-    expect(await compactPrompt(mod, root)).toBe('OPEN_CODE_DEFAULT');
+    expect(select(root)).toBeUndefined();
+    expect(await compactPrompt(root)).toBe('OPEN_CODE_DEFAULT');
   });
 
   test('Associate-Fresh remains unanchored regardless of adopted/readiness state', async () => {
-    const mod = await loadTemplate();
     const root = makeDir('fresh-agent');
     writeLifecycleDb(root, 'adopted');
-    publishSamsRuntimeReadiness(root);
+    ready.add(root);
 
-    const prompt = await compactPrompt(mod, root, 'associate-fresh');
+    const prompt = await compactPrompt(root, 'associate-fresh');
     expect(prompt).toContain('FRESH-PERSPECTIVE');
     expect(prompt).not.toContain('SAMS will automatically re-inject project state');
   });

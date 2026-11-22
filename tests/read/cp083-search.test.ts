@@ -12,7 +12,6 @@ import { hybridSearch, searchStateProject, type SearchTrace } from '../../src/re
 import { executeFileSearch, executeFileSearchAsync } from '../../src/files/search.js';
 import { searchFileProject } from '../../src/files/search-snapshot.js';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS, writeEffectiveConfigSnapshot } from '../../src/plugin/config.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
@@ -99,20 +98,17 @@ const scopes: Array<[string, SearchInput, string[], string | undefined, unknown[
   ['all',{cross_project:true},['home-display',A,B],'all'], ['unresolved',{project_ids:['missing']},[],'named'],
   ['unresolved-group',{project_group:'DTD'},[],'named'],
 ];
-describe('shared precedence through state and both file entry points/native/bridge surfaces', () => {
+describe('shared precedence through state and both file entry points/native surfaces', () => {
   for (const [label, selection, expected, mode, ignored] of scopes) test(label, async () => {
     const stateOut = await direct({query:'quasar',max_results:20,...selection});
     const tools = createOpenCodeTools({db:home,readDb:home,embeddingProvider:null,vecAvailable:false,sessionManager:new SessionManager(),federationDb:fed,projectPath:homeRoot,sessionDb:null,resolvedConfig:CONFIG_DEFAULTS});
-    const bridges = createMCPTools({db:home,readDb:home,embeddingProvider:null,vecAvailable:false,federationDb:fed,projectPath:homeRoot,resolvedConfig:CONFIG_DEFAULTS});
     const args = {query:'quasar',max_results:20,...selection};
     const ctx = {sessionID:'scope-session',messageID:'scope-message',agent:'build',directory:root,worktree:root,abort:new AbortController().signal,metadata:()=>{},ask:async()=>{}};
     const outputs = [stateOut,
       executeFileSearch(home,args as FileSearchParams,null,homeContext(),fed),
       await executeFileSearchAsync(home,args as FileSearchParams,null,homeContext(),fed),
       JSON.parse(await tools.file_search.execute(args as never,ctx as never)),
-      await bridges.find(tool=>tool.name==='file_search')!.handler(args),
-      JSON.parse(await tools.sams_search.execute(args as never,ctx as never)),
-      await bridges.find(tool=>tool.name==='sams_search')!.handler(args)] as Array<any>;
+      JSON.parse(await tools.sams_search.execute(args as never,ctx as never))] as Array<any>;
     for (const out of outputs) {
       expect([...new Set(out.results.map((row:any)=>row.project_id))].sort()).toEqual([...expected].sort());
       if (mode === undefined) expect(out).not.toHaveProperty('sources');
@@ -509,26 +505,19 @@ test('sources root uses supplied home path and registry target paths, never proc
     expect(out.sources!.searched.map(source=>[source.project_id,source.root])).toEqual([['home-display',homeRoot],[A,aRoot],[B,bRoot]]);
     const unknown=await run(home,{query:'quasar',project_ids:[H]},null,{project_id:'home-display',project_uuid:H},fed);expect(unknown.sources!.searched[0]).not.toHaveProperty('root');
   }
-  const bridge=createMCPTools({db:home,readDb:home,embeddingProvider:null,federationDb:fed});
-  const out:any=await bridge.find(tool=>tool.name==='file_search')!.handler({query:'quasar',project_ids:[H]});expect(out.sources.searched[0]).not.toHaveProperty('root');
 });
 
-test('the native file_search and a bridge configured with a project path publish that known home root, beside the registry roots', async () => {
-  // The direct APIs are pinned above. Here the two wrappers must pass the root they were configured with into those APIs.
+test('the native file_search publishes that known home root, beside the registry roots', async () => {
+  // The direct APIs are pinned above. Here the wrapper must pass the root it was configured with into those APIs. (The MCP
+  // scaffold's arms, including its no-project-path contrast, were retired with src/plugin/mcp-bridge.ts in E1-B; the unknown-home-root
+  // omission is pinned on the direct APIs above.)
   const tools=createOpenCodeTools({db:home,readDb:home,embeddingProvider:null,sessionManager:new SessionManager(),federationDb:fed,projectPath:homeRoot,sessionDb:null,resolvedConfig:CONFIG_DEFAULTS});
-  const bridges=createMCPTools({db:home,readDb:home,embeddingProvider:null,vecAvailable:false,federationDb:fed,projectPath:homeRoot,resolvedConfig:CONFIG_DEFAULTS});
   const ctx={sessionID:'root-session',messageID:'root-message',agent:'build',directory:root,worktree:root,abort:new AbortController().signal,metadata:()=>{},ask:async()=>{}};
   const roots=(out:any)=>out.sources.searched.map((source:any)=>[source.project_id,source.root]);
-  const bridge=bridges.find(tool=>tool.name==='file_search')!;
   const nativeAll=JSON.parse(await tools.file_search.execute({query:'quasar',cross_project:true} as never,ctx as never));
-  const bridgedAll:any=await bridge.handler({query:'quasar',cross_project:true});
   const nativeHome=JSON.parse(await tools.file_search.execute({query:'quasar',project_ids:[H]} as never,ctx as never));
-  const bridgedHome:any=await bridge.handler({query:'quasar',project_ids:[H]});
-  for (const out of [nativeAll,bridgedAll]) expect(roots(out)).toEqual([['home-display',homeRoot],[A,aRoot],[B,bRoot]]);
-  for (const out of [nativeHome,bridgedHome]) expect(roots(out)).toEqual([['home-display',homeRoot]]);
-  // Contrast: with no project path configured the bridge publishes no home root (it is never inferred from the working directory).
-  const bare:any=await createMCPTools({db:home,readDb:home,embeddingProvider:null,federationDb:fed}).find(tool=>tool.name==='file_search')!.handler({query:'quasar',project_ids:[H]});
-  expect(bare.sources.searched[0]).not.toHaveProperty('root');
+  expect(roots(nativeAll)).toEqual([['home-display',homeRoot],[A,aRoot],[B,bRoot]]);
+  expect(roots(nativeHome)).toEqual([['home-display',homeRoot]]);
 });
 
 test('old/missing targets never migrate/create/cache; readonly lease refuses writes and source bytes remain unchanged', async () => {

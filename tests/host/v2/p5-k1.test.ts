@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { SessionCompaction, SessionCompactionSummary } from '@sams/opencode-v2';
@@ -16,7 +17,6 @@ import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-const source = () => readFileSync(join(import.meta.dir, '../../../src/templates/plugin/acf-compaction.ts'), 'utf8').replaceAll('\r\n', '\n');
 function fixture(status?: string, legacy = false) {
   const root = createIsolatedTestDir('cp107-p5-k1');
   if (status !== undefined) {
@@ -34,14 +34,17 @@ function event(kind: SessionCompactionSummary['kind'] = 'initial'): SessionCompa
     summary: { kind, instruction: 'native', accept: { lines: ['## Objective'] }, nudge: 'native nudge' } };
 }
 
-test('K1 drift: every copied prompt equals the v1 shipping template literal, not stale prompt Markdown', () => {
-  const names = [...source().matchAll(/\bconst ([A-Z_]+_COMPACTION_PROMPT) = `/g)].map(match => match[1]);
-  expect(Object.keys(prompts).sort()).toEqual(names.sort());
-  for (const [name, text] of Object.entries(prompts)) {
-    const match = source().match(new RegExp('const ' + name + ' = `([\\s\\S]*?)`;'));
-    expect(match, name).not.toBeNull(); expect(text, name).toBe(match![1]);
-  }
-  // Calibrates extraction: changing a different constant cannot masquerade as this prompt.
+test('K1 drift: the five native prompt values equal the reviewed 3226f8c8 byte pins', () => {
+  // Freeze the runtime strings independently of the source under test; changing one
+  // prompt or swapping two must not satisfy its predecessor's pin.
+  expect(Object.fromEntries(Object.entries(prompts).map(([name, text]) =>
+    [name, createHash('sha256').update(text).digest('hex')]))).toEqual({
+    DIAGNOSTIC_ACF_COMPACTION_PROMPT: '6e7ca9fccb7a426dc1a6227bed5c69870c8445341133c18dc3c0ba76d12be094',
+    FRESH_PERSPECTIVE_COMPACTION_PROMPT: '94b3c716377ccba74bc6f011a2f0fae9aad0967f154923903e06234f76609e4d',
+    NEUTRAL_ACF_COMPACTION_PROMPT: 'e96783c5a50aaa9b0ceac3da4b79191790bfa744eea75b47beb3df9d076278af',
+    SAMS_ACF_COMPACTION_PROMPT: '0b517be794e55e51f4fa06908196b9eed128359f9c01ab0eb907573ed9e6c105',
+    STANDARD_ACF_COMPACTION_PROMPT: 'ad3647a7152906fb32cc93de877910072765510d5216c6c9c27a33271549b86c',
+  });
   expect(prompts.SAMS_ACF_COMPACTION_PROMPT).not.toBe(prompts.STANDARD_ACF_COMPACTION_PROMPT);
 });
 
@@ -154,9 +157,8 @@ test('P5-T5 server wiring: real setup registers both shaping and the K1 policy',
   expect(request.summary).toEqual({ kind: 'initial', instruction: prompts.SAMS_ACF_COMPACTION_PROMPT, accept: 'text' });
 });
 
-test('K1 consumed blocks: no summary parser or automatic state-forwarding is added to the v1-only mechanism', () => {
-  expect(source()).not.toMatch(/\.match\([^\n]*(?:PROJECT_STATE_UPDATE|AGENT_STATE_UPDATE)/);
-  expect(source()).toContain('// PHASE 2 REMOVED');
+test('K1 consumed blocks: no summary parser or automatic state-forwarding enters the native hook', () => {
   const v2 = readFileSync(join(import.meta.dir, '../../../src/host/v2/compaction.ts'), 'utf8');
-  expect(v2).not.toContain('PROJECT_STATE_UPDATE'); expect(v2).not.toContain('synthetic(');
+  expect(v2).not.toContain('PROJECT_STATE_UPDATE'); expect(v2).not.toContain('AGENT_STATE_UPDATE');
+  expect(v2).not.toContain('synthetic(');
 });

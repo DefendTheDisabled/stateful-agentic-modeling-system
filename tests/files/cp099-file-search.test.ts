@@ -100,8 +100,6 @@ describe('CP-099 Part E — through the native and bridge tools (G-E1)', () => {
     expect(huge).toMatchObject({ shown: 'location', line_start: 500, line_end: 540 });
     expect(huge.full_text).toContain('near lines 500-540');
     expect(out.results.filter((r: any) => r.shown === 'location')).toHaveLength(1);
-    const bridged = await w.bridge().find(t => t.name === 'file_search')!.handler({ query: 'osprey', max_results: 10 }) as any;
-    expect(bridged.results.map((r: any) => [r.file_path, r.shown ?? 'whole'])).toEqual(out.results.map((r: any) => [r.file_path, r.shown ?? 'whole']));
     // Negative control: the unpresented page under the host rule loses the rows after the cut.
     const lines = formatSearchOutputText({ ...out, results: out.results.map((r: any) => (r.shown === 'location' ? { ...r, chunk_content: 'x'.repeat(2_100_000) } : r)) }).split('\n');
     expect(hostKeeps(lines.join('\n'))).toBeLessThan(bytes(lines.join('\n')));

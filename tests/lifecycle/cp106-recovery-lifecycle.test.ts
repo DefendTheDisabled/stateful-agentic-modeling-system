@@ -5,7 +5,7 @@ import { FileWatcher } from '../../src/files/watcher.js';
 import { createOwnerToken, releaseSingleFlightOwner, tryAcquireSingleFlight } from '../../src/core/single-flight-registry.js';
 import { resetEmbeddingHealthForTests } from '../../src/core/embedding-health.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
-import type { SessionIndexRunner } from '../../src/session/session-index-run.js';
+import type { SessionIndexRunner } from '../../src/session/session-index-contract.js';
 import { recoveryContract } from '../fixtures/cp106-recovery-contract.js';
 
 if (recoveryContract()) {

@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 
@@ -15,7 +15,7 @@ const paths = {
   fallback: 'src/templates/skills/fallback-state-update/SKILL.md',
   schema: 'src/templates/skills/sams-schema/SKILL.md',
   migration: 'src/templates/skills/state-migration/SKILL.md',
-  compaction: 'src/templates/plugin/acf-compaction.ts',
+  compaction: 'src/host/v2/compaction-prompts.ts',
   pluginSystemInstructions: 'src/plugin/system-instructions.ts',
   traceability: 'tests/fixtures/cp061-traceability.json',
   replacementContract: 'tests/fixtures/cp061-state-manager-replacement-contract.json',
@@ -23,6 +23,14 @@ const paths = {
 } as const;
 
 describe('CP-061 canonical state-management transition contract', () => {
+  test('shipped source does not reintroduce retired SAMS/ICM boundaries', () => {
+    const retired = /<sams:retrieved>|\bdo_not_extract\b|protected from all ICM|do not target with ICM tools|ICM-protected|\bICM(?:'s)?[- ]consolidat(?:ion|es?|ed|ing)\b/i;
+    expect(retired.test('ICM-protected <sams:retrieved>')).toBe(true);
+    expect(retired.test('SAMS sends state as message text.')).toBe(false);
+    // This is a shipped-source tripwire, not a scan of archived or deployed DTD tiers.
+    expect(readdirSync(resolve(ROOT, 'src'), { recursive: true }).filter(path => /\.(?:md|ts)$/.test(path)
+      && retired.test(read(`src/${path}`)))).toEqual([]);
+  });
   test('directors decide while state-manager executes and alone writes markdown', () => {
     const manager = read(paths.manager);
     expect(manager).toContain('Directors decide what understanding should be persisted');

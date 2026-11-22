@@ -8,25 +8,34 @@
  * code waited the connection's 5 s busy timeout on the thread - and, since the holder's own
  * release is a timer on that same thread, the full 5 s.
  *
+ * E1-B: the retired v1 runner's batch-slice and summary-write arms are gone. The batch slice's busy contract is tested
+ * on the shared function (`indexSessionBatchSync`, `shortBusyWait`); the actual v2 indexer's back-off under a held
+ * lock is the last describe of this file.
+ *
  * Author: Partner-Opus 2026-10-14 (CP-stm-086 audit S2).
  */
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   processSessionBatch,
+  indexSessionBatchSync,
   indexSessionPart,
   drainPendingSessionEmbeddings,
   embedPendingChunks,
   readSessionBatchCursor,
   createRealtimeIndexGate,
 } from '../../src/session/session-embeddings.js';
-import { createSessionIndexRunner, SESSION_INDEX_LAST_RUN_KEY, type SessionIndexRunSummary } from '../../src/session/session-index-run.js';
 import { createBusyBackoff, createSliceController } from '../../src/session/background-slice.js';
-import { createOwnerToken } from '../../src/core/single-flight-registry.js';
+import { Activation } from '../../src/host/v2/activation.js';
+import { createSessionIndexer, indexProgress } from '../../src/host/v2/session-index.js';
+import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
+import type { SAMSPluginState } from '../../src/plugin/index.js';
+import { migratedDb } from '../fixtures/cp108-families.js';
+import { v2Database, seedSession as seedHostSession, seedMessage as seedHostMessage } from '../host/v2/fixtures/v2-db.js';
 import { claimBackupMarker } from '../../src/lifecycle/backup.js';
 import { applySchema, applyVecSchema } from '../../src/core/schema.js';
 import { applyConnectionPragmas, loadExtensions } from '../../src/core/database.js';
@@ -180,48 +189,25 @@ describe('CP-stm-086 audit S2 - writes defer on a busy write lock instead of blo
   }, 30_000);
 
   const indexed = () => samsDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM session_message_embeddings').get()!.c;
-  const lastRun = () => {
-    const row = samsDb.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get(SESSION_INDEX_LAST_RUN_KEY);
-    return row ? JSON.parse(row.value) as SessionIndexRunSummary : null;
-  };
-  const runner = (owner: string, extra: Partial<Parameters<typeof createSessionIndexRunner>[0]> = {}) => createSessionIndexRunner({
-    samsDb, sessionDb, dbPath: path, ownership: testOwnership(), vecAvailable: false,
-    embeddingProvider: null, owner: createOwnerToken(owner), signal: new AbortController().signal, ...extra,
-  });
 
-  test('the run backs off while another connection holds the lock, then completes; no slice blocks', async () => {
+  test('a batch slice defers on a busy write lock instead of blocking the thread, writes nothing, and loses nothing once the lock frees', async () => {
     holder.exec('BEGIN IMMEDIATE');
-    setTimeout(() => holder.exec('COMMIT'), 600);
-    const r = runner('busy-a');
-    const maxGap = await measureTickGaps(async () => {
-      expect(r.start('startup')).toBe('background_started');
-      await r.whenIdle();
-    });
-    expect(maxGap).toBeLessThan(GAP_BOUND_MS);
-    expect(indexed()).toBe(total);
-    const summary = lastRun()!;
-    expect(summary.outcome).toBe('complete');
-    expect(summary.busy.deferrals).toBeGreaterThan(0);
-  }, 30_000);
-
-  test('past its back-off the run ends deferred_busy without blocking; the next run loses nothing', async () => {
-    holder.exec('BEGIN IMMEDIATE');
-    const r = runner('busy-b', { busyBackoff: { maxTotalMs: 300 } });
     const before = readSessionBatchCursor(samsDb);
     const maxGap = await measureTickGaps(async () => {
-      r.start('startup');
-      await r.whenIdle();
+      const t0 = performance.now();
+      const slice = indexSessionBatchSync({ sessionDb, samsDb, embeddingProvider: null, ownership: testOwnership(), batchSize: total, shortBusyWait: true });
+      expect(slice.busy).toBe(true);
+      expect(slice.consumed).toBe(0);
+      expect(performance.now() - t0).toBeLessThan(GAP_BOUND_MS);
     });
     expect(maxGap).toBeLessThan(GAP_BOUND_MS);
     expect(indexed()).toBe(0);
     expect(readSessionBatchCursor(samsDb)).toEqual(before);
     holder.exec('COMMIT');
-    // The summary could not be written while the lock was held; the next run writes its own.
-    const again = runner('busy-b2');
-    again.start('maintenance');
-    await again.whenIdle();
+    const done = indexSessionBatchSync({ sessionDb, samsDb, embeddingProvider: null, ownership: testOwnership(), batchSize: total, shortBusyWait: true });
+    expect(done.busy).toBe(false);
+    expect(done.consumed).toBe(total);
     expect(indexed()).toBe(total);
-    expect(lastRun()!.outcome).toBe('complete');
   }, 30_000);
 
   test('a real-time write returns at once on a busy lock and is retried after it frees', async () => {
@@ -375,4 +361,55 @@ describe('CP-stm-086 audit S2 - writes defer on a busy write lock instead of blo
     expect(inProgress()).toBe(0);
     expect(next.embedded).toBe(EMBEDDING_MAX_BATCH_SIZE);
   }, 60_000);
+});
+
+// ─── The actual v2 indexer (E1-B: replaces the retired runner's back-off arms) ───
+
+describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 audit S2 - the actual v2 indexer takes the write lock without blocking the thread', () => {
+  test('the v2 indexer backs off while another connection holds the write lock, then completes; no slice blocks', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'cp086-busy-native-'));
+    writeFileSync(join(root, 'OWNER.md'), 'Owner: Assistant-Sonnet (E1-B session-index test rebinding)\nSynthetic native busy-lock fixture; test-owned cleanup after termination.\n');
+    const dbPath = join(root, 'sams.db');
+    const db = migratedDb(dbPath);
+    ensureSessionFTS(db);
+    for (const [key, value] of [['project_name', 'cp086-busy-native'], ['project_uuid', 'cp086-busy-native'], ['backup_change_counter', '0']]) {
+      db.query('INSERT OR REPLACE INTO project_meta(key,value) VALUES (?,?)').run(key, value);
+    }
+    const holder = new Database(dbPath);
+    holder.exec('PRAGMA busy_timeout = 0');
+    const host = v2Database(join(root, 'host.db'));
+    host.exec(`CREATE TABLE event_sequence(aggregate_id TEXT PRIMARY KEY,seq INTEGER);
+      CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT);
+      CREATE TABLE _acf_message_update(id TEXT PRIMARY KEY,session_id TEXT,seq INTEGER);
+      CREATE TABLE _acf_session_history(session_id TEXT PRIMARY KEY,generation TEXT,removed_seq INTEGER);`);
+    let hostTotal = 0;
+    for (let s = 0; s < 4; s++) {
+      seedHostSession(host, `ses_busy_${s}`);
+      for (let m = 1; m <= 6; m++) { seedHostMessage(host, `ses_busy_${s}`, m, 'user', { text: `busy fixture ${s} ${m}` }); hostTotal++; }
+    }
+    const activation = new Activation(root);
+    const state = {
+      db, readDb: db, dbPath, projectPath: 'C:/repository/sub-a', vecAvailable: true, embeddingProvider: null,
+      backgroundEmbeddingProvider: null, resolvedConfig: CONFIG_DEFAULTS, federation: { current: { state: 'disabled' } },
+      federationDb: null, federationReadDb: null,
+    } as unknown as SAMSPluginState;
+    const runner = createSessionIndexer(state, activation, () => host);
+    try {
+      holder.exec('BEGIN IMMEDIATE');
+      setTimeout(() => holder.exec('COMMIT'), 600);
+      const maxGap = await measureTickGaps(async () => {
+        expect(runner.start('startup')).toBe('background_started');
+        await runner.whenIdle();
+      });
+      expect(maxGap).toBeLessThan(GAP_BOUND_MS);
+      expect(indexProgress(db)).toMatchObject({ state: 'reconciled' });
+      expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM session_message_embeddings').get()!.c).toBe(hostTotal);
+    } finally {
+      try { if (holder.inTransaction) holder.exec('ROLLBACK'); } catch { /* ignore */ }
+      holder.close();
+      await activation.cleanup();
+      host.close();
+      db.close();
+    }
+  }, 30_000);
 });

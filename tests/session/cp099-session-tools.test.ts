@@ -1,12 +1,12 @@
 /**
- * CP-stm-099 Parts C and D through the real native and bridge tools: `session_read` in byte parts (G-C1-G-C3) and
- * `session_search` pages with matched excerpts, paging and the object shape (G-D1 (i), G-D2).
+ * CP-stm-099 Parts C and D through the real native tools: `session_read` in byte parts (G-C1-G-C3) and
+ * `session_search` pages with matched excerpts, paging and the object shape (G-D1 (i), G-D2). (The MCP scaffold's
+ * session_search arm was retired with src/plugin/mcp-bridge.ts, E1-B.)
  * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24T00:56-05:00
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS, type SamsConfig } from '../../src/plugin/config.js';
 import { formatLinedArray } from '../../src/plugin/search-output.js';
@@ -33,13 +33,6 @@ function tools(config: Partial<SamsConfig> = {}, extra: Record<string, unknown> 
   return createOpenCodeTools({
     db, readDb: db, embeddingProvider: null, sessionManager: new SessionManager(), federationDb: null,
     projectPath: PROJECT_PATHS.MAIN, sessionDb: openCodeDb, resolvedConfig: { ...CONFIG_DEFAULTS, ...config }, ...extra,
-  } as any);
-}
-
-function bridge(config: Partial<SamsConfig> = {}) {
-  return createMCPTools({
-    db, readDb: db, embeddingProvider: null, federationDb: null, projectId: 'test-project', projectPath: PROJECT_PATHS.MAIN,
-    sessionDb: openCodeDb, resolvedConfig: { ...CONFIG_DEFAULTS, ...config },
   } as any);
 }
 
@@ -313,12 +306,11 @@ describe('CP-stm-099 Part D: session_search excerpts, pages and shape', () => {
     expect(JSON.parse(lines[0].replace(/,$/, '') + '}').page).toBe('results 1-3, best first; more may exist: next page: offset=3');
   });
 
-  test('bridge: offset is advertised and the answer is the same object, returned as an object', async () => {
-    const def = bridge().find(d => d.name === 'session_search')!;
-    expect((def.inputSchema as any).properties.offset).toEqual({ type: 'integer', default: 0 });
-    const out = await def.handler({ query: 'marmoset', session_id: 'ses_d_page', limit: 10, offset: 10 } as any) as any;
-    const native = (await search({ query: 'marmoset', session_id: 'ses_d_page', limit: 10, offset: 10 })).value;
-    expect(out).toEqual(native);
+  test('native schema: session_search advertises offset and session_read advertises role with its exact text', () => {
+    // First pinned on the MCP scaffold's schema (retired with src/plugin/mcp-bridge.ts, E1-B); the native tool declares the same.
+    const t = tools();
+    expect('offset' in (t.session_search.args as any)).toBe(true);
+    expect((t.session_read.args as any).role.description).toBe('Restrict the source-message window to one stored role. Offset counts role-matched source rows before part filtering; filtered result positions are not session_search message_index.');
   });
 
   vectorTest('vector arm: a meaning-only match keeps the stored preview; a vector chunk without the words loses to the FTS chunk with them', async () => {

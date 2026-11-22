@@ -7,7 +7,6 @@ import { z } from 'zod';
 import { executeSamsSQL, executeMaintenanceSQL } from '../../src/read/tools.js';
 import { getMaintenanceCandidates } from '../../src/lifecycle/maintenance.js';
 import { SystemInstructionHandler } from '../../src/plugin/system-instructions.js';
-import { applyWriteToolRestrictions } from '../../src/plugin/config-hook.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { canonicalizeMigrationManifestV1 } from '../../src/write/migration-source.js';
 import { openFederationReadonly, openRegisteredReadDb, resolveRegisteredReadProject } from '../../src/core/federation.js';
@@ -59,6 +58,8 @@ async function status(extras: Record<string,any>={},projects?:string[]) {
 }
 test('[CHANGE T-C1] status counts physical vector holes, maintenance/cursors/failures and is entirely read-only', async () => {
   const id=seed(db,1,{embedding_status:'complete'}); seed(db,2,{embedding_status:'complete'}); vectorFor(db,id); seed(db,3,{embedding_status:'failed'});
+  seed(db,4,{embedding_status:'complete',invalid_at:'2026-01-01'});
+  seed(db,5,{embedding_status:'complete',type:'context_consolidated'});
   meta(db,'session_counter','100'); meta(db,'last_maintenance_session_index','50');
   meta(db,'last_maintenance_result',JSON.stringify({tasks_run:['task'],tasks_skipped:['session_indexing_backfill'],budget_exceeded:true,duration_ms:201}));
   meta(db,'session_embedding_cursor','cursor'); meta(db,'session_reconciliation_cursor','reconcile');
@@ -168,11 +169,9 @@ test('[CHANGE T-C1] named projects isolate missing/ambiguous/inactive/identity f
     expect(snapshot(a.db)).toBe(remoteBefore);
   } finally {readFed.close();a.db.close();b.db.close();fed.close();}
 });
-test('[CHANGE T-C1] sams_status is registered and effective for a non-manager; sams_sql remains denied', async () => {
-  const cfg:any={permission:{'*':'allow'},agent:{associate:{},'state-manager':{}}}; applyWriteToolRestrictions(cfg);
+test('[CHANGE T-C1] sams_status is registered and effective for a non-manager', async () => {
+  // Effective native visibility (including hidden sams_sql) is covered by P2-T4.
   const registered=tools(db); expect(registered.sams_status).toBeDefined();
-  const permissions={...cfg.permission,...cfg.agent.associate.permission};
-  expect(permissions.sams_status??permissions['*']).toBe('allow'); expect(permissions.sams_sql).toBe('deny');
   expect(JSON.parse(await registered.sams_status.execute({}, {...ctx,agent:'associate'})).projects).toHaveLength(1);
 });
 
@@ -356,6 +355,8 @@ test('[CHANGE T-F4] full pending counts exceed 50 while status lists ten and the
   expect(candidates.awaiting_summary.count).toBe(61); expect(candidates.awaiting_summary.items).toHaveLength(10);
   const text=new SystemInstructionHandler(db,CONFIG_DEFAULTS).getInstructions('state-manager',true,'pending-fixture')!;
   expect((text.match(/\| 11111111-1111-4111-8111-111111111111:/g)??[])).toHaveLength(50);
+  expect(text).not.toContain(`| ${UUID}:80 |`);
+  expect(text).not.toContain(`| ${UUID}:81 |`);
   expect(text).toContain("Otherwise write its summary as your Summaries instructions describe, and set it with `sams_update`'s `compact_summary` parameter.");
   expect(snapshot(db)).toBe(before);
 });

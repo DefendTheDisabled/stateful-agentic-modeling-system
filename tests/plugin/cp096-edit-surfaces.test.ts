@@ -1,13 +1,14 @@
 /**
- * CP-stm-096 §8 T21–T23: the native tool and MCP-bridge surfaces for content_edits — unknown-parameter hints,
- * CONTENT_EDIT serialization (native) versus thrown errors (bridge, direct core), and schema parity.
+ * CP-stm-096 §8 T21–T23: the native tool surface for content_edits — unknown-parameter hints, CONTENT_EDIT
+ * serialization (native) versus thrown errors (direct core), and the native schema. The MCP bridge's arms were retired
+ * with src/plugin/mcp-bridge.ts (E1-B); the bridge handlers called core directly, so their thrown-error checks are kept
+ * below against core, and the schema parity the bridge was held to is stated against the native schema.
  * [CHANGE] tests fail on d75a812; [PRESERVE] tests pass on both.
  * Author: Partner-Opus (ses_ea4f2702bffeA9mLKPz6r5Gh3r) 2026-10-20T16:35-05:00
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import * as nativeTools from '../../src/plugin/tools.js';
 import { updateEntry, supersedeEntry } from '../../src/write/tools.js';
 import type { EmbeddingProvider } from '../../src/types.js';
@@ -22,8 +23,6 @@ function project() {
   const id = seed(db, 1, { content: BASE });
   return { db, id };
 }
-const bridge = (db: Database) => createMCPTools({ db, readDb: db, embeddingProvider: null });
-const bridgeTool = (db: Database, name: string) => bridge(db).find(t => t.name === name)!;
 async function thrown(p: Promise<unknown>): Promise<any> {
   try { await p; } catch (e) { return e; }
   throw new Error('expected a throw');
@@ -84,14 +83,15 @@ describe('CP-stm-096 T22 CONTENT_EDIT serialization and propagation', () => {
     }
     expect(snapshot(db)).toBe(before);
   });
-  test('[CHANGE T22 negative] through the bridge handler or core directly, a ContentEditError is thrown', async () => {
+  test('[CHANGE T22 negative] through core directly, a ContentEditError is thrown', async () => {
     const { db, id } = project();
     const { ContentEditError } = await import('../../src/errors.js');
-    const viaBridge = await thrown(bridgeTool(db, 'sams_update').handler({ entry_id: id, version: 1, content_edits: [{ op: 'replace', old_text: 'Beta two.', new_text: 'x' }] }));
-    expect(viaBridge).toBeInstanceOf(ContentEditError);
-    expect(viaBridge.problem).toBe('ambiguous');
-    const viaBridgeSup = await thrown(bridgeTool(db, 'sams_supersede').handler({ entry_id: id, version: 1, content_edits: [{ op: 'bogus' }], reason: 'r' }));
-    expect(viaBridgeSup).toBeInstanceOf(ContentEditError);
+    // The two arguments the bridge handlers were called with, now given to the writers they called.
+    const viaCoreAmbiguous = await thrown(updateEntry(db, { entry_id: id, version: 1, content_edits: [{ op: 'replace', old_text: 'Beta two.', new_text: 'x' }] } as any, null));
+    expect(viaCoreAmbiguous).toBeInstanceOf(ContentEditError);
+    expect(viaCoreAmbiguous.problem).toBe('ambiguous');
+    const viaCoreBogus = await thrown(supersedeEntry(db, { entry_id: id, version: 1, content_edits: [{ op: 'bogus' }], reason: 'r' } as any, null));
+    expect(viaCoreBogus).toBeInstanceOf(ContentEditError);
     const viaCore = await thrown(updateEntry(db, { entry_id: id, version: 1, content_edits: [] } as any, null));
     expect(viaCore).toBeInstanceOf(ContentEditError);
     expect(viaCore.message).toBe('CONTENT_EDIT: content_edits must be a non-empty list of edits.');
@@ -114,11 +114,12 @@ describe('CP-stm-096 T22 CONTENT_EDIT serialization and propagation', () => {
   });
 });
 
-describe('CP-stm-096 T23 bridge and native schema parity', () => {
-  test('[CHANGE T23] the bridge publishes content_edits, supersede version and the relaxed required list, with the native strings', () => {
+describe('CP-stm-096 T23 native schema', () => {
+  test('[CHANGE T23] the native schema publishes content_edits, supersede version and the relaxed required list, with the exact strings', () => {
     const { db } = project();
-    const update = bridgeTool(db, 'sams_update').inputSchema as any;
-    const supersede = bridgeTool(db, 'sams_supersede').inputSchema as any;
+    const t = tools(db);
+    const update = z.toJSONSchema(z.object(t.sams_update.args)) as any;
+    const supersede = z.toJSONSchema(z.object(t.sams_supersede.args)) as any;
     expect(update.properties.content.description).toBe(nativeTools.CONTENT_DESCRIPTION);
     expect(update.properties.content_edits.description).toBe(nativeTools.UPDATE_CONTENT_EDITS_DESCRIPTION);
     expect(supersede.properties.new_content.description).toBe(nativeTools.NEW_CONTENT_DESCRIPTION);
@@ -126,36 +127,25 @@ describe('CP-stm-096 T23 bridge and native schema parity', () => {
     expect(supersede.properties.version).toEqual({ type: 'number', description: nativeTools.SUPERSEDE_VERSION_DESCRIPTION });
     expect(supersede.required).toEqual(['entry_id', 'reason']);
     expect(update.required).toEqual(['entry_id', 'version']);
-    // The item schema equals the native Zod item's JSON Schema in meaning: same properties, types, enum,
-    // descriptions and required list. Zod's own additionalProperties:false is the host lowering's; the bridge
-    // omits the keyword (JSON Schema's default permits extra keys, which core names).
-    const t = tools(db);
-    for (const [bridgeSchema, nativeArg, description] of [
-      [update.properties.content_edits, (t.sams_update.args as any).content_edits, nativeTools.UPDATE_CONTENT_EDITS_DESCRIPTION],
-      [supersede.properties.content_edits, (t.sams_supersede.args as any).content_edits, nativeTools.SUPERSEDE_CONTENT_EDITS_DESCRIPTION],
-    ] as const) {
-      const native = z.toJSONSchema(nativeArg) as any;
-      expect(native.description).toBe(description);
-      expect(bridgeSchema.type).toBe('array');
-      const { additionalProperties, ...nativeItem } = native.items;
+    // The content-edit item as the host lowers the native Zod item: its five properties with types, enum and descriptions,
+    // and the required op. Zod's own additionalProperties:false is the host lowering's. This literal is the item the retired
+    // scaffold's copy was held equal to (the copy omitted that keyword; JSON Schema's default permits extra keys, which core names).
+    for (const schema of [update.properties.content_edits, supersede.properties.content_edits]) {
+      expect(schema.type).toBe('array');
+      const { additionalProperties, ...item } = schema.items;
       expect(additionalProperties).toBe(false);
-      expect('additionalProperties' in bridgeSchema.items).toBe(false);
-      expect(bridgeSchema.items).toEqual(nativeItem);
+      expect(item).toEqual({ type: 'object', required: ['op'], properties: {
+        op: { type: 'string', enum: ['replace', 'insert_after', 'insert_before', 'append'], description: nativeTools.EDIT_OP_DESCRIPTION },
+        old_text: { type: 'string', description: nativeTools.EDIT_OLD_TEXT_DESCRIPTION },
+        new_text: { type: 'string', description: nativeTools.EDIT_NEW_TEXT_DESCRIPTION },
+        anchor: { type: 'string', description: nativeTools.EDIT_ANCHOR_DESCRIPTION },
+        text: { type: 'string', description: nativeTools.EDIT_TEXT_DESCRIPTION },
+      } });
     }
     expect((t.sams_supersede.args as any).version.description).toBe(nativeTools.SUPERSEDE_VERSION_DESCRIPTION);
     expect((t.sams_update.args as any).content.description).toBe(nativeTools.CONTENT_DESCRIPTION);
     expect((t.sams_supersede.args as any).new_content.description).toBe(nativeTools.NEW_CONTENT_DESCRIPTION);
     expect((t.sams_supersede.args as any).new_content.isOptional()).toBe(true);
-  });
-  test('[CHANGE T23 negative] a bridge call with both forms is refused by core VALIDATION', async () => {
-    const { db, id } = project();
-    const up = await thrown(bridgeTool(db, 'sams_update').handler({ entry_id: id, version: 1, content: 'x', content_edits: [{ op: 'append', text: 'y' }] }));
-    expect(up.name).toBe('ValidationError');
-    expect(up.field).toBe('content_edits');
-    const sup = await thrown(bridgeTool(db, 'sams_supersede').handler({ entry_id: id, version: 1, new_content: 'x', content_edits: [{ op: 'append', text: 'y' }], reason: 'r' }));
-    expect(sup.name).toBe('ValidationError');
-    expect(sup.field).toBe('content_edits');
-    expect(body(db, id).version).toBe(1);
   });
   test('[CHANGE T23] the exact §5.6 strings', () => {
     expect(nativeTools.CONTENT_DESCRIPTION).toBe("The entry's complete new text. To change only part of it, give content_edits instead.");
@@ -170,9 +160,9 @@ describe('CP-stm-096 T23 bridge and native schema parity', () => {
     expect(nativeTools.EDIT_ANCHOR_DESCRIPTION).toBe('insert_after, insert_before: exact text occurring exactly once; text goes immediately after or before it, and it stays');
     expect(nativeTools.EDIT_TEXT_DESCRIPTION).toBe('insert_after, insert_before: the text to add. append: the text to add at the end as a new paragraph; SAMS adds line breaks until a blank line separates it');
   });
-  test('[PRESERVE T23] the native supersede still declares new_content and the bridge still declares update version required', () => {
+  test('[PRESERVE T23] the native supersede still declares new_content and the native update still requires version', () => {
     const { db } = project();
     expect((tools(db).sams_supersede.args as any).new_content).toBeDefined();
-    expect((bridgeTool(db, 'sams_update').inputSchema as any).required).toContain('version');
+    expect((tools(db).sams_update.args as any).version.isOptional()).toBe(false);
   });
 });

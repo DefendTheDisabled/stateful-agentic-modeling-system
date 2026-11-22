@@ -3,6 +3,11 @@
  * (D12 steps 2, 5, 6; D6 slicing), maintenance awaiting nothing (D7), and the tie-safe batch
  * cursor (Fresh recheck N4).
  *
+ * E1-B: the v1 session-index runner is retired. What it composed stays tested on the shared functions (batch core,
+ * pending drain, orphan cleanup); its start / single-flight / disposal / maintenance arms are re-tested on the ACTUAL
+ * v2 indexer in the last describe of this file. Retired without replacement (named in the ledger): the tick-gap
+ * duty-cycle run, the v1 start guards, the per-page fetch count and the runner's step selection.
+ *
  * Author: Partner-Opus 2026-10-14 (CP-stm-086 §7.2, §7.3 items 10, 11, 16, 17).
  */
 
@@ -15,11 +20,11 @@ import {
   embedPendingChunks,
   drainPendingSessionEmbeddings,
   cleanupOrphanedSessionIndexSliced,
+  fetchSessionBatchPage,
   indexSessionPart,
   SESSION_EMBEDDING_CURSOR_KEY,
   SESSION_EMBEDDING_CURSOR_ID_KEY,
 } from '../../src/session/session-embeddings.js';
-import { createSessionIndexRunner, SESSION_INDEX_LAST_RUN_KEY, type SessionIndexRunSummary } from '../../src/session/session-index-run.js';
 import { createBusyBackoff, createSliceController } from '../../src/session/background-slice.js';
 import {
   createOwnerToken,
@@ -34,6 +39,15 @@ import { EMBEDDING_DIMENSIONS, EMBEDDING_MODEL_ID } from '../../src/constants.js
 import { gpuAttributedBatch, unitTestVector, plantLegacyProvenance, provenanceCount, TEST_VECTOR_ATTRIBUTION } from '../fixtures/cp106-vectors.js';
 import type { EmbeddingProvider, ReportedEmbeddings } from '../../src/types.js';
 import { createOpenCodeTestDb, seedOpenCodeData, ensureSessionFTS, PROJECT_IDS, PROJECT_DIRS, SESSION_IDS, testOwnership, TEST_SOURCE_KEY } from './session-test-helpers.js';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { Activation } from '../../src/host/v2/activation.js';
+import { createSessionIndexer, indexProgress } from '../../src/host/v2/session-index.js';
+import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
+import type { SAMSPluginState } from '../../src/plugin/index.js';
+import { migratedDb } from '../fixtures/cp108-families.js';
+import { v2Database, seedSession as seedHostSession, seedMessage as seedHostMessage } from '../host/v2/fixtures/v2-db.js';
 
 const VEC_AVAILABLE = (() => {
   const probe = createTestDb();
@@ -99,11 +113,6 @@ function indexedMessageCount(samsDb: Database, sessionId?: string): number {
   return sessionId
     ? samsDb.query<{ c: number }, [string]>('SELECT COUNT(DISTINCT message_index) AS c FROM session_message_embeddings WHERE session_id = ?').get(sessionId)!.c
     : samsDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM session_message_embeddings').get()!.c;
-}
-
-function lastRun(samsDb: Database): SessionIndexRunSummary | null {
-  const row = samsDb.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get(SESSION_INDEX_LAST_RUN_KEY);
-  return row ? JSON.parse(row.value) as SessionIndexRunSummary : null;
 }
 
 let dbCounter = 0;
@@ -416,145 +425,6 @@ describe('CP-stm-086 GPT recheck A6 — no position map survives a yield', () =>
   });
 });
 
-// ─── D12/D6 background run ────────────────────────────────────
-
-function seedLargeSession(sessionDb: Database, sessions: number, perSession: number): number {
-  sessionDb.prepare('INSERT INTO project (id, worktree) VALUES (?, ?)').run(PROJECT_IDS.MAIN, '/p');
-  let n = 0;
-  sessionDb.exec('BEGIN');
-  for (let s = 0; s < sessions; s++) {
-    const sid = `ses_large_${s}`;
-    insertSession(sessionDb, sid);
-    for (let m = 0; m < perSession; m++) {
-      insertTextMessage(sessionDb, sid, `msg_${s}_${String(m).padStart(5, '0')}`, m % 2 ? 'assistant' : 'user', 10_000 + s * 100_000 + m * 10,
-        `Large fixture message ${s}/${m}. `.repeat(12));
-      n++;
-    }
-  }
-  sessionDb.exec('COMMIT');
-  return n;
-}
-
-/** Longest gap between ticks of a 5 ms interval timer while `work` runs. */
-async function measureTickGaps(work: () => Promise<unknown>): Promise<{ maxGapMs: number; ticks: number }> {
-  let last = performance.now();
-  let maxGapMs = 0;
-  let ticks = 0;
-  const timer = setInterval(() => {
-    const now = performance.now();
-    maxGapMs = Math.max(maxGapMs, now - last);
-    last = now;
-    ticks++;
-  }, 5);
-  try {
-    await work();
-  } finally {
-    clearInterval(timer);
-  }
-  maxGapMs = Math.max(maxGapMs, performance.now() - last);
-  return { maxGapMs, ticks };
-}
-
-describe('CP-stm-086 D12/D6 — the background run is sliced and keeps the thread responsive', () => {
-  let sessionDb: Database;
-  let samsDb: Database;
-  let total: number;
-
-  beforeEach(() => {
-    sessionDb = createOpenCodeTestDb();
-    sessionDb.exec(`
-      CREATE INDEX message_session_time_created_id_idx ON message(session_id, time_created, id);
-      CREATE INDEX part_message_id_id_idx ON part(message_id, id);
-      CREATE INDEX part_session_idx ON part(session_id);`);
-    total = seedLargeSession(sessionDb, 6, 400);
-    samsDb = createTestDb().db;
-    seedProjectMeta(samsDb);
-    ensureSessionFTS(samsDb);
-  });
-  afterEach(() => {
-    sessionDb.close();
-    cleanupDb(samsDb);
-  });
-
-  test('CALIBRATION — the tick-gap instrument sees a synchronous block of known length', async () => {
-    // CP-stm-086 B4: the former subject, the retired reconciliation's whole-history scan, is gone, and
-    // stage A made an unsliced batch pass over this fixture too fast (~80 ms) to serve as a known block.
-    // The instrument is calibrated on a 250 ms synchronous block instead: it must report it.
-    const { maxGapMs } = await measureTickGaps(async () => {
-      const until = performance.now() + 250;
-      while (performance.now() < until) { /* hold the thread */ }
-    });
-    expect(maxGapMs).toBeGreaterThan(150);
-  });
-
-  test('a large catch-up keeps an interval timer ticking; slices rest at least as long as they work', async () => {
-    const runner = createSessionIndexRunner({
-      samsDb, sessionDb, dbPath: uniqueDbPath(), ownership: testOwnership(), vecAvailable: false,
-      embeddingProvider: null, owner: createOwnerToken('tick'), signal: new AbortController().signal,
-    });
-    const { maxGapMs, ticks } = await measureTickGaps(async () => {
-      expect(runner.start('startup')).toBe('background_started');
-      await runner.whenIdle();
-    });
-    expect(indexedMessageCount(samsDb)).toBe(total);
-    const summary = lastRun(samsDb)!;
-    expect(summary.outcome).toBe('complete');
-    expect(summary.batch.consumed).toBe(total);
-    expect(summary.batch.slices).toBeGreaterThan(1);
-    // Audit S1: one fetch per page (512), plus the final empty fetch.
-    expect(summary.batch.fetches).toBeLessThanOrEqual(Math.ceil(total / 512) + 1);
-    // Responsiveness: no gap near the calibrated block above; bounded by ~a slice.
-    expect(maxGapMs).toBeLessThan(100);
-    expect(ticks).toBeGreaterThan(10);
-    // Duty cycle: rest ≥ work (timer granularity allowance).
-    expect(summary.slices.rest_ms).toBeGreaterThanOrEqual(summary.slices.work_ms * 0.9);
-    expect(summary.slices.longest_ms).toBeLessThan(100);
-  });
-
-  test('two runners on one database (two instances in one process) run once', async () => {
-    const dbPath = uniqueDbPath();
-    const a = createSessionIndexRunner({ samsDb, sessionDb, dbPath, ownership: testOwnership(), vecAvailable: false, embeddingProvider: null, owner: createOwnerToken('A'), signal: new AbortController().signal });
-    const b = createSessionIndexRunner({ samsDb, sessionDb, dbPath, ownership: testOwnership(), vecAvailable: false, embeddingProvider: null, owner: createOwnerToken('B'), signal: new AbortController().signal });
-    expect(a.start('startup')).toBe('background_started');
-    expect(b.start('startup')).toBe('background_running');
-    expect(a.start('maintenance')).toBe('background_running');
-    await a.whenIdle();
-    expect(b.start('maintenance')).toBe('background_started');
-    await b.whenIdle();
-    expect(indexedMessageCount(samsDb)).toBe(total);
-  });
-
-  test('owner disposal mid-run: quiet stop, nothing open, entry released, the survivor restarts at its next trigger', async () => {
-    const dbPath = uniqueDbPath();
-    const ownerA = createOwnerToken('A');
-    const abortA = new AbortController();
-    const a = createSessionIndexRunner({ samsDb, sessionDb, dbPath, ownership: testOwnership(), vecAvailable: false, embeddingProvider: null, owner: ownerA, signal: abortA.signal });
-    const b = createSessionIndexRunner({ samsDb, sessionDb, dbPath, ownership: testOwnership(), vecAvailable: false, embeddingProvider: null, owner: createOwnerToken('B'), signal: new AbortController().signal });
-    expect(a.start('startup')).toBe('background_started');
-    await sleep(60);
-    // shutdownPlugin order: abort, then release the owner's entries.
-    abortA.abort();
-    releaseSingleFlightOwner(ownerA);
-    expect(samsDb.inTransaction).toBe(false);
-    await a.whenIdle();
-    const partial = indexedMessageCount(samsDb);
-    expect(partial).toBeGreaterThan(0);
-    expect(partial).toBeLessThan(total);
-    expect(lastRun(samsDb)).toBeNull(); // an aborted run records nothing
-    expect(a.start('maintenance')).toBe('skipped_disposed');
-    expect(b.start('maintenance')).toBe('background_started');
-    await b.whenIdle();
-    expect(indexedMessageCount(samsDb)).toBe(total);
-  });
-
-  test('guards: no project id and v2-suspected start nothing', () => {
-    const base = { samsDb, sessionDb, dbPath: uniqueDbPath(), vecAvailable: false, embeddingProvider: null, owner: createOwnerToken('g'), signal: new AbortController().signal };
-    expect(createSessionIndexRunner({ ...base, ownership: null }).start('startup')).toBe('skipped_no_session_scope');
-    expect(createSessionIndexRunner({ ...base, ownership: testOwnership(), sessionPipeline: { status: 'v2-suspected' } }).start('startup')).toBe('skipped_v2_suspected');
-    expect(createSessionIndexRunner({ ...base, sessionDb: null, ownership: testOwnership() }).start('startup')).toBe('skipped_no_session_db');
-  });
-});
-
 // ─── D12 step 5 pending drain ─────────────────────────────────
 
 describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 D12 step 5 — the pending drain', () => {
@@ -584,15 +454,10 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 D12 step 5 — the pending drain', (
   test('drains a backlog with no new messages, over several passes', async () => {
     const backlog = pending();
     expect(backlog).toBeGreaterThan(5);
-    const runner = createSessionIndexRunner({
-      samsDb, sessionDb, dbPath: uniqueDbPath(), ownership: testOwnership(), vecAvailable: true,
-      embeddingProvider: new GatedProvider(), owner: createOwnerToken('drain'), signal: new AbortController().signal,
-    });
-    expect(runner.start('startup')).toBe('background_started');
-    await runner.whenIdle();
-    const summary = lastRun(samsDb)!;
-    expect(summary.batch.fetched).toBe(0);
-    expect(summary.drain).toEqual({ ran: true, passes: 2, embedded: backlog, pending_remaining: 0, write_failed: false, claims_stranded: 0 });
+    // Nothing new to fetch: every message is already indexed, so only the drain has work.
+    expect(fetchSessionBatchPage({ sessionDb, samsDb, ownership: testOwnership(), limit: 512 }).candidates).toHaveLength(0);
+    const result = await drainPendingSessionEmbeddings({ samsDb, embeddingProvider: new GatedProvider(), slicer: createSliceController() });
+    expect(result).toMatchObject({ passes: 2, embedded: backlog, pendingRemaining: 0, writeFailed: false, claimsStranded: 0 });
     expect(pending()).toBe(0);
   });
 
@@ -685,158 +550,10 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 D12 step 5 — the pending drain', (
   });
 });
 
-// ─── D7 maintenance awaits nothing session-related ─────────────
-
-describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 D7 — maintenance returns while the background embedder is held', () => {
-  let sessionDb: Database;
-  let samsDb: Database;
-
-  beforeEach(() => {
-    sessionDb = createOpenCodeTestDb();
-    seedOpenCodeData(sessionDb, { includeSystemMessage: false });
-    samsDb = createTestDb().db;
-    seedProjectMeta(samsDb);
-    ensureSessionFTS(samsDb);
-  });
-  afterEach(() => {
-    sessionDb.close();
-    cleanupDb(samsDb);
-  });
-
-  test('Task 5 starts the run and returns; Tasks 6-9 run; the held embed (>3 s) never blocks it', async () => {
-    const provider = new GatedProvider();
-    provider.hold();
-    const runner = createSessionIndexRunner({
-      samsDb, sessionDb, dbPath: uniqueDbPath(), ownership: testOwnership(), vecAvailable: true,
-      embeddingProvider: provider, owner: createOwnerToken('maint'), signal: new AbortController().signal,
-    });
-    const t0 = performance.now();
-    // The 19d18de Task 5 awaited processSessionBatch's drain on this same provider.
-    const result = await runProgrammaticMaintenance(samsDb, 20, {
-      embeddingProvider: provider,
-      sessionDb,
-      vecAvailable: true,
-      sessionScopeReady: true,
-      budgetMs: 10_000,
-      startSessionIndexRun: runner.start,
-    });
-    const maintenanceMs = performance.now() - t0;
-    expect(maintenanceMs).toBeLessThan(1_000);
-    expect(result.tasks_run).toContain('session_indexing_backfill:background_started');
-    // Tasks 6-9 are reached (the 22-128 s Task 5 starved them every time, CP E8). CP-stm-090 B-L1 removed
-    // tasks 7 (spacing_recalculation) and 8 (passive_decay).
-    for (const task of ['session_orphan_cleanup', 'stale_session_closure', 'file_embedding_backfill',
-      'file_embedding_orphan_cleanup', 'federation_project_pruning']) {
-      expect({ task, ran: result.tasks_run.some(t => t.startsWith(task)) }).toEqual({ task, ran: true });
-    }
-    expect(result.tasks_skipped).toEqual([]);
-
-    // The background run reaches the held embedder and stays there for more than 3 s.
-    await provider.entered;
-    await sleep(3_100);
-    expect(runner.start('maintenance')).toBe('background_running');
-    provider.release();
-    await runner.whenIdle();
-    expect(samsDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status != 'complete'").get()!.c).toBe(0);
-  }, 15_000);
-
-  test('the state-entry backlog still defers Task 5 (priority kept)', async () => {
-    samsDb.prepare("INSERT INTO state_entries (entry_id, type, content, actor_type, embedding_status) VALUES ('cp086-pending', 'observation', 'state', 'agent', 'pending')").run();
-    const runner = createSessionIndexRunner({
-      samsDb, sessionDb, dbPath: uniqueDbPath(), ownership: testOwnership(), vecAvailable: true,
-      embeddingProvider: null, owner: createOwnerToken('defer'), signal: new AbortController().signal,
-    });
-    const result = await runProgrammaticMaintenance(samsDb, 20, {
-      embeddingProvider: null, sessionDb, vecAvailable: true, sessionScopeReady: true, budgetMs: 10_000,
-      startSessionIndexRun: runner.start,
-    });
-    expect(result.tasks_run).toContain('session_indexing_backfill:deferred_state_queue');
-    expect(indexedMessageCount(samsDb, SESSION_IDS.S1)).toBe(0);
-  });
-});
-
-// ─── Audit S1: production session counts ──────────────────────
-
-/** Count executions of one SQL text through `db.query(sql).all(...)` (old and new code alike). */
-function countingSessionDb(db: Database, sql: string): { db: Database; count: () => number } {
-  let count = 0;
-  const proxy = new Proxy(db, {
-    get(target, prop) {
-      if (prop === 'query') {
-        return (text: string) => {
-          const statement = target.query(text);
-          if (text !== sql) return statement;
-          return new Proxy(statement, {
-            get(st, p) {
-              if (p === 'all') return (...args: unknown[]) => { count++; return (st.all as (...a: unknown[]) => unknown)(...args); };
-              const value = Reflect.get(st, p, st);
-              return typeof value === 'function' ? value.bind(st) : value;
-            },
-          });
-        };
-      }
-      const value = Reflect.get(target, prop, target);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  });
-  return { db: proxy as Database, count: () => count };
-}
-
-describe('CP-stm-086 audit S1 - the candidate fetch is paid per page, not per slice', () => {
-  test('3,000 sessions: one fetch per 512-message page; nothing skipped', async () => {
-    const raw = createOpenCodeTestDb();
-    raw.exec(`
-      CREATE INDEX message_session_time_created_id_idx ON message(session_id, time_created, id);
-      CREATE INDEX part_message_id_id_idx ON part(message_id, id);
-      CREATE INDEX part_session_idx ON part(session_id);`);
-    raw.prepare('INSERT INTO project (id, worktree) VALUES (?, ?)').run(PROJECT_IDS.MAIN, '/p');
-    const sessions = 3_000;
-    let total = 0;
-    raw.exec('BEGIN');
-    for (let s = 0; s < sessions; s++) {
-      const sid = `ses_prod_${String(s).padStart(5, '0')}`;
-      insertSession(raw, sid);
-      for (let m = 0; m < 2; m++) {
-        insertTextMessage(raw, sid, `msg_prod_${s}_${m}`, m ? 'assistant' : 'user', 1_000_000 + s * 7 + m, `production-count message ${s} ${m}`);
-        total++;
-      }
-    }
-    raw.exec('COMMIT');
-    const samsDb = createTestDb().db;
-    seedProjectMeta(samsDb);
-    ensureSessionFTS(samsDb);
-    const { SESSION_BATCH_SQL } = await import('../../src/session/session-embeddings.js');
-    // CP-stm-094 E: the candidate text is the host platform's directory form (the WSL run caught
-    // a count of 0 when this pinned the win32 text on Linux).
-    const ownership = testOwnership();
-    const counted = countingSessionDb(raw, ownership.platform === 'win32' ? SESSION_BATCH_SQL.candidates : SESSION_BATCH_SQL.candidatesPosix);
-    try {
-      const runner = createSessionIndexRunner({
-        samsDb, sessionDb: counted.db, dbPath: uniqueDbPath(), ownership, vecAvailable: false,
-        embeddingProvider: null, owner: createOwnerToken('s1'), signal: new AbortController().signal,
-      });
-      expect(runner.start('startup')).toBe('background_started');
-      await runner.whenIdle();
-      expect(indexedMessageCount(samsDb)).toBe(total);
-      // Old code refetched every slice: ~total/32 fetches, each one seek per session.
-      expect(counted.count()).toBeLessThanOrEqual(Math.ceil(total / 512) + 1);
-      const summary = lastRun(samsDb)!;
-      expect(summary.batch.fetches).toBe(counted.count());
-      expect(summary.batch.consumed).toBe(total);
-      // Every page is worked through (at least one write transaction per non-empty page).
-      expect(summary.batch.slices).toBeGreaterThanOrEqual(summary.batch.fetches - 1);
-      expect(summary.batch.fetch_ms_max).toBeGreaterThan(0);
-    } finally {
-      raw.close();
-      cleanupDb(samsDb);
-    }
-  });
-});
-
 // ─── Audit C4: roles other than user and assistant are counted ─
 
-describe('CP-stm-086 audit C4 - the run counts roles outside D2 premise', () => {
-  test('a system-role message is consumed, not indexed, and counted', async () => {
+describe('CP-stm-086 audit C4 - the batch counts roles outside D2 premise', () => {
+  test('a system-role message is consumed, not indexed, and counted', () => {
     const sessionDb = createOpenCodeTestDb();
     sessionDb.prepare('INSERT INTO project (id, worktree) VALUES (?, ?)').run(PROJECT_IDS.MAIN, '/p');
     insertSession(sessionDb, 'ses_roles');
@@ -848,15 +565,9 @@ describe('CP-stm-086 audit C4 - the run counts roles outside D2 premise', () => 
     seedProjectMeta(samsDb);
     ensureSessionFTS(samsDb);
     try {
-      const runner = createSessionIndexRunner({
-        samsDb, sessionDb, dbPath: uniqueDbPath(), ownership: testOwnership(), vecAvailable: false,
-        embeddingProvider: null, owner: createOwnerToken('c4'), signal: new AbortController().signal,
-      });
-      runner.start('startup');
-      await runner.whenIdle();
-      const summary = lastRun(samsDb)!;
-      expect(summary.batch.consumed).toBe(3);
-      expect(summary.batch.other_roles).toBe(1);
+      const slice = indexSessionBatchSync({ sessionDb, samsDb, embeddingProvider: null, ownership: testOwnership(), batchSize: 50 });
+      expect(slice.consumed).toBe(3);
+      expect(slice.otherRoles).toBe(1);
       expect(indexedMessageCount(samsDb, 'ses_roles')).toBe(2);
     } finally {
       sessionDb.close();
@@ -867,7 +578,7 @@ describe('CP-stm-086 audit C4 - the run counts roles outside D2 premise', () => 
 
 // ─── Audit S4: deleted-session cleanup in the background run ──
 
-describe('CP-stm-086 audit S4 - orphan cleanup is a sliced step of the run (CP-stm-094 E5: source-matched absence only)', () => {
+describe('CP-stm-086 audit S4 - orphan cleanup is sliced (CP-stm-094 E5: source-matched absence only)', () => {
   let sessionDb: Database;
   let samsDb: Database;
 
@@ -907,18 +618,13 @@ describe('CP-stm-086 audit S4 - orphan cleanup is a sliced step of the run (CP-s
   const recordOf = (sid: string) => samsDb.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM session_index_directories WHERE session_id = ?').get(sid)!.c;
   const attributionCount = () => samsDb.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM vector_attribution WHERE vec_table = 'vec_session_messages'").get()!.c;
 
-  test('a maintenance run deletes the gone sessions in slices; a moved session and the live one are untouched', async () => {
+  test('the sliced cleanup deletes the gone sessions across several transactions; a moved session and the live one are untouched', async () => {
     expect(rowsOf('ses_gone')).toBe(30);
-    const runner = createSessionIndexRunner({
-      samsDb, sessionDb, dbPath: uniqueDbPath(), ownership: testOwnership(), vecAvailable: VEC_AVAILABLE,
-      embeddingProvider: null, owner: createOwnerToken('s4'), signal: new AbortController().signal,
-      // Tiny slices: the 60 deletions span several transactions.
-      sliceOptions: { budgetMs: 0.01 },
+    // Tiny slices: the 60 deletions span several transactions.
+    const slicer = createSliceController({ budgetMs: 0.01 });
+    const result = await cleanupOrphanedSessionIndexSliced({
+      sessionDb, samsDb, vecAvailable: VEC_AVAILABLE, sourceKey: TEST_SOURCE_KEY, slicer, backoff: createBusyBackoff(slicer),
     });
-    expect(runner.start('maintenance')).toBe('background_started');
-    // Nothing is deleted before the caller's turn ends: the run starts on a yield.
-    expect(rowsOf('ses_gone')).toBe(30);
-    await runner.whenIdle();
     expect([rowsOf('ses_gone'), ftsOf('ses_gone'), rowsOf('ses_back'), ftsOf('ses_back')]).toEqual([0, 0, 0, 0]);
     expect([recordOf('ses_gone'), recordOf('ses_back')]).toEqual([0, 0]); // the record goes with the last chunk
     // No directory-mismatch purge: the moved session keeps its rows and its certificate.
@@ -926,49 +632,8 @@ describe('CP-stm-086 audit S4 - orphan cleanup is a sliced step of the run (CP-s
     expect(rowsOf('ses_keep')).toBe(30);
     expect(provenanceCount(samsDb, 'vec_session_messages')).toBe(60); // the live and moved sessions' provenance remains
     expect(attributionCount()).toBe(120); // CP-106 never writes vector_attribution
-    const summary = lastRun(samsDb)!;
-    expect(summary.cleanup).toEqual({ ran: true, orphan_sessions: 2, deleted_rows: 60, deleted_sessions: 2 });
-    expect(summary.slices.count).toBeGreaterThan(3);
-  });
-
-  test('a startup run does not clean up; a cleanup-only run does nothing else', async () => {
-    const base = {
-      samsDb, sessionDb, ownership: testOwnership(), vecAvailable: VEC_AVAILABLE,
-      embeddingProvider: null, signal: new AbortController().signal,
-    };
-    const startup = createSessionIndexRunner({ ...base, dbPath: uniqueDbPath(), owner: createOwnerToken('s4a') });
-    startup.start('startup');
-    await startup.whenIdle();
-    expect(rowsOf('ses_gone')).toBe(30);
-    expect(lastRun(samsDb)!.cleanup.ran).toBe(false);
-
-    insertTextMessage(sessionDb, 'ses_keep', 'ses_keep_new', 'user', 5_000, 'a message after the cursor');
-    const cleanupOnly = createSessionIndexRunner({ ...base, dbPath: uniqueDbPath(), owner: createOwnerToken('s4b') });
-    expect(cleanupOnly.start('maintenance', { cleanupOnly: true })).toBe('background_started');
-    await cleanupOnly.whenIdle();
-    const summary = lastRun(samsDb)!;
-    expect(summary.steps).toBe('cleanup_only');
-    expect(summary.cleanup.deleted_rows).toBe(60);
-    expect(summary.batch.fetches).toBe(0);
-    expect(rowsOf('ses_keep')).toBe(30); // the new message waits for a full run
-  });
-
-  test('maintenance Task 6 awaits nothing: it reports the run and returns with the rows still present', async () => {
-    const calls: Array<[string, unknown]> = [];
-    const runner = createSessionIndexRunner({
-      samsDb, sessionDb, dbPath: uniqueDbPath(), ownership: testOwnership(), vecAvailable: VEC_AVAILABLE,
-      embeddingProvider: null, owner: createOwnerToken('s4m'), signal: new AbortController().signal,
-    });
-    const result = await runProgrammaticMaintenance(samsDb, 20, {
-      sessionDb, vecAvailable: VEC_AVAILABLE, sessionScopeReady: true, budgetMs: 10_000,
-      startSessionIndexRun: (trigger, options) => { calls.push([trigger, options]); return runner.start(trigger, options); },
-    });
-    expect(result.tasks_run).toContain('session_indexing_backfill:background_started');
-    expect(result.tasks_run).toContain('session_orphan_cleanup:in_session_index_run');
-    expect(rowsOf('ses_gone')).toBe(30); // nothing deleted on the awaited path
-    await runner.whenIdle();
-    expect(rowsOf('ses_gone')).toBe(0);
-    expect(calls).toEqual([['maintenance', undefined]]);
+    expect(result).toMatchObject({ orphanSessions: 2, deletedRows: 60, deletedSessions: 2, busyGaveUp: false });
+    expect(slicer.finish().slices).toBeGreaterThan(3);
   });
 
   test('another producer\'s gone session is not this store\'s to delete; its producer may', async () => {
@@ -1132,25 +797,22 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 GPT audit - the drain after disposal
 
   // GPT code audit F02: every result kind returning after disposal - not only vectors.
   // CP-stm-106 G1: after disposal nothing touches the database (commit 1a2c4c0, ISC 6641), so the
-  // run's claims stay in_progress for the next startup reset instead of a best-effort release.
+  // claims stay in_progress for the next startup reset instead of a best-effort release.
   for (const result of ['all-null', 'mixed', 'all vectors'] as const) {
-    test(`an embedding call that returns ${result} after disposal writes nothing and records no summary`, async () => {
+    test(`an embedding call that returns ${result} after disposal writes nothing`, async () => {
       const total = samsDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM session_message_embeddings').get()!.c;
       const provider = new GatedProvider();
       provider.allNull = result === 'all-null';
       provider.firstNull = result === 'mixed';
       provider.hold();
       const abort = new AbortController();
-      const runner = createSessionIndexRunner({
-        samsDb, sessionDb, dbPath: uniqueDbPath(), ownership: testOwnership(), vecAvailable: true,
-        embeddingProvider: provider, owner: createOwnerToken('null-dispose'), signal: abort.signal,
-      });
-      expect(runner.start('startup')).toBe('background_started');
+      // Disposal ends the drain quietly, by throwing or by returning: the outcome name is not the predicate.
+      const drain = drainPendingSessionEmbeddings({ samsDb, embeddingProvider: provider, slicer: createSliceController({ signal: abort.signal }) })
+        .then(() => 'finished', (err: Error) => err.name);
       await provider.entered;
       abort.abort();
       provider.release();
-      await runner.whenIdle();
-      expect(lastRun(samsDb)).toBeNull();
+      await drain;
       expect(count('complete')).toBe(0);
       expect(count('failed')).toBe(0);
       expect(count('in_progress')).toBe(total);
@@ -1158,7 +820,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 GPT audit - the drain after disposal
     });
   }
 
-  test('disposal while waiting for the drain mutex: the waiter never touches the database or records a summary', async () => {
+  test('disposal while waiting for the drain mutex: the waiter never reaches the provider', async () => {
     // Another drain holds the mutex with its embedding call out.
     const holderProvider = new GatedProvider();
     holderProvider.hold();
@@ -1167,18 +829,14 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 GPT audit - the drain after disposal
 
     const provider = new GatedProvider();
     const abort = new AbortController();
-    const runner = createSessionIndexRunner({
-      samsDb, sessionDb, dbPath: uniqueDbPath(), ownership: testOwnership(), vecAvailable: true,
-      embeddingProvider: provider, owner: createOwnerToken('mutex-dispose'), signal: abort.signal,
-    });
-    expect(runner.start('startup')).toBe('background_started');
-    await sleep(100); // the run reaches the drain and waits for the mutex
+    const waiter = drainPendingSessionEmbeddings({ samsDb, embeddingProvider: provider, slicer: createSliceController({ signal: abort.signal }) })
+      .then(() => 'finished', (err: Error) => err.name);
+    await sleep(100); // the drain reaches the mutex and waits for it
     abort.abort();
     holderProvider.release();
     await holding;
-    await runner.whenIdle();
+    expect(await waiter).toBe('SliceAbortedError');
     expect(provider.calls).toBe(0);
-    expect(lastRun(samsDb)).toBeNull();
   });
 
   test('a BEGIN fault in the vector write: no foreign rollback, a typed write failure, no rejection', async () => {
@@ -1293,5 +951,151 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 GPT audit - the drain after disposal
     // be9f737 counted the 400 ms await as work in one slice, then rested at least as long.
     expect(stats.longestSliceMs).toBeLessThan(200);
     expect(stats.restMs).toBeLessThan(200);
+  });
+});
+
+// ─── The actual v2 indexer (E1-B: replaces the retired v1 runner's start / lease / disposal / maintenance arms) ───
+
+/**
+ * A native indexer over a one-project host store: a migrated SAMS database, a v2 host store of `sessions` x
+ * `perSession` user messages, and one Activation per indexer (each its own lease owner). Adapted from the P7 unit
+ * fixture (tests/host/v2/p7-index.test.ts) without its vector-family arrangement, which these cases do not need.
+ */
+function nativeIndexerFixture(sessions: number, perSession: number) {
+  const root = mkdtempSync(join(tmpdir(), 'cp086-native-'));
+  writeFileSync(join(root, 'OWNER.md'), 'Owner: Assistant-Sonnet (E1-B session-index test rebinding)\nSynthetic native-indexer fixture; test-owned cleanup after termination.\n');
+  const host = v2Database(join(root, 'host.db')), db = migratedDb();
+  host.exec(`CREATE TABLE event_sequence(aggregate_id TEXT PRIMARY KEY,seq INTEGER);
+    CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT);
+    CREATE TABLE _acf_message_update(id TEXT PRIMARY KEY,session_id TEXT,seq INTEGER);
+    CREATE TABLE _acf_session_history(session_id TEXT PRIMARY KEY,generation TEXT,removed_seq INTEGER);`);
+  ensureSessionFTS(db);
+  for (const [key, value] of [['project_name', 'cp086-native'], ['project_uuid', 'cp086-native'], ['backup_change_counter', '0']]) {
+    db.query('INSERT OR REPLACE INTO project_meta(key,value) VALUES (?,?)').run(key, value);
+  }
+  let hostMessages = 0;
+  for (let s = 0; s < sessions; s++) {
+    seedHostSession(host, `ses_native_${s}`);
+    for (let m = 1; m <= perSession; m++) {
+      seedHostMessage(host, `ses_native_${s}`, m, 'user', { text: `native fixture ${s} ${m}` });
+      hostMessages++;
+    }
+  }
+  const dbPath = join(root, 'sams.db');
+  const state = {
+    db, readDb: db, dbPath, projectPath: 'C:/repository/sub-a', vecAvailable: true, embeddingProvider: null,
+    backgroundEmbeddingProvider: null, resolvedConfig: CONFIG_DEFAULTS, federation: { current: { state: 'disabled' } },
+    federationDb: null, federationReadDb: null,
+  } as unknown as SAMSPluginState;
+  const activations: Activation[] = [];
+  const indexer = () => {
+    const activation = new Activation(`${root}#${activations.length}`);
+    activations.push(activation);
+    let sourceReads = 0;
+    const runner = createSessionIndexer(state, activation, () => { sourceReads++; return host; });
+    return { activation, runner, sourceReads: () => sourceReads };
+  };
+  return {
+    db, host, dbPath, hostMessages, indexer,
+    async close(): Promise<void> {
+      for (const activation of activations) await activation.cleanup();
+      host.close();
+      db.close();
+    },
+  };
+}
+
+describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 D12/D14 on the actual v2 indexer', () => {
+  test('two indexers on one database (two activations) run once; the blocked one is served when the key frees', async () => {
+    const f = nativeIndexerFixture(1, 3);
+    try {
+      const a = f.indexer(), b = f.indexer();
+      expect(a.runner.start('startup')).toBe('background_started');
+      expect(b.runner.start('startup')).toBe('background_running'); // the key is held by the first activation's run
+      expect(a.runner.start('maintenance')).toBe('background_running'); // its own run is in flight
+      expect(b.sourceReads()).toBe(0);
+      await a.runner.whenIdle();
+      // The release hands the blocked indexer's demand to it: it runs once, without a second trigger.
+      for (let i = 0; i < 100 && !b.sourceReads(); i++) await sleep(20);
+      expect(b.sourceReads()).toBeGreaterThan(0);
+      await b.runner.whenIdle();
+      expect(singleFlightHolder('session-index-run', f.dbPath)).toBeNull();
+      expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled' });
+      expect(indexedMessageCount(f.db)).toBe(f.hostMessages);
+    } finally {
+      await f.close();
+    }
+  });
+
+  test('disposal: an activation disposed mid-run stops quietly and frees the key; its indexer starts nothing afterwards; a survivor starts', async () => {
+    const f = nativeIndexerFixture(1, 3);
+    try {
+      const a = f.indexer(), b = f.indexer();
+      expect(a.runner.start('startup')).toBe('background_started');
+      await a.activation.cleanup(); // disposal mid-run: admission closes and the run aborts
+      expect(f.db.inTransaction).toBe(false);
+      await a.runner.whenIdle();
+      expect(singleFlightHolder('session-index-run', f.dbPath)).toBeNull();
+      expect(a.runner.start('maintenance')).toBe('skipped_disposed');
+      expect(b.runner.start('maintenance')).toBe('background_started');
+      await b.runner.whenIdle();
+      expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled' });
+      expect(indexedMessageCount(f.db)).toBe(f.hostMessages);
+    } finally {
+      await f.close();
+    }
+  });
+
+  test('a reconciled native cleanup-only run retires an absent owned session but does not catch up a fresh one', async () => {
+    const f = nativeIndexerFixture(1, 3);
+    try {
+      const { runner } = f.indexer();
+      const ids = () => f.db.query('SELECT DISTINCT session_id FROM session_message_embeddings ORDER BY session_id')
+        .all().map(row => (row as { session_id: string }).session_id);
+      expect(runner.start('startup')).toBe('background_started');
+      await runner.whenIdle();
+      expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled' });
+      expect(ids()).toEqual(['ses_native_0']);
+      f.host.query('DELETE FROM session_v2 WHERE id = ?').run('ses_native_0');
+      seedHostSession(f.host, 'ses_native_new');
+      seedHostMessage(f.host, 'ses_native_new', 1, 'user', { text: 'fresh fixture row' });
+      expect(runner.start('maintenance', { cleanupOnly: true })).toBe('background_started');
+      await runner.whenIdle();
+      expect(ids()).toEqual([]);
+      expect(runner.start('maintenance')).toBe('background_started');
+      await runner.whenIdle();
+      expect(ids()).toEqual(['ses_native_new']);
+    } finally {
+      await f.close();
+    }
+  });
+
+  test('maintenance Task 5/6 start the actual v2 indexer and return; the host store is then indexed', async () => {
+    const f = nativeIndexerFixture(1, 3);
+    try {
+      const a = f.indexer(), calls: unknown[][] = [];
+      for (const [key, value] of [['session_counter', '25'], ['migration_status', 'adopted'], ['hook_enabled', 'true']]) {
+        f.db.query('INSERT OR REPLACE INTO project_meta(key,value) VALUES (?,?)').run(key, value);
+      }
+      const result = await runProgrammaticMaintenance(f.db, 20, {
+        sessionDb: f.host, sessionScopeReady: true, vecAvailable: false, budgetMs: 10_000,
+        startSessionIndexRun: (...args) => { calls.push(args); return a.runner.start(...args); },
+      });
+      expect(calls).toEqual([['maintenance']]);
+      expect(result.tasks_run).toContain('session_indexing_backfill:background_started');
+      expect(result.tasks_run).toContain('session_orphan_cleanup:in_session_index_run');
+      // Tasks 6-9 are reached (the 22-128 s Task 5 starved them every time, CP E8). CP-stm-090 B-L1 removed
+      // tasks 7 (spacing_recalculation) and 8 (passive_decay).
+      for (const task of ['session_orphan_cleanup', 'stale_session_closure', 'file_embedding_backfill',
+        'file_embedding_orphan_cleanup', 'federation_project_pruning']) {
+        expect({ task, ran: result.tasks_run.some(t => t.startsWith(task)) }).toEqual({ task, ran: true });
+      }
+      expect(result.tasks_skipped).toEqual([]);
+      await a.runner.whenIdle();
+      expect(indexProgress(f.db)).toMatchObject({ state: 'reconciled' });
+      expect(indexedMessageCount(f.db)).toBe(f.hostMessages);
+    } finally {
+      await f.close();
+    }
   });
 });

@@ -30,7 +30,7 @@ import { FROZEN_TOAST_PAYLOADS } from '../../core/embedding-health.js';
 import type { PluginOptionName } from './rpc.js';
 import { sessionDatabase } from './session-db.js';
 import { createSessionIndexer, indexStatus } from './session-index.js';
-import type { SessionIndexRunner } from '../../session/session-index-run.js';
+import type { SessionIndexRunner } from '../../session/session-index-contract.js';
 import { backupAndUpgrade, premigrationBackupConfig, premigrationBackupDir, premigrationRefusal,
   upgradeFailedRefusal, upgradeRefusedRefusal, upgradeSettled } from '../../lifecycle/premigration-backup.js';
 import { isSqliteBusy } from '../../core/short-busy.js';

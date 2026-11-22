@@ -111,9 +111,6 @@ describe('CP-099 G-A6 — search_ref', () => {
     expect(utf8Length(texts[0])).toBeLessThan(40_000); // room to spare: no backstop
     const form = (title: string) => page.results.find((r: any) => r.title === title).shown ?? 'full';
     expect([form('Gull eight'), form('Gull sixteen'), form('Gull over')]).toEqual(['full', 'full', 'passages']);
-    const bridged = await w.bridge().find(t => t.name === 'sams_search')!.handler({ query: 'gull', max_results: 5 }) as any;
-    const strip = (rows: any[]) => rows.map(r => { const { staleness_days, ...rest } = r; return rest; });
-    expect(strip(bridged.results)).toEqual(strip(page.results));
     // Calibration: the removed v0.6.1 branch (4 KiB for state-manager) fails the same check.
     const { hybridSearch } = await import('../../src/read/search.js');
     const facts = new Map(); const observation = { family: 'b2c' as const, route: null, targets: [] };

@@ -98,14 +98,8 @@ describe('CP-100 A-read: sams_get_state', () => {
     expect(out.note).toBe(READ_NOTE_CITED_CURRENCY);
   });
 
-  test('bridge parity', async () => {
-    const ids = await world(w.localDb, LOCAL_ID);
-    const getState = w.bridge().find(t => t.name === 'sams_get_state')!;
-    const out = await getState.handler({ entry_ids: [ids.self] }) as Record<string, any>;
-    expect(Object.keys(out)[0]).toBe('note');
-    expect(out.note).toBe(READ_NOTE_CITED_CURRENCY);
-    expect(out.entries[0].cited_not_current).toEqual(expectedList(LOCAL_ID, ids));
-  });
+  // E1-B: "bridge parity" (the MCP scaffold's sams_get_state returning the object with `note` first and the list) was retired with
+  // src/plugin/mcp-bridge.ts; the first test of this describe pins note-first, the list and its absence without one natively.
 
   test('a list long enough to cross a part boundary: the first part carries the list ahead of the body', async () => {
     const ids = await world(w.localDb, LOCAL_ID);
@@ -179,7 +173,7 @@ describe('CP-100 A-read: sams_search', () => {
     void ids;
   });
 
-  test('entry-ID route, remote row and bridge carry the same field', async () => {
+  test('entry-ID route and remote row carry the same field', async () => {
     const local = await world(w.localDb, LOCAL_ID);
     const remote = await world(w.remoteDb, REMOTE_NAME);
     const exact = JSON.parse(await w.tools().sams_search.execute({ query: local.self } as never, w.ctx('s4') as never) as string);
@@ -187,11 +181,6 @@ describe('CP-100 A-read: sams_search', () => {
     const cross = JSON.parse(await w.tools().sams_search.execute({ query: 'gannet', cross_project: true, max_results: 20 } as never, w.ctx('s5') as never) as string);
     const remoteRow = cross.results.find((r: any) => r.project_id !== undefined && r.content === remote.content);
     expect(remoteRow.cited_not_current).toEqual(expectedList(REMOTE_NAME, remote));
-    const search = w.bridge().find(t => t.name === 'sams_search')!;
-    const bridged = await search.handler({ query: 'gannet', max_results: 10 }) as Record<string, any>;
-    const row = bridged.results.find((r: any) => r.content === local.content);
-    expect(row.cited_not_current).toEqual(expectedList(LOCAL_ID, local));
-    expect(bridged.note).toBe(READ_NOTE_CITED_CURRENCY);
   });
 
   test('presenter: an unverified-only page gets only the unverified clause, and the flag sits before the body', () => {

@@ -11,7 +11,6 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { getState, LEGACY_COUNTERS_NOTE } from '../../src/read/tools.js';
@@ -50,8 +49,6 @@ const session: SessionContext = {
   context_peak_pct: null, last_activity_at: '2026-10-14T12:00:00', recent_term_windows: new Map(), recentTurns: [],
   last_critical_check_at: null, message_count: 0,
 };
-const scaffold = (name: string) => createMCPTools({ db, readDb: db, embeddingProvider: null, sessionContext: session })
-  .find(tool => tool.name === name)!;
 
 describe('T-W1 Mode-3 reads write injection_log only', () => {
   test('native get_state and search change no state_entries byte; carrier rows are written', async () => {
@@ -63,13 +60,6 @@ describe('T-W1 Mode-3 reads write injection_log only', () => {
     expect(rows()).toBe(before);
     expect(count("SELECT COUNT(*) AS n FROM injection_log WHERE injection_type = 'mode3_retrieval' AND carrier_message_id = 'carrier'"))
       .toBeGreaterThanOrEqual(2);
-  });
-
-  test('the scaffold get_state writes plain rows and no state_entries byte', async () => {
-    const before = rows();
-    await scaffold('sams_get_state').handler({ entry_ids: ['test-project:1'] });
-    expect(rows()).toBe(before);
-    expect(count("SELECT COUNT(*) AS n FROM injection_log WHERE injection_type = 'mode3_retrieval' AND carrier_message_id IS NULL")).toBe(1);
   });
 
   test('negative: an inactive entry fetched alone is refused and logs nothing', async () => {
@@ -103,9 +93,8 @@ describe('T-W2 AUDN REINFORCE keeps its live effects only', () => {
 });
 
 describe('T-W3 transitions are not recorded', () => {
-  test('native and scaffold get_state of [a, b] add no transition_counts row', async () => {
+  test('native get_state of [a, b] adds no transition_counts row', async () => {
     await nativeTools().sams_get_state.execute({ entry_ids: ['test-project:1', 'test-project:3'] }, ctx());
-    await scaffold('sams_get_state').handler({ entry_ids: ['test-project:3', 'test-project:5'] });
     expect(count('SELECT COUNT(*) AS n FROM transition_counts')).toBe(0);
   });
 
@@ -125,10 +114,8 @@ describe('T-W4 the legacy-counter note travels with the counters (Q16)', () => {
     expect(got.entries[0]).toHaveProperty('negative_feedback_count');
   });
 
-  test('raw getState and the scaffold return the note; an all-error result does not', async () => {
+  test('raw getState returns the note; an all-error result does not', async () => {
     expect(getState(db, { entry_ids: ['test-project:1'] }).legacy_counters).toBe(LEGACY_COUNTERS_NOTE);
-    const viaScaffold = await scaffold('sams_get_state').handler({ entry_ids: ['test-project:1'] }) as { legacy_counters?: string };
-    expect(viaScaffold.legacy_counters).toBe(LEGACY_COUNTERS_NOTE);
     expect(getState(db, { entry_ids: ['test-project:999'] })).not.toHaveProperty('legacy_counters');
   });
 

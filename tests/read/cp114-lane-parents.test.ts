@@ -1,6 +1,7 @@
 /** CP114 production delivery: actual OWL selection/hydration with deterministic test cosines, not a simulated sink.
  * Parent facts/body/state share the home's snapshot; the federation retains healthy parts on a late peer failure.
- * Native and MCP use the real formatter and Mode-3 logger. This does not qualify CP108's stored vectors or worker.
+ * The native tool uses the real formatter and Mode-3 logger (the MCP scaffold's arm was retired with src/plugin/mcp-bridge.ts,
+ * E1-B). This does not qualify CP108's stored vectors or worker.
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
@@ -168,12 +169,10 @@ describe('CP114 lane parents from the actual selector', () => {
 });
 
 describe('CP114 actual delivered parents in the existing Mode-3 logger', () => {
-  for (const surface of ['native', 'mcp'] as const) test(`${surface}: local and remote parents log whole stored bodies in their own homes, never just passages`, async () => {
+  test('native: local and remote parents log whole stored bodies in their own homes, never just passages', async () => {
     const s = await seeds(); installActualRanking();
     const args = { query: 'ledger', cross_project: true, max_results: 10 };
-    const value = surface === 'native'
-      ? JSON.parse(await w.tools().sams_search.execute(args as never, w.ctx('m-real-lane') as never))
-      : await w.bridge().find(t => t.name === 'sams_search')!.handler(args);
+    const value = JSON.parse(await w.tools().sams_search.execute(args as never, w.ctx('m-real-lane') as never));
     expect(shown(value).map((row: any) => row.entry_id).sort()).toEqual([s.local, s.remote].sort());
     for (const [db, id, body] of [[w.localDb, s.local, s.localBody], [w.remoteDb, s.remote, s.remoteBody]] as const) {
       const logs = db.query<{ content_hash: string; still_in_context: number }, [string, string]>(
@@ -182,11 +181,9 @@ describe('CP114 actual delivered parents in the existing Mode-3 logger', () => {
       expect(logs).toEqual([{ content_hash: computeContentHash(body), still_in_context: 1 }]);
       expect(logs[0]!.content_hash).not.toBe(computeContentHash(shown(value).find((r: any) => r.entry_id === id).passage));
     }
-    if (surface === 'native') {
-      const log = w.localDb.query<{ observed_revision: string; carrier_message_id: string }, [string]>(
-        'SELECT observed_revision, carrier_message_id FROM injection_log WHERE state_entry_id = (SELECT id FROM state_entries WHERE entry_id = ?)').get(s.local)!;
-      expect(log).toEqual({ observed_revision: computeObservedRevision(s.localBody, 'eliminated', null), carrier_message_id: 'm-real-lane' });
-    }
+    const log = w.localDb.query<{ observed_revision: string; carrier_message_id: string }, [string]>(
+      'SELECT observed_revision, carrier_message_id FROM injection_log WHERE state_entry_id = (SELECT id FROM state_entries WHERE entry_id = ?)').get(s.local)!;
+    expect(log).toEqual({ observed_revision: computeObservedRevision(s.localBody, 'eliminated', null), carrier_message_id: 'm-real-lane' });
   });
 
   test('native carrier revision is the full parent/status read with the passage, not a later DB edit', async () => {

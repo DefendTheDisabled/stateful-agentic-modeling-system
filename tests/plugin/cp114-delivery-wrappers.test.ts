@@ -1,9 +1,10 @@
 /**
- * CP-stm-114 production delivery through the REAL native tool and MCP bridge handler, over a real database and the real
- * presenter, A2 recorder and route view. The ranker's OWL outputs are simulated: `hybridSearch` runs unchanged and a
+ * CP-stm-114 production delivery through the REAL native tool, over a real database and the real presenter, A2 recorder
+ * and route view (the MCP bridge handler's arms were retired with src/plugin/mcp-bridge.ts, E1-B). The ranker's OWL
+ * outputs are simulated: `hybridSearch` runs unchanged and a
  * spy then fills the delivery container (regime, OWL sink) and the observation facts the way the OWL regimes do, because
- * the 8B vector accessor is not in this checkout. What these tests establish is the wrappers' contract with the ranker:
- *  - both surfaces supply the container (12th argument) and present one page: ranked rows, then the lane rows;
+ * the 8B vector accessor is not in this checkout. What these tests establish is the wrapper's contract with the ranker:
+ *  - the wrapper supplies the container (12th argument) and presents one page: ranked rows, then the lane rows;
  *  - A2 (payload v3) records the call's regime, exact outcome, window provenance and the lane's selected / delivered /
  *    omitted rows, and keeps holder rows out of `page` and therefore out of `search_fetch_routes`;
  *  - legacy regimes, an L1 fallback, errors, metadata and entry-ID routes keep their pages and records.
@@ -119,20 +120,16 @@ function install(plan: Plan) {
 const PASSAGES = { read_full_text_max_bytes: 200 }; // the 900-byte ranked rows become passages rows, which show window spans
 const search = (config: Record<string, unknown>, args: Record<string, unknown> = { query: 'ledger' }, message = 'm-search') =>
   w.tools(config).sams_search.execute(args as never, w.ctx(message) as never) as Promise<string>;
-const bridged = (config: Record<string, unknown>, args: Record<string, unknown> = { query: 'ledger' }) =>
-  w.bridge(config).find(t => t.name === 'sams_search')!.handler(args) as Promise<Record<string, unknown>>;
 const searchEvents = () => observations(w.localDb).filter(e => e.kind === 'search');
 const noRef = (page: Record<string, any>) => { const copy = structuredClone(page); delete copy.search_ref; return copy; };
 
-describe('CP-114 delivery: the native tool and the bridge present one page', () => {
-  test('both supply the container; ranked rows come first, then the lane rows; native text and bridge value agree', async () => {
+describe('CP-114 delivery: the native tool presents one page', () => {
+  test('the wrapper supplies the container; ranked rows come first, then the lane rows', async () => {
     const seeded = await seed();
     const spy = install(owlPlan(seeded));
     const native = JSON.parse(await search(PASSAGES));
-    const bridge = JSON.parse(JSON.stringify(await bridged(PASSAGES)));
-    expect(spy.mock.calls).toHaveLength(2);
+    expect(spy.mock.calls).toHaveLength(1);
     for (const call of spy.mock.calls) expect(call[11]).toMatchObject({ regime: 'owl', owl: { lane_size: 2 } }); // the 12th argument
-    expect(noRef(native)).toEqual(noRef(bridge));
     expect(native).toMatchObject({ total_matches: 3, page: 'results 1-3 of 3 matching, best first; no more results' });
     const rows = native.results as Array<Record<string, any>>;
     expect(rows).toHaveLength(5);
@@ -142,16 +139,13 @@ describe('CP-114 delivery: the native tool and the bridge present one page', () 
     expect(rows[3]!.passage).toBe(seeded.holders[0]!.content.slice(2300, 2360));
   });
 
-  test('space_metadata_unavailable reaches the caller on both surfaces, beside the lane', async () => {
+  test('space_metadata_unavailable reaches the caller, beside the lane', async () => {
     const seeded = await seed();
     const fault = [{ project_id: 'fixture-home', reason: 'unavailable' }]; // distinct from whatever the stubbed accessor reports in this checkout
     install(owlPlan(seeded, 2, { fault }));
     const native = JSON.parse(await search(PASSAGES));
-    const bridge = JSON.parse(JSON.stringify(await bridged(PASSAGES)));
     expect(native.space_metadata_unavailable).toEqual(fault);
-    expect(bridge.space_metadata_unavailable).toEqual(fault);
-    expect(searchEvents().map(e => e.payload.space_metadata_unavailable)).toEqual([fault, fault]);
-    expect(noRef(native)).toEqual(noRef(bridge));
+    expect(searchEvents().map(e => e.payload.space_metadata_unavailable)).toEqual([fault]);
     expect((native.results as Array<Record<string, unknown>>).filter(r => 'lane' in r)).toHaveLength(2);
   });
 
@@ -165,29 +159,28 @@ describe('CP-114 delivery: the native tool and the bridge present one page', () 
     expect(event!.payload).toMatchObject({ regime: 'owl-words', owl: { exact: 'none', lane: { size: 2, selected: 0, delivered: 0, omitted: 0, rows: [] } } });
   });
 
-  test('A2 records the selected fallback and query miss reason on native and MCP without putting it in ranked rows', async () => {
+  test('A2 records the selected fallback and query miss reason on the native tool without putting it in ranked rows', async () => {
     const seeded = await seed();
     const reason = { reason: 'query_embedding_missed', detail: 'service_starting' };
     install(owlPlan(seeded, 0, { regime: 'owl-words', regimeReason: reason }));
     const native = JSON.parse(await search(PASSAGES));
-    const bridge = await bridged(PASSAGES);
     expect(searchEvents().map(event => [event.payload.regime, event.payload.regime_reason]))
-      .toEqual([['owl-words', reason], ['owl-words', reason]]);
-    for (const output of [native, bridge]) {
+      .toEqual([['owl-words', reason]]);
+    for (const output of [native]) {
       expect(output.regime_reason).toBeUndefined(); // call diagnostics are in A2, not a new tool-output field
       expect((output.results as Array<Record<string, unknown>>).every(row => !('regime_reason' in row))).toBe(true);
     }
   });
 
-  test('served 8B wrappers do not consult the base nomic availability; legacy wrappers still do', async () => {
+  test('the served 8B wrapper does not consult the base nomic availability; the legacy wrapper still does', async () => {
     const seeded = await seed();
     const annotation = spyOn(visibility, 'withSemanticUnavailable'); spies.push(annotation);
     const plan = owlPlan(seeded); install(plan);
-    await search(PASSAGES); await bridged(PASSAGES);
+    await search(PASSAGES);
     expect(annotation).not.toHaveBeenCalled();
     plan.regime = 'b2c-words'; plan.sink = undefined;
-    await search(PASSAGES); await bridged(PASSAGES);
-    expect(annotation).toHaveBeenCalledTimes(2); // confusable control through the same wrappers
+    await search(PASSAGES);
+    expect(annotation).toHaveBeenCalledTimes(1); // confusable control through the same wrapper
   });
 
   test('legacy regimes: no OWL option; the page is the search\'s own, recorded with its regime and no OWL facts', async () => {
@@ -229,35 +222,24 @@ describe('CP-114 delivery: A2 payload version 3', () => {
     expect(event!.payload.targets[0]).toMatchObject({ project_id: LOCAL_ID, regime: 'owl', owl: { exact: 'none', space: 'test-8b' } });
   });
 
-  test('CP-132 A-W: both surfaces carry scope_space and the call reason of a mixed scope; a plain call carries neither', async () => {
+  test('CP-132 A-W: the native tool carries scope_space and the call reason of a mixed scope; a plain call carries neither', async () => {
     const seeded = await seed();
     const record = { space: 'Qwen3-Embedding-8B/q8_0/tq1@test', set_by: [LOCAL_ID], off_space: [{ project_id: 'cli-uuid', space: null }],
       unreadable: [{ project_id: 'gone-uuid', reason: 'unavailable' }] };
     install({ regime: 'b2c-nomic', regimeReason: { reason: 'scope_space_mixed' }, scopeSpace: record });
-    const native = JSON.parse(await search(PASSAGES)), bridge = JSON.parse(JSON.stringify(await bridged(PASSAGES)));
-    expect(noRef(native)).toEqual(noRef(bridge)); // the record is A2 only: neither page shows it
-    expect(JSON.stringify(native)).not.toContain('scope_space');
-    for (const surface of ['native', 'mcp_bridge']) {
+    const native = JSON.parse(await search(PASSAGES));
+    expect(JSON.stringify(native)).not.toContain('scope_space'); // the record is A2 only: the page does not show it
+    for (const surface of ['native']) {
       const event = searchEvents().find(e => e.payload.surface === surface)!;
       expect(event.payload_version).toBe(6);
       expect(event.payload).toMatchObject({ regime: 'b2c-nomic', regime_reason: { reason: 'scope_space_mixed' }, scope_space: record });
     }
     spies.splice(0).forEach(spy => spy.mockRestore());
     install({ regime: 'b2c-nomic' });
-    await search(PASSAGES); await bridged(PASSAGES);
-    for (const event of searchEvents().slice(2)) {
+    await search(PASSAGES);
+    for (const event of searchEvents().slice(1)) {
       expect('scope_space' in event.payload).toBe(false); expect('regime_reason' in event.payload).toBe(false);
     }
-  });
-
-  test('the bridge records the same facts with its own surface', async () => {
-    const seeded = await seed();
-    install(owlPlan(seeded));
-    await bridged(PASSAGES);
-    const [event] = searchEvents();
-    expect(event!.payload).toMatchObject({ surface: 'mcp_bridge', regime: 'owl' });
-    expect(event!.payload.owl.lane).toMatchObject({ selected: 2, delivered: 2, omitted: 0 });
-    expect(event!.payload.page.map((p: any) => p.canonical_id).some((id: string) => seeded.holders.some(h => h.id === id))).toBe(false);
   });
 
   test('selected, delivered and omitted come from the rendered output: a tight budget omits lane rows, never ranked rows', async () => {
@@ -349,9 +331,8 @@ describe('CP-114 delivery: calls the OWL facts must not touch', () => {
     install(owlPlan(seeded, 2, { throwAfter: true }));
     const text = await search(PASSAGES);
     expect(JSON.parse(text).error).toBe('boom after ranking');
-    await expect(bridged(PASSAGES)).rejects.toThrow('boom after ranking');
     const events = searchEvents();
-    expect(events).toHaveLength(2);
+    expect(events).toHaveLength(1);
     for (const e of events) {
       expect(e.payload).toMatchObject({ regime: 'owl', error_code: 'Error', page: [] });
       expect('owl' in e.payload).toBe(false);

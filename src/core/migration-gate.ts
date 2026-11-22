@@ -7,7 +7,7 @@
  *   one connection, holding SQLite's exclusive lock from before its first read until after the last migration,
  *   classifies the file, backs it up, checks the published backup, then migrates it. Nothing outside that sequence
  *   needs to know which backup belongs to which file: the backup and the migration are of the same open file.
- * - Every other writer (activation's `initializePlugin`, the `_dev-registry` provisioning, `bootstrapProject`, a
+ * - Every other writer (activation's `initializePlugin`, the `_dev-registry` provisioning, a
  *   cross-project write's target) classifies the file on the very connection it would write through, before any
  *   write-affecting pragma, and goes on only for a new database or one already at this build's schema
  *   (`assertNoUnbackedUpgrade`). An older database is refused unchanged: it was not upgraded by the sequence (it may

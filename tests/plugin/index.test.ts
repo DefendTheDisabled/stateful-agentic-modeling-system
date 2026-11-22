@@ -1,22 +1,18 @@
 /**
  * Module 8 — Plugin Lifecycle Tests
  *
- * Tests for plugin initialization, workspace root discovery, shutdown, and hook registration.
+ * Tests for plugin initialization, workspace root discovery and shutdown, plus the shared decisions the v2 hooks make
+ * (instruction gating, host signals); the v1 hook registration they once rode on is retired (release E1-B).
  */
 
-import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, test, expect, afterEach, spyOn } from 'bun:test';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import type { ShapingKind, ShapingRequest } from '@sams/opencode-v2';
 import {
   shutdownPlugin,
   discoverWorkspaceRoot,
-  registerPlugin,
-  getPluginState,
-  handleSystemTransform,
-  resolveSystemInstructions,
-  recordHostSignal,
-  recordCompactionRequest,
 } from '../../src/plugin/index.js';
 import type { SAMSPluginState } from '../../src/plugin/index.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
@@ -29,12 +25,11 @@ import { SystemInstructionHandler } from '../../src/plugin/system-instructions.j
 import type { OpenCodeMessage, TransformOutput } from '../../src/plugin/message.js';
 import { createTestDb, seedProjectMeta, seedEntries, cleanupDb } from '../fixtures/test-helpers.js';
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
-import { createOpenCodeTestDb } from '../session/session-test-helpers.js';
-import {
-  clearAllSamsRuntimeReadiness,
-  isSamsRuntimeReady,
-} from '../../src/plugin/runtime-readiness.js';
-import { initializeTestPlugin, invokeTestSamsPlugin } from '../fixtures/plugin-test-helpers.js';
+import { Activation } from '../../src/host/v2/activation.js';
+import { registerEvents } from '../../src/host/v2/events.js';
+import { registerShaping } from '../../src/host/v2/shaping.js';
+import { fakeHost } from '../host/v2/fake-host.js';
+import { initializeTestPlugin } from '../fixtures/plugin-test-helpers.js';
 
 // ─── Test Helpers ────────────────────────────────────────────
 
@@ -173,6 +168,12 @@ describe('initializePlugin', () => {
     expect(requests).toBe(1);
     expect(output.messages[0].parts[0].text).toContain('option-agent');
     expect(output.messages[0].parts[0].text).toContain('p/option-model');
+    // The roster is read once: a replay for the same session (a fresh output, the same message) reuses it.
+    const replay: TransformOutput = { messages: [{ info: { id: 'u-option', sessionID: 's-option', role: 'user', agent: 'build' },
+      parts: [{ type: 'text', text: 'Review the configured collaborators' }] }] };
+    await state.messageHandler!.handleTransform({}, replay);
+    expect(requests).toBe(1);
+    expect(replay.messages[0].parts[0].text).toBe(output.messages[0].parts[0].text);
   });
 
   test('initializes with all required components', () => {
@@ -265,7 +266,6 @@ describe('initializePlugin', () => {
       projectPath: tempDir,
       embeddingProvider: new MockEmbeddingProvider(),
     })).toThrow(/SAMS_SCHEMA_CONFLICT/);
-    expect(getPluginState()).toBeNull();
   });
 
   test('seeds STATE keys but NOT config keys; populates effective_config_snapshot (CP-050)', () => {
@@ -496,116 +496,27 @@ describe('shutdownPlugin', () => {
   });
 });
 
-// ─── registerPlugin Tests ───────────────────────────────────
+// --- Retired v1 plugin surface (release E1-B) ------------------------------
 
-describe('registerPlugin', () => {
-  test('returns plugin object with correct name', () => {
-    const plugin = registerPlugin();
-    expect(plugin.name).toBe('sams');
-    expect(typeof plugin.onLoad).toBe('function');
-    expect(typeof plugin.onUnload).toBe('function');
-  });
-});
-
-// ─── getPluginState Tests ───────────────────────────────────
-
-describe('getPluginState', () => {
-  let tempDir: string;
-
-  afterEach(() => {
-    shutdownPlugin();
-    if (tempDir) removeTempDir(tempDir);
-  });
-
-  test('returns null before initialization', () => {
-    // Make sure no plugin is initialized
-    shutdownPlugin();
-    const state = getPluginState();
-    expect(state).toBeNull();
-  });
-
-  test('returns state after initialization', () => {
-    tempDir = createTempDir('getstate');
-    initializeTestPlugin({
-      projectPath: tempDir,
-      embeddingProvider: new MockEmbeddingProvider(),
-    });
-
-    const state = getPluginState();
-    expect(state).toBeTruthy();
-    expect(state!.initialized).toBe(true);
-  });
-});
-
-// ─── CP-051: production-order injection gating (Change 1 + 2 + 3) ────────────
-
-describe('CP-061 — source-proven readiness publication', () => {
-  let db: Database;
-
-  const makeState = (hookEnabled = true, projectPath = '/runtime/project'): SAMSPluginState => {
-    db = createTestDb().db;
-    seedProjectMeta(db, 'runtime-project');
-    const sessionManager = new SessionManager();
-    return {
-      resolvedConfig: { ...CONFIG_DEFAULTS, hook_enabled: hookEnabled },
-      systemInstructionHandler: new SystemInstructionHandler(db, CONFIG_DEFAULTS),
-      sessionManager,
-      sessionDb: null,
-      db,
-      projectPath,
-    } as unknown as SAMSPluginState;
-  };
-
-  beforeEach(() => clearAllSamsRuntimeReadiness());
-  afterEach(() => {
-    clearAllSamsRuntimeReadiness();
-    if (db) cleanupDb(db);
-  });
-
-  test('successful enabled exact-adopted system hook publishes only its canonical project root', () => {
-    const state = makeState(true, '/runtime/project-a');
-    const output = { system: [] as string[] };
-
-    expect(handleSystemTransform(state, { sessionID: 'ses_ready' }, output)).toBe(true);
-    expect(output.system).toHaveLength(1);
-    expect(isSamsRuntimeReady('/runtime/project-a')).toBe(true);
-    expect(isSamsRuntimeReady('/runtime/project-b')).toBe(false);
-  });
-
-  test('disabled, non-adopted, excluded, and no-output hooks do not publish readiness', () => {
-    const disabled = makeState(false, '/runtime/disabled');
-    expect(handleSystemTransform(disabled, { sessionID: 'ses_disabled' }, { system: [] })).toBe(false);
-    expect(isSamsRuntimeReady('/runtime/disabled')).toBe(false);
-    cleanupDb(db);
-
-    const nonAdopted = makeState(true, '/runtime/non-adopted');
-    nonAdopted.db!.query(`UPDATE project_meta SET value = 'not_started' WHERE key = 'migration_status'`).run();
-    const safeOutput = { system: [] as string[] };
-    expect(handleSystemTransform(nonAdopted, { sessionID: 'ses_onboarding' }, safeOutput)).toBe(true);
-    expect(safeOutput.system[0]).toContain('SAMS Lifecycle Setup / Onboarding');
-    expect(isSamsRuntimeReady('/runtime/non-adopted')).toBe(false);
-    cleanupDb(db);
-
-    const excluded = makeState(true, '/runtime/excluded');
-    excluded.sessionManager.addToSessionTree('ses_parent', 'ses_fresh', 'associate-fresh', 'test', excluded.db!);
-    expect(handleSystemTransform(excluded, { sessionID: 'ses_fresh' }, { system: [] })).toBe(false);
-    expect(isSamsRuntimeReady('/runtime/excluded')).toBe(false);
-    cleanupDb(db);
-
-    const noOutput = makeState(true, '/runtime/no-output');
-    expect(handleSystemTransform(noOutput, { sessionID: 'ses_missing_output' }, {})).toBe(false);
-    expect(isSamsRuntimeReady('/runtime/no-output')).toBe(false);
-  });
-});
+// registerPlugin (the legacy { name, onLoad, onUnload } object), the module-level singleton getPluginState() with the
+// no-argument shutdownPlugin(), samsPlugin and the hooks it registered, handleSystemTransform, resolveSystemInstructions,
+// recordHostSignal and recordCompactionRequest are gone with the v1 plugin entry. What they carried and is still live is
+// rebound below, to the shared core or to the real v2 modules behind explicit fixtures (tests/host/v2/fake-host.ts); the
+// rest is named where a native test already carries it.
+//
+// CP-061 readiness publication (handleSystemTransform) is now the shaping hook's adopted-authority push through
+// state.host.readiness, which is activation-local. Its success, excluded, hooks-off and non-adopted arms are pinned by
+// tests/host/v2/p2-shaping.test.ts: 'readiness route 2: actual server initializer is not ready; adopted push only; realm
+// survives reload and cleanup' and 'readiness: null/excluded, disabled hooks and live non-adopted authority never
+// publish, even with frozen adopted text'. CP-051 C3.2 (recovering an unlabeled subagent's identity from the host's
+// session database at system.transform) has no v2 counterpart: the host names the agent on every request.
 
 /**
- * Drives the three production hooks in order — session.created → messages.transform →
- * system.transform — over shared in-memory state (one SessionManager + sams.db), with a
- * fake read-only OpenCode sessionDb. The system.transform leg is exercised via the exported
- * resolveSystemInstructions(), which is the SAME function both real handlers (legacy + modern)
- * call. This is the decisive automated proxy for the §6a empirical proof-of-fix.
+ * Drives session.created -> messages.transform over shared in-memory state (one SessionManager + sams.db). The system leg
+ * is the decision the v2 shaping hook pushes, SystemInstructionHandler.getStableInstructions (null means withheld); the
+ * hook itself is covered below and natively (tests/host/v2/p2-shaping.test.ts).
  */
-describe('CP-051 — production-order injection gating', () => {
+describe('CP-051 - production-order injection gating (message handler and handler-level exclusion)', () => {
   const PROJECT_PATH = '/it/project';
 
   function childUserMsg(content: string, sessionId: string, agent: string): OpenCodeMessage {
@@ -615,36 +526,14 @@ describe('CP-051 — production-order injection gating', () => {
     };
   }
 
-  /**
-   * Fake read-only OpenCode session DB. Each entry creates a session row; entries with a
-   * non-null `agent` also get one user message carrying that agent (so getLatestUserAgent
-   * can resolve it). `agent: null` → session row with no user-agent message.
-   */
-  function makeSessionDb(entries: Array<{ id: string; parentId?: string | null; agent?: string | null }>): Database {
-    const db = createOpenCodeTestDb();
-    db.prepare('INSERT INTO project (id, worktree) VALUES (?, ?)').run('proj_it', PROJECT_PATH);
-    const insSession = db.prepare(
-      'INSERT OR IGNORE INTO session (id, project_id, parent_id, title, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?)'
-    );
-    const insMsg = db.prepare('INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)');
-    let i = 0;
-    for (const e of entries) {
-      insSession.run(e.id, 'proj_it', e.parentId ?? null, 'title', 1000, 1000);
-      if (e.agent) {
-        insMsg.run(`mm${i++}`, e.id, 1000 + i, 1000 + i, JSON.stringify({ role: 'user', agent: e.agent }));
-      }
-    }
-    return db;
-  }
-
   interface Rig {
     samsDb: Database;
     sessionManager: SessionManager;
     messageHandler: MessageHandler;
-    state: SAMSPluginState;
+    handler: SystemInstructionHandler;
   }
 
-  function makeRig(sessionDb: Database): Rig {
+  function makeRig(): Rig {
     const { db: samsDb } = createTestDb();
     seedProjectMeta(samsDb, 'it-project');
     seedEntries(samsDb, GOLDEN_ENTRIES.slice(0, 3));
@@ -656,16 +545,8 @@ describe('CP-051 — production-order injection gating', () => {
       projectPath: PROJECT_PATH,
       resolvedConfig: CONFIG_DEFAULTS,
     });
-    const systemInstructionHandler = new SystemInstructionHandler(samsDb, CONFIG_DEFAULTS);
-    const state = {
-      resolvedConfig: CONFIG_DEFAULTS,
-      systemInstructionHandler,
-      sessionManager,
-      sessionDb,
-      db: samsDb,
-      projectPath: PROJECT_PATH,
-    } as unknown as SAMSPluginState;
-    return { samsDb, sessionManager, messageHandler, state };
+    const handler = new SystemInstructionHandler(samsDb, CONFIG_DEFAULTS);
+    return { samsDb, sessionManager, messageHandler, handler };
   }
 
   function countInjection(db: Database, sessionId: string, types: string[]): number {
@@ -680,10 +561,9 @@ describe('CP-051 — production-order injection gating', () => {
     ).get(sessionId)?.primary_agent ?? null;
   }
 
-  test('excluded Associate-Fresh subagent: zero injection rows, output unmutated, NO system instructions, labeled primary_agent', async () => {
+  test('excluded Associate-Fresh subagent: zero injection rows, output unmutated, labeled primary_agent, no system instructions', async () => {
     const parent = 'ses_it_parent', child = 'ses_it_fresh';
-    const sessionDb = makeSessionDb([{ id: parent }, { id: child, parentId: parent, agent: 'associate-fresh' }]);
-    const rig = makeRig(sessionDb);
+    const rig = makeRig();
 
     // 1) session.created(parentID)
     rig.sessionManager.getOrCreateSession(rig.samsDb, child, PROJECT_PATH);
@@ -698,16 +578,15 @@ describe('CP-051 — production-order injection gating', () => {
     expect(countInjection(rig.samsDb, child, ['initial', 'activation'])).toBe(0); // ZERO automatic rows
     expect(primaryAgent(rig.samsDb, child)).toBe('associate-fresh');             // correctly labeled (C2.1)
 
-    // 3) system.transform
-    expect(resolveSystemInstructions(rig.state, child)).toBeNull(); // no SAMS system instructions
+    // 3) the system leg: withheld
+    expect(rig.handler.getStableInstructions('associate-fresh', true, child)).toBeNull();
 
-    cleanupDb(rig.samsDb); sessionDb.close();
+    cleanupDb(rig.samsDb);
   });
 
-  test('non-excluded Associate-Opus subagent (mirror): initial rows present, output injected, system instructions pushed', async () => {
+  test('non-excluded Associate-Opus subagent (mirror): initial rows present, output injected, system instructions available', async () => {
     const parent = 'ses_it_parent2', child = 'ses_it_opus';
-    const sessionDb = makeSessionDb([{ id: parent }, { id: child, parentId: parent, agent: 'associate-opus' }]);
-    const rig = makeRig(sessionDb);
+    const rig = makeRig();
 
     rig.sessionManager.getOrCreateSession(rig.samsDb, child, PROJECT_PATH);
     rig.sessionManager.addToSessionTree(parent, child, 'unknown', 'unknown', rig.samsDb);
@@ -719,235 +598,185 @@ describe('CP-051 — production-order injection gating', () => {
     expect(countInjection(rig.samsDb, child, ['initial'])).toBeGreaterThan(0);
     expect(primaryAgent(rig.samsDb, child)).toBe('associate-opus');
 
-    expect(resolveSystemInstructions(rig.state, child)).not.toBeNull(); // instructions pushed
+    expect(rig.handler.getStableInstructions('associate-opus', true, child)).not.toBeNull(); // instructions available
 
-    cleanupDb(rig.samsDb); sessionDb.close();
+    cleanupDb(rig.samsDb);
   });
 
-  test('C3.2 ordering-independent: system.transform resolves real identity from sessionDb when tree node is still the placeholder', () => {
-    const parent = 'ses_it_parent3', child = 'ses_it_fresh_early';
-    const sessionDb = makeSessionDb([{ id: parent }, { id: child, parentId: parent, agent: 'associate-fresh' }]);
-    const rig = makeRig(sessionDb);
-
-    // Only session.created ran — tree node is 'unknown'; messages.transform has NOT labeled it yet.
-    rig.sessionManager.getOrCreateSession(rig.samsDb, child, PROJECT_PATH);
-    rig.sessionManager.addToSessionTree(parent, child, 'unknown', 'unknown', rig.samsDb);
-
-    // getAgentNameForSession='unknown' → getLatestUserAgent(sessionDb) → 'associate-fresh' → excluded → null
-    expect(resolveSystemInstructions(rig.state, child)).toBeNull();
-
-    cleanupDb(rig.samsDb); sessionDb.close();
-  });
-
-  test('C3.2 fallback (mirror): non-excluded identity recovered from sessionDb yields instructions', () => {
-    const parent = 'ses_it_parent4', child = 'ses_it_opus_early';
-    const sessionDb = makeSessionDb([{ id: parent }, { id: child, parentId: parent, agent: 'associate-opus' }]);
-    const rig = makeRig(sessionDb);
-
-    rig.sessionManager.getOrCreateSession(rig.samsDb, child, PROJECT_PATH);
-    rig.sessionManager.addToSessionTree(parent, child, 'unknown', 'unknown', rig.samsDb);
-
-    expect(resolveSystemInstructions(rig.state, child)).not.toBeNull();
-
-    cleanupDb(rig.samsDb); sessionDb.close();
-  });
-
-  test('DD-2 fail-closed: unidentified subagent (no resolvable identity) receives NO system instructions', () => {
-    const parent = 'ses_it_parent5', child = 'ses_it_unident';
-    // child session exists but has NO user-agent message → getLatestUserAgent returns null.
-    const sessionDb = makeSessionDb([{ id: parent }, { id: child, parentId: parent, agent: null }]);
-    const rig = makeRig(sessionDb);
-
-    rig.sessionManager.getOrCreateSession(rig.samsDb, child, PROJECT_PATH);
-    rig.sessionManager.addToSessionTree(parent, child, 'unknown', 'unknown', rig.samsDb); // subagent, tree 'unknown'
-
-    expect(resolveSystemInstructions(rig.state, child)).toBeNull(); // unidentified + subagent → fail-closed
-
-    cleanupDb(rig.samsDb); sessionDb.close();
-  });
-
-  test('DD-2: unidentified PRIMARY session still receives instructions (not failed-closed)', () => {
-    const primary = 'ses_it_primary';
-    const sessionDb = makeSessionDb([{ id: primary, agent: null }]); // no agent message, no parent
-    const rig = makeRig(sessionDb);
-
-    rig.sessionManager.getOrCreateSession(rig.samsDb, primary, PROJECT_PATH); // primary: parent_session_id NULL, no tree node
-
-    expect(resolveSystemInstructions(rig.state, primary)).not.toBeNull(); // unidentified + primary → inject
-
-    cleanupDb(rig.samsDb); sessionDb.close();
-  });
-
-  test('M2: identified primary real-name (resolved via C3.2 fallback) drives layer selection vs the "primary" placeholder', () => {
-    // The C3.2 fallback resolves a primary's REAL name (e.g. 'principal-opus') from its user
-    // message instead of the literal 'primary' placeholder. That matters because the layer
-    // heuristic (isPrimaryAgent → includes('principal')) matches the real name but NOT the
-    // 'primary' placeholder — so the placeholder never received the state-update layer. This
-    // pins the (more-correct) behavior delta as intentional rather than incidental.
-    const primary = 'ses_it_primary_layer';
-    const sessionDb = makeSessionDb([{ id: primary, agent: 'principal-opus' }]); // real primary name, no parent
-
+  test('M2: state-update layer selection follows the authoritative session role; the name heuristic applies only when the role is unknown', () => {
+    const LAYER = '# SAMS State-Update Layer';
     const build = (stateUpdateAgents: string[]) => {
-      const { db: samsDb } = createTestDb();
-      seedProjectMeta(samsDb, 'it-project');
-      const sm = new SessionManager();
-      sm.getOrCreateSession(samsDb, primary, PROJECT_PATH); // primary: no tree node, parent_session_id NULL
-      const sih = new SystemInstructionHandler(samsDb, { ...CONFIG_DEFAULTS, state_update_agents: stateUpdateAgents });
-      const state = {
-        resolvedConfig: CONFIG_DEFAULTS, systemInstructionHandler: sih,
-        sessionManager: sm, sessionDb, db: samsDb, projectPath: PROJECT_PATH,
-      } as unknown as SAMSPluginState;
-      return { state, samsDb, sih };
+      const { db } = createTestDb();
+      seedProjectMeta(db, 'it-project');
+      return { db, handler: new SystemInstructionHandler(db, { ...CONFIG_DEFAULTS, state_update_agents: stateUpdateAgents }) };
     };
 
-    // 'primary' config: real name resolved via fallback → isPrimaryAgent → state-update LAYER present.
+    // 'primary' config: the layer is for primary agents.
     const a = build(['primary']);
-    const realNameInstr = resolveSystemInstructions(a.state, primary);
-    expect(realNameInstr).not.toBeNull();
-    expect(realNameInstr!).toContain('# SAMS State-Update Layer'); // state-update layer marker
+    // The role is known (the host's session.parentID): the role decides, whatever the name.
+    expect(a.handler.getInstructions('principal-opus', false, 'ses_m2_root_named')).toContain(LAYER);
+    expect(a.handler.getInstructions('unknown', false, 'ses_m2_root_unnamed')).toContain(LAYER);
+    expect(a.handler.getInstructions('principal-opus', true, 'ses_m2_child_named')).not.toContain(LAYER);
+    // The role is unknown (the ancestry lookup failed): the name heuristic, the delta the v1 M2 case pinned. A real
+    // primary name takes the layer; the literal placeholder does not.
+    const realName = a.handler.getInstructions('principal-opus', undefined, 'ses_m2_unknown_named');
+    const placeholder = a.handler.getInstructions('primary', undefined, 'ses_m2_unknown_placeholder');
+    expect(realName).not.toBeNull();
+    expect(placeholder).not.toBeNull();
+    expect(realName!).toContain(LAYER);
+    expect(placeholder!).not.toContain(LAYER);
+    expect(realName!.length).toBeGreaterThan(placeholder!.length);
+    cleanupDb(a.db);
 
-    // Same config, the literal 'primary' placeholder → no name-heuristic match → base only.
-    const placeholderInstr = a.sih.getInstructions('primary', undefined, primary);
-    expect(placeholderInstr).not.toBeNull();
-    expect(placeholderInstr!).not.toContain('# SAMS State-Update Layer');
-    expect(realNameInstr!.length).toBeGreaterThan(placeholderInstr!.length); // the delta
-    cleanupDb(a.samsDb);
-
-    // 'named' config listing the real name: also gets the state-update layer.
+    // 'named' config listing the real name: that name takes the layer.
     const b = build(['principal-opus']);
-    const namedInstr = resolveSystemInstructions(b.state, primary);
-    expect(namedInstr).not.toBeNull();
-    expect(namedInstr!).toContain('# SAMS State-Update Layer');
-    cleanupDb(b.samsDb);
-
-    sessionDb.close();
+    expect(b.handler.getInstructions('principal-opus', undefined, 'ses_m2_named_config')).toContain(LAYER);
+    cleanupDb(b.db);
   });
 });
 
-/**
- * CP-stm-077: the plugin's event/compacting hooks record OpenCode's signals synchronously into
- * the session-keyed pending-signal map; only the next transform acts on them, behind its gates.
- */
-describe('CP-stm-077 — host signal recording', () => {
-  function rigState(hookEnabled = true) {
-    const sessionManager = new SessionManager();
+describe('CP-051 DD-2 / CP-061 - the real v2 shaping hook gates instructions on role and shape', () => {
+  const kinds: ShapingKind[] = ['context', 'compaction', 'generate'];
+  const native = { type: 'text', text: 'native baseline' };
+
+  async function shapedHost() {
+    const { db } = createTestDb();
+    seedProjectMeta(db, 'it-project');
+    const host = fakeHost('/it/project');
+    host.agents = [{ id: 'ordinary-agent' }];
+    const activation = new Activation('cp051-dd2');
+    const handler = new SystemInstructionHandler(db, CONFIG_DEFAULTS);
     const state = {
-      resolvedConfig: { ...CONFIG_DEFAULTS, hook_enabled: hookEnabled },
-      sessionManager,
+      resolvedConfig: { ...CONFIG_DEFAULTS },
+      systemInstructionHandler: handler,
+      projectPath: '/it/project',
     } as unknown as SAMSPluginState;
-    return { state, sessionManager };
+    await registerShaping(host, activation, state);
+    /** One request through the registered hook; the agent is left out when the host supplied none. */
+    async function request(kind: ShapingKind, session: { id: string; parentID?: string }, agent?: string) {
+      host.sessions.set(session.id, session);
+      const event: Record<string, unknown> = { sessionID: session.id, system: [native], messages: [], tail: [], tools: {} };
+      if (agent !== undefined) event.agent = agent;
+      await host.request(kind, event as unknown as ShapingRequest);
+      return event as { system: unknown[] };
+    }
+    return { host, handler, activation, request, close: async () => { await activation.cleanup(); cleanupDb(db); } };
   }
 
-  test('session.compacted marks a refresh and clears a request marker; no context is created', () => {
-    const { state, sessionManager } = rigState();
-    recordCompactionRequest(state, { sessionID: 'ses_a' });
-    expect(recordHostSignal(state, { type: 'session.compacted', properties: { sessionID: 'ses_a' } })).toBe(true);
-    expect(sessionManager.peekPendingSignals('ses_a')).toEqual({ compactionRefresh: true, historyRemoval: false });
-    expect(sessionManager.takeCompactionRequest('ses_a')).toBe(false);
-    expect(sessionManager.getSession('ses_a')).toBeUndefined();
+  test('DD-2 fail-closed: an unidentified subagent (no agent name, or the primary placeholder) receives NO system instructions', async () => {
+    const w = await shapedHost();
+    try {
+      for (const kind of kinds) {
+        for (const agent of [undefined, 'primary']) {
+          const child = await w.request(kind, { id: `ses_dd2_${kind}_${agent ?? 'none'}`, parentID: 'ses_dd2_parent' }, agent);
+          expect({ kind, agent, parts: child.system.length }).toEqual({ kind, agent, parts: 1 }); // the native baseline only
+        }
+        // Control: the same kind of child session with an identified agent is served, so the withholding above is the guard's.
+        const identified = await w.request(kind, { id: `ses_dd2_ok_${kind}`, parentID: 'ses_dd2_parent' }, 'ordinary-agent');
+        expect({ kind, parts: identified.system.length }).toEqual({ kind, parts: 2 });
+      }
+    } finally {
+      await w.close();
+    }
   });
 
-  test('message.removed and part-only message.part.removed each mark a removal; message.part.updated does not', () => {
-    const { state, sessionManager } = rigState();
-    expect(recordHostSignal(state, { type: 'message.removed', properties: { sessionID: 'ses_m' } })).toBe(true);
-    expect(sessionManager.peekPendingSignals('ses_m').historyRemoval).toBe(true);
-    expect(recordHostSignal(state, { type: 'message.part.removed', properties: { sessionID: 'ses_p' } })).toBe(true);
-    expect(sessionManager.peekPendingSignals('ses_p').historyRemoval).toBe(true);
-    // Confusable negative: an ordinary part update is not a removal and falls through to indexing.
-    expect(recordHostSignal(state, { type: 'message.part.updated', properties: { sessionID: 'ses_u' } })).toBe(false);
-    expect(recordHostSignal(state, { type: 'session.created', properties: { sessionID: 'ses_u' } })).toBe(false);
-    expect(sessionManager.peekPendingSignals('ses_u')).toEqual({ compactionRefresh: false, historyRemoval: false });
+  test('DD-2: an unidentified PRIMARY session still receives instructions (not failed closed)', async () => {
+    const w = await shapedHost();
+    try {
+      for (const kind of kinds) {
+        const root = await w.request(kind, { id: `ses_dd2_root_${kind}` });
+        expect({ kind, parts: root.system.length }).toEqual({ kind, parts: 2 }); // baseline + the instruction part
+      }
+    } finally {
+      await w.close();
+    }
   });
 
-  test('pre-compaction hook marks only the summarizing request, whether or not a context exists', () => {
-    const { state, sessionManager } = rigState();
-    recordCompactionRequest(state, { sessionID: 'ses_r' });
-    expect(sessionManager.peekPendingSignals('ses_r')).toEqual({ compactionRefresh: false, historyRemoval: false });
-    expect(sessionManager.takeCompactionRequest('ses_r')).toBe(true);
-    expect(sessionManager.takeCompactionRequest('ses_r')).toBe(false);
-  });
-
-  test('hook disabled: no signal of any kind is recorded', () => {
-    const { state, sessionManager } = rigState(false);
-    recordCompactionRequest(state, { sessionID: 'ses_off' });
-    expect(recordHostSignal(state, { type: 'session.compacted', properties: { sessionID: 'ses_off' } })).toBe(false);
-    expect(recordHostSignal(state, { type: 'message.removed', properties: { sessionID: 'ses_off' } })).toBe(false);
-    expect(sessionManager.takeCompactionRequest('ses_off')).toBe(false);
-    expect(sessionManager.peekPendingSignals('ses_off')).toEqual({ compactionRefresh: false, historyRemoval: false });
+  test('a hook event with no system array pushes nothing, publishes no readiness, and still hides write tools', async () => {
+    const w = await shapedHost();
+    const getter = spyOn(w.handler, 'getStableInstructions');
+    try {
+      const callback = w.host.hooks.get('context')![0]!;
+      const event = { sessionID: 'ses_no_system', agent: 'ordinary-agent', tools: { sams_write: {}, sams_search: {} } };
+      await expect(callback(event as unknown as ShapingRequest)).resolves.toBeUndefined();
+      expect(Object.keys(event.tools)).toEqual(['sams_search']);
+      expect(getter).not.toHaveBeenCalled();
+      expect(w.activation.ready).toBe(false);
+    } finally {
+      getter.mockRestore();
+      await w.close();
+    }
   });
 });
 
 /**
- * CP-stm-077 audit (SHOULD-1): the tests above call the recording functions directly. These drive
- * the hooks samsPlugin actually registers, with OpenCode's payload shapes — the bus forwarder's
- * `{ event: { type, properties } }` and the compacting trigger's `{ sessionID }` — so a wiring
- * defect (dropped call, wrong argument, reordered early return) fails here.
+ * CP-stm-077: host signals reach the session manager's pending-signal map; only the next transform acts on them, behind
+ * its gates. In v2 the recorder is the event consumer (src/host/v2/events.ts): session.compaction.ended marks a completed
+ * native compaction, session.revert.committed and session.deleted mark a removal. The v1 spellings (session.compacted,
+ * message.removed, message.part.removed) and the pre-compaction trigger (experimental.session.compacting, which armed the
+ * summarizing-request marker) are gone: the native compaction hook kind only shapes the request (tests/host/v2/
+ * p2-shaping.test.ts 'P2-T6', p3-notices-events.test.ts 'D3'), and nothing under src/host/v2 sets the request marker. The
+ * v1 arm that no signal is recorded while hook_enabled is false is not carried: events.ts records regardless, and the
+ * consumers that act on the marks (src/host/v2/work.ts) are the gated ones.
  */
-describe('CP-stm-077 — registered hooks record host signals', () => {
-  let tempDir = '';
-
-  afterEach(() => {
-    shutdownPlugin();
-    if (tempDir) removeTempDir(tempDir);
-    tempDir = '';
-  });
-
-  async function pluginHooks(client: unknown = null) {
-    tempDir = createTempDir('cp077-hooks');
-    const hooks = await invokeTestSamsPlugin({
-      client,
-      project: null as unknown,
-      directory: tempDir,
-      worktree: tempDir,
-      serverUrl: new URL('http://localhost:3000'),
-      $: null as unknown,
-    } as Parameters<typeof invokeTestSamsPlugin>[0]);
-    const state = getPluginState();
-    expect(state).not.toBeNull();
-    return { hooks: hooks as Record<string, (...args: any[]) => Promise<void>>, sessionManager: state!.sessionManager };
+describe('CP-stm-077 - host signals reach the session manager through the v2 event consumer', () => {
+  async function eventsRig() {
+    const host = fakeHost('/cp077-events');
+    for (const id of ['ses_c', 'ses_m', 'ses_d', 'ses_u']) host.sessions.set(id, { id });
+    const activation = new Activation('cp077-events');
+    const manager = new SessionManager();
+    const events = registerEvents(host, activation, {
+      manager,
+      history: { noteRefresh() {}, markStale() {} },
+      created() {},
+      async refresh() {},
+    });
+    const send = (type: string, sessionID: string) =>
+      events.handle({ type, created: Date.now(), data: { sessionID }, location: host.location });
+    return { manager, send, close: async () => { await activation.cleanup(); await events.done; } };
   }
 
-  test('CP085: registered message hook uses the real input client closure, not later state.client, and replays without rereading', async () => {
-    let requests = 0;
-    const client = { app: { agents: async () => { requests++; return { data: [
-      { name: 'actual-input-agent', native: false, model: 'p/input-model' },
-    ], response: new Response(null, { status: 200 }) }; } } };
-    const { hooks } = await pluginHooks(client);
-    expect(requests).toBe(0);
-    const state = getPluginState()!;
-    state.db!.prepare("UPDATE project_meta SET value='adopted' WHERE key='migration_status'").run();
-    state.client = { app: { agents: () => { throw new Error('decoy SAMS state client'); } } };
-    const output = (): TransformOutput => ({ messages: [{ info: { id: 'u-input', sessionID: 's-input', role: 'user', agent: 'build' },
-      parts: [{ type: 'text', text: 'Review the configured collaborators' }] }] });
-    const first = output(); await hooks['experimental.chat.messages.transform']({}, first);
-    expect(requests).toBe(1);
-    expect(first.messages[0].parts[0].text).toContain('actual-input-agent');
-    expect(first.messages[0].parts[0].text).toContain('p/input-model');
-    const second = output(); await hooks['experimental.chat.messages.transform']({}, second);
-    expect(requests).toBe(1); expect(second.messages[0].parts[0].text).toBe(first.messages[0].parts[0].text);
+  test('session.compaction.ended marks a refresh and clears a request marker; no context is created', async () => {
+    const r = await eventsRig();
+    try {
+      r.manager.markCompactionRequest('ses_c'); // a summarizing-request marker left armed by an earlier step
+      await r.send('session.compaction.ended', 'ses_c');
+      expect(r.manager.peekPendingSignals('ses_c')).toEqual({ compactionRefresh: true, historyRemoval: false });
+      expect(r.manager.takeCompactionRequest('ses_c')).toBe(false);
+      expect(r.manager.getSession('ses_c')).toBeUndefined();
+      expect(r.manager.historyGeneration('ses_c')).toBe(1);
+    } finally {
+      await r.close();
+    }
   });
 
-  test('event hook: session.compacted, message.removed and message.part.removed reach the pending-signal map', async () => {
-    const { hooks, sessionManager } = await pluginHooks();
-    await hooks.event({ event: { type: 'session.compacted', properties: { sessionID: 'ses_c' } } });
-    await hooks.event({ event: { type: 'message.removed', properties: { sessionID: 'ses_m', messageID: 'msg_1' } } });
-    await hooks.event({ event: { type: 'message.part.removed', properties: { sessionID: 'ses_p', messageID: 'msg_2', partID: 'prt_1' } } });
-    expect(sessionManager.peekPendingSignals('ses_c')).toEqual({ compactionRefresh: true, historyRemoval: false });
-    expect(sessionManager.peekPendingSignals('ses_m')).toEqual({ compactionRefresh: false, historyRemoval: true });
-    expect(sessionManager.peekPendingSignals('ses_p')).toEqual({ compactionRefresh: false, historyRemoval: true });
-    expect(sessionManager.historyGeneration('ses_c')).toBe(1);
-    // Confusable control: an ordinary part update for the same session records nothing.
-    await hooks.event({ event: { type: 'message.part.updated', properties: { part: { sessionID: 'ses_u', type: 'text', text: 'x' } } } });
-    expect(sessionManager.peekPendingSignals('ses_u')).toEqual({ compactionRefresh: false, historyRemoval: false });
+  test('session.revert.committed and session.deleted each mark a removal; the neighbouring envelopes do not', async () => {
+    const r = await eventsRig();
+    try {
+      await r.send('session.revert.committed', 'ses_m');
+      expect(r.manager.peekPendingSignals('ses_m')).toEqual({ compactionRefresh: false, historyRemoval: true });
+      await r.send('session.deleted', 'ses_d');
+      expect(r.manager.peekPendingSignals('ses_d')).toEqual({ compactionRefresh: false, historyRemoval: true });
+      // Confusable negatives for one session: a staged revert, an unfinished or failed compaction, the v1 event name and
+      // an ordinary creation record nothing.
+      for (const type of ['session.revert.staged', 'session.compaction.started', 'session.compaction.failed',
+        'session.compaction.cancelled', 'session.compacted', 'session.created']) {
+        await r.send(type, 'ses_u');
+      }
+      expect(r.manager.peekPendingSignals('ses_u')).toEqual({ compactionRefresh: false, historyRemoval: false });
+      expect(r.manager.historyGeneration('ses_u')).toBe(0);
+    } finally {
+      await r.close();
+    }
   });
 
-  test('compacting hook marks the next transform as the summarizing request, once', async () => {
-    const { hooks, sessionManager } = await pluginHooks();
-    await hooks['experimental.session.compacting']({ sessionID: 'ses_r' }, { context: [], prompt: undefined });
-    expect(sessionManager.peekPendingSignals('ses_r')).toEqual({ compactionRefresh: false, historyRemoval: false });
-    expect(sessionManager.takeCompactionRequest('ses_r')).toBe(true);
-    expect(sessionManager.takeCompactionRequest('ses_r')).toBe(false);
-    // Control: a session the hook was not called for is not marked.
-    expect(sessionManager.takeCompactionRequest('ses_other')).toBe(false);
+  test('the summarizing-request marker is read once and cleared; an unmarked session reads false (shared manager semantics)', () => {
+    const manager = new SessionManager();
+    manager.markCompactionRequest('ses_r');
+    expect(manager.peekPendingSignals('ses_r')).toEqual({ compactionRefresh: false, historyRemoval: false });
+    expect(manager.takeCompactionRequest('ses_r')).toBe(true);
+    expect(manager.takeCompactionRequest('ses_r')).toBe(false);
+    // Control: a session the marker was not set for is not marked.
+    expect(manager.takeCompactionRequest('ses_other')).toBe(false);
   });
 });

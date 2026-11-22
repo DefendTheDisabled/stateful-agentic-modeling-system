@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { PACKAGE_ROOT, privateParent, skipWithout } from '../fixtures/external-material.js';
-import { parseCp060SkillForOpenCodeDiscovery } from '../../src/migration/agent-identity.js';
+import { parseCp060SkillForOpenCodeDiscovery } from '../fixtures/skill-discovery.js';
 import matter from 'gray-matter';
 
 // CP-060 acceptance reads the private parent (SPEC, staging, evidence): internal-only.
@@ -39,7 +39,6 @@ const CP066_CURRENT_GOVERNED_PATHS = [
   ...STATE_MANAGER_PATHS,
   ...SAMS_SCHEMA_PATHS,
   join(PACKAGE_ROOT, 'src', 'plugin', 'tools.ts'),
-  join(PACKAGE_ROOT, 'src', 'plugin', 'mcp-bridge.ts'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'initial-migration.md'),
   join(STATE_MODEL_ROOT, 'sams-opencode-config', 'tool-access-matrix.md'),
   join(STATE_MODEL_ROOT, 'Artifacts_Agents', 'SPEC-SAMS.md'),

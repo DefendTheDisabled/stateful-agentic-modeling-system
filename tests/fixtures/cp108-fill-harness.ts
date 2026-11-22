@@ -30,7 +30,8 @@ import { spaceHealth } from '../../src/embedding/space-health.js';
 import { consumerFamilies, PIECE_THRESHOLD_UNITS, readVectorConsumer, type VectorConsumer } from '../../src/embedding/space-families.js';
 import { splitBalancedSpans } from '../../src/embedding/text-spans.js';
 import { vectorFamily } from '../../src/embedding/vector-family.js';
-import { familyIntegrityGate, inputFingerprint, NOMIC_GPU_SPACE_LABEL, QWEN3_8B_SPACE } from '../../src/embedding/vector-space.js';
+import { familyIntegrityGate, getEligibleVectors, inputFingerprint, NOMIC_GPU_SPACE_LABEL, QWEN3_8B_SPACE } from '../../src/embedding/vector-space.js';
+import { activeReadSpace, consumerReadTable, readerCalibration } from '../../src/embedding/space-readers.js';
 import { readStateVectors, stateSpaces } from '../../src/embedding/state-vectors.js';
 import { ENTRY_TYPES, type EmbeddingProvider } from '../../src/types.js';
 import { resolveConfigDetailed } from '../../src/plugin/config.js';
@@ -42,12 +43,11 @@ import { fileSourceState, publishFileSourceReady } from '../../src/files/source-
 import { createEmbeddingProvider } from '../../src/write/embedding.js';
 import { writeEntry } from '../../src/write/tools.js';
 import { createEmbeddingRecoveryRuntime } from '../../src/lifecycle/embedding-recovery-runtime.js';
-import type { SessionIndexRunner } from '../../src/session/session-index-run.js';
+import type { SessionIndexRunner } from '../../src/session/session-index-contract.js';
 import { createHash } from 'node:crypto';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { processWritePipeline } from '../../src/write/pipeline.js';
-import { checkFalseCoherence } from '../../src/lifecycle/archival.js';
 import { composeSessionStart } from '../../src/injection/snapshot.js';
 import { formatStateBlock } from '../../src/injection/formatting.js';
 import { providerForSpace } from '../../src/embedding/space-query.js';
@@ -864,7 +864,18 @@ if (cmd === 'smoke') {
     }
     if (best) {
       const ids = [best.a.entry_id, best.b.entry_id];
-      const check = await checkFalseCoherence(db, ids);
+      // Keep this two-source control read-only. The actual call below tests the shipped merge writer.
+      const space = activeReadSpace(db, 'state');
+      const family = space === 'nomic' ? 'vec_state_entries' : consumerReadTable(db, 'state', space)?.table;
+      let vectors = new Map<number, Float32Array>();
+      try { if (family) vectors = getEligibleVectors(db, family, [best.a.id, best.b.id]); }
+      catch { /* As before, unavailable optional evidence does not stand in for a merge refusal. */ }
+      const a = vectors.get(best.a.id), b = vectors.get(best.b.id);
+      const similarity = a && b ? Number(cosine(a, b).toFixed(4)) : 1;
+      const low = !!(a && b && similarity < (readerCalibration(space)?.mergeCoherence.value ?? 0.70));
+      const check = { has_low_coherence: low, low_pair_count: Number(low),
+        pair_similarities: a && b ? [{ entry_a: ids[0], entry_b: ids[1], similarity }] : [],
+        min_similarity: similarity, avg_similarity: similarity };
       const vna = nomicVector(best.a.id), vnb = nomicVector(best.b.id);
       const r = await run('merge', 'sams_merge', { source_entry_ids: ids, content: `${best.a.text}\n\n${best.b.text}`, title: 'CP-108 smoke merge', type: best.a.type });
       let merged: Record<string, unknown> | null = null; try { merged = JSON.parse(r.text); } catch { merged = null; }

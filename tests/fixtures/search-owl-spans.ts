@@ -1,5 +1,5 @@
 /**
- * CP-stm-114 OWL test build: CP-101's balanced chunker (CHUNKER_VERSION 2), copied verbatim from
+ * Frozen CP-stm-114 OWL comparator: CP-101's balanced chunker (CHUNKER_VERSION 2), copied verbatim from
  * agent/cp-stm-101 commit 0b6eff9 `src/embedding/text-spans.ts` (`boundaryClasses`, `splitBalancedSpans` and the
  * separator table they use). This branch does not carry CP-101's module; CP-108's JC-2 delivery used the same function
  * (devvec_units.ts: text-spans.ts blob 1b71c370 = splitBalancedSpans unchanged since 0b6eff9). Only the bound's

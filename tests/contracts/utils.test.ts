@@ -103,6 +103,11 @@ describe('effectiveConfidence', () => {
     expect(effectiveConfidence(0.0)).toBeCloseTo(0.025, 3);
   });
 
+  test('golden stored confidence values keep the same Laplace smoothing', () => {
+    expect(effectiveConfidence(0.90)).toBeCloseTo(0.8800, 3);
+    expect(effectiveConfidence(0.62)).toBeCloseTo(0.6140, 3);
+  });
+
   test('bounds: [0.025, 0.975]', () => {
     expect(effectiveConfidence(0.0)).toBeGreaterThanOrEqual(0.025);
     expect(effectiveConfidence(1.0)).toBeLessThanOrEqual(0.975);

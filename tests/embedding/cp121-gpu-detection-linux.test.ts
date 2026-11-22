@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { measureLinuxGpu, type LinuxGpuDetectionOptions } from '../../src/embedding/gpu-detection-linux.js';
+import { measureLinuxGpu, type LinuxGpuDetectionOptions } from '../../src/embedding/gpu-detection.js';
 import { runOwnedProbe } from '../../src/embedding/broker/owned-probe.js';
 import { defaultEmbeddingSelection, encodeGpuDetectionRecord, GPU_DETECTION_CHECK_FILE, GPU_DETECTION_RECORD_FILE,
   parseGpuDetectionRecord, readGpuDetectionRecord, type DefaultSelectionFacts } from '../../src/embedding/default-selection.js';

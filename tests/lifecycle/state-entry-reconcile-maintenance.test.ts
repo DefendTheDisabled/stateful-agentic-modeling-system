@@ -18,9 +18,7 @@ import { runProgrammaticMaintenance } from '../../src/lifecycle/maintenance.js';
 import { ProvenanceMockEmbeddingProvider as MockEmbeddingProvider } from '../fixtures/cp106-writer-fixture.js';
 import { applySchema } from '../../src/core/schema.js';
 import { cleanupDb, createTestDb, seedProjectMeta } from '../fixtures/test-helpers.js';
-import { createOpenCodeTestDb, PROJECT_IDS, seedOpenCodeData, testOwnership } from '../session/session-test-helpers.js';
-import { createSessionIndexRunner } from '../../src/session/session-index-run.js';
-import { createOwnerToken } from '../../src/core/single-flight-registry.js';
+import type { SessionIndexRunStarter } from '../../src/session/session-index-contract.js';
 
 let db: Database;
 let vecAvailable: boolean;
@@ -238,34 +236,24 @@ describe('CP-stm-080 Part C — maintenance Task 4 reconciles false-complete row
   test('session catch-up (Task 5) runs in the same pass once the false-complete backlog clears', async () => {
     expect(vecAvailable).toBe(true);
     const blocker = insertEntry(db, 'falsecomplete-blocker', 'observation', 'blocking false complete content', 'complete');
-    const sessionDb = createOpenCodeTestDb();
-    seedOpenCodeData(sessionDb);
+    const sessionDb = new Database(':memory:'); // never read: the starter only records
     try {
-      // CP-stm-086 D7: Task 5 starts the session-index background run and returns.
-      const runner = createSessionIndexRunner({
-        samsDb: db,
-        sessionDb,
-        dbPath: `memory-reconcile-${crypto.randomUUID()}`,
-        ownership: testOwnership(),
-        vecAvailable: true,
-        embeddingProvider: new MockEmbeddingProvider(),
-        owner: createOwnerToken('reconcile-maintenance-test'),
-        signal: new AbortController().signal,
-      });
+      // CP-stm-086 D7: Task 5 starts the session-index run through its starter and returns. E1-B: the v1 runner this
+      // case observed is retired; the actual v2 indexer started this way is tests/session/cp086-background-run.test.ts.
+      const calls: Array<Parameters<SessionIndexRunStarter>> = [];
+      const startSessionIndexRun: SessionIndexRunStarter = (...args) => { calls.push(args); return 'background_started'; };
       const result = await runProgrammaticMaintenance(db, 20, {
         embeddingProvider: new MockEmbeddingProvider(),
         sessionDb,
         sessionScopeReady: true,
         vecAvailable: true,
         budgetMs: 10_000,
-        startSessionIndexRun: runner.start,
+        startSessionIndexRun,
       });
 
       expect(result.tasks_run).not.toContain('session_indexing_backfill:deferred_state_queue');
       expect(result.tasks_run).toContain('session_indexing_backfill:background_started');
-      await runner.whenIdle();
-      const indexed = db.prepare('SELECT COUNT(*) AS c FROM session_message_embeddings').get() as { c: number };
-      expect(indexed.c).toBeGreaterThan(0);
+      expect(calls).toEqual([['maintenance']]);
       expect(vectorBytes(blocker)).not.toBeNull();
     } finally {
       sessionDb.close();

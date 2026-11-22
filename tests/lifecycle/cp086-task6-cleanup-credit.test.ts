@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { runProgrammaticMaintenance } from '../../src/lifecycle/maintenance.js';
-import type { SessionIndexRunStart, SessionIndexRunStarter } from '../../src/session/session-index-run.js';
+import type { SessionIndexRunStart, SessionIndexRunStarter } from '../../src/session/session-index-contract.js';
 import { createTestDb, cleanupDb, seedProjectMeta } from '../fixtures/test-helpers.js';
 
 type Call = Parameters<SessionIndexRunStarter>;

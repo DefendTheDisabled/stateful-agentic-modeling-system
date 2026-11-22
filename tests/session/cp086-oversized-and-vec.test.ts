@@ -4,7 +4,8 @@
  * - Oversized rows (CP v0.6 content pass): OpenCode keeps a user message's `summary.diffs` in
  *   its row (up to 146 MB). The role and stored-notice marker are read with `json_extract` in
  *   SQL, so the row's JSON never enters JS; an oversized read happens before a slice takes the
- *   SAMS write lock, and the run summary lists each one (`oversized_reads`).
+ *   SAMS write lock, and the page function reports each one to its observer (E1-B: the retired
+ *   v1 run summary used to list them as `oversized_reads`).
  * - Vector presence: `analyzeIndexState` reads sqlite-vec 0.1.9's rowids shadow table, not the
  *   vec0 table (a ~1.5 MB read per id), and falls back to vec0 when the shadow table is absent.
  *   A pin test fails if an sqlite-vec upgrade changes the shadow table's behavior.
@@ -20,9 +21,8 @@ import {
   indexSessionPageSync,
   indexSessionPart,
   SESSION_INDEX_SQL,
+  type OversizedMessageRead,
 } from '../../src/session/session-embeddings.js';
-import { createSessionIndexRunner, SESSION_INDEX_LAST_RUN_KEY, type SessionIndexRunSummary } from '../../src/session/session-index-run.js';
-import { createOwnerToken } from '../../src/core/single-flight-registry.js';
 import { isStoredNotice } from '../../src/session/notice-marker.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
@@ -84,13 +84,29 @@ function ftsContents(samsDb: Database): string[] {
   return samsDb.query<{ content: string }, []>('SELECT content FROM session_content_fts ORDER BY rowid').all().map(r => r.content);
 }
 
-function lastRun(samsDb: Database): SessionIndexRunSummary | null {
-  const row = samsDb.query<{ value: string }, [string]>('SELECT value FROM project_meta WHERE key = ?').get(SESSION_INDEX_LAST_RUN_KEY);
-  return row ? JSON.parse(row.value) as SessionIndexRunSummary : null;
-}
-
-function uniqueDbPath(): string {
-  return `C:\\cp086-test\\${crypto.randomUUID()}\\.state\\sams.db`;
+/**
+ * The shared catch-up core, driven page by page to the end of the history: the counters the retired v1 run summary
+ * carried (consumed, already indexed, other roles) and each oversized read, from the shared page functions
+ * themselves. Slicing, yielding, back-off and the run record were the retired runner's and are not reproduced.
+ */
+function indexAllPages(sessionDb: Database, samsDb: Database): {
+  consumed: number; alreadyIndexed: number; otherRoles: number; oversized: OversizedMessageRead[];
+} {
+  const total = { consumed: 0, alreadyIndexed: 0, otherRoles: 0, oversized: [] as OversizedMessageRead[] };
+  const onOversizedRead = (read: OversizedMessageRead): void => { total.oversized.push(read); };
+  for (;;) {
+    const page = fetchSessionBatchPage({ sessionDb, samsDb, ownership: testOwnership(), limit: 512 });
+    if (page.candidates.length === 0) return total;
+    while (page.next < page.candidates.length) {
+      const slice = indexSessionPageSync({
+        sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership(), page, onOversizedRead,
+      });
+      if (slice.consumed === 0) throw new Error('the page did not advance');
+      total.consumed += slice.consumed;
+      total.alreadyIndexed += slice.alreadyIndexed;
+      total.otherRoles += slice.otherRoles;
+    }
+  }
 }
 
 /** Wrap a connection so every statement text it prepares is recorded. */
@@ -140,37 +156,27 @@ describe('CP-stm-086 audit round - oversized message rows', () => {
     }
   });
 
-  test('the batch run reads role and marker in SQL, never parses an oversized row in JS, and reports each oversized read', async () => {
+  test('the batch catch-up reads role and marker in SQL, never parses an oversized row in JS, and reports each oversized read', async () => {
     const notice = { producer: 'sams', key: 'start', kind: 'start' };
     insertRawMessage(sessionDb, 'msg_small_1', 1_000, JSON.stringify({ role: 'user' }), 'small user text');
     insertRawMessage(sessionDb, 'msg_big_user', 1_001, oversizedData('user', 1.5 * MIB), 'oversized user text');
     insertRawMessage(sessionDb, 'msg_big_notice', 1_002, oversizedData('user', 1.2 * MIB, { notice }), 'oversized notice text');
     insertRawMessage(sessionDb, 'msg_small_2', 1_003, JSON.stringify({ role: 'assistant' }), 'small assistant text');
 
-    const runner = createSessionIndexRunner({
-      samsDb, sessionDb, dbPath: uniqueDbPath(), ownership: testOwnership(), vecAvailable: false,
-      embeddingProvider: null, owner: createOwnerToken('oversized'), signal: new AbortController().signal,
-    });
-    const largest = await largestJsonParse(async () => {
-      expect(runner.start('startup')).toBe('background_started');
-      await runner.whenIdle();
-    });
+    let driven!: ReturnType<typeof indexAllPages>;
+    const largest = await largestJsonParse(() => { driven = indexAllPages(sessionDb, samsDb); });
 
     // 97073fb parsed each row in JS: 1.5 MiB here (146 MB live).
     expect(largest).toBeLessThan(MIB);
     // A stored notice stays unindexed when its marker is read in SQL.
     expect(ftsContents(samsDb)).toEqual(['small user text', 'oversized user text', 'small assistant text']);
 
-    const summary = lastRun(samsDb)!;
-    expect(summary.outcome).toBe('complete');
-    expect(summary.batch.consumed).toBe(4);
-    expect(summary.batch.oversized_count).toBe(2);
-    expect(summary.batch.oversized_reads.map(r => r.message_id)).toEqual(['msg_big_user', 'msg_big_notice']);
-    for (const read of summary.batch.oversized_reads) {
+    expect(driven.consumed).toBe(4);
+    expect(driven.oversized.map(r => r.message_id)).toEqual(['msg_big_user', 'msg_big_notice']);
+    for (const read of driven.oversized) {
       expect(read.bytes).toBeGreaterThan(MIB);
       expect(read.ms).toBeGreaterThanOrEqual(0);
     }
-    expect(summary.batch.oversized_ms_max).toBeGreaterThanOrEqual(0);
   });
 
   test('an oversized row is read before its slice takes the SAMS write lock, as the first candidate of its slice', () => {
@@ -207,22 +213,16 @@ describe('CP-stm-086 audit round - oversized message rows', () => {
 
     const run = async () => {
       const log: string[] = [];
-      const runner = createSessionIndexRunner({
-        samsDb, sessionDb: recording(sessionDb, log), dbPath: uniqueDbPath(), ownership: testOwnership(), vecAvailable: false,
-        embeddingProvider: null, owner: createOwnerToken('grown'), signal: new AbortController().signal,
-      });
-      const largest = await largestJsonParse(async () => {
-        expect(runner.start('startup')).toBe('background_started');
-        await runner.whenIdle();
-      });
-      return { log, largest, summary: lastRun(samsDb)! };
+      let driven!: ReturnType<typeof indexAllPages>;
+      const largest = await largestJsonParse(() => { driven = indexAllPages(recording(sessionDb, log), samsDb); });
+      return { log, largest, driven };
     };
     const reads = (log: string[]) => log.filter(sql => sql === SESSION_INDEX_SQL.messageRoleNotice || sql === SESSION_INDEX_SQL.textPartsBatch);
 
     const skipped = await run();
-    expect(skipped.summary.batch.consumed).toBe(1);
-    expect(skipped.summary.batch.already_indexed).toBe(1);
-    expect(skipped.summary.batch.oversized_count).toBe(0);
+    expect(skipped.driven.consumed).toBe(1);
+    expect(skipped.driven.alreadyIndexed).toBe(1);
+    expect(skipped.driven.oversized).toEqual([]);
     expect(skipped.largest).toBeLessThan(MIB);
     expect(reads(skipped.log)).toEqual([]); // neither the role/marker read nor the parts read ran
 
@@ -231,8 +231,8 @@ describe('CP-stm-086 audit round - oversized message rows', () => {
     samsDb.exec('DELETE FROM session_message_embeddings');
     samsDb.exec("DELETE FROM project_meta WHERE key IN ('session_embedding_cursor', 'session_embedding_cursor_id')");
     const read = await run();
-    expect(read.summary.batch.already_indexed).toBe(0);
-    expect(read.summary.batch.oversized_count).toBe(1);
+    expect(read.driven.alreadyIndexed).toBe(0);
+    expect(read.driven.oversized.length).toBe(1);
     expect(reads(read.log)).toEqual([SESSION_INDEX_SQL.messageRoleNotice, SESSION_INDEX_SQL.textPartsBatch]);
     expect(read.largest).toBeLessThan(MIB);
     expect(ftsContents(samsDb)).toEqual(['indexed before it grew']);
@@ -270,18 +270,12 @@ describe('CP-stm-086 audit round - oversized message rows', () => {
       return (info.role === 'user' || info.role === 'assistant') && !isStoredNotice(info);
     }).map(c => c.text);
 
-    const runner = createSessionIndexRunner({
-      samsDb, sessionDb, dbPath: uniqueDbPath(), ownership: testOwnership(), vecAvailable: false,
-      embeddingProvider: null, owner: createOwnerToken('classify'), signal: new AbortController().signal,
-    });
-    expect(runner.start('startup')).toBe('background_started');
-    await runner.whenIdle();
+    const driven = indexAllPages(sessionDb, samsDb);
 
     expect(ftsContents(samsDb)).toEqual(expected);
-    const summary = lastRun(samsDb)!;
-    expect(summary.batch.consumed).toBe(cases.length);
-    expect(summary.batch.other_roles).toBe(1);
-    expect(summary.batch.oversized_count).toBe(0);
+    expect(driven.consumed).toBe(cases.length);
+    expect(driven.otherRoles).toBe(1);
+    expect(driven.oversized).toEqual([]);
   });
 });
 

@@ -176,7 +176,6 @@ describe('CP-063 §9.1 item 19(a) — the §2.4 census anchors still resolve', (
     // `plugin/index.ts` drains at :830 against a cited 782-798. A coordinate-keyed census
     // would be failing today for no defect at all.
     const anchors: Array<{ file: string; symbol: string }> = [
-      { file: 'src/plugin/mcp-bridge.ts', symbol: 'sams_get_context' },
       { file: 'src/injection/pipeline.ts', symbol: 'getContext' },
       // CP-stm-085: getContext still lives in pipeline.ts, but Mode 1's prompt embedding moved to
       // composeSessionStart (the start index's match head), so the embedQuery anchor follows it.

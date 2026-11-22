@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { setup } from '../../../src/host/v2/server.js';
 import { Activation } from '../../../src/host/v2/activation.js';
 import { capabilities } from '../../../src/host/v2/capabilities.js';
-import { initializePlugin, shutdownPlugin, handleSystemTransform, type SAMSPluginState } from '../../../src/plugin/index.js';
+import { initializePlugin, shutdownPlugin, type SAMSPluginState } from '../../../src/plugin/index.js';
 import { EMBEDDING_HEALTH_SYMBOL_KEY } from '../../../src/core/embedding-health.js';
 import * as connections from '../../../src/core/database.js';
 import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';
@@ -119,7 +119,9 @@ test('P1-T6: actual guarded OR, initializer-only negative and no realm writes [c
   const release = spyOn(readiness, 'clearSamsRuntimeReadiness');
   let state!: SAMSPluginState;
   let activation!: Activation;
-  const cleanup = await setup(fakeHost(f.directory), { environment: f.environment, embeddingProvider: null,
+  const host = fakeHost(f.directory);
+  host.sessions.set('fixture-ready', { id: 'fixture-ready' });
+  const cleanup = await setup(host, { environment: f.environment, embeddingProvider: null,
     observe: (a, s) => { activation = a; state = s; } });
   cleanups.push(cleanup);
   cleanups.push(() => { publish.mockRestore(); release.mockRestore(); readiness.clearSamsRuntimeReadiness(peerRoot); });
@@ -132,8 +134,9 @@ test('P1-T6: actual guarded OR, initializer-only negative and no realm writes [c
   state.host!.readiness!.release(f.directory);
   expect(activation.ready).toBe(false);
   state.db!.prepare("UPDATE project_meta SET value = 'adopted' WHERE key = 'migration_status'").run();
-  const output = { system: [] as string[] };
-  expect(handleSystemTransform(state, { sessionID: 'fixture-ready' }, output)).toBe(true);
+  const output = { sessionID: 'fixture-ready', agent: 'ordinary-agent',
+    system: [] as import('@sams/opencode-v2').SystemPart[], tools: {} };
+  await host.request('context', output);
   expect(output.system.length).toBe(1);
   expect(activation.ready).toBe(true);
   expect(activation.readinessRoute).toBe('authority');

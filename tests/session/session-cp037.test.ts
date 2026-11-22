@@ -3,7 +3,7 @@
  *
  * Tests: resolveProjectFilter, session_list enhancements (project/origin/parent_id),
  *        session_search project routing, session_info project metadata,
- *        MCP definition-scaffold session tools, sams_sql session_agents governance.
+ *        sams_sql session_agents governance (the MCP definition-scaffold session tools were retired, E1-B).
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
@@ -18,7 +18,6 @@ import {
   sessionSearchWithProject,
   sessionInfo,
 } from '../../src/session/session-access.js';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { executeSamsSQL } from '../../src/read/tools.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import {
@@ -396,202 +395,6 @@ describe('session_info enhancements', () => {
   test('returns null for non-existent session', () => {
     const info = sessionInfo(sessionDb, { session_id: 'ses_nonexistent' }, federationDb);
     expect(info).toBeNull();
-  });
-});
-
-// ─── MCP Definition-Scaffold Session Tools (C-11) ─────────────
-
-describe('MCP definition-scaffold session tools', () => {
-  test('CP-065 MCP definition-handler sams_write schema is generic and executable with exact CREATE provenance', async () => {
-    const tools = createMCPTools({
-      db: samsDb,
-      readDb: samsDb,
-      embeddingProvider: null,
-      sessionDb,
-      projectPath: PROJECT_PATHS.MAIN,
-      federationDb,
-    });
-    const writeTool = tools.find(t => t.name === 'sams_write')!;
-    const schema = writeTool.inputSchema as any;
-    expect(schema.required).toEqual(['type', 'content']);
-    expect(schema.properties.migration_source).toEqual({
-      type: 'object',
-      additionalProperties: true,
-      description: 'Optional Markdown migration source. Load `/state-migration` for the closed contract.',
-    });
-    expect(schema.properties.migration_source.properties).toBeUndefined();
-
-    const migrationSource = {
-      file_path: 'legacy/project-state.md',
-      heading_path: ['Project History', 'MCP'],
-      line_range: [8, 14],
-      migrated_at: '2026-07-18T13:00:00-06:00',
-      migration_run_id: '123e4567-e89b-42d3-a456-426614174000',
-    };
-    const result = await writeTool.handler({
-      type: 'observation',
-      content: 'CP-065 executable MCP migration provenance fixture.',
-      migration_source: migrationSource,
-      skip_audn: true,
-    }) as any;
-    expect(result.action).toBe('CREATE');
-    const row = samsDb.query<{ metadata: string }, [string]>(
-      `SELECT metadata FROM state_entries WHERE entry_id = ?`,
-    ).get(result.entry_id)!;
-    expect(JSON.parse(row.metadata).migration_source).toEqual(migrationSource);
-  });
-
-  test('CP-065 MCP definition-handler malformed input fails at writeEntry before database work', async () => {
-    let databaseTouched = false;
-    const poisonDb = new Proxy({} as Database, {
-      get() {
-        databaseTouched = true;
-        throw new Error('database touched');
-      },
-    });
-    const tools = createMCPTools({
-      db: poisonDb,
-      readDb: poisonDb,
-      embeddingProvider: null,
-      projectPath: PROJECT_PATHS.MAIN,
-    });
-    const writeTool = tools.find(t => t.name === 'sams_write')!;
-
-    await expect(writeTool.handler({
-      type: 'observation',
-      content: 'Malformed MCP provenance must fail before database work.',
-      target_project: 'unreachable-target',
-      migration_source: { file_path: 'missing-fields.md' },
-    })).rejects.toThrow(/migration_source\.heading_path/);
-    expect(databaseTouched).toBe(false);
-  });
-
-  test('includes 4 session tools in tool list', () => {
-    const tools = createMCPTools({
-      db: samsDb,
-      readDb: samsDb,
-      embeddingProvider: null,
-      sessionDb,
-      projectPath: PROJECT_PATHS.MAIN,
-      federationDb,
-    });
-
-    const toolNames = tools.map(t => t.name);
-    expect(toolNames).toContain('session_list');
-    expect(toolNames).toContain('session_read');
-    expect(toolNames).toContain('session_search');
-    expect(toolNames).toContain('session_info');
-  });
-
-  test('session tools return error when sessionDb is null', async () => {
-    const tools = createMCPTools({
-      db: samsDb,
-      readDb: samsDb,
-      embeddingProvider: null,
-      sessionDb: null,
-      projectPath: PROJECT_PATHS.MAIN,
-    });
-
-    const sessionListTool = tools.find(t => t.name === 'session_list')!;
-    const result = await sessionListTool.handler({});
-    expect(result).toHaveProperty('error');
-    expect((result as any).error).toContain('not available');
-
-    const sessionReadTool = tools.find(t => t.name === 'session_read')!;
-    const readResult = await sessionReadTool.handler({ session_id: 'test' });
-    expect(readResult).toHaveProperty('error');
-
-    const sessionSearchTool = tools.find(t => t.name === 'session_search')!;
-    const searchResult = await sessionSearchTool.handler({ query: 'test' });
-    expect(searchResult).toHaveProperty('error');
-
-    const sessionInfoTool = tools.find(t => t.name === 'session_info')!;
-    const infoResult = await sessionInfoTool.handler({ session_id: 'test' });
-    expect(infoResult).toHaveProperty('error');
-  });
-
-  test('session_list via the MCP definition-handler route returns results', async () => {
-    const tools = createMCPTools({
-      db: samsDb,
-      readDb: samsDb,
-      embeddingProvider: null,
-      sessionDb,
-      projectPath: PROJECT_PATHS.MAIN,
-      federationDb,
-    });
-
-    const sessionListTool = tools.find(t => t.name === 'session_list')!;
-    const result = await sessionListTool.handler({ limit: 10 }) as any[];
-    expect(Array.isArray(result)).toBe(true);
-    expect(result.length).toBe(4);
-    // Each result should have the new CP-037 fields
-    for (const r of result) {
-      expect(r).toHaveProperty('origin');
-      expect(r).toHaveProperty('project_name');
-    }
-  });
-
-  test('session_read via the MCP definition-handler route returns messages', async () => {
-    const tools = createMCPTools({
-      db: samsDb,
-      readDb: samsDb,
-      embeddingProvider: null,
-      sessionDb,
-      projectPath: PROJECT_PATHS.MAIN,
-    });
-
-    const tool = tools.find(t => t.name === 'session_read')!;
-    const result = await tool.handler({ session_id: SESSION_IDS.S1 }) as any[];
-    expect(Array.isArray(result)).toBe(true);
-    expect(result.length).toBe(4); // 4 user/assistant messages (system excluded)
-  });
-
-  test('session_info via the MCP definition-handler route returns enriched metadata', async () => {
-    const tools = createMCPTools({
-      db: samsDb,
-      readDb: samsDb,
-      embeddingProvider: null,
-      sessionDb,
-      projectPath: PROJECT_PATHS.MAIN,
-      federationDb,
-    });
-
-    const tool = tools.find(t => t.name === 'session_info')!;
-    const result = await tool.handler({ session_id: SESSION_IDS.S4 }) as any;
-    expect(result).not.toBeNull();
-    expect(result.origin).toBe('delegated');
-    expect(result.parent_id).toBe(SESSION_IDS.S1);
-    expect(result.project_name).toBe(TEST_PROJECT_NAME);
-  });
-
-  test('session_list via the MCP definition-handler route with project=all returns all sessions', async () => {
-    const tools = createMCPTools({
-      db: samsDb,
-      readDb: samsDb,
-      embeddingProvider: null,
-      sessionDb,
-      projectPath: PROJECT_PATHS.MAIN,
-      federationDb,
-    });
-
-    const tool = tools.find(t => t.name === 'session_list')!;
-    const result = await tool.handler({ project: 'all' }) as any[];
-    expect(Array.isArray(result)).toBe(true);
-    expect(result.length).toBe(4);
-  });
-
-  test('session tools return error when projectPath is missing', async () => {
-    const tools = createMCPTools({
-      db: samsDb,
-      readDb: samsDb,
-      embeddingProvider: null,
-      sessionDb,
-      // projectPath deliberately omitted
-    });
-
-    const tool = tools.find(t => t.name === 'session_list')!;
-    const result = await tool.handler({});
-    expect(result).toHaveProperty('error');
   });
 });
 

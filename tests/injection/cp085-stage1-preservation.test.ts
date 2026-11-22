@@ -13,7 +13,6 @@ import { MessageHandler } from '../../src/plugin/message.js';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
 import { rateRetrieval } from '../../src/read/feedback.js';
 import { runProgrammaticMaintenance, getMaintenanceCandidates } from '../../src/lifecycle/maintenance.js';
-import { identifyArchivalCandidates } from '../../src/lifecycle/archival.js';
 import { performBackup, getDefaultBackupConfig } from '../../src/lifecycle/backup.js';
 import { detectStimulus, stripSAMSMarkers } from '../../src/activation/stimulus.js';
 import { applyGates, scoreActivation } from '../../src/activation/scoring.js';
@@ -97,20 +96,16 @@ describe('CP-stm-085 P15–P22 — genuine use versus exposure consumers', () =>
     for (const i of [0, 2]) expect(rows[i]).toEqual({ id: i + 1, access_count: 0, avg_session_gap: 123, avg_useful_spacing_days: 123 });
   });
 
-  test('the deprecated archival helper reads frozen exposure counters: neither display nor a real GET changes its recommendation (CP-stm-090 Q10)', async () => {
+  test('CP-stm-090 Q10: display and a real GET do not change the frozen exposure counters', async () => {
     seed(1);
     db.exec(`UPDATE state_entries SET retrieval_strength=0.05,last_accessed_at=datetime('now','-60 days')`);
     const before = db.query('SELECT access_count,last_accessed_at,storage_strength FROM state_entries').get();
     await select(20);
     expect(db.query('SELECT access_count,last_accessed_at,storage_strength FROM state_entries').get()).toEqual(before);
-    expect((await identifyArchivalCandidates(db)).map(row => [row.entry_id, row.recommendation]))
-      .toEqual([['test-project:1', 'DEMOTE']]);
     const { tools, context } = actualTools();
     const got = JSON.parse(await tools.sams_get_state.execute({ entry_ids: ['test-project:1'] }, context));
     expect(got.entries[0].error).toBeUndefined();
     expect(db.query('SELECT access_count,last_accessed_at,storage_strength FROM state_entries').get()).toEqual(before);
-    expect((await identifyArchivalCandidates(db)).map(row => [row.entry_id, row.recommendation]))
-      .toEqual([['test-project:1', 'DEMOTE']]);
   });
 
   test('Scenario C inactivity no longer routes the start: display and a real GET both leave 1.49 (CP-stm-090), and neither promotes a scored fill', async () => {

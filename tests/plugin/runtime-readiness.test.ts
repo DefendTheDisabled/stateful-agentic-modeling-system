@@ -1,10 +1,14 @@
 /**
- * CP-061 Partition C — process-local SAMS readiness registry spike.
+ * CP-061 Partition C - process-local SAMS readiness registry spike.
  *
- * The producer lives in the SAMS plugin source tree. The consumer is copied from
- * the real installer-managed compaction template into a disposable deployed
- * location, proving that the independently loaded plugin shares only the
+ * The producer lives in the SAMS plugin source tree. The consumer is an independently loaded copy of the registry
+ * module in a disposable location, proving that separately loaded code shares only the
  * globalThis[Symbol.for(...)] contract and has no source-tree import dependency.
+ *
+ * Until release E1-B the consumer was the installer-managed v1 compaction template
+ * (src/templates/plugin/acf-compaction.ts). That template and its disk deployment are retired; the property it
+ * demonstrated is not: the v2 co-tenancy probe (src/host/v2/cotenancy-probe.ts) still observes this registry through
+ * the same contract. The retired "template exposes one unique plugin function" arm has no counterpart.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
@@ -29,14 +33,12 @@ import { shutdownPlugin } from '../../src/plugin/index.js';
 import type { SAMSPluginState } from '../../src/plugin/index.js';
 
 const NESTED_ROOT = resolve(import.meta.dir, '..', '..');
-const COMPACTION_TEMPLATE = join(NESTED_ROOT, 'src', 'templates', 'plugin', 'acf-compaction.ts');
+const REGISTRY_SOURCE = join(NESTED_ROOT, 'src', 'plugin', 'runtime-readiness.ts');
 const disposableRoots: string[] = [];
 
-interface DeployedCompactionModule {
-  __testHasSamsRuntimeReadiness(
-    directory: string | undefined,
-    worktree: string | undefined,
-  ): boolean;
+interface RegistryCopy {
+  isSamsRuntimeReady(projectRoot: string): boolean;
+  publishSamsRuntimeReadiness(projectRoot: string): string;
 }
 
 function disposableRoot(label: string): string {
@@ -45,21 +47,19 @@ function disposableRoot(label: string): string {
   return root;
 }
 
-async function loadDeployedCompactionCopy(exposeReadinessConsumer = true): Promise<{
-  module: DeployedCompactionModule | Record<string, unknown>;
+/** A physically separate copy of the registry module: its own module instance over the same process-global contract. */
+async function loadRegistryCopy(): Promise<{
+  module: RegistryCopy;
   path: string;
   source: string;
 }> {
-  const root = disposableRoot('deployed-template');
-  const path = join(root, 'acf-compaction.ts');
-  const source = readFileSync(COMPACTION_TEMPLATE, 'utf8');
-  const loadableSource = exposeReadinessConsumer
-    ? `${source}\n// Disposable test-only export; never present in the installed template.\nexport { hasSamsRuntimeReadiness as __testHasSamsRuntimeReadiness };\n`
-    : source;
-  writeFileSync(path, loadableSource, 'utf8');
+  const root = disposableRoot('registry-copy');
+  const path = join(root, 'readiness-consumer.ts');
+  const source = readFileSync(REGISTRY_SOURCE, 'utf8');
+  writeFileSync(path, source, 'utf8');
 
   const url = `${pathToFileURL(path).href}?spike=${Date.now()}-${Math.random()}`;
-  const module = await import(url) as DeployedCompactionModule | Record<string, unknown>;
+  const module = await import(url) as RegistryCopy;
   return { module, path, source };
 }
 
@@ -151,23 +151,33 @@ describe('CP-061 T-09 runtime readiness registry', () => {
     expect(isSamsRuntimeReady(beta)).toBe(true);
   });
 
-  test('the separately deployed compaction template consumes the same global contract', async () => {
-    const { module, source } = await loadDeployedCompactionCopy();
-    const consumer = module as DeployedCompactionModule;
+  test('a separately loaded copy of the registry module shares the same global contract in both directions', async () => {
+    const { module: copy, source } = await loadRegistryCopy();
     const project = process.platform === 'win32'
       ? String.raw`C:\Workspace\State-Model`
       : '/workspace/state-model';
     const equivalent = process.platform === 'win32'
       ? 'c:/WORKSPACE/state-model/./'
       : '/workspace/./state-model/';
+    const copyPublished = process.platform === 'win32'
+      ? String.raw`C:\Workspace\Copy-Published`
+      : '/workspace/copy-published';
 
-    expect(source).not.toMatch(/from\s+['"][^'"]*runtime-readiness[^'"]*['"]/u);
-    expect(consumer.__testHasSamsRuntimeReadiness(project, undefined)).toBe(false);
+    // No source-tree dependency: the copy imports node built-ins only.
+    expect(source).not.toMatch(/from\s+['"]\.{1,2}\//u);
+    // A distinct module instance: what it shares with this file is the process-global slot, not module state.
+    expect(copy.isSamsRuntimeReady).not.toBe(isSamsRuntimeReady);
+    expect(copy.isSamsRuntimeReady(project)).toBe(false);
 
     publishSamsRuntimeReadiness(project);
 
-    expect(consumer.__testHasSamsRuntimeReadiness(equivalent, undefined)).toBe(true);
-    expect(consumer.__testHasSamsRuntimeReadiness('/another/project', undefined)).toBe(false);
+    expect(copy.isSamsRuntimeReady(equivalent)).toBe(true);
+    expect(copy.isSamsRuntimeReady('/another/project')).toBe(false);
+
+    // And the other way: a publication from the copy is visible to this module.
+    expect(isSamsRuntimeReady(copyPublished)).toBe(false);
+    copy.publishSamsRuntimeReadiness(copyPublished);
+    expect(isSamsRuntimeReady(copyPublished)).toBe(true);
 
     const contract = (globalThis as typeof globalThis & { [key: symbol]: unknown })[
       Symbol.for(SAMS_RUNTIME_READINESS_SYMBOL_KEY)
@@ -175,33 +185,16 @@ describe('CP-061 T-09 runtime readiness registry', () => {
     expect(contract).toBeDefined();
   });
 
-  test('the production template exposes only one unique legacy plugin function', async () => {
-    const { module } = await loadDeployedCompactionCopy(false);
-    expect(Object.keys(module).sort()).toEqual([
-      'ACFCompactionPlugin',
-      'default',
-    ]);
-
-    const functionExports = Object.entries(module)
-      .filter(([, value]) => typeof value === 'function');
-
-    expect(functionExports.map(([name]) => name).sort()).toEqual([
-      'ACFCompactionPlugin',
-      'default',
-    ]);
-    expect(new Set(functionExports.map(([, value]) => value)).size).toBe(1);
-  });
-
   test('readiness is process-local and does not leak to a child process', async () => {
-    const { path } = await loadDeployedCompactionCopy();
+    const { path } = await loadRegistryCopy();
     const project = process.platform === 'win32'
       ? String.raw`C:\Workspace\State-Model`
       : '/workspace/state-model';
     publishSamsRuntimeReadiness(project);
 
     const script = [
-      `const plugin = await import(${JSON.stringify(pathToFileURL(path).href)});`,
-      `process.stdout.write(String(plugin.__testHasSamsRuntimeReadiness(${JSON.stringify(project)}, undefined)));`,
+      `const registry = await import(${JSON.stringify(pathToFileURL(path).href)});`,
+      `process.stdout.write(String(registry.isSamsRuntimeReady(${JSON.stringify(project)})));`,
     ].join('\n');
     const result = Bun.spawnSync({
       cmd: [process.execPath, '-e', script],

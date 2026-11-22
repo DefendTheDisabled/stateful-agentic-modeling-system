@@ -7,7 +7,7 @@
  * one is its summary plus passages with its size and a fetch cue; the final page is measured against the budget and
  * the host's lines, shortening full rows to passages, then rows to summaries, then deferring the last rows.
  */
-import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { presentSearchPage, searchPageLine } from '../../src/plugin/search-page.js';
 import { READ_NOTE_SEARCH, READ_PAGE_SHIFT_CLAUSE, READ_PARTIAL_ROW_CUE, utf8Length } from '../../src/plugin/read-output.js';
 import { formatSearchOutputText } from '../../src/plugin/search-output.js';
@@ -121,20 +121,16 @@ describe('CP-099 Part A — row forms, page members, records', () => {
     expect(second.page).toBe('results 3-3 of 3 matching, newest first; no more results' + READ_PAGE_SHIFT_CLAUSE);
   });
 
-  test('search_ref on every successful page (native and bridge), none on errors; A2 records the same observation ID', async () => {
+  test('search_ref on every successful page, none on errors; A2 records the same observation ID', async () => {
     await w.create(w.localDb, { title: 'Ref', content: 'reference entry' });
     const ok = JSON.parse(await search({ query: 'reference' }, {}, { callID: 'call_123' }));
     expect(ok.search_ref).toMatch(new RegExp(`^${LOCAL_UUID}/[0-9a-f-]{36}$`));
     const err = JSON.parse(await search({ query: 'reference', since: 'not a date' }));
     expect(err.error).toBeDefined(); expect('search_ref' in err).toBe(false);
-    const bridgePage = await w.bridge().find(t => t.name === 'sams_search')!.handler({ query: 'reference' }) as any;
-    expect(bridgePage.search_ref).toMatch(new RegExp(`^${LOCAL_UUID}/[0-9a-f-]{36}$`));
     const events = observations(w.localDb).filter(e => e.kind === 'search');
     expect(events[0].observation_id).toBe(ok.search_ref.split('/')[1]);
     expect(events[0].host_call_id).toBe('call_123');
     expect(events[0].payload_version).toBe(6); // CP-stm-114 v3 adds regime / owl keys, CP-stm-120 v4 timing and lane form, CP-stm-125 v5 phase-1 corpus use, CP-stm-132 v6 the scope-space record; every v2 key keeps its meaning
-    expect(events.at(-1)!.observation_id).toBe(bridgePage.search_ref.split('/')[1]);
-    expect(events.at(-1)!.host_call_id).toBeNull();
   });
 
   test('include_scoring at a tight budget: every row present, scoring kept, page within the budget', async () => {
@@ -157,20 +153,10 @@ describe('CP-099 Part A — row forms, page members, records', () => {
     expect(f.hints).toEqual({});
   });
 
-  test('a bridge presenter fault takes the search-error path: the handler throws and A2 records an error with page []', async () => {
-    await w.create(w.localDb, { title: 'Fault', content: 'falcon entry' });
-    const original = JSON.stringify;
-    let injected = 0;
-    const spy = spyOn(JSON, 'stringify').mockImplementation(((v: any, r: any, s: any) => {
-      if (injected === 0 && v && typeof v === 'object' && typeof v.entry_id === 'string' && 'class' in v && !('score' in v && 'highlight' in v)) { injected++; throw new TypeError('presenter fault'); }
-      return original(v, r, s);
-    }) as typeof JSON.stringify);
-    let error: unknown = null;
-    try { await w.bridge().find(t => t.name === 'sams_search')!.handler({ query: 'falcon' }); } catch (e) { error = e; } finally { spy.mockRestore(); }
-    expect(injected).toBe(1); expect((error as Error).message).toBe('presenter fault');
-    const e = observations(w.localDb).filter(x => x.kind === 'search').at(-1)!;
-    expect(e.payload.error_code).toBe('TypeError'); expect(e.payload.page).toEqual([]); expect(e.payload.undelivered_page.length).toBe(1);
-  });
+  // E1-B: "a bridge presenter fault takes the search-error path: the handler throws and A2 records an error with page []" was retired
+  // with src/plugin/mcp-bridge.ts. The A2 predicate (error code, page [], undelivered_page) for a presenter fault is pinned natively by
+  // tests/plugin/cp087-observations.test.ts, "M1-a native search: formatting fails after ranking -> error response; the computed page is
+  // undelivered, never a listing"; only the bridge's rethrow was bridge-specific.
 });
 
 describe('CP-099 Part A — the three-step backstop (presenter unit)', () => {

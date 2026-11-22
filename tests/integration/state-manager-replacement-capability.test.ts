@@ -14,7 +14,6 @@ import { SAMS_WRITE_TOOLS } from '../../src/constants.js';
 import { applySchema } from '../../src/core/schema.js';
 import { applyServedModelSchema } from '../../src/core/served-model-schema.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
-import { applyWriteToolRestrictions } from '../../src/plugin/config-hook.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
 import type { ToolRegistrationDeps } from '../../src/plugin/tools.js';
@@ -1093,7 +1092,7 @@ describe('historical CP-061 state-manager replacement capability evidence', () =
     expect(existsSync(root)).toBe(false);
   });
 
-  test('actual tool registration and CP-039 restriction expose the production workload surface', () => {
+  test('actual tool registration exposes the production workload surface', () => {
     const root = exactDisposableRoot('registration');
     const sams = createSamsFixture(root, 'ses-rc-registration');
     try {
@@ -1102,16 +1101,11 @@ describe('historical CP-061 state-manager replacement capability evidence', () =
         'sams_search', 'sams_sql', 'sams_status', 'sams_supersede', 'sams_update', 'sams_write',
         'session_info', 'session_list', 'session_read', 'session_search',
       ]);
-      const config: any = { hook_enabled: false, agent: { 'state-manager': {}, 'associate-gpt': {} } };
-      applyWriteToolRestrictions(config);
       for (const tool of SAMS_WRITE_TOOLS) {
-        expect(config.permission[tool]).toBe('deny');
-        expect(config.agent['state-manager'].permission[tool]).toBe('allow');
-        expect(config.agent['associate-gpt'].permission?.[tool]).toBeUndefined();
+        expect(sams.tools[tool]).toBeDefined();
       }
-      // CP-stm-084 C1 adds a read-only inspection tool; CP-039's write/SQL floor is unchanged.
+      // Effective restriction is now checked through native shaping (P2-T4).
       expect(SAMS_WRITE_TOOLS).not.toContain('sams_status');
-      expect(config.permission.sams_status).not.toBe('deny');
     } finally { closeSams(sams); }
   });
 

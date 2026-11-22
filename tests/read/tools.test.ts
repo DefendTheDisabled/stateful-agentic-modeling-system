@@ -462,6 +462,18 @@ describe('executeSamsSQL', () => {
       ).toThrow(SqlSecurityError);
     });
 
+    test('ordinary SQL cannot write retrieval feedback through the retained view', () => {
+      const feedback = () => db.query('SELECT * FROM retrieval_feedback').all();
+      const audits = () => db.query('SELECT count(*) AS n FROM tool_write_log').get();
+      const before = [feedback(), audits()];
+      expect(() => executeSamsSQL(db, readonlyDb, {
+        query: 'INSERT INTO retrieval_feedback_api (entry_id, session_id, useful_score, retrieval_mode) VALUES (?, ?, ?, ?)',
+        params: ['test-entry-001', 'test-sql-session', 0.8, 'mode3'],
+        mode: 'write', write_tables: ['retrieval_feedback_api'], reason: 'Ratings use the governed rating route',
+      })).toThrow(/\(forbidden_table\)/);
+      expect([feedback(), audits()]).toEqual(before);
+    });
+
     test('write mode without write_tables rejected', () => {
       expect(() =>
         executeSamsSQL(db, readonlyDb, {

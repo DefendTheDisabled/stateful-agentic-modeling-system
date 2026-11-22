@@ -1,6 +1,6 @@
 /**
- * CP-stm-114 production delivery, helper level (no database): what the native tool and the bridge hand to the presenter
- * and to A2 from the ranker's delivery container.
+ * CP-stm-114 production delivery, helper level (no database): what the native tool hands to the presenter and to A2
+ * from the ranker's delivery container. (The MCP scaffold's description arm was retired with src/plugin/mcp-bridge.ts, E1-B.)
  *  - owlRenderingOf: the frozen window/lane selection plus the correct home's full parent and partial-entry facts.
  *  - presentSearchPage with the OWL option: lane rows follow the ranked rows, the ranked page is not shortened when that
  *    cannot buy room (CP-stm-120's lane funding by the lowest rows: cp120-lane-funding.test.ts), a lane row is delivered
@@ -23,7 +23,6 @@ import { formatSearchOutputText } from '../../src/plugin/search-output.js';
 import { READ_NOTE_CITED_CURRENCY, READ_PARTIAL_ROW_CUE } from '../../src/plugin/read-output-text.js';
 import { utf8Length } from '../../src/plugin/read-output.js';
 import { createOpenCodeTools, SEARCH_RANKING_DESCRIPTION } from '../../src/plugin/tools.js';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { SEARCH_PASSAGE_ROW_BYTES } from '../../src/constants.js';
@@ -239,14 +238,11 @@ describe('CP-114 sams_search description', () => {
   const db = new Database(':memory:');
   const native = createOpenCodeTools({ db, readDb: db, embeddingProvider: null, sessionManager: new SessionManager(), federationDb: null,
     projectPath: 'cp114-descriptions', sessionDb: null, resolvedConfig: CONFIG_DEFAULTS }).sams_search.description as string;
-  const bridge = createMCPTools({ db, readDb: db, embeddingProvider: null }).find(tool => tool.name === 'sams_search')!.description;
   db.close();
 
-  test('both surfaces carry one ranking sentence; the preference weighting is stated only as the earlier regime\'s', () => {
-    for (const d of [native, bridge]) {
-      expect(d).toContain(SEARCH_RANKING_DESCRIPTION);
-      expect(d).not.toContain('ranked by meaning similarity, weighted query-term coverage and entry type, confidence and status.');
-    }
+  test('the native description carries one ranking sentence; the preference weighting is stated only as the earlier regime\'s', () => {
+    expect(native).toContain(SEARCH_RANKING_DESCRIPTION);
+    expect(native).not.toContain('ranked by meaning similarity, weighted query-term coverage and entry type, confidence and status.');
     const sentences = SEARCH_RANKING_DESCRIPTION.split('. ');
     expect(sentences).toHaveLength(3);
     const preference = sentences.filter(s => s.includes('entry type, confidence and status'));
@@ -268,10 +264,8 @@ describe('CP-114 sams_search description', () => {
     expect(SEARCH_RANKING_DESCRIPTION).toContain('only one hyphenated CP identifier or one double-quoted phrase returns only the entries containing it, else is ranked as above');
     // CP-109: the entry-ID route and the citing-entry limit are other sentences, untouched; the new literal route is not an entry-ID route
     expect(SEARCH_RANKING_DESCRIPTION).not.toContain('entry ID');
-    for (const d of [native, bridge]) {
-      expect(d).toContain('A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone');
-      expect(d).toContain('A successful ID lookup returns no entries that cite the ID');
-    }
+    expect(native).toContain('A query that is exactly one entry ID (name:number or UUID:number) returns that entry alone');
+    expect(native).toContain('A successful ID lookup returns no entries that cite the ID');
   });
 
   test('literal CP wording distinguishes the router\'s hyphenated identifiers from bare CP tokens', () => {
@@ -280,10 +274,8 @@ describe('CP-114 sams_search description', () => {
     for (const query of ['CP114', 'CP045', 'CP-stm-114 discussion']) expect(owlExactNeedle(query)).toBeNull();
   });
 
-  test('both surfaces describe request-wide ranking rather than each home\'s local selection', () => {
-    for (const description of [native, bridge]) {
-      expect(description).toContain('Query ranking is selected for the whole request, and results are merged by score;');
-      expect(description).not.toContain('ranked as it ranks its own entries');
-    }
+  test('the native description states request-wide ranking rather than each home\'s local selection', () => {
+    expect(native).toContain('Query ranking is selected for the whole request, and results are merged by score;');
+    expect(native).not.toContain('ranked as it ranks its own entries');
   });
 });

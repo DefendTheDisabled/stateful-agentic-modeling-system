@@ -21,8 +21,7 @@ import { performBackup, getDefaultBackupConfig } from '../../src/lifecycle/backu
 import { applySchema, applyVecSchema, verifySchema } from '../../src/core/schema.js';
 import { openDatabase, loadExtensions } from '../../src/core/database.js';
 import { getMigrationManifest, initializeProjectDatabase } from '../../src/core/migrations.js';
-import { createSessionIndexRunner } from '../../src/session/session-index-run.js';
-import { createOwnerToken } from '../../src/core/single-flight-registry.js';
+import { processSessionBatch } from '../../src/session/session-embeddings.js';
 import { sessionSearch } from '../../src/session/session-access.js';
 import { searchFileProject } from '../../src/files/search-snapshot.js';
 // CP-stm-106 G1 (§2.4.3): a stored vector needs full attribution (binding + manifests) admitted for the mode;
@@ -86,8 +85,25 @@ function pointOpenCodeProjectAt(sessionDbPath: string, projectPath: string): voi
 }
 
 /**
- * A working project's database — migrated schema, its session index built by the real background
- * run (the batch cursor ends at the newest message), a file-index row — and a real backup of it.
+ * A database's session index from OpenCode's history, by the shared batch indexer run to the end of the history
+ * (the batch cursor ends at the newest message). E1-B: the plugin starts no session run of its own any more (the
+ * native indexer reads the v2 host store; its restore/late-session catch-up is tests/host/v2/p7-index.test.ts ::
+ * "P7 first-run readiness gate precedes ranking, never empty success; restore/late native session catches up"),
+ * so this file builds the index, and rebuilds it after the restore, explicitly.
+ */
+async function indexHistory(sessionDb: Database, samsDb: Database, provider: EmbeddingProvider | null, vecAvailable: boolean): Promise<void> {
+  for (let i = 0; i < 50; i++) {
+    const batch = await processSessionBatch({
+      sessionDb, samsDb, embeddingProvider: provider, vecAvailable, ownership: testOwnership(), batchSize: 512,
+    });
+    if (batch.fetched === 0) return;
+  }
+  throw new Error('session history did not finish indexing');
+}
+
+/**
+ * A working project's database — migrated schema, its session index built from OpenCode's history
+ * (the batch cursor ends at the newest message), a file-index row — and a real backup of it.
  * Built at its own path: the plugin under test then opens a restored file nothing else has open.
  */
 async function backupOfWorkingProject(sourceRoot: string, sessionDbPath: string): Promise<string> {
@@ -99,12 +115,7 @@ async function backupOfWorkingProject(sourceRoot: string, sessionDbPath: string)
     const vec = loadExtensions(source).vecLoaded;
     expect(initializeProjectDatabase(source).migrationResult.success).toBe(true);
     if (vec) applyVecSchema(source);
-    const runner = createSessionIndexRunner({
-      samsDb: source, sessionDb: oc, dbPath: sourcePath, ownership: testOwnership(), vecAvailable: vec,
-      embeddingProvider: null, owner: createOwnerToken('cp086-b1-source'), signal: new AbortController().signal,
-    });
-    expect(runner.start('startup')).toBe('background_started');
-    await runner.whenIdle();
+    await indexHistory(oc, source, null, vec);
     expect(count(source, 'SELECT COUNT(*) AS c FROM session_message_embeddings')).toBeGreaterThan(0);
     // Every fixture message predates the cursor the backup carries.
     expect(Number(metaValue(source, 'session_embedding_cursor'))).toBeGreaterThan(0);
@@ -178,17 +189,24 @@ async function restoreCase(label: string, provider: EmbeddingProvider | null): P
     }
     expect(marker?.session_index_reset).toBe(true);
 
-    // The session index is rebuilt from all history: messages older than the old cursor.
-    await waitFor(() => metaValue(db, 'session_index_last_run') !== null, 'the rebuild run');
+    // B1 reset the session cursor with the index tables, so the shared batch indexer reads ALL history again:
+    // the messages older than the cursor the backup carried come back.
+    expect(metaValue(db, 'session_embedding_cursor')).toBeNull();
     await waitFor(() => count(db, `SELECT COUNT(*) AS c FROM project_files WHERE chunk_content LIKE '%${FILE_MARKER}%'`) > 0, 'the file rescan');
-    const indexedSessions = db.query<{ session_id: string }, []>('SELECT DISTINCT session_id FROM session_message_embeddings').all()
-      .map(r => r.session_id).sort();
-    expect(indexedSessions).toEqual([SESSION_IDS.S1, SESSION_IDS.S2, SESSION_IDS.S3, SESSION_IDS.S4].sort());
-    const hits = await sessionSearch(second.sessionDb!, db, provider, { query: 'refresh token support' });
-    expect(hits.some(hit => hit.session_id === SESSION_IDS.S1)).toBe(true);
+    const oc = new Database(layout.sessionDb, { readonly: true });
+    try {
+      await indexHistory(oc, db, provider, second.vecAvailable);
+      const indexedSessions = db.query<{ session_id: string }, []>('SELECT DISTINCT session_id FROM session_message_embeddings').all()
+        .map(r => r.session_id).sort();
+      expect(indexedSessions).toEqual([SESSION_IDS.S1, SESSION_IDS.S2, SESSION_IDS.S3, SESSION_IDS.S4].sort());
+      const hits = await sessionSearch(oc, db, provider, { query: 'refresh token support' });
+      expect(hits.some(hit => hit.session_id === SESSION_IDS.S1)).toBe(true);
+    } finally {
+      oc.close();
+    }
 
     if (provider && second.vecAvailable) {
-      // Vectors on: the background drain embedded every rebuilt row.
+      // Vectors on: the batch indexer embedded every rebuilt row.
       expect(count(db, "SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status <> 'complete'")).toBe(0);
       expect(count(db, 'SELECT COUNT(*) AS c FROM vec_session_messages_rowids'))
         .toBe(count(db, 'SELECT COUNT(*) AS c FROM session_message_embeddings'));

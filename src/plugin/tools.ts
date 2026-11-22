@@ -7,22 +7,14 @@
  *                                 session_list, session_read, session_search, session_info
  *   State-manager only: sams_write, sams_update, sams_supersede, sams_merge,
  *                       sams_sql, sams_rate_retrieval
- *   Not callable here: sams_get_context — modeled only by the retained MCP tool-definition
- *                       scaffold, pending a transport that does not exist.
+ *   Not callable here: sams_get_context — session-start state is assembled by the host lifecycle.
  *
- * All tools registered globally via Hooks.tool. Role-based filtering enforced by
- * the config hook (CP-039) which injects permission denials for write tools on
- * non-state-manager agents. OpenCode's PermissionNext.disabled() removes denied
- * tools before the LLM sees them.
- * sams_get_context is absent from OpenCode's callable tools. Its only current representation is
- * the in-process definition scaffold in plugin/mcp-bridge.ts; no MCP transport is implemented or
- * deployed, so there is no alternate route by which an agent could call it.
+ * The native host adapts these definitions and composes permissions before the
+ * tools are exposed. That presentation does not replace dispatch checks.
  *
  * ⚠ Tool.execute returns string (JSON) — OpenCode tool contract
  * ⚠ ToolContext.sessionID provides session identity for SessionContext resolution
- * ⚠ Zod schemas must match the inputSchema shapes from mcp-bridge.ts, EXCEPT sams_sql's maintenance-
- *   only fields (mode:'maintenance', max_rows, affected_entry_ids), which are plugin-only: the MCP
- *   sams_sql stays read/write and executeSamsSQL fail-closes any maintenance attempt there (CP-052).
+ * ⚠ Maintenance SQL routes through the plugin handler, not ordinary executeSamsSQL (CP-052).
  */
 
 import type { ToolDefinition, ToolContext } from '@opencode-ai/plugin';
@@ -776,10 +768,10 @@ export const UPDATE_VALID_AT_DESCRIPTION = 'When this entry\'s state became true
 export const SUCCESSOR_VALID_AT_DESCRIPTION = 'When the successor\'s state became true (ISO 8601; no offset means UTC). Omit to record no start time: an unset valid_at has no lower bound in point-in-time queries; it does not mean "now". The old entry\'s valid_at is not copied.';
 export const SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION = "Set true when the successor answers a different question than the entry it replaces, so that an agent that found that entry useful would not find the successor useful for the same question or work. The old entry's ratings then stop counting for the successor. The subject is the question an entry answers, not the claim made about it and not subject_id: omit this for corrections, refutations, narrowing, broadening and consolidation that continue the old entry's question, for a closure or retirement record about the same subject, for the summary successor of a decomposition, and whenever you are unsure. Written once; it cannot be changed afterwards.";
 export const MERGE_DIFFERENT_SUBJECT_DESCRIPTION = "Set true when the merged entry answers a different question than the entries it merges, so that an agent that found them useful would not find it useful for the same question or work. The sources' ratings then stop counting for the merged entry. The subject is the question an entry answers, not the claim made about it and not subject_id; omit this whenever you are unsure. Written once; it cannot be changed afterwards.";
-// CP-stm-109 C2: what a rating does, single-homed here (it was /sams-schema Rating Effects); the bridge publishes it too.
+// CP-stm-109 C2: what a rating does, single-homed here (it was /sams-schema Rating Effects).
 export const RATE_DESCRIPTION = "Record how useful an entry was in one use (state-manager only). Every rating is stored as a `retrieval_feedback` row. A score of 0.4 or above also counts, for the rated entry itself, for the session-start rated-useful list (fewer than 30 active project days), endorsement renewal and pin order, and pairs the entry for co-activation with entries rated useful in the same session within 60 seconds (version-keyed); a lower score is the row only. An entry that replaced others through `sams_supersede` or `sams_merge` also counts the ratings of 0.4 or above of every entry it replaced, directly or through earlier replacements, at their original times; a write that declared `different_subject: true` (stored as `metadata.subject_continuity = 'different'`) stops this carry at that write. These carried ratings count only for the rated-useful list, not endorsement renewal or pin order, and each only while it is fewer than 30 active project days old and fewer than 15 have passed since the later of the rating's time and the entry's latest renewal: a rating of 0.4 or above on the entry itself, a later-created entry citing it, or an indexed session-text mention after the entry was written. A fetch is not a renewal. While an entry is `disputed`, none of its ratings, own or carried, count at session start; the rows remain. This build updates no `state_entries` column when a rating is recorded; older builds still do.";
 export const GET_STATE_CORE_DESCRIPTION = "Get full entries by ID (project-name:number or project-uuid:number; other projects' entries are read through federation). Each requested ID returns the entry or an error saying why not. For an entry that is no longer current, superseded_by names its immediate replacement when available, and superseded_via says whether by supersession or merge. current_successor names a current entry only if following replacements reaches one. A null pointer means that lookup did not establish its target; it does not prove that no replacement was recorded or that the original entry still holds. Retrieve a named entry and inspect its validity before treating it as current. SAMS-generated times are UTC; times you supplied are returned as supplied.";
-// CP-stm-096 §5.6: content_edits on sams_update and sams_supersede. The bridge (mcp-bridge.ts) publishes the same strings.
+// CP-stm-096 §5.6: content_edits on sams_update and sams_supersede.
 export const CONTENT_DESCRIPTION = "The entry's complete new text. To change only part of it, give content_edits instead.";
 export const NEW_CONTENT_DESCRIPTION = "The successor's complete text. Give this or content_edits.";
 export const CONTENT_EDIT_RULES = "Quote text exactly as the entry stores it, whitespace and punctuation included; CRLF line ends match LF, and an entry stored with CRLF is saved with LF throughout. Every quote is matched against the text you read, not against another edit's result. Edits may not overlap, and an insertion may not touch a replaced span or share its point with another insertion; combine such edits into one. All edits apply or none does: if a quote is missing or occurs more than once, the entry is not written; the error names each failing edit and, for the first, shows the stored text around a repeated quote or may show text that differs from a missing quote only in whitespace. The result is stored as the same complete text would be: summary rules, keyword index, embedding and change history are unchanged.";
@@ -800,8 +792,7 @@ export const SUPERSEDE_LINKS_DESCRIPTION = "Each link as on `sams_write`. This l
 export const SUPERSEDE_LINKS_CHANGE_DESCRIPTION = "Add or remove links without saying anything about the others. `add`: links to add, replacing any link with the same relation, target, place and quote. `remove`: links to drop, each named by its target; add `rel`, `at` or `quote` to drop only the links to that target that match, otherwise every link to it goes. Any you do not hold are reported. Removals apply first, so to correct a link, remove it and add the corrected one. Links you do not name keep their dates, and where the text changed they are shown as carried. Cannot be given together with `links`.";
 export const AS_ON_SUPERSEDE_DESCRIPTION = "As on `sams_supersede`.";
 
-// CP-stm-128 C9: `sams_links` (§3.5 item 13) and session 3's clause on `sams_search` (§3.5 item 8, ISC 18323). Each
-// text is defined once here and used by both registrations (this file and the dormant scaffold, plugin/mcp-bridge.ts).
+// CP-stm-128 C9: `sams_links` (§3.5 item 13) and session 3's clause on `sams_search` (§3.5 item 8, ISC 18323).
 export const LINKS_DESCRIPTION = 'Follow the links agents record on entries, `relies_on` and `conflicts_with`. Ask one of: `entry_id`, what that entry relies on, and with `depth`, what those sources rely on in turn; `target`, which entries rely on or conflict with a given entry or project file; `gaps`, entries in a scope that record nothing they rely on, that record a conflict, or whose links were carried through a revision without being given again. Every result states what it covered and what it left out.';
 export const LINKS_ARGS = {
   entry_id: "An entry, '<project>:<n>'. Returns what it relies on and what it conflicts with.",

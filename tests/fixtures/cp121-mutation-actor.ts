@@ -33,7 +33,7 @@ if (mutation === 'served_os_ignored') await import('./cp121-provenance-actor.js'
 const selection = await import('../../src/embedding/default-selection.js');
 const { defaultSelectionStatusText } = await import('../../src/embedding/visibility.js');
 const { prepareModelArtifacts, verifyModelArtifactSubset } = await import('../../src/core/model-artifacts.js');
-const { measureLinuxGpu } = await import('../../src/embedding/gpu-detection-linux.js');
+const { measureLinuxGpu } = await import('../../src/embedding/gpu-detection.js');
 const { runOwnedProbe } = await import('../../src/embedding/broker/owned-probe.js');
 const bootId = '11111111-1111-1111-1111-111111111111', machineId = '1'.repeat(32);
 const device = (totalMiB: number, backend = 'CUDA') => ({ backend, index: 0, name: null, vendor: null, deviceType: null, totalMiB });

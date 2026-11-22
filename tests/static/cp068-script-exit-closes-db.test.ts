@@ -20,7 +20,7 @@ import { describe, test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
-const SCRIPTS = ['apply-migrations.ts', 'export-session-agents-preimage.ts'] as const;
+const SCRIPTS = ['apply-migrations.ts'] as const;
 
 /** Every `process.exit(` site, with the nearest preceding non-blank, non-comment line. */
 function exitSites(source: string): { line: number; text: string; preceding: string }[] {

@@ -77,7 +77,7 @@ import {
   readMigrationStatus,
 } from './lifecycle-authority.js';
 import { isAuthoredUserMessage, isStoredNotice, isUserWrittenTextPart } from '../session/notice-marker.js';
-import type { SessionIndexRunStarter } from '../session/session-index-run.js';
+import type { SessionIndexRunStarter } from '../session/session-index-contract.js';
 
 /** CP-stm-076: per-process sequence that makes injection message IDs unique. */
 let injectionMessageSequence = 0;

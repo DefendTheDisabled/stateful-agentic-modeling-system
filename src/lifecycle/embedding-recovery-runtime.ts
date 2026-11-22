@@ -2,7 +2,7 @@
 import type { Database } from 'bun:sqlite';
 import type { EmbeddingProvider } from '../types.js';
 import type { FileWatcher } from '../files/watcher.js';
-import type { SessionIndexRunner } from '../session/session-index-run.js';
+import type { SessionIndexRunner } from '../session/session-index-contract.js';
 import { EMBEDDING_BATCH_SIZE } from '../constants.js';
 import { installProvenanceTriggers, missingProvenanceTriggers, provenanceTriggerDefinitions,
   INDEX_TABLES_RECREATED_KEY, VECTOR_PROVENANCE_MIGRATION_VERSION } from '../core/schema.js';

@@ -6,7 +6,7 @@
  *   backup changed or replaced before the migration is refused; a file put at the database's path is not the one
  *   upgraded, and is refused where it is opened;
  * - P1: a database SAMS must not migrate or write is refused on the very connection that would write, before any
- *   write-affecting pragma: activation, the `_dev-registry` provisioning, `bootstrapProject`, a cross-project target
+ *   write-affecting pragma: activation, the `_dev-registry` provisioning, a cross-project target
  *   and the operator CLI;
  * - the exclusive fence (no other connection reads or writes during the copy and the migrations), its bounded wait,
  *   and a failed migration's outcome;
@@ -28,7 +28,6 @@ import { getMigrationManifest, initializeProjectDatabase } from '../../src/core/
 import { FEDERATION_DDL, ensureFederationProjectsShape, openTargetDb } from '../../src/core/federation.js';
 import { assertNoUnbackedUpgrade } from '../../src/core/migration-gate.js';
 import { initializePlugin, registerDevRegistryPseudoProject, shutdownPlugin } from '../../src/plugin/index.js';
-import { bootstrapProject } from '../../src/migration/bootstrap.js';
 import { admittedBackupDestination, performBackup, premigrationApprovalFor, readBackupLocation, recoveryIdentity, setDirectorySyncForTests, type BackupStep } from '../../src/lifecycle/backup.js';
 import { premigrationBackupConfig } from '../../src/lifecycle/premigration-backup.js';
 import { upgradeWithBackup, type UpgradeRequest } from '../../src/lifecycle/premigration-upgrade.js';
@@ -365,18 +364,6 @@ describe('P1: every other writer classifies the file on its own connection befor
     mkdirSync(join(fresh, '_dev-registry'));
     registerDevRegistryPseudoProject(fed, fresh);
     expect(highest(join(fresh, '_dev-registry', '.state', 'sams.db'))).toBe(tip);
-  });
-
-  test('bootstrapProject refuses an existing older database unchanged; on a new folder it creates one', async () => {
-    const p = projectAt22('gate-bootstrap');
-    const before = digest(p.dbPath);
-    await expect(bootstrapProject(p.project, { stateClassification: 'fresh-no-legacy', skipAgentsScan: true } as never))
-      .rejects.toThrow(/MIGRATION_NOT_BACKED_UP/);
-    expect(digest(p.dbPath)).toBe(before);
-    const fresh = createIsolatedTestDir('gate-bootstrap-new');
-    const result = await bootstrapProject(fresh, { stateClassification: 'fresh-no-legacy', skipAgentsScan: true } as never);
-    expect(result.migrationResult.success).toBe(true);
-    expect(highest(result.dbPath)).toBe(tip);
   });
 
   test('assertNoUnbackedUpgrade on an in-memory database lets it through (nothing on disk to protect)', () => {

@@ -21,7 +21,6 @@ import type {
   TransformOutput,
 } from '../../src/plugin/message.js';
 import { SessionManager } from '../../src/plugin/session.js';
-import { resolveSystemInstructions, type SAMSPluginState } from '../../src/plugin/index.js';
 import { SystemInstructionHandler } from '../../src/plugin/system-instructions.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
@@ -1516,18 +1515,16 @@ describe('CP-stm-078 §8.11 — gates', () => {
 
   test('de-adoption: no new notices and no reset; re-adoption catches up', async () => {
     const { handler, startKey } = await startedSession('ses_ad');
-    // CP-stm-079 T-B5e: pair the real system builder AFTER messages.transform,
-    // as the host does. The snapshot is text only; the message gate stays live.
-    const systemState = { db, sessionDb: oc.db, sessionManager, resolvedConfig: CONFIG_DEFAULTS,
-      systemInstructionHandler: new SystemInstructionHandler(db, CONFIG_DEFAULTS),
-      projectPath: '/test/project' } as unknown as SAMSPluginState;
-    const firstSystem = resolveSystemInstructions(systemState, 'ses_ad');
+    // CP-stm-079 T-B5e: pair the shared instruction builder with the live notice gate.
+    const systemHandler = new SystemInstructionHandler(db, CONFIG_DEFAULTS);
+    const instructions = () => systemHandler.getStableInstructions('build', false, 'ses_ad');
+    const firstSystem = instructions();
     expect(firstSystem).toContain('Stateful Agentic');
     db.prepare(`UPDATE project_meta SET value = 'not_started' WHERE key = 'migration_status'`).run();
     editEntry(1, 'Tokens expire after 12 minutes.');
     const { before, output } = await prepare(handler, 'ses_ad');
-    expect(resolveSystemInstructions(systemState, 'ses_ad')).toBe(firstSystem);
-    expect(systemState.systemInstructionHandler!.getMigrationStatus()).toBe('not_started');
+    expect(instructions()).toBe(firstSystem);
+    expect(systemHandler.getMigrationStatus()).toBe('not_started');
     expect(unchanged(before, output)).toBe(true);
     expect(oc.storeCalls).toHaveLength(0);
     expect(logRows('ses_ad').filter(r => r.notice_key === startKey).every(r => r.still_in_context === 1)).toBe(true);
@@ -1536,8 +1533,8 @@ describe('CP-stm-078 §8.11 — gates', () => {
 
     db.prepare(`UPDATE project_meta SET value = 'adopted' WHERE key = 'migration_status'`).run();
     await prepare(handler, 'ses_ad');
-    expect(resolveSystemInstructions(systemState, 'ses_ad')).toBe(firstSystem);
-    expect(systemState.systemInstructionHandler!.getMigrationStatus()).toBe('adopted');
+    expect(instructions()).toBe(firstSystem);
+    expect(systemHandler.getMigrationStatus()).toBe('adopted');
     expect(eventNotices('ses_ad')).toHaveLength(1);
     expect(oc.storeCalls.filter(c => c.kind === 'context')).toHaveLength(0);
   });

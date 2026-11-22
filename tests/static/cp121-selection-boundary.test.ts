@@ -20,14 +20,14 @@ test('CP121 configuration graph: pure selector has no probe/native/verification 
   expect(closure.files).toContain('src/embedding/broker/llama-capacity.ts');
   expect(closure.files).toContain('src/embedding/broker/runtime-root.ts');
   expect(closure.files).toContain('src/core/model-artifact-data.ts');
-  for (const forbidden of ['gpu-detection-linux.ts', 'llama-native.ts', 'model-artifacts.ts', 'owned-probe.ts']) {
+  for (const forbidden of ['gpu-detection.ts', 'llama-native.ts', 'model-artifacts.ts', 'owned-probe.ts']) {
     expect(closure.files.some(path => path.endsWith(forbidden))).toBe(false);
   }
   const seeded = computeClosure(roots, path => {
     const text = readFromDisk(path);
-    return path.replaceAll('\\', '/').endsWith('/default-selection.ts') ? `import './gpu-detection-linux.js';\n${text}` : text;
+    return path.replaceAll('\\', '/').endsWith('/default-selection.ts') ? `import './gpu-detection.js';\n${text}` : text;
   }, { followDynamic: false });
-  expect(seeded.files).toContain('src/embedding/gpu-detection-linux.ts');
+  expect(seeded.files).toContain('src/embedding/gpu-detection.ts');
 });
 test('CP121/122 measurement is lazy at the exact Linux/Windows post-init guards; abort and eager-import discrimination hold', () => {
   const config = readFileSync(sourcePath('src', 'plugin', 'config.ts'), 'utf8');
@@ -60,7 +60,6 @@ test('CP121/122 measurement is lazy at the exact Linux/Windows post-init guards;
     expect(shouldReadGpuFacts('darwin', { source, mode })).toBe(false);
   }
   const synchronous = computeClosure([sourcePath('src', 'plugin', 'config.ts')], readFromDisk, { followDynamic: false });
-  expect(synchronous.files).not.toContain('src/embedding/gpu-detection-linux.ts');
   expect(synchronous.files).not.toContain('src/embedding/gpu-detection.ts');
   const roots = [sourcePath('src', 'plugin', 'index.ts')];
   expect(computeClosure(roots, readFromDisk, { followDynamic: false }).files).not.toContain('src/embedding/gpu-detection.ts');

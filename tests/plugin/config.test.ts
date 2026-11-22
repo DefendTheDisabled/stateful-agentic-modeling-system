@@ -758,14 +758,6 @@ describe('CP-050 threading static-check', () => {
     expect(handlerThreads.length).toBe(4);
   });
 
-  test('mcp-bridge.ts threads resolvedConfig to its 5 handlers (forward-consistency)', () => {
-    const b = read('plugin/mcp-bridge.ts');
-    // 5 handler calls (hybridSearch, getContext, rateRetrieval, executeFileSearchAsync,
-    // sessionSearchWithProject) each pass resolvedConfig as the trailing arg + the destructure
-    // + the deps field ⇒ ≥7 occurrences. Assert ≥6 to allow for harmless drift.
-    expect((b.match(/resolvedConfig/g) ?? []).length).toBeGreaterThanOrEqual(6);
-  });
-
   test('feedback.ts remote recursion stays config-free and clock-free (FROZEN federation boundary; CP-stm-090)', () => {
     // CP-stm-084 H1 kept the public five-argument API. CP-stm-090 B-N1 removed the private target clock
     // with the coordinates it fed, and the core takes no config: a remote rating cannot read local config.
@@ -778,58 +770,48 @@ describe('CP-050 threading static-check', () => {
     expect(core).not.toMatch(/config|ratingClock/);
   });
 
-  test('CP-056: update/supersede Zod and MCP schemas expose the same reclassification params', () => {
+  test('CP-056: update/supersede Zod schemas expose the reclassification params', () => {
     const zod = read('plugin/tools.ts');
-    const mcp = read('plugin/mcp-bridge.ts');
     const zodUpdate = zod.match(/tools\.sams_update =[\s\S]*?tools\.sams_supersede =/)?.[0] ?? '';
     const zodSupersede = zod.match(/tools\.sams_supersede =[\s\S]*?tools\.sams_merge =/)?.[0] ?? '';
-    const mcpUpdate = mcp.match(/name: 'sams_update',[\s\S]*?name: 'sams_supersede',/)?.[0] ?? '';
-    const mcpSupersede = mcp.match(/name: 'sams_supersede',[\s\S]*?name: 'sams_merge',/)?.[0] ?? '';
 
-    for (const block of [zodUpdate, mcpUpdate]) {
+    for (const block of [zodUpdate]) {
       expect(block).toContain('type');
     }
 
-    for (const block of [zodSupersede, mcpSupersede]) {
+    for (const block of [zodSupersede]) {
       expect(block).toContain('type');
       expect(block).toContain('injection_priority');
       expect(block).toContain('preserve_until');
-      // CP-stm-084 B3 deliberately extends CP-056's successor schema in both families.
+      // CP-stm-084 B3 deliberately extends CP-056's successor schema (the MCP family was retired with src/plugin/mcp-bridge.ts, E1-B).
       // Keep the original reclassification fields above and require the new declarations.
       expect(block).toContain('valid_at:');
       expect(block).toContain('tags:');
       expect(block).toContain('triggers:');
       expect(block).toContain('foundational:');
     }
-    for (const block of [zodUpdate, mcpUpdate]) expect(block).toContain('valid_at:');
+    for (const block of [zodUpdate]) expect(block).toContain('valid_at:');
   });
 
-  test('CP-058: sams_write Zod and MCP schemas expose source_entry_id', () => {
+  test('CP-058: sams_write Zod schema exposes source_entry_id', () => {
     const zod = read('plugin/tools.ts');
-    const mcp = read('plugin/mcp-bridge.ts');
     const zodWrite = zod.match(/tools\.sams_write =[\s\S]*?tools\.sams_update =/)?.[0] ?? '';
-    const mcpWrite = mcp.match(/name: 'sams_write',[\s\S]*?name: 'sams_update',/)?.[0] ?? '';
 
     expect(zodWrite).toContain('source_entry_id');
-    expect(mcpWrite).toContain('source_entry_id');
-    expect(mcpWrite).toContain("required: ['type', 'content']");
   });
 
-  test('CP-070 B-02: OpenCode Zod and MCP definition enums stay in EIGHT-value parity', () => {
+  test('CP-070 B-02: OpenCode Zod write enums are exactly the EIGHT active values', () => {
     const zod = read('plugin/tools.ts');
-    const mcp = read('plugin/mcp-bridge.ts');
 
-    // Four state-write surfaces in each family: write / update / supersede / merge.
+    // Four state-write surfaces: write / update / supersede / merge (the MCP family's four were retired with mcp-bridge.ts, E1-B).
     const zodEnums = zod.match(/z\.enum\(\[\s*'project_state'[\s\S]*?\]\)/g) ?? [];
-    const mcpEnums = mcp.match(/enum:\s*\[\s*'project_state'[\s\S]*?\]/g) ?? [];
     expect(zodEnums.length).toBe(4);
-    expect(mcpEnums.length).toBe(4);
 
     const ACTIVE = [
       'project_state', 'working_model', 'decision', 'constraint',
       'agent_state', 'todo', 'observation', 'guide',
     ];
-    for (const block of [...zodEnums, ...mcpEnums]) {
+    for (const block of zodEnums) {
       for (const value of ACTIVE) expect(block).toContain(`'${value}'`);
       // The retired compatibility value is absent from every supported write schema.
       expect(block).not.toContain('context_consolidated');
@@ -837,45 +819,14 @@ describe('CP-050 threading static-check', () => {
     }
   });
 
-  test('CP-070 B-02: the four MCP state-write handlers validate explicit type before casting', () => {
-    const mcp = read('plugin/mcp-bridge.ts');
-    // sams_write's type is required → unconditional assertion; the other three are conditional.
-    expect(mcp).toContain("assertActiveEntryType(params.type, 'type');");
-    expect((mcp.match(/if \(params\.type !== undefined\) assertActiveEntryType\(params\.type, 'type'\);/g) ?? []).length).toBe(3);
-    expect(mcp).toContain("import { assertActiveEntryType } from '../types.js';");
-  });
-
-  test('CP-070 C-01: the scaffold makes no transport or server claim', () => {
-    const mcp = read('plugin/mcp-bridge.ts');
-    expect(mcp).toContain('Transport-neutral SAMS tool-definition scaffold');
-    expect(mcp).toContain('@deprecated Compatibility alias for the MCP definition scaffold.');
-    expect(mcp).toContain('it does not start a server or create a transport');
-    // No present-tense availability claims survive.
-    expect(mcp).not.toContain('Start the MCP Bridge server');
-    expect(mcp).not.toContain('Transport: stdio');
-    // The definition set, its handlers, and the compatibility export all remain.
-    expect(mcp).toContain('export function createMCPTools(');
-    expect(mcp).toContain('export function startMCPBridge(');
-    expect(mcp).toContain('return createMCPTools(deps);');
-  });
-
-  test('CP-065: sams_write schemas expose the same generic transform-free migration_source boundary', () => {
+  test('CP-065: sams_write Zod schema exposes the generic transform-free migration_source boundary', () => {
     const zod = read('plugin/tools.ts');
-    const mcp = read('plugin/mcp-bridge.ts');
     const zodWrite = zod.match(/tools\.sams_write =[\s\S]*?tools\.sams_update =/)?.[0] ?? '';
-    const mcpWrite = mcp.match(/name: 'sams_write',[\s\S]*?name: 'sams_update',/)?.[0] ?? '';
     const zodField = zodWrite.match(/migration_source:\s*z\.object\(\{\}\)[\s\S]*?\r?\n\s*target_project:/)?.[0] ?? '';
-    const mcpField = mcpWrite.match(/migration_source:\s*\{[\s\S]*?\r?\n\s*\},\r?\n\s*target_project:/)?.[0] ?? '';
 
     expect(zodField).toContain('z.object({}).passthrough().optional().describe(');
     expect(zodField).not.toContain('.transform(');
     expect(zodField).toContain('Load `/state-migration` for the closed contract.');
-    expect(mcpField).toContain("type: 'object'");
-    expect(mcpField).toContain('additionalProperties: true');
-    expect(mcpField).toContain('Load `/state-migration` for the closed contract.');
-    expect(mcpField).not.toContain('properties:');
-    expect(mcpField).not.toContain('required:');
-    expect(mcpWrite).toContain("required: ['type', 'content']");
   });
 
   test('DD-L8: search.ts no longer reads the cross_project_score_multiplier override', () => {

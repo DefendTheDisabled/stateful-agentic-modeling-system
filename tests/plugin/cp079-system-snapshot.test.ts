@@ -4,26 +4,23 @@ import type { Database } from 'bun:sqlite';
 import { CONFIG_DEFAULTS, type SamsConfig } from '../../src/plugin/config.js';
 import { SystemInstructionHandler } from '../../src/plugin/system-instructions.js';
 import { readMigrationStatus, readMigrationStatusResult } from '../../src/plugin/lifecycle-authority.js';
-import { handleSystemTransform, resolveSystemInstructions, type SAMSPluginState } from '../../src/plugin/index.js';
-import { SessionManager } from '../../src/plugin/session.js';
-import { clearAllSamsRuntimeReadiness, isSamsRuntimeReady } from '../../src/plugin/runtime-readiness.js';
-import { getSessionParentStatus } from '../../src/session/session-access.js';
+import type { SAMSPluginState } from '../../src/plugin/index.js';
+import { Activation } from '../../src/host/v2/activation.js';
+import { capabilities } from '../../src/host/v2/capabilities.js';
+import { registerShaping } from '../../src/host/v2/shaping.js';
 import { getState } from '../../src/read/tools.js';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
-import { createOpenCodeTestDb } from '../session/session-test-helpers.js';
+import { fakeHost } from '../host/v2/fake-host.js';
 
 let db: Database;
-let oc: Database;
 let facade: Database;
 let statusFailure = false;
 let backlogFailure = false;
 let backlogReads = 0;
-let parentFailure = false;
+const cleanups: Array<() => Promise<void>> = [];
 beforeEach(() => {
   ({ db } = createTestDb()); seedProjectMeta(db, 'cp079-project');
-  oc = createOpenCodeTestDb();
-  oc.query('INSERT INTO project (id, worktree) VALUES (?, ?)').run('cp079', '/cp079/project');
-  statusFailure = false; backlogFailure = false; backlogReads = 0; parentFailure = false;
+  statusFailure = false; backlogFailure = false; backlogReads = 0;
   // Only the named read fails. Identity/session lookups cannot accidentally stand in
   // for the migration-status failure requested by T-B5.
   facade = new Proxy(db, { get(target, key) {
@@ -38,9 +35,8 @@ beforeEach(() => {
     const value = Reflect.get(target, key, target);
     return typeof value === 'function' ? value.bind(target) : value;
   } });
-  clearAllSamsRuntimeReadiness();
 });
-afterEach(() => { clearAllSamsRuntimeReadiness(); cleanupDb(db); oc.close(); });
+afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); cleanupDb(db); });
 
 const config = (over: Partial<SamsConfig> = {}): SamsConfig => ({ ...CONFIG_DEFAULTS, state_update_agents: ['primary'], ...over });
 const handler = (over: Partial<SamsConfig> = {}) => new SystemInstructionHandler(facade, config(over));
@@ -56,24 +52,21 @@ function pending(id = 'cp079-project:1'): void {
 function summarized(id = 'cp079-project:1'): void {
   db.query(`UPDATE state_entries SET compact_summary = 'Agent summary', metadata = '{"compact_summary_source":"agent_generated"}' WHERE entry_id = ?`).run(id);
 }
-function session(id: string, parent: string | null, agent: string | null): void {
-  oc.query('INSERT INTO session (id, project_id, parent_id, title, time_created, time_updated) VALUES (?, ?, ?, ?, 1, 1)').run(id, 'cp079', parent, id);
-  if (agent !== null) userAgent(id, agent);
-}
-function userAgent(id: string, agent: string): void {
-  oc.query('INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, 2, 2, ?)').run(`msg_${id}_${agent}`, id, JSON.stringify({ role: 'user', agent }));
-}
-function state(h: SystemInstructionHandler, manager = new SessionManager()): SAMSPluginState {
-  const sessionFacade = new Proxy(oc, { get(target, key) {
-    if (key === 'query') return (sql: string) => {
-      if (parentFailure && sql === 'SELECT parent_id FROM session WHERE id = ?') throw new Error('parent read only');
-      return target.query(sql);
-    };
-    const value = Reflect.get(target, key, target);
-    return typeof value === 'function' ? value.bind(target) : value;
-  } });
-  return { db, sessionDb: sessionFacade, sessionManager: manager, systemInstructionHandler: h,
-    resolvedConfig: config(), projectPath: '/cp079/project' } as unknown as SAMSPluginState;
+async function shaped(h: SystemInstructionHandler) {
+  const projectPath = '/cp079/project';
+  const host = fakeHost(projectPath);
+  const activation = new Activation(projectPath);
+  const caps = capabilities(activation, () => {});
+  cleanups.push(activation.cleanup);
+  await registerShaping(host, activation, {
+    resolvedConfig: config(), projectPath, host: caps, systemInstructionHandler: h,
+  } as SAMSPluginState);
+  async function emit(sessionID: string, agent = 'real-primary') {
+    const event = { sessionID, agent, system: [] as import('@sams/opencode-v2').SystemPart[], tools: {} };
+    await host.request('context', event);
+    return event.system[0]?.text ?? null;
+  }
+  return { host, emit, activation, clear: () => caps.readiness!.release(projectPath) };
 }
 
 describe('CP-stm-079 T-B5 — captured bytes, live lifecycle sample', () => {
@@ -109,36 +102,32 @@ describe('CP-stm-079 T-B5 — captured bytes, live lifecycle sample', () => {
     status('adopted');
     expect(h.getInstructions('real-primary', false, 'absent')).toBe(absent);
   });
-  test('T-B5-ready: withdrawal or only the status read failing cannot republish adopted readiness', () => {
-    session('ready', null, 'real-primary');
-    const h = handler(); const s = state(h);
-    const first = { system: [] as string[] };
-    expect(handleSystemTransform(s, { sessionID: 'ready' }, first)).toBe(true);
-    expect(isSamsRuntimeReady('/cp079/project')).toBe(true);
-    clearAllSamsRuntimeReadiness(); status('opted_out');
-    const withdrawn = { system: [] as string[] };
-    handleSystemTransform(s, { sessionID: 'ready' }, withdrawn);
-    expect(withdrawn.system).toEqual(first.system);
-    expect(isSamsRuntimeReady('/cp079/project')).toBe(false);
-    status('adopted'); statusFailure = true; clearAllSamsRuntimeReadiness();
-    const failed = { system: [] as string[] };
-    handleSystemTransform(s, { sessionID: 'ready' }, failed);
-    expect(failed.system).toEqual(first.system);
+  test('T-B5-ready: withdrawal or only the status read failing cannot republish adopted readiness', async () => {
+    status('adopted');
+    const h = handler(); const w = await shaped(h);
+    w.host.sessions.set('ready', { id: 'ready' });
+    const first = await w.emit('ready');
+    expect(first).toContain('# SAMS State-Update Layer');
+    expect(w.activation.ready).toBe(true);
+    w.clear(); status('opted_out');
+    expect(await w.emit('ready')).toBe(first);
+    expect(w.activation.ready).toBe(false);
+    status('adopted'); statusFailure = true; w.clear();
+    expect(await w.emit('ready')).toBe(first);
     expect(h.getMigrationStatus()).toBeNull();
-    expect(isSamsRuntimeReady('/cp079/project')).toBe(false);
+    expect(w.activation.ready).toBe(false);
   });
-  test('T-B5-ready negative: an onboarding snapshot with a NOW-adopted live sample publishes readiness', () => {
-    session('onboarding', null, 'real-primary'); status('not_started');
-    const h = handler(); const s = state(h);
-    const first = { system: [] as string[] };
-    handleSystemTransform(s, { sessionID: 'onboarding' }, first);
-    expect(isSamsRuntimeReady('/cp079/project')).toBe(false);
-    status('adopted'); clearAllSamsRuntimeReadiness();
-    const next = { system: [] as string[] };
-    handleSystemTransform(s, { sessionID: 'onboarding' }, next);
-    expect(next.system).toEqual(first.system);
+  test('T-B5-ready negative: an onboarding snapshot with a NOW-adopted live sample publishes readiness', async () => {
+    status('not_started');
+    const h = handler(); const w = await shaped(h);
+    w.host.sessions.set('onboarding', { id: 'onboarding' });
+    const first = await w.emit('onboarding');
+    expect(first).toContain('SAMS Lifecycle Setup / Onboarding');
+    expect(w.activation.ready).toBe(false);
+    status('adopted'); w.clear();
+    expect(await w.emit('onboarding')).toBe(first);
     expect(h.getMigrationStatus()).toBe('adopted');
-    expect(isSamsRuntimeReady('/cp079/project')).toBe(true);
+    expect(w.activation.ready).toBe(true);
   });
   test('T-B5c: unknown role is not captured; known role later captures, even with a confusable name', () => {
     const h = handler();
@@ -149,16 +138,15 @@ describe('CP-stm-079 T-B5 — captured bytes, live lifecycle sample', () => {
     status('opted_out');
     expect(h.getInstructions('principal-confusable', true, 'role')).toBe(known);
   });
-  test('T-B5c: placeholders and fail-closed unidentified subagents create no snapshot', () => {
-    session('root-placeholder', null, null); session('child-placeholder', 'parent', null);
-    const h = handler(); const manager = new SessionManager(); const s = state(h, manager);
-    expect(resolveSystemInstructions(s, 'root-placeholder')).not.toBeNull();
+  test('T-B5c: placeholders and fail-closed unidentified subagents create no snapshot', async () => {
+    const h = handler(); const w = await shaped(h);
+    w.host.sessions.set('root-placeholder', { id: 'root-placeholder' });
+    w.host.sessions.set('child-placeholder', { id: 'child-placeholder', parentID: 'parent' });
+    expect(await w.emit('root-placeholder', 'primary')).not.toBeNull();
     expect(snapshots(h).size).toBe(0);
-    manager.addToSessionTree('parent', 'child-placeholder', 'unknown', 'unknown');
-    expect(resolveSystemInstructions(s, 'child-placeholder')).toBeNull();
+    expect(await w.emit('child-placeholder', 'unknown')).toBeNull();
     expect(snapshots(h).size).toBe(0);
-    userAgent('root-placeholder', 'real-primary');
-    expect(resolveSystemInstructions(s, 'root-placeholder')).toContain('# SAMS State-Update Layer');
+    expect(await w.emit('root-placeholder')).toContain('# SAMS State-Update Layer');
     expect(snapshots(h).get('root-placeholder')?.agentName).toBe('real-primary');
   });
   test('T-B5d: sessions are separate; switch and switch-back each rebuild; excluded null is never captured', () => {
@@ -268,36 +256,29 @@ describe('CP-stm-079 T-B2 — pending summaries are part of the snapshot', () =>
   });
 });
 
-describe('CP-stm-079 T-B3 — authoritative cold parent, unknown is never root', () => {
-  test('cold OpenCode child with NO SAMS row equals a warm tree node, despite a principal-like name', () => {
-    session('child', 'parent', 'principal-confusable');
-    expect(getSessionParentStatus(oc, 'child')).toBe('child');
+describe('CP-stm-079 T-B3 — native ancestry, unavailable ancestry cannot earn a snapshot', () => {
+  test('a cold child with no SAMS row stays a child despite a principal-like name', async () => {
+    const w = await shaped(handler());
+    w.host.sessions.set('child', { id: 'child', parentID: 'parent' });
     expect(db.query('SELECT id FROM sessions WHERE id = ?').get('child')).toBeNull();
-    const cold = resolveSystemInstructions(state(handler()), 'child');
-    const warmManager = new SessionManager();
-    warmManager.addToSessionTree('parent', 'child', 'principal-confusable', 'test');
-    const warm = resolveSystemInstructions(state(handler(), warmManager), 'child');
-    expect(cold).toBe(warm); expect(cold).not.toContain('# SAMS State-Update Layer');
+    const cold = await w.emit('child', 'principal-confusable');
+    expect(cold).toContain('Stateful Agentic');
+    expect(cold).not.toContain('# SAMS State-Update Layer');
+    expect(await w.emit('child', 'principal-confusable')).toBe(cold);
   });
-  test('persisted OpenCode root is primary even when its name does not say principal', () => {
-    session('root', null, 'ordinary-agent');
-    expect(getSessionParentStatus(oc, 'root')).toBe('root');
-    expect(resolveSystemInstructions(state(handler()), 'root')).toContain('# SAMS State-Update Layer');
+  test('persisted OpenCode root is primary even when its name does not say principal', async () => {
+    const w = await shaped(handler());
+    w.host.sessions.set('root', { id: 'root' });
+    expect(await w.emit('root', 'ordinary-agent')).toContain('# SAMS State-Update Layer');
   });
-  test('parent read failure keeps heuristic and does not freeze it; unknown plus a positive mirror stays child', () => {
-    session('unknown', 'parent', 'principal-confusable');
-    expect(getSessionParentStatus(oc, 'absent')).toBe('unknown');
-    expect(getSessionParentStatus(null, 'absent')).toBe('unknown');
-    parentFailure = true;
-    const h = handler(); const s = state(h);
-    const guess = resolveSystemInstructions(s, 'unknown');
+  test('native parent read failure keeps heuristic and does not freeze it; a later known child can freeze', async () => {
+    const h = handler(); const w = await shaped(h);
+    const guess = await w.emit('unknown', 'principal-confusable');
     expect(guess).toContain('# SAMS State-Update Layer'); expect(snapshots(h).size).toBe(0);
-    parentFailure = false;
-    expect(resolveSystemInstructions(s, 'unknown')).not.toContain('# SAMS State-Update Layer'); expect(snapshots(h).size).toBe(1);
-    parentFailure = true;
-    const mirror = new SessionManager(); mirror.getOrCreateSession(db, 'unknown', '/cp079/project');
-    db.query('UPDATE sessions SET parent_session_id = ? WHERE id = ?').run('parent', 'unknown');
-    expect(resolveSystemInstructions(state(handler(), mirror), 'unknown')).not.toContain('# SAMS State-Update Layer');
+    w.host.sessions.set('unknown', { id: 'unknown', parentID: 'parent' });
+    const known = await w.emit('unknown', 'principal-confusable');
+    expect(known).toContain('Stateful Agentic');
+    expect(known).not.toContain('# SAMS State-Update Layer'); expect(snapshots(h).size).toBe(1);
   });
 });
 

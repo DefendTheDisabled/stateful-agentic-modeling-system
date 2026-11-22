@@ -17,7 +17,6 @@ import {
   CITERS_ARGS, CITERS_DESCRIPTION, CITERS_LIMITS, CITERS_MATCHES_SHOWN, classifyOccurrence, findCiters, shapeMatcher,
 } from '../../src/read/citers.js';
 import { SAMS_WRITE_TOOLS } from '../../src/constants.js';
-import { applyWriteToolRestrictions } from '../../src/plugin/config-hook.js';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
 import { shutdownPlugin, type SAMSPluginState } from '../../src/plugin/index.js';
 import { initializeTestPlugin } from '../fixtures/plugin-test-helpers.js';
@@ -221,12 +220,9 @@ describe('CP-109 C2 tool registration', () => {
     resolvedConfig: budget ? { ...state!.resolvedConfig, read_output_max_bytes: budget } : state!.resolvedConfig,
   });
 
-  test('state-manager only: in SAMS_WRITE_TOOLS, denied to other agents by the config hook', () => {
+  test('state-manager only: sams_citers is in the native governed tool set', () => {
     expect(SAMS_WRITE_TOOLS).toContain('sams_citers');
-    const config: any = { agent: { 'state-manager': {}, 'associate-gpt': {} } };
-    applyWriteToolRestrictions(config);
-    expect(config.permission.sams_citers).toBe('deny');
-    expect(config.agent['state-manager'].permission.sams_citers).toBe('allow');
+    // P2-T4 drives native request shaping against the real roster and permissions.
   });
 
   test('execute returns the lined result, and parts under a small budget', async () => {

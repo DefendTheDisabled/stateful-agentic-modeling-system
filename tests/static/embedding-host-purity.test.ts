@@ -4,7 +4,7 @@
  * ## The property, stated so it can be wrong
  *
  * Loading the SAMS plugin must not put the ORT-resident provider in the process's module
- * graph. Concretely: the LOAD-TIME import closure of `src/plugin-entry.ts` — everything a
+ * graph. Concretely: the LOAD-TIME import closure of `server.ts` — everything a
  * process pays for merely by importing the plugin — contains no governed model package and
  * does not contain `src/write/embedding-core.ts`.
  *
@@ -58,11 +58,8 @@ import {
 } from '../fixtures/import-closure.js';
 import { EMBEDDING_MODEL_ID } from '../../src/constants.js';
 
-/** The plugin OpenCode actually loads. `plugin-entry.ts` exports only the plugin function. */
-const PLUGIN_ROOTS = [sourcePath('src', 'plugin-entry.ts')] as const;
-
-/** The package barrel — §7.3's `src/index.ts` row: the other host-facing public path. */
-const BARREL_ROOTS = [sourcePath('src', 'index.ts')] as const;
+/** The server entry OpenCode actually loads. */
+const PLUGIN_ROOTS = [sourcePath('server.ts')] as const;
 
 /**
  * CP-063 Phase D pass 2 — the production broker composition, rooted on its own.
@@ -204,15 +201,17 @@ describe('CP-063 Phase D — the plugin host carries no model', () => {
     expect(isGovernedPackage('typescript')).toBe(false);
   });
 
-  test('§7.3 — the package barrel is host-facing too, and also excludes the core', () => {
-    const closure = loadTime(BARREL_ROOTS);
-
-    expect(closure.unresolvable).toEqual([]);
-    expect(closure.files.length).toBeGreaterThan(20);
-    // Same non-vacuity shape: the barrel genuinely re-exports from the host module.
-    expect(closure.files).toContain(HOST_MODULE);
-    expect(closure.files).not.toContain(CORE);
-    expect(governedPackages(closure)).toEqual([]);
+  test('the TUI, RPC and search Worker entry closures also exclude the model owner', () => {
+    for (const [root, witness] of [
+      ['rpc.ts', 'src/host/v2/rpc.ts'], ['tui.ts', 'src/host/v2/tui.ts'],
+      ['src/host/v2/search-reader-worker.ts', 'src/host/v2/search-reader-worker.ts'],
+    ]) {
+      const closure = loadTime([sourcePath(root)]);
+      expect(closure.unresolvable).toEqual([]);
+      expect(closure.files).toContain(witness);
+      expect(closure.files).not.toContain(CORE);
+      expect(governedPackages(closure)).toEqual([]);
+    }
   });
 
   test('Phase D — the production composition reaches no model owner of any kind', () => {

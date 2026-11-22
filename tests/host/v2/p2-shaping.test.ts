@@ -54,9 +54,14 @@ function signature(event: { system: SystemPart[]; tools: Record<string, unknown>
 test('P2-T4: all hooks filter actual request identities against the current configured roster', async () => {
   const w = await shapedWorld();
   expect(SAMS_WRITE_TOOLS).toContain('sams_finding');
+  expect(SAMS_WRITE_TOOLS).toContain('sams_citers');
+  expect(SAMS_WRITE_TOOLS).toContain('sams_assessment');
   for (const kind of kinds) {
     for (const agent of ['ordinary-agent', 'associate-fresh', 'unknown', 'primary', 'unconfigured-state-manager']) {
-      expect(writes((await w.request(kind, agent)).tools)).toEqual([]);
+      const filtered = (await w.request(kind, agent)).tools;
+      expect(writes(filtered)).toEqual([]);
+      expect(filtered.sams_status).toBeDefined();
+      expect(filtered.sams_sql).toBeUndefined();
     }
     const missing = await w.request(kind);
     delete (missing as { agent?: string }).agent;

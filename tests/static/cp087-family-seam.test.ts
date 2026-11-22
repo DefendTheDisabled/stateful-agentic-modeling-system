@@ -1,7 +1,9 @@
 /**
  * CP-stm-087 BD8: the ranking family is an internal compiled constant. The only override is the private per-call
  * `tuning.family` seam and the test-only default pin; neither may be reachable from production code, a tool input,
- * the MCP bridge schema, config or the package index. The verbatim frozen coverage kernel stays byte-identical.
+ * config or the package entries. The verbatim frozen coverage kernel stays byte-identical. (E1-B: the package index
+ * `src/index.ts` and the MCP bridge schema this once also named were retired; the check on the first is now on the root
+ * entries the host loads, and the check on the second is on the native tool arguments.)
  * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T19:05-05:00
  */
 import { describe, expect, test } from 'bun:test';
@@ -17,6 +19,8 @@ function files(dir: string): string[] {
   });
 }
 const sources = files(SRC).map(path => ({ path: path.slice(SRC.length + 1).replaceAll('\\', '/'), text: readFileSync(path, 'utf8') }));
+/** The package's public entries: the root shims the v2 host loads, beside `src`. */
+const entries = ['server.ts', 'tui.ts', 'rpc.ts'].map(name => ({ name, text: readFileSync(join(SRC, '..', name), 'utf8') }));
 
 describe('CP-087 family seam stays private', () => {
   test('the test-only default pin is defined in read/search.ts and referenced by no other source file', () => {
@@ -26,13 +30,13 @@ describe('CP-087 family seam stays private', () => {
     expect(search.match(/__testOnlySetDefaultSearchFamily/g)!.length).toBe(1); // definition only
   });
 
-  test('no production caller passes a family; the package index, tool args and bridge schema expose none', () => {
+  test('no production caller passes a family; the package entries, tool args and config expose none', () => {
     const passing = sources.filter(s => /\bfamily:\s*['"](b2c|l1|r0f)['"]/.test(s.text)).map(s => s.path);
     // read/search.ts builds its own internal L1 fallback tuning; nothing else may select a family.
     expect(passing).toEqual(['read/search.ts']);
-    expect(sources.find(s => s.path === 'index.ts')!.text).not.toMatch(/SEARCH_RANKING_FAMILY|resolveSearchFamily|__testOnly/);
-    const bridge = sources.find(s => s.path === 'plugin/mcp-bridge.ts')!.text;
-    expect(bridge).not.toMatch(/family:\s*\{\s*type/);
+    for (const entry of entries) expect(entry.text).not.toMatch(/SEARCH_RANKING_FAMILY|resolveSearchFamily|__testOnly/);
+    // A family input on a tool would be a Zod argument (`family: z.…`); the native tool definitions declare none.
+    expect(sources.find(s => s.path === 'plugin/tools.ts')!.text).not.toMatch(/\bfamily:\s*z\./);
     expect(sources.find(s => s.path === 'plugin/config.ts')!.text).not.toMatch(/ranking_family|SEARCH_RANKING_FAMILY/);
   });
 

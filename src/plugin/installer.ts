@@ -8,9 +8,8 @@
  *   - If identical → skip (no-op)
  *
  * Template files are bundled in sams/src/templates/ and deployed to
- * <opencode-config>/agent/, <opencode-config>/skills/, <opencode-config>/plugin/.
+ * <opencode-config>/agent/ and <opencode-config>/skills/.
  *
- * ⚠ acf-compaction.ts is owned by SAMS (Decision 56) — always synced
  * ⚠ OpenCode config dir resolved via XDG_CONFIG_HOME
  * ⚠ Directory creation is recursive (mkdirSync with recursive: true)
  */
@@ -85,10 +84,6 @@ export const TEMPLATE_MANIFEST: TemplateMapping[] = [
   {
     source: 'skills/sams-state-update/references/evolving-state.md',
     target: 'skills/sams-state-update/references/evolving-state.md',
-  },
-  {
-    source: 'plugin/acf-compaction.ts',
-    target: 'plugin/acf-compaction.ts',
   },
 ];
 

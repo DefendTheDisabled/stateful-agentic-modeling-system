@@ -29,7 +29,7 @@ import {
   VECTOR_PROVENANCE_MIGRATION_VERSION,
 } from '../../src/core/schema.js';
 import { SESSION_EMBEDDING_CURSOR_KEY, SESSION_EMBEDDING_CURSOR_ID_KEY } from '../../src/session/session-embeddings.js';
-import { SESSION_INDEX_LAST_RUN_KEY, SESSION_INDEX_LAST_FULL_RUN_KEY } from '../../src/session/session-index-run.js';
+import { SESSION_INDEX_LAST_RUN_KEY, SESSION_INDEX_LAST_FULL_RUN_KEY } from '../../src/session/session-index-contract.js';
 import { getStatus } from '../../src/read/status.js';
 import { EMBEDDING_DIMENSIONS } from '../../src/constants.js';
 

@@ -11,7 +11,6 @@ import { mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { initializeProjectDatabase } from '../../src/core/migrations.js';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { appendSearchObservation, recordFetchObservation, resolveRootSession, searchObservationProcessCounters } from '../../src/plugin/search-observations.js';
@@ -162,15 +161,6 @@ describe('CP-087 A2 search/fetch observations', () => {
     expect(resolveRootSession(deep, 's0')).toMatchObject({ root: null, evidence: { status: 'depth_exhausted', hops: 64 } });
     host.close(); deep.close();
   });
-
-  test('the MCP bridge records the same facts with its own surface and NULL message/agent', async () => {
-    const { db, host } = await world();
-    const bridge = createMCPTools({ db, readDb: db, embeddingProvider: null, sessionContext: { ...WRITER, session_id: 'ses_child' }, sessionDb: host, resolvedConfig: CONFIG_DEFAULTS });
-    await bridge.find(t => t.name === 'sams_search')!.handler({ query: 'ledger' });
-    const [e] = events(db);
-    expect(e).toMatchObject({ kind: 'search', root_session_id: 'ses_root', executor_message_id: null, observed_agent_id: null });
-    expect(JSON.parse(e!.payload_json).produced).toMatchObject({ native_truncation: null, serialization: 'json_stringify_of_handler_result' });
-  });
 });
 
 // Gate (g) M1. CP-stm-087 §2 Part A2: "records, per ID, whether it was requested and whether it was returned; a
@@ -236,16 +226,6 @@ describe('CP-087 A2 fetch visibility follows the approved unknown rule (gate g M
       text: '{}', errorCode: null, startedAtMs: Date.now() });
     expect(shape(lastFetch(db))).toEqual({ status: 'incomplete', outcomes: ['unknown', 'unknown'], visible: ['unknown', 'unknown'] });
   });
-
-  test('the MCP bridge has no host truncation fact: outcomes recorded, visibility unknown for a whole, partial or failed fetch', async () => {
-    const { db, host, ids } = await world();
-    const bridge = createMCPTools({ db, readDb: db, embeddingProvider: null, sessionContext: { ...WRITER, session_id: 'ses_child' }, sessionDb: host, resolvedConfig: CONFIG_DEFAULTS });
-    const getState = bridge.find(t => t.name === 'sams_get_state')!;
-    await getState.handler({ entry_ids: [ids[0], ids[1]] });
-    expect(shape(lastFetch(db))).toEqual({ status: 'all_returned', outcomes: ['returned', 'returned'], visible: ['unknown', 'unknown'] });
-    await getState.handler({ entry_ids: [ids[0], 'cp087-obs:999'] });
-    expect(shape(lastFetch(db))).toEqual({ status: 'partial', outcomes: ['returned', 'error'], visible: ['unknown', 'unknown'] });
-  });
 });
 
 // Gate (g) delta M1-a / M1-b (fault injection, modelled on the auditor's reproductions). One JSON.stringify call that
@@ -300,42 +280,6 @@ describe('CP-087 A2 under serialization faults (gate g delta M1-a, M1-b)', () =>
     await tools.sams_get_state.execute({ entry_ids: [ids[0]] } as never, ctx('ses_root', 'f-after') as never);
     const joined = db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM search_fetch_routes WHERE search_seq = (SELECT MAX(event_seq) FROM search_observations WHERE kind = 'search')").get()!.n;
     expect(joined).toBe(0);
-  });
-
-  test('M1-b bridge fetch: the observation-size serialization fails -> same handler result, no event, one counted loss with a code', async () => {
-    const { db, host, ids } = await world();
-    const bridge = createMCPTools({ db, readDb: db, embeddingProvider: null, sessionContext: { ...WRITER, session_id: 'ses_child' }, sessionDb: host, resolvedConfig: CONFIG_DEFAULTS });
-    const get = bridge.find(t => t.name === 'sams_get_state')!;
-    const control = await get.handler({ entry_ids: [ids[0]] }) as { entries: any[] };
-    expect(control.entries[0].entry_id).toBe(ids[0]);
-    const count = events(db).length, lost = searchObservationProcessCounters.lost;
-    const fault = faultOnce(v => Array.isArray(v.entries), 'gate-g bridge serializer fault');
-    let result: unknown = null, error: unknown = null;
-    try { result = await get.handler({ entry_ids: [ids[0]] }); } catch (e) { error = e; } finally { fault.restore(); }
-    expect(fault.state.injected).toBe(1);
-    expect(error).toBeNull();
-    expect((result as { entries: any[] }).entries.map(e => e.entry_id)).toEqual(control.entries.map(e => e.entry_id));
-    expect(events(db).length).toBe(count);
-    expect(searchObservationProcessCounters.lost).toBe(lost + 1);
-    expect(searchObservationProcessCounters.last_loss_code).toBe('prepare:TypeError');
-  });
-
-  test('M1-b bridge search: the observation-size serialization fails -> same handler result, no event, one counted loss with a code', async () => {
-    const { db, host } = await world();
-    const bridge = createMCPTools({ db, readDb: db, embeddingProvider: null, sessionContext: { ...WRITER, session_id: 'ses_child' }, sessionDb: host, resolvedConfig: CONFIG_DEFAULTS });
-    const search = bridge.find(t => t.name === 'sams_search')!;
-    const control = await search.handler({ query: 'ledger' }) as { results: any[] };
-    expect(control.results.length).toBe(2);
-    const count = events(db).length, lost = searchObservationProcessCounters.lost;
-    const fault = faultOnce(v => Array.isArray(v.results) && 'total_matches' in v, 'gate-g bridge search fault');
-    let result: unknown = null, error: unknown = null;
-    try { result = await search.handler({ query: 'ledger' }); } catch (e) { error = e; } finally { fault.restore(); }
-    expect(fault.state.injected).toBe(1);
-    expect(error).toBeNull();
-    expect((result as { results: any[] }).results.map(r => r.entry_id)).toEqual(control.results.map(r => r.entry_id));
-    expect(events(db).length).toBe(count);
-    expect(searchObservationProcessCounters.lost).toBe(lost + 1);
-    expect(searchObservationProcessCounters.last_loss_code).toBe('prepare:TypeError');
   });
 
   test('native boundary: a fault while preparing the observation leaves the tool output unchanged and is a counted loss', async () => {

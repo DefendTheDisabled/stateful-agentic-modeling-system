@@ -9,7 +9,6 @@ import * as files from '../../src/files/search.js';
 import { executeFileSearchAsync, type FileRequestSpace } from '../../src/files/search.js';
 import { fileSearchRegime } from '../../src/plugin/file-search-regime.js';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { initialiseFileSourceReadiness } from '../../src/files/source-state.js';
@@ -17,7 +16,7 @@ import { prepareDocumentForSpace } from '../../src/embedding/text-preparation.js
 import { QWEN3_8B_ATTRIBUTION } from '../../src/embedding/vector-space.js';
 import type { ReaderSpaceResolver } from '../../src/embedding/space-readers.js';
 import { drainSpaceFamilies } from '../../src/lifecycle/space-migration.js';
-import type { EmbeddingProvider, FileSearchOutput, FileSearchParams, SessionContext } from '../../src/types.js';
+import type { EmbeddingProvider, FileSearchOutput, FileSearchParams } from '../../src/types.js';
 import { seedProjectMeta } from '../fixtures/test-helpers.js';
 import { seedReadyFiles } from '../fixtures/cp106-writer-fixture.js';
 import { attestTestVectors, attributeTestProvider } from '../fixtures/cp106-vectors.js';
@@ -131,7 +130,7 @@ test('nomic purged and the 8B down: the call fell to words; no family was read; 
   }
 });
 
-// ─── The two tool wrappers pass the reported request into the A2 regime ──────────────────────────
+// ─── The native tool wrapper passes the reported request into the A2 regime (the MCP scaffold's wrapper was retired, E1-B) ───
 
 function tools(db: Database) {
   initialiseFileSourceReadiness(db);
@@ -141,36 +140,31 @@ function tools(db: Database) {
     directory: 'cp108', worktree: 'cp108', abort: new AbortController().signal, metadata() {}, async ask() {} };
   const native = createOpenCodeTools({ db, readDb: db, embeddingProvider: null, sessionManager: new SessionManager(),
     sessionDb: host, projectPath: 'cp108', federationDb: null, resolvedConfig: CONFIG_DEFAULTS });
-  const bridge = createMCPTools({ db, readDb: db, embeddingProvider: null, sessionDb: host,
-    sessionContext: { session_id: 'child' } as SessionContext, resolvedConfig: CONFIG_DEFAULTS }).find(t => t.name === 'file_search')!;
-  return { ctx, native, bridge };
+  return { ctx, native };
 }
 const RAW: FileSearchOutput = { results: [], total_matches: 0, truncated: false };
 const lastRegime = (db: Database) => JSON.parse(db.query<{ p: string }, []>(
   'SELECT payload_json AS p FROM file_search_observations ORDER BY event_seq DESC LIMIT 1').get()!.p).regime;
 
-for (const surface of ['native', 'mcp_bridge'] as const) {
-  test(`${surface}: the wrapper records the reported request for a switched home, and today's regime for an unswitched one`, async () => {
-    const reported: FileRequestSpace = { space: 'nomic', fallback: { to: 'nomic', reason: 'query_embedding_missed', detail: 'service_starting' } };
-    const spy = spyOn(files, 'executeFileSearchAsync').mockImplementation(async (...args: unknown[]) => {
-      (args[7] as ((r: FileRequestSpace) => void) | undefined)?.(reported);
-      return RAW;
-    });
-    try {
-      for (const kind of ['unswitched', 'switched'] as const) {
-        const db = kind === 'switched' ? (await switched()).db : project().db;
-        const { ctx, native, bridge } = tools(db);
-        if (surface === 'native') await native.file_search.execute({ query: 'quasar' } as never, ctx as never);
-        else await bridge.handler({ query: 'quasar' });
-        const regime = lastRegime(db);
-        if (kind === 'unswitched') {
-          expect(JSON.stringify(regime)).toBe(JSON.stringify(fileSearchRegime(db, null, UUID, RAW)));
-          console.log(`CP108-REGIME-DIGEST ${surface} unswitched ${digest(regime)}`);
-        } else {
-          expect(regime.request).toEqual(reported);
-          expect(regime.projects[0].read).toEqual({ space: 'nomic', family: 'vec_project_files' });
-        }
-      }
-    } finally { spy.mockRestore(); }
+test("native: the wrapper records the reported request for a switched home, and today's regime for an unswitched one", async () => {
+  const reported: FileRequestSpace = { space: 'nomic', fallback: { to: 'nomic', reason: 'query_embedding_missed', detail: 'service_starting' } };
+  const spy = spyOn(files, 'executeFileSearchAsync').mockImplementation(async (...args: unknown[]) => {
+    (args[7] as ((r: FileRequestSpace) => void) | undefined)?.(reported);
+    return RAW;
   });
-}
+  try {
+    for (const kind of ['unswitched', 'switched'] as const) {
+      const db = kind === 'switched' ? (await switched()).db : project().db;
+      const { ctx, native } = tools(db);
+      await native.file_search.execute({ query: 'quasar' } as never, ctx as never);
+      const regime = lastRegime(db);
+      if (kind === 'unswitched') {
+        expect(JSON.stringify(regime)).toBe(JSON.stringify(fileSearchRegime(db, null, UUID, RAW)));
+        console.log(`CP108-REGIME-DIGEST native unswitched ${digest(regime)}`);
+      } else {
+        expect(regime.request).toEqual(reported);
+        expect(regime.projects[0].read).toEqual({ space: 'nomic', family: 'vec_project_files' });
+      }
+    }
+  } finally { spy.mockRestore(); }
+});

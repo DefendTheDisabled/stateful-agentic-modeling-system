@@ -1,6 +1,7 @@
 /**
  * CP-stm-099 test world: a local and a remote project in one federation, written by the ordinary writers, with the
- * real native and bridge tools over them. Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24T00:19-05:00
+ * real native tools over them (the MCP scaffold's `bridge()` adaptor was retired with src/plugin/mcp-bridge.ts, E1-B).
+ * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24T00:19-05:00
  */
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
@@ -9,7 +10,6 @@ import { applySchema } from '../../src/core/schema.js';
 import { initializeProjectDatabase } from '../../src/core/migrations.js';
 import { openFederation, registerProject } from '../../src/core/federation.js';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS, type SamsConfig } from '../../src/plugin/config.js';
 import { supersedeEntry, updateEntry, writeEntry } from '../../src/write/tools.js';
@@ -53,7 +53,6 @@ export interface Cp099World {
   supersede(db: Database, entryId: string, newContent: string, title: string): Promise<string>;
   update(db: Database, entryId: string, change: Partial<UpdateInput>): Promise<void>;
   tools(config?: Partial<SamsConfig>, provider?: EmbeddingProvider | null): ReturnType<typeof createOpenCodeTools>;
-  bridge(config?: Partial<SamsConfig>): ReturnType<typeof createMCPTools>;
   ctx(messageID: string, extra?: Record<string, unknown>): Record<string, unknown>;
 }
 
@@ -106,10 +105,6 @@ export async function buildCp099World(): Promise<Cp099World> {
     tools(config = {}, provider = null) {
       return createOpenCodeTools({ db: localDb, readDb: localDb, embeddingProvider: provider, sessionManager: sessions, federationDb: fedDb,
         projectPath: localDir, sessionDb: host, resolvedConfig: { ...CONFIG_DEFAULTS, ...config } });
-    },
-    bridge(config = {}) {
-      return createMCPTools({ db: localDb, readDb: localDb, embeddingProvider: null, sessionContext: sessions.getOrCreateSession(localDb, SESSION, localDir, 'build').context,
-        federationDb: fedDb, projectId: LOCAL_ID, sessionDb: host, resolvedConfig: { ...CONFIG_DEFAULTS, ...config } });
     },
     ctx(messageID, extra = {}) {
       return { sessionID: SESSION, messageID, agent: 'build', directory: localDir, worktree: localDir,

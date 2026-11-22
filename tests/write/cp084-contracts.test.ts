@@ -7,7 +7,6 @@ import { computeSHA256, chooseCompactSummary, generateCompactSummary } from '../
 import { normalizeForHashing } from '../../src/injection/anti-feedback.js';
 import { recordVectorAttribution } from '../../src/core/schema.js';
 import { writeMigrationEntry } from '../../src/migration/migrator.js';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { fixture, seed, body, snapshot, tools, ctx, UUID, longContent, vector, provider, attributedProvider, attestedVectorFor } from '../fixtures/cp084.js';
 import { TEST_VECTOR_SPACE, provenanceCount } from '../fixtures/cp106-vectors.js';
 // CP-stm-106 G1: the AUDN cosine arm and the content-change sink need attributed vectors in one space
@@ -185,10 +184,9 @@ test('[PRESERVE G5 S-5] punctuation-free and dotted-token-only content over 100 
   expect(generateCompactSummary(plain)).toBe(plain);
   expect(generateCompactSummary(dotted)).toBe(dotted);
 });
-test('[CHANGE T-F1] MCP accepts creation compact_summary without acquiring wrapper-only behavior', async () => {
-  const mcp = createMCPTools({ db,readDb:db,embeddingProvider:null }).find(tool => tool.name==='sams_write')!;
-  expect((mcp.inputSchema as any).properties.compact_summary).toBeDefined();
-  const result: any = await mcp.handler({ type:'observation',content:longContent,compact_summary:'Faithful summary from the entry.',skip_audn:true });
+test('[CHANGE T-F1] the native sams_write declares and accepts creation compact_summary', async () => {
+  expect((tools(db).sams_write.args as any).compact_summary).toBeDefined();
+  const result = JSON.parse(await tools(db).sams_write.execute({ type:'observation',content:longContent,compact_summary:'Faithful summary from the entry.',skip_audn:true }, ctx));
   expect(result.compact_summary_status).toBe('agent_generated');
 });
 

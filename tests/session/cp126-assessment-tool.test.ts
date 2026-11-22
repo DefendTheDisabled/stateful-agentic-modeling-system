@@ -9,7 +9,6 @@ import type { Database } from 'bun:sqlite';
 import { executeAssessment, AssessmentRefusedError, type AssessmentArgs } from '../../src/session/assessment.js';
 import { attributionValid, parseEvidence } from '../../src/session/served-model.js';
 import { executeSamsSQL, executeMaintenanceSQL } from '../../src/read/tools.js';
-import { applyWriteToolRestrictions, denyWriteTools } from '../../src/plugin/config-hook.js';
 import { Database as FileDatabase } from 'bun:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -238,17 +237,9 @@ describe('CP-stm-126 T3: correct and delete', () => {
 });
 
 describe('CP-stm-126 T3: permissions and the sams_sql boundary', () => {
-  test('state-manager only: in SAMS_WRITE_TOOLS, denied to other agents by the config hook', () => {
+  test('state-manager only: sams_assessment is in the native governed tool set', () => {
     expect(SAMS_WRITE_TOOLS).toContain('sams_assessment');
-    const config: any = { agent: { 'state-manager': {}, 'associate-gpt': {} } };
-    applyWriteToolRestrictions(config);
-    expect(config.permission.sams_assessment).toBe('deny');
-    expect(config.agent['state-manager'].permission.sams_assessment).toBe('allow');
-    // Delivery failure (the state-manager definition could not be loaded): denied to every agent, stale allows replaced.
-    denyWriteTools(config);
-    expect(config.permission.sams_assessment).toBe('deny');
-    expect(config.agent['state-manager'].permission.sams_assessment).toBe('deny');
-    expect(config.agent['associate-gpt'].permission.sams_assessment).toBe('deny');
+    // Native P2-T4 observes both a missing manager and removal of writes on hook failure.
   });
   test('ordinary sams_sql writes to session_agents are refused with the pointer; other write tables are unchanged', () => {
     db.query("INSERT INTO session_agents (session_id, agent_id) VALUES ('dir1','associate')").run();

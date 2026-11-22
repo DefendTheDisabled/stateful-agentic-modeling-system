@@ -768,13 +768,13 @@ describe('no CC profile', () => {
     }
   });
 
-  test('the hook is not a tool, bridge, config or schema input: no CC name appears on those surfaces', () => {
+  test('the hook is not a tool, config or schema input: no CC name appears on those surfaces', () => {
+    // (The MCP bridge's sams_search schema, a fourth surface here, was retired with src/plugin/mcp-bridge.ts, E1-B.)
     const src = resolve(import.meta.dir, '../../src');
     const text = (p: string) => readFileSync(resolve(src, p), 'utf8').replace(/\r\n/g, '\n');
     const input = text('types.ts').match(/export interface SearchInput \{[\s\S]*?\n\}/)![0];
     const native = text('plugin/tools.ts').split('  tools.sams_search = {')[1]!.split('    execute:')[0]!;
-    const bridge = text('plugin/mcp-bridge.ts').split("      name: 'sams_search',")[1]!.split('      handler:')[0]!;
-    for (const surface of [input, native, bridge, text('plugin/config.ts')]) {
+    for (const surface of [input, native, text('plugin/config.ts')]) {
       for (const token of ['kappa', 'CcProfile', 'CcScoringBreakdown', 'resolveCcProfile']) expect(surface.includes(token)).toBe(false);
     }
   });

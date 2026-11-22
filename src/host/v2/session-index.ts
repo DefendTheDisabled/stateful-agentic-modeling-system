@@ -2,7 +2,7 @@
 import type { Database } from 'bun:sqlite';
 import type { SAMSPluginState } from '../../plugin/index.js';
 import type { Activation } from './activation.js';
-import type { SessionIndexRunner } from '../../session/session-index-run.js';
+import type { SessionIndexRunner } from '../../session/session-index-contract.js';
 import { IndexSource, type IndexMessage } from './session-index-source.js';
 import { SessionOwnership, admitSession, bindSessionSource, deleteCatalogRow, recordCustody } from '../../session/session-directory.js';
 import { federationTenureExpected } from '../../plugin/federation-selection.js';

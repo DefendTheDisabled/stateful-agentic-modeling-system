@@ -1,10 +1,9 @@
-/** CP-081/084 composition: preserve both audited walks and the native/scaffold boundaries. */
+/** CP-081/084 composition: preserve both audited walks and the native boundary (the MCP scaffold's arm was retired with src/plugin/mcp-bridge.ts, E1-B). */
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { findReplacement } from '../../src/core/replacement.js';
 import { findLatestSearchSuccessor, mergeReplacementIds } from '../../src/read/search-successor.js';
 import { mergeEntries } from '../../src/write/tools.js';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { body, ctx, fixture, longContent, seed, snapshot, tools, UUID } from '../fixtures/cp084.js';
 
 let db: Database;
@@ -48,7 +47,7 @@ test('[COMPOSE K5] a confusable audit suffix is not an exact search merge witnes
   expect(findLatestSearchSuccessor(db, body(db, b).id)).toBe(merged.new_entry_id);
 });
 
-test('[COMPOSE C8/B1] native ID search keeps counts-first row JSON and strict args while the MCP scaffold keeps objects', async () => {
+test('[COMPOSE C8/B1] native ID search keeps counts-first row JSON and strict args', async () => {
   const id = seed(db, 1, { epistemic_status: 'verified' });
   const registered = tools(db);
   const text = await registered.sams_search.execute({ query: 'own-name:1', max_results: 1 }, ctx);
@@ -66,17 +65,11 @@ test('[COMPOSE C8/B1] native ID search keeps counts-first row JSON and strict ar
   expect(refused).toMatchObject({ code: 'UNKNOWN_PARAMETER', error: expect.stringContaining('undeclared') });
   expect(snapshot(db)).toBe(beforeUnknown);
 
-  const scaffold = createMCPTools({ db, readDb: db, embeddingProvider: null,
-    sessionContext: { session_id: ctx.sessionID, session_index: 25, project_uuid: UUID } as any });
-  const output: any = await scaffold.find(tool => tool.name === 'sams_search')!.handler({ query: 'own-name:1', max_results: 1 });
-  expect(typeof output).toBe('object');
-  expect(output.total_matches).toBe(1);
-  expect(output.results).toEqual(parsed.results);
-  const bridgeLogs = db.query<{ carrier_message_id: string | null; observed_revision: number | null }, [string]>(
+  // The refused call logged nothing; the answered one logged its carrier row with a computed revision.
+  const logs = db.query<{ carrier_message_id: string | null; observed_revision: number | null }, [string]>(
     "SELECT carrier_message_id, observed_revision FROM injection_log WHERE session_id = ? AND injection_type = 'mode3_retrieval' ORDER BY id",
   ).all(ctx.sessionID);
-  expect(bridgeLogs).toHaveLength(2);
-  expect(bridgeLogs[0].carrier_message_id).toBe(ctx.messageID);
-  expect(bridgeLogs[0].observed_revision).not.toBeNull();
-  expect(bridgeLogs[1]).toEqual({ carrier_message_id: null, observed_revision: null });
+  expect(logs).toHaveLength(1);
+  expect(logs[0].carrier_message_id).toBe(ctx.messageID);
+  expect(logs[0].observed_revision).not.toBeNull();
 });

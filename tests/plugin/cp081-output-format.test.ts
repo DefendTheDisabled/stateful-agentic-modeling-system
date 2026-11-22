@@ -23,8 +23,9 @@
  *   3. The real surfaces: the native `sams_search.execute` for a local query, a cross-project query, a
  *      metadata-only call, positive ID lookups (an active and an invalidated entry with its C5 fields), an empty
  *      result and a degraded-semantic call, each parsed and deep-equal to what the same search returned as an
- *      object; the error text and unrelated tools unchanged; and the MCP definition scaffold, whose handler
- *      still returns the object (SAMS implements no MCP transport) and whose object the same formatter renders.
+ *      object; the error text and unrelated tools unchanged. (The MCP definition scaffold's arms, whose handlers
+ *      returned the object and whose object the same formatter rendered, were retired with
+ *      src/plugin/mcp-bridge.ts in E1-B; the formatter's layout and parse equality are group 1.)
  *
  * "Today's output" is the object `hybridSearch` returns for the same call on the same database: the direct call
  * is made first (it reads the database but makes no retrieval-credit writes), then the tool, so both see the same
@@ -47,7 +48,6 @@ import { presentSearchPage } from '../../src/plugin/search-page.js';
 import { presentFileSearchPage } from '../../src/plugin/file-search-page.js';
 import { executeFileSearchAsync } from '../../src/files/search.js';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { formatSearchOutputText } from '../../src/plugin/search-output.js';
@@ -658,30 +658,6 @@ describe('CP081 D — the native sams_search tool returns the new text for every
   });
 });
 
-describe('CP081 D — the MCP definition scaffold: the handler still returns the result object, and the shared formatter renders it', () => {
-  let w: World;
-  beforeEach(async () => { resetEmbeddingHealthForTests(); w = await buildWorld(); });
-  afterEach(() => { disposeWorld(w); resetEmbeddingHealthForTests(); });
-
-  test('sams_search.handler returns an object (SAMS implements no MCP transport); the formatter renders it with the same layout and the same JSON', async () => {
-    const context = w.sessions.getOrCreateSession(w.localDb, SESSION, w.localDir, 'build').context;
-    const tool = createMCPTools({
-      db: w.localDb, readDb: w.localDb, embeddingProvider: null, sessionContext: context,
-      federationDb: w.fedDb, projectId: LOCAL_ID, resolvedConfig: CONFIG_DEFAULTS,
-    }).find(t => t.name === 'sams_search')!;
-    const result = await tool.handler({ query: TERM, cross_project: true });
-    expect(typeof result).toBe('object');
-    expect((result as { search_ref?: string }).search_ref).toMatch(/\/[0-9a-f-]{36}$/); // CP-stm-099: the presented page
-    const rows = (result as { results: Array<{ project_id: string }> }).results;
-    expect(rows.length).toBeGreaterThanOrEqual(3);
-    expect(new Set(rows.map(r => r.project_id))).toEqual(new Set([LOCAL_ID, REMOTE_UUID]));
-
-    const text = formatSearchOutputText(result as object);
-    expect(layoutProblems(text)).toEqual([]);
-    expect(JSON.parse(text)).toEqual(today(result));
-  });
-});
-
 // CP-stm-083 fix A changes whitespace/layout only, on the native file-search boundary.
 function seedFile(db: Database, path: string, content: string): void {
   const manifest = db.query<{ id: number }, [string]>(`INSERT INTO project_file_manifest
@@ -763,18 +739,6 @@ describe('CP083 fix A — native file_search: counts/sources first, one row per 
     const text = await toolsFor(w, provider).file_search.execute({ query: TERM } as never, toolCtx(w, 'file-error') as never);
     expect(text).toBe(JSON.stringify({ error: 'file-format-query-inference-fault' }));
     expect(text.split('\n')).toHaveLength(1);
-  });
-
-  test('the MCP file scaffold still returns the identical object, not formatted native text', async () => {
-    const args = { query: TERM, cross_project: true, max_results: 3 };
-    const expected = await fileObjectFor(w, args);
-    const bridge = createMCPTools({ db: w.localDb, readDb: w.localDb, embeddingProvider: null,
-      federationDb: w.fedDb, projectId: LOCAL_ID, projectPath: w.localDir, resolvedConfig: CONFIG_DEFAULTS })
-      .find(tool => tool.name === 'file_search')!;
-    const got = await bridge.handler(args);
-    expect(typeof got).toBe('object'); expect(got).toEqual(expected);
-    const text = await toolsFor(w).file_search.execute(args as never, toolCtx(w, 'file-object') as never);
-    expect(JSON.parse(text)).toEqual(today(got));
   });
 
   test('an actual over-limit native file page keeps its sources/counts and fitting rows under the existing head oracle', async () => {

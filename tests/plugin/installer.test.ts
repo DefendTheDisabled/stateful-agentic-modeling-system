@@ -13,7 +13,7 @@ import {
   TEMPLATE_MANIFEST,
 } from '../../src/plugin/installer.js';
 import { hostXdgDir } from '../../src/plugin/config.js';
-import { parseCp060SkillForOpenCodeDiscovery } from '../../src/migration/agent-identity.js';
+import { parseCp060SkillForOpenCodeDiscovery } from '../fixtures/skill-discovery.js';
 import matter from 'gray-matter';
 
 describe('SAMS template installer active migration-skill acceptance', () => {
@@ -51,7 +51,6 @@ describe('SAMS template installer active migration-skill acceptance', () => {
         mapping.target === 'skills/sams-agent-identity-migration/SKILL.md'
       )).toBe(false);
       expect(TEMPLATE_MANIFEST.some(mapping => mapping.source === 'skills/fallback-state-update/SKILL.md')).toBe(true);
-      expect(TEMPLATE_MANIFEST.some(mapping => mapping.source === 'plugin/acf-compaction.ts')).toBe(true);
 
       const first = installTemplates(configRoot, getTemplatesDir());
       expect(first).toHaveLength(TEMPLATE_MANIFEST.length);

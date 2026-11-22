@@ -6,7 +6,7 @@ import type { StateSpaceStatus } from '../../src/embedding/state-vectors.js';
 import { QWEN3_8B_SPACE } from '../../src/embedding/vector-space.js';
 import { evidenceTie } from '../../src/read/search-experiment.js';
 import { splitBalancedSpans } from '../../src/embedding/text-spans.js';
-import { splitBalancedSpans as frozenSpans } from '../../src/read/search-owl-spans.js';
+import { splitBalancedSpans as frozenSpans } from '../fixtures/search-owl-spans.js';
 
 describe('CP114 production compact models', () => {
   const texts: OwlEntryText[] = [

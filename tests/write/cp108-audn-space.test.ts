@@ -8,7 +8,6 @@ import type { Database } from 'bun:sqlite';
 import { processWritePipeline } from '../../src/write/pipeline.js';
 import { mergeEntries } from '../../src/write/tools.js';
 import { checkAUDN } from '../../src/write/audn.js';
-import { checkFalseCoherence } from '../../src/lifecycle/archival.js';
 import { drainSpaceFamilies } from '../../src/lifecycle/space-migration.js';
 import { prepareDocumentForSpace } from '../../src/embedding/text-preparation.js';
 import { QWEN3_8B_ATTRIBUTION } from '../../src/embedding/vector-space.js';
@@ -151,12 +150,11 @@ test('an 8B vector in a home that keeps no 8B family reads words only; a nomic v
   expect(nomicDecision.reason).toBe('Best cosine similarity 0.5000 < 0.75'); // the cosine arm, today's message
 });
 
-// ─── Merge coherence (write/tools.ts) and archival's checkFalseCoherence ───────────────────────────────────────────────
+// ─── Live merge coherence (write/tools.ts) ───────────────────────────────────────────────
 
 test('coherence, unswitched: nomic vectors at 0.70 exactly as today (0.68 warns, 0.72 does not)', async () => {
   for (const [cos, warned] of [[0.68, true], [0.72, false]] as const) {
     const { db, entryIds } = await project([at(768, 0), at(768, 0, cos, 1)]);
-    expect((await checkFalseCoherence(db, entryIds)).has_low_coherence).toBe(warned);
     const merged = await mergeEntries(db, { source_entry_ids: entryIds, content: 'merged body' }, null);
     expect(merged.warning?.details ?? null).toBe(warned ? '1 pair(s) below coherence threshold 0.7' : null);
   }
@@ -167,17 +165,14 @@ test('coherence, switched: the 8B family at 0.552 (0.54 warns, 0.56 does not), w
   for (const [cos, warned] of [[0.54, true], [0.56, false]] as const) {
     const { db, entryIds } = await project([at(768, 0), at(768, 0, 0.60, 1)]);
     await switchTo8B(db, new Map([[A, at(1024, 10)], [B, at(1024, 10, cos, 11)]]));
-    const check = await checkFalseCoherence(db, entryIds);
-    expect(check.has_low_coherence).toBe(warned);
-    expect(check.min_similarity).toBeCloseTo(cos, 4);
     const merged = await mergeEntries(db, { source_entry_ids: entryIds, content: 'merged body' }, null);
     expect(merged.warning?.details ?? null).toBe(warned ? '1 pair(s) below coherence threshold 0.552' : null);
+    if (warned) expect(merged.warning?.low_pairs?.[0]?.similarity).toBeCloseTo(cos, 4);
   }
 });
 
 test('coherence, switched with no 8B vectors yet: no evidence and no warning (nomic is not read in its place)', async () => {
   const { db, entryIds } = await project([at(768, 0), at(768, 0, 0.30, 1)]);
   arrange(db, 'state', 'active'); // active, not yet filled
-  expect((await checkFalseCoherence(db, entryIds))).toMatchObject({ has_low_coherence: false, pair_similarities: [] });
   expect((await mergeEntries(db, { source_entry_ids: entryIds, content: 'merged body' }, null)).warning).toBeUndefined();
 });

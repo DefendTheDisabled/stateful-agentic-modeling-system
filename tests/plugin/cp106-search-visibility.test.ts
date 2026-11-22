@@ -1,11 +1,10 @@
-/** G-WORD/G-QLAT at the existing native/MCP consumer boundaries; explicit synthetic inference only. */
+/** G-WORD/G-QLAT at the existing native consumer boundaries; explicit synthetic inference only. (The MCP scaffold's second consumer boundary was retired with src/plugin/mcp-bridge.ts, E1-B.) */
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir, uptime } from 'node:os';
 import { join } from 'node:path';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { runMigrations } from '../../src/core/migrations.js';
@@ -50,20 +49,17 @@ function rig(value: EmbeddingProvider, large = false) {
   const common = { db, readDb: db, sessionDb, embeddingProvider: value, federationDb: null, projectPath: PROJECT_PATHS.MAIN,
     resolvedConfig: { ...CONFIG_DEFAULTS, read_output_max_bytes: 16_384 } };
   const native = createOpenCodeTools({ ...common, sessionManager: new SessionManager() });
-  const mcp = createMCPTools(common);
-  return async (kind: 'native' | 'mcp', tool: Tool) => {
+  return async (tool: Tool) => {
     const args = { query: 'authentication', ...(tool === 'sams_search' ? { max_results: large ? 20 : 3 } : {}) };
-    const raw = kind === 'native' ? await native[tool]!.execute(args as never, context)
-      : await mcp.find(definition => definition.name === tool)!.handler(args);
-    return { payload: typeof raw === 'string' ? JSON.parse(raw) : raw as any,
-      bytes: Buffer.byteLength(typeof raw === 'string' ? raw : JSON.stringify(raw)) };
+    const raw = await native[tool]!.execute(args as never, context);
+    return { payload: JSON.parse(raw) as any, bytes: Buffer.byteLength(raw) };
   };
 }
 
-for (const kind of ['native', 'mcp'] as const) for (const tool of ['sams_search', 'file_search', 'session_search'] as const) {
-  test(`G-WORD ${kind} ${tool} reports this call's slow-start miss and leaves the realm healthy`, async () => {
+for (const tool of ['sams_search', 'file_search', 'session_search'] as const) {
+  test(`G-WORD native ${tool} reports this call's slow-start miss and leaves the realm healthy`, async () => {
     const call = rig(provider());
-    const { payload } = await call(kind, tool);
+    const { payload } = await call(tool);
     expect(payload.meaning_skipped).toMatchObject({ reason: 'query_embedding_missed', detail: 'service_starting' });
     expect(payload.note).toContain('before concluding something is absent');
     expect(payload.note).toContain('query only');
@@ -72,7 +68,7 @@ for (const kind of ['native', 'mcp'] as const) for (const tool of ['sams_search'
     expect(payload.results.length).toBeGreaterThan(0);
   });
 }
-for (const kind of ['native', 'mcp'] as const) test(`G-WORD ${kind} an already-down GPU carries state but no clock or per-call miss`, async () => {
+test('G-WORD native an already-down GPU carries state but no clock or per-call miss', async () => {
   const root = mkdtempSync(join(tmpdir(), 'cp106-visible-gpu-')), now = Date.now();
   writeGenerations(root, { ...initialGenerations(), generationsOpened: 1, generationsClosed: 1 });
   writeFileSync(join(root, 'gpu-recovery'), JSON.stringify({ schema: 'sams.broker.gpu-recovery/1', consecutiveFailures: 1,
@@ -80,29 +76,29 @@ for (const kind of ['native', 'mcp'] as const) test(`G-WORD ${kind} an already-d
     nextAttemptAtMs: now + 30_000, bootEpochMs: now - uptime() * 1_000 }), { mode: 0o600 });
   const call = rig(provider('service_starting', root)); enterUnavailable('broker_unavailable', 7, 3);
   for (const tool of ['sams_search', 'file_search', 'session_search'] as const) {
-    const { payload } = await call(kind, tool);
+    const { payload } = await call(tool);
     expect(payload.semantic_unavailable).toMatchObject({ reason: 'broker_unavailable', gpu: { state: 'recovering' } });
     expect(payload).not.toHaveProperty('meaning_skipped');
     expect(Object.keys(payload.semantic_unavailable.gpu)).toEqual(['state']);
     expect(payload.note).toContain('before concluding something is absent');
   }
 });
-for (const kind of ['native', 'mcp'] as const) test(`G-QLAT ${kind} a timeout after an available start reports both scopes`, async () => {
+test('G-QLAT native a timeout after an available start reports both scopes', async () => {
   const call = rig(provider('timeout'));
-  const { payload } = await call(kind, 'sams_search');
+  const { payload } = await call('sams_search');
   expect(payload.meaning_skipped).toMatchObject({ reason: 'query_embedding_missed', detail: 'timeout' });
   expect(payload.semantic_unavailable).toMatchObject({ reason: 'broker_unavailable' });
 });
-for (const kind of ['native', 'mcp'] as const) test(`G-WORD ${kind} healthy attributed inference omits all degradation fields`, async () => {
+test('G-WORD native healthy attributed inference omits all degradation fields', async () => {
   const call = rig(provider('healthy'));
   for (const tool of ['sams_search', 'file_search', 'session_search'] as const) {
-    const { payload } = await call(kind, tool);
+    const { payload } = await call(tool);
     expect(payload).not.toHaveProperty('semantic_unavailable'); expect(payload).not.toHaveProperty('meaning_skipped');
     expect(payload.note ?? '').not.toContain('before concluding something is absent');
   }
 });
-for (const kind of ['native', 'mcp'] as const) test(`G-WORD ${kind} the composed miss note remains inside a near-budget page`, async () => {
-  const call = rig(provider(), true), { payload, bytes } = await call(kind, 'sams_search');
+test('G-WORD native the composed miss note remains inside a near-budget page', async () => {
+  const call = rig(provider(), true), { payload, bytes } = await call('sams_search');
   expect(bytes).toBeLessThanOrEqual(16_384);
   expect(payload.meaning_skipped).toMatchObject({ reason: 'query_embedding_missed' });
   expect(payload.note).toContain('before concluding something is absent');

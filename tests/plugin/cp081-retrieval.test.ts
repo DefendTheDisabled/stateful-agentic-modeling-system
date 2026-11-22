@@ -1,6 +1,9 @@
 /**
- * CP-stm-081 Phase 1 — retrieval logging is UNCHANGED on the native tool and on the MCP bridge while
+ * CP-stm-081 Phase 1 — retrieval logging is UNCHANGED on the native tool while
  * C2 (whole-query entry-ID lookup) and C5 (status / successor fields) change what `sams_search` returns.
+ * (The MCP bridge's no-carrier arms, and the bridge-versus-tool row comparison, were retired with
+ * src/plugin/mcp-bridge.ts in E1-B. The no-carrier plain record itself stays pinned where it is written:
+ * tests/read/cross-project-read.test.ts, "without a carrier ... a local retrieval keeps today's row".)
  *
  * Author: Assistant-Sonnet 2026-10-11T22:19-05:00 — coauthored for Partner-GPT (ses_ed1ff25e2ffegFPSB7Vpu38kI3),
  * who directs the implementation for Principal-Opus (ses_ed2300fb8ffemtPE4o05VTgpCs). Written against the
@@ -14,13 +17,12 @@
  *     result is logged in its HOME project's database with today's plain columns. Credit follows the SELECTED
  *     set: only returned entries are credited — an ID lookup credits the addressed entry and nothing else, and
  *     the `superseded_by` pointer is NOT a delivery.
- *   - MCP BRIDGE: calls logMode3Retrievals without a carrier message, so it takes the plain insert with no
- *     observed_revision. It keeps exactly that legacy record and credit for ACTIVE and INVALIDATED local
- *     results alike: the extra result fields must not turn it into a carrier.
+ *   - MCP BRIDGE (retired, E1-B): called logMode3Retrievals without a carrier message, so it took the plain
+ *     insert with no observed_revision, for ACTIVE and INVALIDATED local results alike. A remote home still
+ *     takes that plain insert from the native tool; the remote cases below pin it.
  *
- * Everything runs through the REAL wrappers (`createOpenCodeTools(...).sams_search.execute`,
- * `createMCPTools(...).find('sams_search').handler`) over isolated databases (the package's isolation root,
- * created per test and removed after). Histories are produced by `writeEntry` / `supersedeEntry` only.
+ * Everything runs through the REAL wrapper (`createOpenCodeTools(...).sams_search.execute`) over isolated
+ * databases (the package's isolation root, created per test and removed after). Histories are produced by `writeEntry` / `supersedeEntry` only.
  * Nothing touches a production database. The `idLookup: false` tuning is used only to compute the
  * "same build, recognition disabled" expectation directly on hybridSearch; the wrappers expose no knob.
  *
@@ -38,13 +40,12 @@ import { openFederation, registerProject } from '../../src/core/federation.js';
 import { hybridSearch } from '../../src/read/search.js';
 import type { SearchTuning } from '../../src/read/search.js';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { computeContentHash } from '../../src/injection/anti-feedback.js';
 import { computeObservedRevision } from '../../src/injection/revision.js';
 import { supersedeEntry, writeEntry } from '../../src/write/tools.js';
-import type { SearchInput, SearchOutput, SessionContext, SupersedeInput, WriteInput } from '../../src/types.js';
+import type { SearchInput, SessionContext, SupersedeInput, WriteInput } from '../../src/types.js';
 import { createTestDb } from '../fixtures/test-helpers.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
@@ -186,7 +187,7 @@ afterEach(() => {
   }
 });
 
-// ─── The two real routes ─────────────────────────────────────
+// ─── The real route ──────────────────────────────────────────
 
 /** The native tool, exactly as the plugin registers it. `messageID` is the carrier. */
 async function callTool(args: Record<string, unknown>, sessionID: string, messageID: string): Promise<{ results: Row[]; total_matches: number }> {
@@ -195,16 +196,6 @@ async function callTool(args: Record<string, unknown>, sessionID: string, messag
     abort: new AbortController().signal, metadata: () => {}, ask: async () => {},
   };
   return JSON.parse(await W.tools.sams_search.execute(args as never, ctx as never));
-}
-
-/** The MCP definition scaffold's handler, wired to the same databases. It passes NO carrier message. */
-async function callBridge(args: Record<string, unknown>, sessionId: string): Promise<SearchOutput> {
-  const sessionContext: SessionContext = { ...WRITER(sessionId), session_index: 7 };
-  const definition = createMCPTools({
-    db: W.localDb, readDb: W.localDb, embeddingProvider: null, sessionContext,
-    federationDb: W.fedDb, resolvedConfig: CONFIG_DEFAULTS,
-  }).find(tool => tool.name === 'sams_search')!;
-  return await definition.handler(args) as SearchOutput;
 }
 
 /** The same build with recognition disabled, called directly (the wrappers expose no tuning). */
@@ -244,7 +235,7 @@ function carrierRow(entryId: string, messageId: string): LedgerRow {
   };
 }
 
-/** Today's plain record: no carrier, no revision (the bridge, and every remote home). */
+/** Today's plain record: no carrier, no revision (every remote home). */
 function plainRow(db: Database, entryId: string): LedgerRow {
   const s = stored(db, entryId);
   return {
@@ -389,126 +380,4 @@ describe('native tool — local results keep their carrier records; credit follo
     expectCredit(W.localDb, beforeLocal, [W.L.old0, W.L.new1]);
     expectCredit(W.remoteDb, beforeRemote, [W.R.old0, W.R.new1]);
   });
-});
-
-// ═════════════════════════════════════════════════════════════
-// MCP bridge — no carrier: the legacy plain record, with or without the new fields (V32)
-// ═════════════════════════════════════════════════════════════
-
-describe('MCP bridge — no carrier, no revision: the legacy plain record for active and invalidated results alike', () => {
-  test('an ordinary search of an ACTIVE entry: plain row (carrier, revision and saved all NULL); only that entry credited', async () => {
-    const before = snapshot(W.localDb, allLocal());
-    const out = await callBridge({ query: 'omega' }, 'ses_b1');
-    expect(ids(out.results as unknown as Row[])).toEqual([W.L.active]);
-    expect(ledger(W.localDb, 'ses_b1')).toEqual([plainRow(W.localDb, W.L.active)]);
-    expectCredit(W.localDb, before, [W.L.active]);
-  });
-
-  test('an include_archived search that returns an INVALIDATED local entry: still a plain row — NULL revision, no carrier', async () => {
-    const before = snapshot(W.localDb, allLocal());
-    const out = await callBridge({ query: 'delta', include_archived: true }, 'ses_b2');
-    expect(ids(out.results as unknown as Row[]).sort()).toEqual([W.L.old0, W.L.new1].sort());
-    const rows = ledger(W.localDb, 'ses_b2').sort(byEntry);
-    expect(rows).toEqual([plainRow(W.localDb, W.L.old0), plainRow(W.localDb, W.L.new1)].sort(byEntry));
-    for (const row of rows) expect([row.carrier_message_id, row.observed_revision, row.carrier_saved]).toEqual([null, null, null]);
-    expectCredit(W.localDb, before, [W.L.old0, W.L.new1]);
-  });
-
-  test('C5: the raw bridge results DO carry the status and validity fields — so the plain rows above are not a vacuous "nothing to record"', async () => {
-    const out = await callBridge({ query: 'delta', include_archived: true }, 'ses_b3');
-    const rows = out.results as unknown as Row[];
-    const old = rows.find(r => r.entry_id === W.L.old0)!;
-    const tip = rows.find(r => r.entry_id === W.L.new1)!;
-    expect(old).toMatchObject({ epistemic_status: 'superseded', invalid_at: stored(W.localDb, W.L.old0).invalid_at, superseded_by: W.L.new1 });
-    expect(tip.epistemic_status).toBe('asserted');
-    expect(Object.keys(tip)).not.toContain('invalid_at');
-    // and the ledger still holds no revision for either
-    expect(ledger(W.localDb, 'ses_b3').every(row => row.observed_revision === null && row.carrier_message_id === null)).toBe(true);
-  });
-
-  test('C2: an ID query for an ACTIVE entry returns it alone; plain row; only it credited', async () => {
-    const before = snapshot(W.localDb, allLocal());
-    const out = await callBridge({ query: display(W.L.active) }, 'ses_b4');
-    expect(ids(out.results as unknown as Row[])).toEqual([W.L.active]);
-    expect(out.total_matches).toBe(1);
-    expect(ledger(W.localDb, 'ses_b4')).toEqual([plainRow(W.localDb, W.L.active)]);
-    expectCredit(W.localDb, before, [W.L.active]);
-  });
-
-  test('C2: an ID query for a SUPERSEDED entry returns it flagged with its raw status fields — and still logs a plain row with a NULL revision; the successor is not credited', async () => {
-    const before = snapshot(W.localDb, allLocal());
-    const out = await callBridge({ query: display(W.L.old0) }, 'ses_b5');
-    const rows = out.results as unknown as Row[];
-    expect(ids(rows)).toEqual([W.L.old0]);
-    expect(rows[0]).toMatchObject({ epistemic_status: 'superseded', invalid_at: stored(W.localDb, W.L.old0).invalid_at, superseded_by: W.L.new1 });
-    const logged = ledger(W.localDb, 'ses_b5');
-    expect(logged).toEqual([plainRow(W.localDb, W.L.old0)]);
-    expect(logged[0].observed_revision).toBeNull(); // the extra fields must not make the bridge a carrier
-    expect(logged[0].carrier_message_id).toBeNull();
-    expectCredit(W.localDb, before, [W.L.old0]);
-  });
-
-  test('C2: a REMOTE ID query through the bridge is credited at home with the plain columns; the local database is untouched', async () => {
-    const beforeLocal = snapshot(W.localDb, allLocal());
-    const beforeRemote = snapshot(W.remoteDb, allRemote());
-    const out = await callBridge({ query: remoteDisplay(W.R.old0), cross_project: true }, 'ses_b6');
-    const rows = out.results as unknown as Row[];
-    expect(ids(rows)).toEqual([W.R.old0]);
-    expect(rows[0]).toMatchObject({ project_id: REMOTE_UUID, epistemic_status: 'superseded', superseded_by: W.R.new1 });
-    expect(ledger(W.remoteDb, 'ses_b6')).toEqual([plainRow(W.remoteDb, W.R.old0)]);
-    expect(ledger(W.localDb, 'ses_b6')).toEqual([]);
-    expectCredit(W.remoteDb, beforeRemote, [W.R.old0]);
-    expectCredit(W.localDb, beforeLocal, []);
-  });
-
-  test('an ID that does not resolve behaves exactly like the same build without the lookup: same results, same plain credit', async () => {
-    const query = `${LOCAL_NAME}:99999`;
-    const expected = await ordinaryIds({ query });
-    expect(expected).toEqual([W.L.decoy]);
-    const before = snapshot(W.localDb, allLocal());
-    const out = await callBridge({ query }, 'ses_b7');
-    expect(ids(out.results as unknown as Row[])).toEqual(expected);
-    expect(ledger(W.localDb, 'ses_b7')).toEqual([plainRow(W.localDb, W.L.decoy)]);
-    expectCredit(W.localDb, before, [W.L.decoy]);
-  });
-
-  test('cross-project include_archived: every row, local and remote, is plain', async () => {
-    const beforeLocal = snapshot(W.localDb, allLocal());
-    const beforeRemote = snapshot(W.remoteDb, allRemote());
-    const out = await callBridge({ query: 'delta gamma', cross_project: true, project_ids: [LOCAL_NAME, REMOTE_NAME], include_archived: true }, 'ses_b8');
-    expect(ids(out.results as unknown as Row[]).sort()).toEqual([W.L.old0, W.L.new1, W.R.old0, W.R.new1].sort());
-    expect(ledger(W.localDb, 'ses_b8').sort(byEntry)).toEqual([plainRow(W.localDb, W.L.old0), plainRow(W.localDb, W.L.new1)].sort(byEntry));
-    expect(ledger(W.remoteDb, 'ses_b8').sort(byEntry)).toEqual([plainRow(W.remoteDb, W.R.old0), plainRow(W.remoteDb, W.R.new1)].sort(byEntry));
-    expectCredit(W.localDb, beforeLocal, [W.L.old0, W.L.new1]);
-    expectCredit(W.remoteDb, beforeRemote, [W.R.old0, W.R.new1]);
-  });
-});
-
-// ═════════════════════════════════════════════════════════════
-// The two routes deliver the same rows; they differ only in what they record
-// ═════════════════════════════════════════════════════════════
-
-describe('tool and bridge return the same result rows for the same request', () => {
-  // A ranked text search scores with the caller's session index (importance decay), which the two routes
-  // derive differently, so its `score` is compared by neither; every other field is. ID and metadata
-  // results have fixed or absent scores and are compared whole.
-  const CASES: Array<[string, boolean, () => Record<string, unknown>]> = [
-    ['C2 active local', false, () => ({ query: display(W.L.active) })],
-    ['C2 superseded local', false, () => ({ query: display(W.L.old0) })],
-    ['C2 remote superseded', false, () => ({ query: remoteDisplay(W.R.old0), cross_project: true })],
-    ['ordinary include_archived (score aside)', true, () => ({ query: 'delta', include_archived: true })],
-    ['metadata-only include_archived', false, () => ({ section: 'delta', include_archived: true })],
-  ];
-  const view = (rows: Row[], ranked: boolean): Row[] =>
-    rows.map(row => { const { score, ...rest } = row; return ranked ? rest : row; })
-      .sort((a, b) => ((a.entry_id as string) < (b.entry_id as string) ? -1 : 1));
-  for (const [label, ranked, args] of CASES) {
-    test(label, async () => {
-      const viaTool = await callTool(args(), `ses_p_tool_${label}`, `msg_p_${label}`);
-      const viaBridge = JSON.parse(JSON.stringify(await callBridge(args(), `ses_p_bridge_${label}`))) as { results: Row[]; total_matches: number };
-      expect(viaTool.results.length).toBeGreaterThan(0);
-      expect(view(viaBridge.results, ranked)).toEqual(view(viaTool.results, ranked));
-      expect(viaBridge.total_matches).toBe(viaTool.total_matches);
-    });
-  }
 });

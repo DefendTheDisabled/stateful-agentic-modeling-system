@@ -14,7 +14,7 @@ import { shutdownPlugin, type SAMSPluginState } from '../../src/plugin/index.js'
 import { getDefaultBackupConfig } from '../../src/lifecycle/backup.js';
 import type { BackupLaunch, BackupWorkerLike } from '../../src/lifecycle/backup-launcher.js';
 import { singleFlightHolder } from '../../src/core/single-flight-registry.js';
-import type { SessionIndexRunStarter } from '../../src/session/session-index-run.js';
+import type { SessionIndexRunStarter } from '../../src/session/session-index-contract.js';
 import { createTestDb, cleanupDb, seedProjectMeta } from '../fixtures/test-helpers.js';
 import { initializeTestPlugin } from '../fixtures/plugin-test-helpers.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';

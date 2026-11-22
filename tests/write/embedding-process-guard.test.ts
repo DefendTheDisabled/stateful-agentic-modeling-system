@@ -613,10 +613,12 @@ describe('CP-062 §12.1 — realm state and provider instances', () => {
     }
   });
 
-  test('G-10 the reset is not part of the package public surface', async () => {
-    const publicApi = await import('../../src/index.js') as Record<string, unknown>;
-    expect(publicApi.getEmbeddingRealmGuard).toBeUndefined();
-    expect(publicApi.EmbeddingRealmGuard).toBeUndefined();
+  test('G-10 the reset is not exported by the native package entries', async () => {
+    for (const entry of [import('../../server.ts'), import('../../rpc.ts'), import('../../tui.ts')]) {
+      const api = await entry;
+      expect(Object.keys(api)).toEqual(['default']);
+      expect(api.default).toBeDefined();
+    }
   });
 
   test('G-11 guard source uses no FinalizationRegistry and stores no healthy strong pipeline', async () => {

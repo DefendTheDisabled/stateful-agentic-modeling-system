@@ -1,7 +1,7 @@
 /**
  * CP-stm-087 director ruling 3 / gate (f) "full work zero on startup/tool/target/read paths": the word-match index's full
- * build and maintenance job are reachable ONLY from the external CLI. The plugin entry (startup, tools, maintenance timers)
- * and the MCP bridge never import the job module; the drain and installer are referenced only where the design places them.
+ * build and maintenance job are reachable ONLY from the external CLI. None of the served plugin entry points or the
+ * search Worker reaches that job; the drain and installer remain at their controlled call sites.
  * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T19:20-05:00
  */
 import { describe, expect, test } from 'bun:test';
@@ -27,12 +27,15 @@ describe('CP-087 full index work is external-CLI only', () => {
     expect(cli.files).toContain(JOB);
   });
 
-  test('the plugin entry and the MCP bridge never reach the job module, statically or dynamically', () => {
-    for (const root of ['src/index.ts', 'src/plugin/index.ts', 'src/plugin/mcp-bridge.ts', 'src/plugin/tools.ts']) {
+  test('the native entry points and Worker never reach the job module, statically or dynamically', () => {
+    for (const [root, witness] of [
+      ['server.ts', 'src/host/v2/server.ts'], ['rpc.ts', 'src/host/v2/rpc.ts'], ['tui.ts', 'src/host/v2/tui.ts'],
+      ['src/host/v2/search-reader-worker.ts', 'src/host/v2/search-reader-worker.ts'],
+    ]) {
       const closure = computeClosure([sourcePath(root)]);
       expect({ root, unresolvable: closure.unresolvable }).toEqual({ root, unresolvable: [] });
       expect({ root, reaches: closure.files.includes(JOB) }).toEqual({ root, reaches: false });
-      expect(closure.files.length).toBeGreaterThan(20); // a real closure, not an empty walk
+      expect(closure.files).toContain(witness);
     }
   });
 

@@ -23,23 +23,19 @@ import {
   FRAGMENT_AVG_TOKEN_THRESHOLD,
   DEMOTION_TIMEOUT_DAYS,
 } from '../../src/constants.js';
-import { createOpenCodeTestDb, PROJECT_IDS, seedOpenCodeData, testOwnership } from '../session/session-test-helpers.js';
-import { createSessionIndexRunner } from '../../src/session/session-index-run.js';
-import { createOwnerToken } from '../../src/core/single-flight-registry.js';
+import { createOpenCodeTestDb, PROJECT_IDS, seedOpenCodeData } from '../session/session-test-helpers.js';
+import type { SessionIndexRunStarter } from '../../src/session/session-index-contract.js';
 
-/** CP-stm-086 D7: a session-index run bound to this test's databases (no provider, no vec0). */
-function makeSessionIndexRun(db: Database, sessionDb: Database) {
-  const runner = createSessionIndexRunner({
-    samsDb: db,
-    sessionDb,
-    dbPath: `memory-maintenance-${crypto.randomUUID()}`,
-    ownership: testOwnership(),
-    vecAvailable: false,
-    embeddingProvider: null,
-    owner: createOwnerToken('maintenance-test'),
-    signal: new AbortController().signal,
-  });
-  return { start: runner.start, whenIdle: runner.whenIdle };
+/**
+ * CP-stm-086 D7: maintenance only STARTS session work through its starter, and labels Task 5 with the starter's
+ * answer. E1-B: the v1 runner these cases used to observe is retired, so they observe maintenance's own boundary:
+ * the starter's calls. The real index growth of the actual v2 indexer started this way is
+ * tests/session/cp086-background-run.test.ts :: "maintenance Task 5/6 start the actual v2 indexer and return; the host store is then indexed".
+ */
+function makeSessionIndexRun() {
+  const calls: Array<Parameters<SessionIndexRunStarter>> = [];
+  const start: SessionIndexRunStarter = (...args) => { calls.push(args); return 'background_started'; };
+  return { start, calls };
 }
 
 let db: Database;
@@ -369,7 +365,7 @@ describe('runProgrammaticMaintenance', () => {
     }
   });
 
-  // CP-stm-082 T4: observe real indexed-message growth, not only a task's label.
+  // CP-stm-082 T4: observe the decision's real effect (does Task 5 start the run), not only a task's label.
   for (const fixture of [
     { name: 'failed-only', statuses: ['failed'], deferred: false },
     { name: 'pending', statuses: ['pending'], deferred: true },
@@ -381,18 +377,14 @@ describe('runProgrammaticMaintenance', () => {
       expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'vec_state_entries'").get()).not.toBeNull();
       fixture.statuses.forEach((status, i) => db.prepare(`INSERT INTO state_entries (entry_id, type, content, actor_type, embedding_status)
         VALUES (?, 'observation', 'pending state content', 'agent', ?)`).run(`cp082-backlog-${i}`, status));
-      const sessionDb = createOpenCodeTestDb();
-      seedOpenCodeData(sessionDb);
+      const sessionDb = new Database(':memory:'); // never read: the starter only records
       try {
-        expect(db.prepare('SELECT COUNT(*) AS n FROM session_message_embeddings').get()).toEqual({ n: 0 });
-        const run = makeSessionIndexRun(db, sessionDb);
+        const run = makeSessionIndexRun();
         const result = await runProgrammaticMaintenance(db, 20, { sessionDb, sessionScopeReady: true, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
-        // CP-stm-086 D7: Task 5 starts the background run and returns; observe its work.
-        await run.whenIdle();
         expect(result.tasks_run.includes('session_indexing_backfill:deferred_state_queue')).toBe(fixture.deferred);
-        const indexed = db.prepare('SELECT COUNT(*) AS n FROM session_message_embeddings').get() as { n: number };
-        if (fixture.deferred) expect(indexed.n).toBe(0);
-        else expect(indexed.n).toBeGreaterThan(0);
+        // Task 5 starts the run (Task 6 then credits it) exactly when nothing defers it; a deferred Task 5 starts none,
+        // and Task 6 asks for a cleanup-only run instead.
+        expect(run.calls).toEqual(fixture.deferred ? [['maintenance', { cleanupOnly: true }]] : [['maintenance']]);
         if (fixture.statuses.includes('failed')) {
           expect(db.prepare("SELECT embedding_status FROM state_entries WHERE entry_id = 'cp082-backlog-0'").get()).toEqual({ embedding_status: 'failed' });
           expect(db.prepare('SELECT COUNT(*) AS n FROM vec_state_entries').get()).toEqual({ n: 0 });
@@ -409,28 +401,24 @@ describe('runProgrammaticMaintenance', () => {
       ('cp082-embedded', 'observation', 'embedded content', 'agent', 'pending', NULL)`);
     const id = (db.prepare("SELECT id FROM state_entries WHERE entry_id = 'cp082-embedded'").get() as { id: number }).id;
     db.prepare('INSERT INTO vec_state_entries(rowid, content_embedding) VALUES (?, ?)').run(id, vector);
-    const sessionDb = createOpenCodeTestDb(); seedOpenCodeData(sessionDb);
+    const sessionDb = new Database(':memory:'); // never read: the starter only records
     try {
-      const run = makeSessionIndexRun(db, sessionDb);
-        const result = await runProgrammaticMaintenance(db, 20, { sessionDb, sessionScopeReady: true, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
-        // CP-stm-086 D7: Task 5 starts the background run and returns; observe its work.
-        await run.whenIdle();
+      const run = makeSessionIndexRun();
+      const result = await runProgrammaticMaintenance(db, 20, { sessionDb, sessionScopeReady: true, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
       expect(result.tasks_run).not.toContain('session_indexing_backfill:deferred_state_queue');
-      expect((db.prepare('SELECT COUNT(*) AS n FROM session_message_embeddings').get() as { n: number }).n).toBeGreaterThan(0);
+      expect(run.calls).toEqual([['maintenance']]); // Task 5 started the run: nothing held it
     } finally { sessionDb.close(); }
   });
 
   test('CP-stm-082 T4: unreadable vector table retains the empty-backlog fallback', async () => {
     db.exec("INSERT INTO state_entries (entry_id, type, content, actor_type, embedding_status) VALUES ('cp082-unreadable', 'observation', 'state content', 'agent', 'pending')");
     db.exec('DROP TABLE vec_state_entries');
-    const sessionDb = createOpenCodeTestDb(); seedOpenCodeData(sessionDb);
+    const sessionDb = new Database(':memory:'); // never read: the starter only records
     try {
-      const run = makeSessionIndexRun(db, sessionDb);
-        const result = await runProgrammaticMaintenance(db, 20, { sessionDb, sessionScopeReady: true, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
-        // CP-stm-086 D7: Task 5 starts the background run and returns; observe its work.
-        await run.whenIdle();
+      const run = makeSessionIndexRun();
+      const result = await runProgrammaticMaintenance(db, 20, { sessionDb, sessionScopeReady: true, vecAvailable: false, budgetMs: 10_000, startSessionIndexRun: run.start });
       expect(result.tasks_run).not.toContain('session_indexing_backfill:deferred_state_queue');
-      expect((db.prepare('SELECT COUNT(*) AS n FROM session_message_embeddings').get() as { n: number }).n).toBeGreaterThan(0);
+      expect(run.calls).toEqual([['maintenance']]); // Task 5 started the run: the empty-backlog fallback held nothing
     } finally { sessionDb.close(); }
   });
 

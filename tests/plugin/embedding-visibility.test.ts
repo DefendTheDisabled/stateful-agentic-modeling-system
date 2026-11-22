@@ -19,6 +19,14 @@
  * search-path assertions to `tests/read/search.test.ts` and
  * `tests/files/search.test.ts`, §15.2 step 20 — Phase 3.)
  *
+ * RELEASE E1-B REBIND. The v1 plugin adapter (createToastAdapter, createLocalBrokerNotice) and the module-level plugin
+ * singleton (getPluginState) are gone with the v1 plugin entry. The closed-adapter, owner-only local-route and
+ * registration-order properties below are rebound to the v2 outage router (src/host/v2/outage.ts), driven through
+ * attachOutageRoute with explicit emitters; the real setup order is also pinned by tests/host/v2/p6-outage.test.ts
+ * ('P6-T1: real setup attaches before initialization and Cleanup removes RPC and router routes'). The v1 client
+ * feature-detection arms (no client or no TUI means no adapter) have no v2 counterpart: the TUI consumes the router's
+ * RPC events (src/host/v2/tui.ts), not a client handle.
+ *
  * Run only through CP-064's supervised entrypoint:
  *   bun run test -- tests/plugin/embedding-visibility.test.ts
  * Raw `bun test` fails closed.
@@ -47,16 +55,12 @@ import {
   type FrozenToastPayload,
 } from '../../src/core/embedding-health.js';
 import { getEmbeddingRealmGuard } from '../../src/write/embedding-process-guard.js';
-// MF-12: the REAL plugin adapter, so the closed-adapter property is tested at
-// the surface that actually implements it rather than through a test double.
 // B-01: `initializePlugin`/`shutdownPlugin` for the real-initialization arms.
-import {
-  createToastAdapter,
-  createLocalBrokerNotice,
-  getPluginState,
-  shutdownPlugin,
-  type SAMSPluginState,
-} from '../../src/plugin/index.js';
+import { shutdownPlugin, type SAMSPluginState } from '../../src/plugin/index.js';
+// MF-12 / R-05 / CP-stm-093 (release E1-B): the v1 plugin adapter is gone; the closed adapter and the owner-only local
+// route are the v2 outage router's, attached per owner with an explicit emitter.
+import { attachOutageRoute, outageRouter } from '../../src/host/v2/outage.js';
+import type { Outage } from '../../src/host/v2/rpc.js';
 import { MockEmbeddingProvider } from '../../src/write/embedding.js';
 import { samsLogRoot } from '../../src/core/debug.js';
 import { initializeTestPlugin } from '../fixtures/plugin-test-helpers.js';
@@ -78,22 +82,30 @@ beforeEach(() => {
   resetEmbeddingHealthForTests();
 });
 
-test('CP-stm-093 3872: real local notice route reaches only its own client with exact frozen selectors', () => {
-  const a: unknown[] = [], b: unknown[] = [];
-  const ownClient = { tui: { showToast: (request: unknown) => { a.push(request); } } };
-  const otherClient = { tui: { showToast: (request: unknown) => { b.push(request); } } };
-  registerToastAdapter(createToastAdapter(otherClient)!); // most recently registered realm adapter is B
-  const local = createLocalBrokerNotice(ownClient)!;
-  local('unavailable'); local('restored');
-  expect(a).toEqual([{ body: FROZEN_TOAST_PAYLOADS['entered:broker_may_recover'] },
-    { body: FROZEN_TOAST_PAYLOADS['cleared:broker_may_recover'] }]);
-  expect((a[0] as any).body).toBe(FROZEN_TOAST_PAYLOADS['entered:broker_may_recover']);
-  expect((a[1] as any).body).toBe(FROZEN_TOAST_PAYLOADS['cleared:broker_may_recover']);
-  expect(b).toEqual([]); expect(getEmbeddingAvailability()).toEqual({ available: true });
-  expect(createLocalBrokerNotice({})).toBeUndefined();
-  const source=codeOnly('src/plugin/index.ts');
-  expect(source).toContain('onLocalBrokerNotice: createLocalBrokerNotice(input.client)');
-  expect(source).toContain('createEmbeddingProvider(resolvedConfig, undefined, options?.onLocalBrokerNotice)');
+test('CP-stm-093 3872: the local notice route reaches only its own owner with exact frozen selectors, and setup wires that route', () => {
+  const tag = crypto.randomUUID().slice(0, 8);
+  const own: Outage[] = [], other: Outage[] = [];
+  const ownRoute = attachOutageRoute(`cp093-own-${tag}`, { directory: `cp093-own-${tag}` }, async event => { own.push(event); });
+  const otherRoute = attachOutageRoute(`cp093-other-${tag}`, { directory: `cp093-other-${tag}` }, async event => { other.push(event); });
+  try {
+    ownRoute.local(FROZEN_TOAST_PAYLOADS['entered:broker_may_recover']);
+    ownRoute.local(FROZEN_TOAST_PAYLOADS['cleared:broker_may_recover']);
+    expect(own.map(event => event.selector)).toEqual(['entered:broker_may_recover', 'cleared:broker_may_recover']);
+    expect(own.every(event => event.scope === 'local' && event.location.directory === `cp093-own-${tag}`)).toBe(true);
+    expect(other).toEqual([]);
+    // No realm health write: the local route never makes the process unavailable.
+    expect(getEmbeddingAvailability()).toEqual({ available: true });
+    // Confusable positive: a realm episode does fan out to both owners, so the silence above is the local route's.
+    enterUnavailable('broker_unavailable', 7, 9);
+    expect(other.map(event => event.selector)).toEqual(['entered:broker_may_recover']);
+    expect(other[0]!.scope).toBe('realm');
+    expect(own.at(-1)!.scope).toBe('realm');
+  } finally {
+    ownRoute.detach(); otherRoute.detach();
+  }
+  // The wiring: setup hands the provider factory this owner's route, and the initializer passes it down as an argument.
+  expect(codeOnly('src/host/v2/server.ts')).toContain('onLocalBrokerNotice: kind => outage.local(FROZEN_TOAST_PAYLOADS[');
+  expect(codeOnly('src/plugin/index.ts')).toContain('createEmbeddingProvider(resolvedConfig, undefined, options?.onLocalBrokerNotice)');
 });
 
 // ─── T-B1 — the system prompt does not follow embedding health ──────────────
@@ -616,21 +628,27 @@ describe('CP-062 §10.9 / V-19 — hook_enabled: false is a stated scope boundar
     expect(providerAt).toBeGreaterThan(validateAt);
   });
 
-  test('the adapter is registered before initializePlugin constructs the provider', () => {
-    // R-05 split the single `registerToastAdapter(createToastAdapter(...))`
-    // expression into construction plus conditional registration, so the old
-    // one-literal search no longer matches. The PROPERTY is unchanged: both
-    // steps must precede provider construction, because a claimed toast needs
-    // somewhere to go by the time step (3) runs.
-    const source = codeOnly('src/plugin/index.ts');
-    const constructAt = source.indexOf('createToastAdapter(input.client)');
-    const registerAt = source.indexOf('registerToastAdapter(toastAdapter)');
-    const initAt = source.indexOf('state = initializePlugin(');
-    // Each must be found — a missing literal would otherwise yield -1 and make
-    // the ordering comparisons below pass vacuously.
-    expect(constructAt).toBeGreaterThan(0);
-    expect(registerAt).toBeGreaterThan(constructAt);
-    expect(initAt).toBeGreaterThan(registerAt);
+  test('the outage adapter is registered before initializePlugin constructs the provider (v2 setup order)', () => {
+    // Release E1-B: the v1 samsPlugin step (1) is now setup's registerOutage, whose route attachment registers the
+    // router's adapter on the health module before setup calls initializePlugin (step 3, provider construction, is inside
+    // it). The PROPERTY is unchanged: a claimed toast needs somewhere to go by the time the provider exists. The executed
+    // ordering through the real setup is tests/host/v2/p6-outage.test.ts 'P6-T1: real setup attaches before
+    // initialization and Cleanup removes RPC and router routes'; this scan pins where the registration lives.
+    const server = codeOnly('src/host/v2/server.ts');
+    const outage = codeOnly('src/host/v2/outage.ts');
+    const registerOutageCallAt = server.indexOf('await registerOutage(context, activation)');
+    const initAt = server.indexOf('state = initializePlugin(');
+    const attachDefAt = outage.indexOf('export function attachOutageRoute');
+    const adapterAt = outage.indexOf('registerToastAdapter(router.adapter)');
+    const registerOutageDefAt = outage.indexOf('export async function registerOutage');
+    const attachCallAt = outage.indexOf('attachOutageRoute(activation.owner', registerOutageDefAt);
+    // Each must be found - a missing literal would otherwise yield -1 and make the ordering comparisons pass vacuously.
+    expect(registerOutageCallAt).toBeGreaterThan(0);
+    expect(initAt).toBeGreaterThan(registerOutageCallAt);
+    expect(attachDefAt).toBeGreaterThan(0);
+    expect(adapterAt).toBeGreaterThan(attachDefAt);
+    expect(registerOutageDefAt).toBeGreaterThan(adapterAt);
+    expect(attachCallAt).toBeGreaterThan(registerOutageDefAt);
   });
 
   test('step 19: comments name GPU default and explicit computer-layer CPU-only, never a CPU fallback', () => {
@@ -931,143 +949,121 @@ describe('CP-062 §12.10 V-23 — frozen toast text is byte-exact', () => {
 
 // --- AUDIT FINDING MF-12 - the toast adapter is CLOSED, at runtime ----------
 //
-// `FrozenToastPayload` declared `title: string; message: string`, and each
-// constant was cast back to it with `as FrozenToastPayload`, which widened the
-// literals. `ToastAdapter` therefore accepted ANY object with arbitrary
-// strings, so section 6.14's closed-adapter property was declared but not
-// implemented (16.1 criterion 41).
+// `FrozenToastPayload` declared `title: string; message: string`, and each constant was cast back to it with
+// `as FrozenToastPayload`, which widened the literals. The adapter therefore accepted ANY object with arbitrary strings,
+// so section 6.14's closed-adapter property was declared but not implemented (16.1 criterion 41).
 //
-// The committed V-17 invoked one normal transition and observed that the health
-// module happened to pass a frozen constant. It never attempted an arbitrary
-// payload and never called the actual plugin adapter, so it could not fail for
-// the reason it named. These drive the REAL `createToastAdapter`.
+// Release E1-B: the adapter the health module now holds is the v2 outage router's (src/host/v2/outage.ts), which
+// identifies a payload by WeakMap identity against the module's frozen constants. These arms drive that REAL adapter,
+// reached as outageRouter().adapter, through an attached route with an explicit emitter. The v1 createToastAdapter is gone.
 //
-// CALIBRATION. The negative is deliberately CONFUSABLE: a structurally
-// IDENTICAL clone of a frozen payload, differing only in object identity. A
-// shape-based check would accept it and prove nothing; only identity rejects
-// it. Against the pre-fix adapter the clone and the arbitrary payload both
-// dispatch and these fail; against the fix only the genuine constant
-// dispatches. The positive case is asserted in the same test so an adapter
-// that dropped EVERYTHING could not pass either.
-describe('CP-062 audit finding MF-12 - the real toast adapter rejects non-frozen payloads', () => {
-  interface Captured { calls: unknown[]; client: unknown; }
-
-  function harness(): Captured {
-    const calls: unknown[] = [];
-    const client = { tui: { showToast: (request: unknown) => { calls.push(request); return undefined; } } };
-    return { calls, client };
+// CALIBRATION. The negative is deliberately CONFUSABLE: a structurally IDENTICAL clone of a frozen payload, differing
+// only in object identity. A shape-based check would accept it and prove nothing; only identity rejects it. The positive
+// case is asserted in the same test so an adapter that dropped EVERYTHING could not pass either.
+describe('CP-062 audit finding MF-12 - the real adapter rejects non-frozen payloads (v2 outage router)', () => {
+  function harness() {
+    const events: Outage[] = [];
+    const owner = `mf12-${crypto.randomUUID().slice(0, 8)}`;
+    const route = attachOutageRoute(owner, { directory: owner }, async event => { events.push(event); });
+    return { events, route, adapter: outageRouter().adapter, owner };
   }
 
-  /**
-   * R-05 — `createToastAdapter` now returns null when no usable TUI exists, so
-   * these dispatch tests must assert they got a real adapter. That assertion is
-   * also the non-vacuity guard: without it, a future change returning null here
-   * would make every "nothing dispatched" assertion below pass trivially.
-   */
-  function adapterFor(client: unknown): NonNullable<ReturnType<typeof createToastAdapter>> {
-    const adapter = createToastAdapter(client);
-    expect(adapter).not.toBeNull();
-    return adapter as NonNullable<ReturnType<typeof createToastAdapter>>;
-  }
+  test('a genuine frozen payload dispatches as one closed selector event', () => {
+    const { events, route, adapter, owner } = harness();
+    try {
+      const genuine = FROZEN_TOAST_PAYLOADS['entered:replace_realm'];
 
-  test('a genuine frozen payload dispatches, wrapped as { body: payload }', () => {
-    const { calls, client } = harness();
-    const adapter = adapterFor(client);
-    const genuine = FROZEN_TOAST_PAYLOADS['entered:replace_realm'];
+      adapter(genuine);
 
-    adapter(genuine);
-
-    // Non-vacuity: the adapter really does dispatch valid payloads.
-    expect(calls.length).toBe(1);
-    expect(calls[0]).toEqual({ body: genuine });
+      // Non-vacuity: the adapter really does dispatch valid payloads.
+      expect(events.length).toBe(1);
+      expect(events[0]).toMatchObject({ selector: 'entered:replace_realm', scope: 'realm', location: { directory: owner } });
+      expect(Object.isFrozen(events[0])).toBe(true);
+    } finally {
+      route.detach();
+    }
   });
 
   test('a STRUCTURALLY IDENTICAL clone is rejected - identity, not shape', () => {
-    const { calls, client } = harness();
-    const adapter = adapterFor(client);
-    const genuine = FROZEN_TOAST_PAYLOADS['entered:replace_realm'];
+    const { events, route, adapter } = harness();
+    try {
+      const genuine = FROZEN_TOAST_PAYLOADS['entered:replace_realm'];
 
-    // Same title, message, variant and duration - a different object.
-    const clone = { ...genuine };
-    expect(clone).toEqual(genuine);          // confusable by shape
-    expect(clone).not.toBe(genuine);          // distinguishable only by identity
+      // Same title, message, variant and duration - a different object.
+      const clone = { ...genuine };
+      expect(clone).toEqual(genuine);          // confusable by shape
+      expect(clone).not.toBe(genuine);          // distinguishable only by identity
 
-    adapter(clone as typeof genuine);
+      adapter(clone as typeof genuine);
 
-    expect(calls.length).toBe(0);
+      expect(events.length).toBe(0);
+    } finally {
+      route.detach();
+    }
   });
 
-  test('an arbitrary payload with attacker-chosen text is rejected', () => {
-    const { calls, client } = harness();
-    const adapter = adapterFor(client);
+  test('an arbitrary payload with caller-chosen text is rejected', () => {
+    const { events, route, adapter } = harness();
+    try {
+      const arbitrary = {
+        title: 'ARBITRARY-TITLE',
+        message: 'ARBITRARY-MESSAGE-with-interpolated-content',
+        variant: 'warning',
+        duration: 8000,
+      };
 
-    const arbitrary = {
-      title: 'ARBITRARY-TITLE',
-      message: 'ARBITRARY-MESSAGE-with-interpolated-content',
-      variant: 'warning',
-      duration: 8000,
-    };
+      adapter(arbitrary as unknown as Parameters<typeof adapter>[0]);
 
-    adapter(arbitrary as unknown as Parameters<typeof adapter>[0]);
-
-    expect(calls.length).toBe(0);
+      expect(events.length).toBe(0);
+    } finally {
+      route.detach();
+    }
   });
 
   test('all six frozen payloads dispatch, and nothing else does', () => {
-    const { calls, client } = harness();
-    const adapter = adapterFor(client);
+    const { events, route, adapter } = harness();
+    try {
+      const selectors = Object.keys(FROZEN_TOAST_PAYLOADS) as Array<keyof typeof FROZEN_TOAST_PAYLOADS>;
+      for (const selector of selectors) adapter(FROZEN_TOAST_PAYLOADS[selector]);
+      expect(events.map(event => event.selector)).toEqual(selectors);
 
-    for (const selector of Object.keys(FROZEN_TOAST_PAYLOADS) as Array<keyof typeof FROZEN_TOAST_PAYLOADS>) {
-      adapter(FROZEN_TOAST_PAYLOADS[selector]);
+      // A structural COPY of a frozen payload is still rejected - identity, not shape, is what the closed adapter
+      // looks at, and B3's (and CP-stm-092 P7's) added payload does not weaken that.
+      adapter({ ...FROZEN_TOAST_PAYLOADS['escalated:replace_realm'] } as never);
+      adapter({ ...FROZEN_TOAST_PAYLOADS['entered:operator_change'] } as never);
+      expect(events.length).toBe(6);
+    } finally {
+      route.detach();
     }
-    expect(calls.length).toBe(6);
-
-    // A structural COPY of a frozen payload is still rejected — identity, not shape, is what
-    // the closed adapter checks, and B3's (and CP-stm-092 P7's) added payload does not weaken that.
-    adapter({ ...FROZEN_TOAST_PAYLOADS['escalated:replace_realm'] } as never);
-    adapter({ ...FROZEN_TOAST_PAYLOADS['entered:operator_change'] } as never);
-    expect(calls.length).toBe(6);
   });
 
-  test('R-05 with no client, NOTHING is registered on the health module', () => {
-    // §6.14: absence of a client or TUI must leave nothing registered. This is
-    // the half of R-05 that is a genuine contract violation — `hasRegistered`
-    // reported true in a headless process because `createToastAdapter` always
-    // returned a function. Mirrors samsPlugin's step (1) exactly.
+  test('R-05 with no route attached NOTHING is registered on the health module; attaching one registers the adapter', () => {
+    // Section 6.14: the absence of a consumer must leave nothing registered. The v1 form was "no client or no TUI"; in
+    // v2 the consumer is an attached outage route.
     resetEmbeddingHealthForTests();
-    const none = createToastAdapter(null);
-    if (none !== null) registerToastAdapter(none);
     expect(hasRegisteredToastAdapter()).toBe(false);
 
-    // Confusable positive: the SAME flow with a usable TUI does register, so
-    // the assertion above discriminates on client presence rather than on
-    // registration never happening.
-    resetEmbeddingHealthForTests();
-    const real = createToastAdapter({ tui: { showToast: () => undefined } });
-    if (real !== null) registerToastAdapter(real);
-    expect(hasRegisteredToastAdapter()).toBe(true);
+    // Confusable positive: the SAME health module with a route attached does register, so the assertion above
+    // discriminates on the route's presence rather than on registration never happening.
+    const route = attachOutageRoute(`r05-${crypto.randomUUID().slice(0, 8)}`, { directory: 'r05' }, async () => {});
+    try {
+      expect(hasRegisteredToastAdapter()).toBe(true);
+    } finally {
+      route.detach();
+    }
   });
 
-  test('R-05 no client, no tui, or no showToast yields NO adapter at all', () => {
-    // §6.14 requires that absence of a client or TUI leave NOTHING registered.
-    // This previously returned a silent no-op function, which health accepted
-    // as a real adapter and whose episode claim it then consumed.
-    expect(createToastAdapter(null)).toBeNull();
-    expect(createToastAdapter(undefined)).toBeNull();
-    expect(createToastAdapter({})).toBeNull();
-    expect(createToastAdapter({ tui: {} })).toBeNull();
-    expect(createToastAdapter({ tui: { showToast: 'not-a-function' } })).toBeNull();
-
-    // Confusable positive: a client that DOES expose a callable showToast
-    // yields a real adapter, so the nulls above discriminate on the property
-    // named rather than on `createToastAdapter` always returning null.
+  test('the adapter stays TOTAL when an emitter throws, rejects or never settles', () => {
     const genuine = FROZEN_TOAST_PAYLOADS['entered:may_self_clear'];
-    const throwing = createToastAdapter({
-      tui: { showToast: () => { throw new Error('toast surface exploded'); } },
-    });
-    expect(throwing).not.toBeNull();
-    // And it remains TOTAL even when the surface itself explodes.
-    expect(() => throwing!(genuine)).not.toThrow();
+    const tag = crypto.randomUUID().slice(0, 8);
+    const throwing = attachOutageRoute(`tot-throw-${tag}`, { directory: 'tot-a' }, () => { throw new Error('toast surface exploded'); });
+    const rejecting = attachOutageRoute(`tot-reject-${tag}`, { directory: 'tot-b' }, async () => { throw new Error('toast surface exploded'); });
+    const hanging = attachOutageRoute(`tot-hang-${tag}`, { directory: 'tot-c' }, () => new Promise(() => {}));
+    try {
+      expect(() => outageRouter().adapter(genuine)).not.toThrow();
+    } finally {
+      throwing.detach(); rejecting.detach(); hanging.detach();
+    }
   });
 });
 
@@ -1149,13 +1145,10 @@ describe('CP-062 §12.10 V-25 — carrier disclosure at real plugin initializati
    *
    * WHAT `finally` ACTUALLY DOES, stated exactly, because "restores everything"
    * was not true of one of these. The debug gate and the realm carrier are
-   * SAVED AND RESTORED. The project directory is removed. The module-level
-   * plugin singleton is **cleared, not restored**: `initializePlugin` assigns
-   * it and `shutdownPlugin` sets it back to `null`, so nothing here could give
-   * a prior state back. Clearing is equivalent to restoring only because there
-   * is no prior state - which is a PRECONDITION, so the arm asserts it rather
-   * than assuming it. A future ordering change that leaves a live plugin state
-   * behind would otherwise be silently orphaned here.
+   * SAVED AND RESTORED. The project directory is removed. There is no
+   * module-level plugin state to restore any more: the v1 singleton
+   * (getPluginState) is retired with the v1 plugin entry, and `shutdownPlugin`
+   * closes only the state this arm created.
    */
   function realInit(options: {
     suffix: string;
@@ -1168,15 +1161,6 @@ describe('CP-062 §12.10 V-25 — carrier disclosure at real plugin initializati
     const savedCarrier = realm[HEALTH_SYMBOL];
     const marker = `v25init-${options.suffix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const projectPath = join(tmpdir(), marker);
-    // PRECONDITION, executable (see the note above): no live plugin singleton.
-    // `shutdownPlugin` in `finally` can only clear, so a prior state would be
-    // orphaned rather than restored. Fail here instead.
-    //
-    // ORDER MATTERS - this must precede `mkdirSync`. The assertion throws when
-    // it fires, and it fires BEFORE `try`, so anything created above it would
-    // escape the `finally` cleanup this helper's comment promises. Placed here,
-    // nothing exists yet on the failure path, so that promise stays true.
-    expect(getPluginState()).toBeNull();
 
     mkdirSync(projectPath, { recursive: true });
 

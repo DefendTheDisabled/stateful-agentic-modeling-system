@@ -10,13 +10,11 @@
  * ⚠ Plugin hooks are experimental and may change (HM-08-001)
  */
 
-import type { PluginInput, Hooks } from '@opencode-ai/plugin';
-import { Database } from 'bun:sqlite';
+import type { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync } from 'node:fs';
-import { join, dirname, resolve, basename } from 'node:path';
+import { join, resolve, basename } from 'node:path';
 import { shouldReadGpuFacts } from '../embedding/mode.js';
 import { samsDebug } from '../core/debug.js';
-import { watchStatements } from '../core/slow-statement.js';
 import { ensureBootIndexes } from '../core/boot-indexes.js';
 import {
   applyConnectionPragmas,
@@ -36,7 +34,7 @@ import {
 } from '../core/federation.js';
 import {
   selectFederationRoot, runtimeFromSelection, markOpenFailed, refreshRegistration, observeBindingFact,
-  retryDeferredRegistration, federationFaultText, describeFederationSource, federationTenureExpected,
+  retryDeferredRegistration, federationFaultText, describeFederationSource,
   type FederationRuntime, type OwnRegistration,
 } from './federation-selection.js';
 import { FederationIdentityError, SAMSError } from '../errors.js';
@@ -55,63 +53,42 @@ import {
   STATE_DIR_GITIGNORE,
 } from '../constants.js';
 import { MockEmbeddingProvider, createEmbeddingProvider } from '../write/embedding.js';
-import {
-  EmbeddingHealthIncompatibleError,
-  FROZEN_TOAST_PAYLOADS,
-  isFrozenToastPayload,
-  registerToastAdapter,
-  validateEmbeddingHealthSingleton,
-  type FrozenToastPayload,
-  type ToastAdapter,
-} from '../core/embedding-health.js';
+import { validateEmbeddingHealthSingleton } from '../core/embedding-health.js';
 import type { FileWatcher } from '../files/watcher.js';
 import { runFileIndexStartup } from '../files/startup.js';
 import { retainFileSearchObservations } from './file-search-retention.js';
-import type { ConfiguredRoster, EmbeddingProvider, SessionContext } from '../types.js';
+import type { ConfiguredRoster, EmbeddingProvider } from '../types.js';
 import type { LocalBrokerNotice } from '../embedding/broker/provider.js';
 import { ENTRY_TYPES } from '../types.js';
 import { SessionManager } from './session.js';
 import { MessageHandler } from './message.js';
-import { acquireConfiguredRoster } from './configured-roster.js';
-import type { TransformOutput } from './message.js';
-import {
-  SystemInstructionHandler,
-  getAgentNameForSession,
-} from './system-instructions.js';
+import { SystemInstructionHandler } from './system-instructions.js';
 import type { StateUpdateAgentsConfig } from './system-instructions.js';
 import { resolveConfigDetailed, writeEffectiveConfigSnapshot, pruneConfigFromProjectMeta } from './config.js';
 import type { SamsConfig } from './config.js';
-import { createOpenCodeTools } from './tools.js';
-import { createWriteToolConfigHook } from './config-hook.js';
 import { installTemplates, logInstallResults, resolveOpenCodeConfigDir } from './installer.js';
-import { indexSessionPart, createRealtimeIndexGate, createSessionIndexRunner, resolveOpenCodeProjectId, resolveOpenCodeDbPath, getLatestUserAgent, getSessionParentStatus } from '../session/index.js';
-import { bindSessionSource, SessionOwnership } from '../session/session-directory.js';
-import type { SessionIndexRunner } from '../session/index.js';
+import type { SessionOwnership } from '../session/session-directory.js';
+import type { SessionIndexRunner } from '../session/session-index-contract.js';
 import { createOwnerToken, releaseSingleFlightOwner } from '../core/single-flight-registry.js';
 import { createEmbeddingRecoveryRuntime, prepareVectorRecoveryStartup } from '../lifecycle/embedding-recovery-runtime.js';
 import { canServeHere } from '../lifecycle/space-switch.js';
 import { canonicalFileIn, folderResolution, sameSourceLocation, sourceLocation, sourceProblem, type SourceLocation } from '../lifecycle/backup.js';
 import { getEmbeddingRecovery } from '../lifecycle/embedding-recovery.js';
 import { flushQueryEmbeddingMisses } from '../core/embedding-operational-log.js';
-import { createLivenessState, probeSessionPipeline } from './liveness.js';
+import { createLivenessState } from './liveness.js';
 import type { SessionPipelineState } from './liveness.js';
 import {
   clearSamsRuntimeReadiness,
   publishSamsRuntimeReadiness,
 } from './runtime-readiness.js';
-import { hasAdoptedLifecycleAuthority } from './lifecycle-authority.js';
 import type { SamsHostCapabilities } from '../host/v2/capabilities.js';
-
-// This synchronous v1-only loader keeps signal machinery out of v2 module evaluation.
-const registerSignalCleanup = (cleanup: () => void): (() => void) =>
-  require('./signal-registry.js').registerSignalCleanup(cleanup);
 
 const ACTIVE_ENTRY_TYPE_SQL_LIST = ENTRY_TYPES.map(type => `'${type}'`).join(', ');
 
-// ─── Plugin State (Module-Level Singleton) ───────────────────
+// ─── Plugin State ───────────────────
 
 export interface SAMSPluginState {
-  /** OpenCode client from PluginInput (for session queries, logging) */
+  /** Optional host client; the native adapters take capabilities directly. */
   client: unknown;
   /** Workspace root directory (federation parent) */
   workspaceRoot: string | null;
@@ -191,19 +168,6 @@ export interface SAMSPluginState {
   startupTimers?: Set<ReturnType<typeof setTimeout>>;
   backgroundTasks?: Set<Promise<unknown>>;
   sessionRuntimeUnavailable?: string;
-  /** CP-stm-092 P4: removes this instance's entry from the process-global signal record. */
-  signalDeregister?: () => void;
-}
-
-/** Module-level singleton state */
-let pluginState: SAMSPluginState | null = null;
-
-/**
- * Get the current plugin state (for use by other modules).
- * Returns null if plugin is not initialized.
- */
-export function getPluginState(): SAMSPluginState | null {
-  return pluginState;
 }
 
 // ─── Workspace Root Discovery (§2.7) ────────────────────────
@@ -233,7 +197,7 @@ export function discoverWorkspaceRoot(
 
 /**
  * Initialize SAMS plugin.
- * Called from plugin.onLoad() or directly for testing.
+ * Called from native setup or directly for testing.
  *
  * Steps per §2.7:
  * 1. Discover workspace root
@@ -743,149 +707,19 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   const embeddingProvider = embeddingProviders.foreground;
   const backgroundEmbeddingProvider = embeddingProviders.background;
 
-  // ─── Session DB Discovery (§2.7 step 5b) ─────────
-  // ⚠ OpenCode session DB at {XDG_DATA_HOME}/opencode/opencode.db
-  // ⚠ Read-only connection — SAMS never writes to OpenCode's session DB
-  // ⚠ Session tools degrade to "session database not found" if unavailable
-  let sessionDbPath: string | null = null;
-  let sessionDb: Database | null = null;
+  // The v2 host supplies its own session reader/index runtime. Initializers
+  // used without that capability have no session store or runner to start.
   const sessionRuntime = host?.sessionRuntime?.({ db, dbPath, projectPath });
-  let sessionSourceKey: string | null = null;
-  // Align-B: honor OPENCODE_DB (via resolveOpenCodeDbPath) so SAMS reads the SAME
-  // session DB the host writes — critical for the isolated v1.17.11 staging build
-  // (OPENCODE_DB → opencode-migration.db) and correct at cutover (canonical opencode.db).
-  const candidatePath = sessionRuntime ? null : resolveOpenCodeDbPath(environment);
-  if (candidatePath && existsSync(candidatePath)) {
-    try {
-      sessionDb = track(watchStatements(new Database(candidatePath, { readonly: true }), 'opencode-v1-read')); // bound-fs: opencode-history
-      sessionDb.exec('PRAGMA query_only = ON');
-      sessionDb.exec('PRAGMA busy_timeout = 2000');
-      sessionDbPath = candidatePath;
-      // CP-stm-094 E2: the actual store address, captured at THIS open.
-      sessionSourceKey = bindSessionSource(sessionDb, candidatePath);
-      samsDebug.info('plugin', 'OpenCode session DB opened', { sessionDbPath, opencodeDbOverride: Boolean(environment.OPENCODE_DB) });
-    } catch (err) {
-      samsDebug.warn('plugin', 'Session DB open failed', { error: err instanceof Error ? err.message : String(err) });
-      sessionDb = null;
-      sessionDbPath = null;
-    }
-  } else {
-    samsDebug.info('plugin', 'OpenCode session DB not found — session tools will report "session database not found"');
-  }
-
-  // ─── CP-040: Resolve OpenCode project ID for session scoping (fail-closed) ─
-  let opencodeProjectId: string | null = null;
-  if (sessionRuntime) {
-    sessionDb = sessionRuntime.db;
-    sessionDbPath = sessionRuntime.path;
-    opencodeProjectId = sessionRuntime.projectId;
-    if (sessionDb) track(sessionDb);
-  }
-  if (sessionDb && !sessionRuntime) {
-    opencodeProjectId = resolveOpenCodeProjectId(sessionDb, projectPath);
-    if (opencodeProjectId) {
-      samsDebug.info('plugin', 'OpenCode project ID resolved', { opencodeProjectId });
-    } else {
-      samsDebug.warn('plugin', 'Could not resolve OpenCode project ID — session indexing will be skipped');
-    }
-  }
-
-  // ─── CP-stm-094 E: session ownership (start directory, actual store, recorded tenure) ─
-  // Replaces CP-040's repository-id scope for indexing, cleanup and the default/named session
-  // scopes. Fail-closed: an unsupported start directory or an unknown store indexes nothing.
-  const sessionOwnership: SessionOwnership | null = sessionDb
-    ? new SessionOwnership({
-      projectPath,
-      sourceKey: sessionSourceKey,
-      projectUuid: () => ownRegistration?.projectId ?? null,
-      federation: () => federationReadDb ?? federationDb,
-      // Audit M-E1/M-E4: a selected federation - even one unavailable now - means recorded tenure
-      // is expected; only a disabled or unconfigured federation is the intentional local rule.
-      // Current-project listing uses this same object (tools deps `sessionOwnership`).
-      tenureExpected: () => federationTenureExpected(federation),
-    })
-    : null;
-  const sessionScopeReady = !!(sessionOwnership?.currentKey && sessionOwnership.sourceKey);
-
-  // ─── S3: V1/V2 liveness tripwire init + boot probe (best-effort) ─
-  // Message-layer divergence detector. Fail-safe default 'v1-live'; dormant at
-  // the v1.17.11 pin. The boot probe can never break init (fully swallowed).
+  const sessionDb = sessionRuntime?.db ?? null;
+  const sessionDbPath = sessionRuntime?.path ?? null;
+  const opencodeProjectId = sessionRuntime?.projectId ?? null;
+  if (sessionDb) track(sessionDb);
   const sessionPipeline = sessionRuntime?.pipeline ?? createLivenessState();
-  if (sessionDb && !sessionRuntime) {
-    try {
-      probeSessionPipeline(sessionPipeline, sessionDb);
-    } catch {
-      // Best-effort — the boot probe can never break init (matches I4's isolation).
-    }
-  }
-
-  // ─── Session Indexing Pipeline Init (§2.7 step 5c) ─
-  // ⚠ Seed cursor if first run; the session-index background run then catches up on
-  //   messages from before this instance started (CP-stm-086 D12, stage A).
-  // ⚠ Real-time indexing handles new messages via event-driven indexSessionPart().
-  // ⚠ FTS5 indexing proceeds regardless of embedding model; vec0 requires model.
-  // CP-stm-086 D14: one owner token and one disposal signal per plugin instance.
-  // §7.2c: the session-index run is fire-and-forget behind a timer and maintenance's
-  // starter, with no turn waiting on it → background class.
-  const sessionIndexEmbedding = backgroundEmbeddingProvider;
-  const sessionIndexRunner: SessionIndexRunner = sessionRuntime?.runner ?? createSessionIndexRunner({
-    samsDb: db,
-    sessionDb,
-    dbPath,
-    ownership: sessionOwnership,
-    vecAvailable: vecLoaded,
-    embeddingProvider: sessionIndexEmbedding,
-    sessionPipeline,
-    owner: instanceOwner,
-    signal: backgroundAbort.signal,
-  });
-  // CP-stm-106 G1 R-1: the window-start run below (classification, catch-up, cleanup, then its own pending
-  // drain) must not lose the 'session-index-run' key to the embedding recovery runtime's pending-only
-  // session leg, which file startup can trigger within milliseconds (resume('startup')). A lost key made
-  // start('startup') return 'background_running' with no retry, skipping this window's catch-up. Until the
-  // startup run has been attempted, the recovery leg reports no progress, as it does while that run holds
-  // the key. Without a session store no startup run is scheduled, so pending-only stays available at once.
-  let startupSessionRunAttempted = !(sessionDb && db && !sessionRuntime);
-  const recoverySessionRunner: SessionIndexRunner = {
-    ...sessionIndexRunner,
-    resumePending: () => startupSessionRunAttempted ? sessionIndexRunner.resumePending() : Promise.resolve(0),
+  const sessionIndexRunner: SessionIndexRunner = sessionRuntime?.runner ?? {
+    start: () => 'skipped_no_session_db',
+    whenIdle: () => Promise.resolve(),
+    resumePending: () => Promise.resolve(0),
   };
-  if (sessionDb && db && !sessionRuntime) {
-    try {
-      const cursor = db.query<{ value: string }, []>(
-        "SELECT value FROM project_meta WHERE key = 'session_embedding_cursor'"
-      ).get();
-      if (!cursor) {
-        // First run — seed cursor
-        db.query(
-          "INSERT OR IGNORE INTO project_meta (key, value, modified_at) VALUES ('session_embedding_cursor', '0', datetime('now'))"
-        ).run();
-      }
-
-      // CP-stm-086 D12/D7: start the background run (sliced batch catch-up, then the pending
-      // drain) and await nothing. It replaces the former synchronous batch loop and the
-      // CP-059 reconciliation is retired (CP-stm-086 B4); nothing replaces it in a window.
-      schedule('session-startup', 100, () => {
-        startupSessionRunAttempted = true;
-        if (backgroundAbort.signal.aborted) return;
-        const started = sessionIndexRunner.start('startup');
-        if (started === 'skipped_no_session_scope') {
-          samsDebug.warn('plugin', 'Session backfill skipped — no session scope (unsupported start directory or unknown session store)');
-        } else if (started === 'skipped_v2_suspected') {
-          if (!sessionPipeline.indexingSkipLogged) {
-            sessionPipeline.indexingSkipLogged = true;
-            samsDebug.warn('liveness', 'Skipping startup session backfill — V1/V2 pipeline divergence (v2-suspected)');
-          }
-        } else {
-          samsDebug.debug('plugin', 'Startup session-index run', { started });
-        }
-        if (host) return sessionIndexRunner.whenIdle();
-      }); // Small delay to let plugin init complete first
-    } catch (err) {
-      startupSessionRunAttempted = true; // no startup run was scheduled
-      samsDebug.warn('plugin', 'Session indexing cursor init failed', { error: err instanceof Error ? err.message : String(err) });
-    }
-  }
 
   // CP-stm-106: the deferred state progress loop now belongs to the coalesced recovery runtime.
   // Its one-time reconciliation remains deferred too, not on the initialization thread.
@@ -958,7 +792,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     activationMode: resolvedConfig.activation_mode,
     hookEnabled: resolvedConfig.hook_enabled,
     // CP-stm-094 E (replacing CP-040's project id): maintenance starts session work only with a scope.
-    sessionScopeReady,
+    sessionScopeReady: false, // Native custody is established by the host, not at shared initialization.
     backupConfig: {
       enabled: resolvedConfig.backup_enabled !== false,
       sessionInterval: resolvedConfig.backup_session_interval ?? BACKUP_SESSION_INTERVAL,
@@ -1045,7 +879,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   }, host?.claimLease ? [host.claimLease(dbPath, 'project_files')] : []);
   // ─── Assemble state ────────────────────────────
   const state: SAMSPluginState = {
-    client: null, // Set by samsPlugin() after init (CP-022.08)
+    client: null,
     workspaceRoot,
     projectPath,
     dbPath,
@@ -1062,7 +896,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     sessionDb,
     // The host's repository id for this path: metadata only since CP-stm-094 E (not scope).
     opencodeProjectId,
-    sessionOwnership,
+    sessionOwnership: null,
     sessionManager,
     messageHandler,
     systemInstructionHandler,
@@ -1079,12 +913,11 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
     sessionRuntimeUnavailable: sessionRuntime?.unavailable,
   };
 
-  pluginState = state;
   if (host?.modelWork !== false) {
   const embeddingRecovery = createEmbeddingRecoveryRuntime({
     db, aliases: [readDb, internalDb], dbPath, owner: instanceOwner,
     provider: backgroundEmbeddingProvider, vecAvailable: dbVecLoaded,
-    signal: backgroundAbort.signal, watcher: () => state.fileWatcher, sessionRunner: recoverySessionRunner,
+    signal: backgroundAbort.signal, watcher: () => state.fileWatcher, sessionRunner: sessionIndexRunner,
     ...(host ? {
       runOwned: (kind: string, work: () => Promise<import('../lifecycle/embedding-drains.js').EmbeddingDrainResult>) =>
         runOwned(kind, work, host.claimLease ? [host.claimLease(dbPath, 'state_entries')] : []),
@@ -1147,14 +980,10 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
  * 2. WAL checkpoint
  * 3. Close all database connections
  */
-export function shutdownPlugin(state?: SAMSPluginState): void | Promise<void> {
-  const s = state ?? pluginState;
-  if (!s) return;
-  // CP-stm-092 P4: closed on entry, so a second call (beforeExit after a signal, or a direct
-  // call) is a no-op; this instance leaves the process-global signal record first.
+export function shutdownPlugin(s: SAMSPluginState): void | Promise<void> {
+  // Closed on entry: a repeated disposal is a no-op.
   if (!s.initialized) return;
   s.initialized = false;
-  try { s.signalDeregister?.(); } catch { /* ignore */ }
 
   samsDebug.info('plugin', 'Plugin shutdown starting');
 
@@ -1217,765 +1046,11 @@ export function shutdownPlugin(state?: SAMSPluginState): void | Promise<void> {
   try { s.db?.close(); } catch { /* ignore */ }
   try { s.federationDb?.close(); } catch { /* ignore */ }
   try { s.federationReadDb?.close(); } catch { /* ignore */ }
-
-  if (s === pluginState) {
-    pluginState = null;
-  }
   };
   if (s.host && s.backgroundTasks?.size) {
     return Promise.allSettled([...s.backgroundTasks]).then(close);
   }
   close();
-}
-
-// ─── system.transform identity resolution (CP-051 C3.2 / DD-2) ──────
-
-/**
- * Shared system.transform identity-resolution + exclusion/fail-closed gating.
- *
- * Single source of truth for BOTH the legacy registerHooks and the modern samsPlugin
- * system.transform handlers (CP-051 requires C3.2 on both registrations — sharing this
- * function guarantees they behave identically and makes the gating unit-testable).
- *
- * Returns the instruction string to push onto output.system, or null to push NOTHING —
- * which covers two distinct cases:
- *   1. identified + excluded  → getInstructions() returns null (excluded agent),
- *   2. unidentified + subagent → fail-closed (DD-2): withhold rather than risk
- *      re-injecting an excluded subagent under an identity-resolution failure.
- *
- * Identity (C3.2): the session-tree node holds the 'unknown'/'primary' placeholder until
- * tool.execute.after labels it (Defect B). When the tree only has the placeholder, recover
- * the real identity from the most recent persisted user message (getLatestUserAgent), making
- * the gate independent of messages.transform ↔ system.transform hook ordering.
- *
- * @degradation
- *   (a) state.sessionDb null (e.g. an in-process MCP definition-scaffold handler call, which has
- *       no transport and is not exposed by the deployed plugin): getLatestUserAgent is skipped,
- *       so identity falls back to the session tree only — an unlabeled subagent stays
- *       'unknown'/'primary' (unidentified) and is gated by the fail-closed branch below.
- *   (b) state.sessionDb AND state.db both null: isSubagentSession cannot use its
- *       sessions.parent_session_id DB fallback, so an unidentified session with no tree-node
- *       parent is treated as PRIMARY (fail-OPEN — consistent with DD-2 "unidentified+primary →
- *       inject"). Only the tree-node parentSessionId signal remains available.
- */
-export function resolveSystemInstructions(
-  state: SAMSPluginState,
-  sessionID: string | undefined,
-): string | null {
-  // Compute the instructions FIRST (unchanged CP-051 identity/exclusion logic), then run
-  // the S3 first-live-session pipeline reconfirm (I4) in an isolated try/catch that can
-  // NEVER alter the returned instructions. Throttled to once per process, then latched.
-  const instructions = computeSystemInstructions(state, sessionID);
-  try {
-    if (state.sessionPipeline && state.sessionDb && !state.sessionPipeline.firstSessionChecked) {
-      // Set-before-probe is intentional: the reconfirm runs exactly once per process,
-      // even if the probe below throws (the outer try/catch swallows it).
-      state.sessionPipeline.firstSessionChecked = true;
-      probeSessionPipeline(state.sessionPipeline, state.sessionDb);
-    }
-  } catch {
-    // S3 observation must never affect system.transform output.
-  }
-  return instructions;
-}
-
-/**
- * CP-stm-077: record OpenCode's native-compaction completion and saved-history removal
- * events into the session-keyed pending-signal map. Synchronous by design: the plugin's
- * event hook calls it before any await, so the signal is recorded before the host's
- * publication returns. Returns true when the event was one of these signals (the caller
- * then stops); every other event family (session.created, message.part.updated, …) falls
- * through to its existing handler. No selection, context creation or DB write happens here.
- */
-export function recordHostSignal(
-  state: Pick<SAMSPluginState, 'resolvedConfig' | 'sessionManager'>,
-  event: { type?: string; properties?: { sessionID?: string } } | undefined,
-): boolean {
-  if (!state.resolvedConfig.hook_enabled) return false;
-  const type = event?.type;
-  if (type !== 'session.compacted' && type !== 'message.removed' && type !== 'message.part.removed') {
-    return false;
-  }
-  const sessionId = event?.properties?.sessionID;
-  if (!sessionId) return true;
-  if (type === 'session.compacted') {
-    state.sessionManager.markCompactionCompleted(sessionId);
-    samsDebug.info('plugin', 'Native compaction completed — fresh selection due at next ordinary transform', { sessionId });
-  } else {
-    state.sessionManager.markHistoryRemoval(sessionId);
-    samsDebug.debug('plugin', 'Saved-history removal — undo sync due at next ordinary transform', { sessionId, type });
-  }
-  return true;
-}
-
-/**
- * CP-stm-077: `experimental.session.compacting` marks only the native summarizing request.
- * Fresh selection waits for `session.compacted`; a stopped or failed summary publishes none.
- */
-export function recordCompactionRequest(
-  state: Pick<SAMSPluginState, 'resolvedConfig' | 'sessionManager'>,
-  input: { sessionID?: string } | undefined,
-): void {
-  if (!state.resolvedConfig.hook_enabled) return;
-  const sessionId = input?.sessionID;
-  if (!sessionId) return;
-  state.sessionManager.markCompactionRequest(sessionId);
-  samsDebug.info('plugin', 'Native compaction starting — next transform is the summarizing request', { sessionId });
-}
-
-/**
- * Run the production system.transform behavior shared by modern and legacy
- * registrations. Returns true only when an instruction block was pushed.
- *
- * Readiness is published after that successful push and only when the same
- * dynamic evaluation observed exact adopted lifecycle authority. Safe
- * onboarding instructions may still be pushed pre-adoption without readiness.
- */
-export function handleSystemTransform(
-  state: SAMSPluginState,
-  input: { sessionID?: string } | undefined,
-  output: { system?: string[] } | undefined,
-): boolean {
-  if (!state.resolvedConfig.hook_enabled
-      || !state.systemInstructionHandler
-      || !Array.isArray(output?.system)) {
-    return false;
-  }
-
-  const instructions = resolveSystemInstructions(state, input?.sessionID);
-  if (!instructions) return false;
-
-  output.system.push(instructions);
-  if (hasAdoptedLifecycleAuthority(state.systemInstructionHandler.getMigrationStatus())) {
-    try {
-      if (state.host?.readiness) state.host.readiness.publish(state.projectPath, 'authority');
-      else publishSamsRuntimeReadiness(state.projectPath);
-    } catch (err) {
-      samsDebug.warn('plugin', 'Runtime readiness publication failed (non-fatal)', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
-  return true;
-}
-
-function computeSystemInstructions(
-  state: SAMSPluginState,
-  sessionID: string | undefined,
-): string | null {
-  if (!state.systemInstructionHandler) return null;
-
-  // CP-022.04: input carries no agent name — resolve from the session tree first.
-  let agentName = getAgentNameForSession(sessionID ?? '', state.sessionManager);
-  let identified = agentName !== 'unknown' && agentName !== 'primary';
-
-  // CP-051 C3.2: placeholder → recover the real identity from the persisted user message.
-  if (!identified && sessionID && state.sessionDb) {
-    const latest = getLatestUserAgent(state.sessionDb, sessionID);
-    if (latest) { agentName = latest; identified = true; }
-  }
-
-  // CP-stm-079 C-B3: tree first; cold classification uses OpenCode's authoritative parent.
-  let sessionIsSubagent: boolean | undefined;
-  if (sessionID) {
-    const node = state.sessionManager.getSessionTree().get(sessionID);
-    if (node) { sessionIsSubagent = node.parentSessionId != null; }
-    else {
-      const parentStatus = getSessionParentStatus(state.sessionDb, sessionID);
-      if (parentStatus === 'child') sessionIsSubagent = true;
-      else if (parentStatus === 'root') sessionIsSubagent = false;
-      else if (state.sessionManager.isSubagentSession(sessionID, state.db ?? undefined)) sessionIsSubagent = true;
-      // Unknown with no positive mirror stays undefined: the existing name heuristic.
-    }
-  }
-
-  // CP-051 DD-2: fail-closed for an UNIDENTIFIED subagent (tree + sessions.parent_session_id
-  // DB fallback). An identified-but-excluded agent is withheld below by getInstructions()→null.
-  if (!identified && state.sessionManager.isSubagentSession(sessionID ?? '', state.db ?? undefined)) {
-    // CP-051 FIX-L3: retain agent/subagent context — the §6a empirical proof inspects exactly
-    // "which agent got what" at each decision point.
-    samsDebug.warn('plugin', 'system.transform: unresolved subagent identity — failing closed (no instructions)', {
-      sessionID, agentName, sessionIsSubagent, identified,
-    });
-    return null;
-  }
-
-  // CP-037: pass sessionID for session-ID injection into agent system instructions.
-  const instructions = state.systemInstructionHandler.getInstructions(agentName, sessionIsSubagent, sessionID);
-  // CP-051 FIX-L3: observability at the push/exclude decision (debug-level, cheap).
-  if (instructions === null) {
-    samsDebug.debug('plugin', 'system.transform: instructions excluded for agent', { sessionID, agentName, sessionIsSubagent });
-  } else {
-    samsDebug.debug('plugin', 'system.transform: instructions resolved', {
-      sessionID, agentName, sessionIsSubagent, identified, bytes: instructions.length,
-    });
-  }
-  return instructions;
-}
-
-/**
- * CP-stm-086 GPT recheck F08: the real-time indexing gate the event hooks apply (CP-040
- * project ownership; pipeline not `v2-suspected`; instance not disposed), as a function a
- * delayed busy retry re-runs before it touches either database.
- */
-function realtimeRetryGate(state: SAMSPluginState, sessionId: string): () => boolean {
-  const sessionDb = state.sessionDb;
-  if (!sessionDb) return () => false;
-  const samsDb = state.db;
-  if (!samsDb) return () => false;
-  return createRealtimeIndexGate({
-    sessionDb,
-    samsDb,
-    ownership: state.sessionOwnership,
-    sessionId,
-    isActive: () => !state.backgroundAbort?.signal.aborted
-      && !!state.db
-      && state.sessionPipeline.status !== 'v2-suspected',
-  });
-}
-
-// ─── Hook Registration (shared between plugin formats) ──────
-
-/**
- * Register all SAMS hooks on a context object.
- * Used by the legacy registerPlugin format.
- */
-function registerHooks(
-  state: SAMSPluginState,
-  hooks: Record<string, (...args: any[]) => any>,
-): void {
-  if (hooks['experimental.chat.system.transform']) {
-    hooks['experimental.chat.system.transform'](
-      (input: any, output: any) => {
-        handleSystemTransform(state, input, output);
-        return output;
-      }
-    );
-  }
-
-  if (hooks['experimental.chat.messages.transform']) {
-    hooks['experimental.chat.messages.transform'](
-      async (input: any, output: TransformOutput) => {
-        if (state.messageHandler) {
-          return await state.messageHandler.handleTransform(input, output);
-        }
-        return output;
-      }
-    );
-  }
-
-  if (hooks['event']) {
-    hooks['event'](
-      (input: { event: any }) => {
-        const event = input?.event;
-        if (event?.type === 'session.created') {
-          // CP-022.07: session ID is at event.properties.info.id
-          const sessionId = event?.properties?.info?.id;
-          const parentId = event?.properties?.info?.parentID;
-          if (sessionId && state.db) {
-            state.sessionManager.getOrCreateSession(state.db, sessionId, state.projectPath);
-          if (parentId) {
-              state.sessionManager.addToSessionTree(parentId, sessionId, 'unknown', 'unknown', state.db ?? undefined);
-            }
-          }
-        }
-
-        // ─── Real-time session indexing (message.part.updated) ────
-        // Index non-empty text parts into FTS5 + vec0 as they're written to OpenCode's DB.
-        // Role-specific completion logic lives in indexSessionPart(): user text may lack
-        // time.end, while assistant text must be complete before indexing.
-        // ICM never modifies the DB — only the in-memory array in messages.transform.
-        // Fire-and-forget: don't block the event hook on indexing.
-        if (event?.type === 'message.part.updated'
-          && state.db && state.sessionDb && state.resolvedConfig.hook_enabled) {
-          const part = event?.properties?.part;
-          if (part?.type === 'text' && part?.text) {
-            // S3: pipeline flip — stop feeding stale V1 parts into the index (log once).
-            if (state.sessionPipeline.status === 'v2-suspected') {
-              if (!state.sessionPipeline.indexingSkipLogged) {
-                state.sessionPipeline.indexingSkipLogged = true;
-                samsDebug.warn('liveness', 'Skipping real-time session indexing — V1/V2 pipeline divergence (v2-suspected)', {
-                  sessionId: part.sessionID,
-                });
-              }
-              return;
-            }
-
-            // CP-stm-094 E (replacing CP-040's project id): fail closed unless the session is
-            // admitted here - this start directory under recorded tenure, or an own certificate.
-            const gate = realtimeRetryGate(state, part.sessionID ?? '');
-            if (!gate()) {
-              samsDebug.debug('plugin', 'Skipping session part not admitted to this project (legacy hooks)', { sessionId: part.sessionID });
-              return;
-            }
-
-            // Fire-and-forget — async indexing must not block the event loop
-            indexSessionPart({
-              samsDb: state.db,
-              sessionDb: state.sessionDb,
-              part: {
-                id: part.id ?? '',
-                sessionID: part.sessionID ?? '',
-                messageID: part.messageID ?? '',
-                type: part.type,
-                text: part.text,
-                time: part.time,
-              },
-              embeddingProvider: state.embeddingProvider,
-              vecAvailable: state.vecAvailable,
-              ownership: state.sessionOwnership,
-              eligible: gate,
-            }).catch((err: unknown) => {
-              samsDebug.warn('plugin', 'Real-time session indexing error (non-fatal)', {
-                error: err instanceof Error ? err.message : String(err),
-              });
-            });
-          }
-        }
-      }
-    );
-  }
-
-  if (hooks['tool.execute.after']) {
-    hooks['tool.execute.after'](
-      (input: any, output: any) => {
-        // CP-022.09: subagent_type is in input.args, not output.metadata
-        // Only update for non-Task tools (Task's subagent_type refers to child, not current session)
-        const subagentType = input?.args?.subagent_type;
-        if (input?.sessionID && subagentType && input?.tool !== 'task') {
-          state.sessionManager.updateAgentName(
-            input.sessionID, subagentType, state.db ?? undefined,
-          );
-        }
-        if (input?.tool === 'task' && output?.metadata) {
-          const callerSessionId = input.sessionID;
-          // CP-022.09: sessionId (camelCase) in output.metadata
-          const childSessionId = output.metadata?.sessionId;
-          const agentName = input?.args?.subagent_type ?? 'unknown';
-          const model = output.metadata?.model ?? 'unknown';
-        if (callerSessionId && childSessionId) {
-            state.sessionManager.addToSessionTree(callerSessionId, childSessionId, agentName, model, state.db ?? undefined);
-            if (state.db) {
-              try {
-                const delegationId = `del_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-                const callerNode = state.sessionManager.getSessionTree().get(callerSessionId);
-                const callerAgentName = callerNode?.agentName ?? 'primary';
-                state.db.query(
-                  `INSERT OR IGNORE INTO delegation_events (
-                    delegation_id, session_id, caller_agent_id, callee_agent_id,
-                    output_mode, outcome_status
-                  ) VALUES (?, ?, ?, ?, 'unknown', 'completed')`
-                ).run(delegationId, callerSessionId, callerAgentName, agentName);
-              } catch (err) {
-                samsDebug.warn('plugin', 'delegation_events insert failed (legacy hooks)', {
-                  error: err instanceof Error ? err.message : String(err),
-                  callerSessionId,
-                  agentName,
-                });
-              }
-            }
-          }
-        }
-      }
-    );
-  }
-}
-
-// ─── OpenCode Plugin Function (§2.7) ────────────────────────
-
-/**
- * The OpenCode Plugin entry point.
- * Conforms to Plugin type: (input: PluginInput) => Promise<Hooks>
- *
- * Returns Hooks including:
- * - tool: All 13 SAMS tools registered for global ToolRegistry
- * - Lifecycle hooks: system.transform, messages.transform, event, tool.execute.after
- *
- * Per Decision 57 / item 9: All tools registered globally. Role-based access
- * enforced via system instructions, not per-agent tool filtering.
- * sams_get_context is absent from OpenCode's callable tools: it exists only in the retained
- * MCP definition scaffold, which has no transport and is not exposed by the deployed plugin.
- */
-/**
- * CP-062 §6.14 / C-11 — the narrow toast adapter.
- *
- * This is the ONLY component with a route to the client, which is why the
- * dependency is injected downward rather than reached for upward: neither the
- * realm guard nor `core/embedding-health.ts` can obtain a handle (provider
- * construction passes only `embedding_device`, and `NomicEmbeddingProvider`
- * takes only a device). Opportunistically importing plugin state from the
- * health module is prohibited — it would create hidden coupling and a circular
- * ownership path between `core/` and `plugin/`.
- *
- * The signature accepts ONLY a closed frozen payload: no arbitrary text, no
- * template, no interpolation. It feature-detects `client.tui?.showToast`,
- * dispatches DETACHED and never awaits to settlement — a hung event loop must
- * never convert a notification into a second stall — absorbs both late success
- * and late failure with no state change and no retry, and is total.
- *
- * Absence of a client or TUI surface leaves dispatch a silent no-op, which is
- * an expected, non-exceptional outcome.
- *
- * Call shape VERIFIED from the SDK: `@opencode-ai/sdk`'s `TuiShowToastData` is
- * `{ body?: { title?, message, variant, duration? } }`, so `{ body: payload }`
- * is correct. §6.14's frozen warning/info variants and 16,000 ms outage / 8,000
- * ms recovery durations match the host schema. (An earlier note here said the
- * shape could not be verified because the SDK was not vendored; it is vendored,
- * and the shape was checked.)
- *
- * AUDIT FINDING MF-12 — the adapter is CLOSED at runtime, not merely typed.
- * `FrozenToastPayload` is now the union of the five constants, but a type
- * cannot protect a boundary untyped callers reach, and §6.14 makes the adapter
- * closed rather than well-typed. A payload that is not one of the five frozen
- * constants BY IDENTITY is dropped. Dropping rather than throwing preserves
- * totality: this must never throw into the health module or containment.
- *
- * Exported so tests can drive the REAL adapter. The committed V-17 observed
- * only that the health module happened to pass a frozen constant in ordinary
- * flow; it never attempted an arbitrary payload and never called this function.
- */
-export function createToastAdapter(client: unknown): ToastAdapter | null {
-  // AUDIT FINDING R-05, as adjudicated by Rev 28. This previously ALWAYS
-  // returned a function and feature-detected at dispatch time, so `samsPlugin`
-  // always registered something — a NO-OP adapter in a headless process. §6.14
-  // requires that absence of a client or TUI leave NOTHING registered, which is
-  // only achievable by detecting here rather than inside the closure.
-  //
-  // The defect is the registration, NOT the claim. An earlier reading of this
-  // finding held that a headless process "burned" its one claim on a dispatch
-  // that never happened; Rev 28 rejects that. `toastClaimed` records that an
-  // eligible transition atomically consumed its one-shot dispatch entitlement
-  // and asserts nothing about delivery, so consuming it is correct regardless
-  // of whether an adapter exists. SAMS cannot observe delivery in any case.
-  const detectedTui = (client as { tui?: { showToast?: (request: unknown) => unknown } } | null | undefined)?.tui;
-  if (typeof detectedTui?.showToast !== 'function') return null;
-
-  return (payload: FrozenToastPayload): void => {
-    try {
-      if (!isFrozenToastPayload(payload)) return;
-      // Re-read at dispatch rather than closing over the detected reference:
-      // the handle could be torn down between registration and dispatch, and
-      // this path must remain total.
-      const tui = (client as { tui?: { showToast?: (request: unknown) => unknown } } | null | undefined)?.tui;
-      const showToast = tui?.showToast;
-      if (typeof showToast !== 'function') return;
-      const dispatched = showToast.call(tui, { body: payload });
-      // Detached: dispatched and abandoned. Never awaited.
-      void Promise.resolve(dispatched).catch(() => { /* absorbed */ });
-    } catch {
-      /* absorbed - total, never throws into the health module or containment */
-    }
-  };
-}
-
-/** A project-owned route, deliberately independent of the process-global adapter. */
-export function createLocalBrokerNotice(client: unknown): LocalBrokerNotice | undefined {
-  const adapter = createToastAdapter(client);
-  if (adapter === null) return undefined;
-  return kind => adapter(FROZEN_TOAST_PAYLOADS[kind === 'unavailable'
-    ? 'entered:broker_may_recover' : 'cleared:broker_may_recover']);
-}
-
-export async function samsPlugin(input: PluginInput): Promise<Hooks> {
-  // ─── CP-062 §6.14 / C-11 — frozen initialization order, step (1) ───
-  //
-  // Construct and register the toast adapter BEFORE initializePlugin, because
-  // initializePlugin constructs the embedding provider (step 3) and a claimed
-  // toast must have somewhere to go by then. Health validation is step (2) and
-  // lives inside initializePlugin, immediately before provider construction, so
-  // it guards every path that builds a provider.
-  //
-  // The client is taken from `input.client`, NOT from SAMSPluginState. §6.14
-  // cites SAMSPluginState (:75–95) as the source, but that field is null until
-  // after initializePlugin returns — it is assigned a few lines below, and the
-  // field's own comment says "Set by samsPlugin() after init" — so sourcing it
-  // there would make the frozen order unsatisfiable.
-  // R-05 — register ONLY when a usable TUI exists (§6.14). Registering a no-op
-  // adapter is itself the violation: §6.14 requires that nothing be registered
-  // when no client or TUI is present. Per Rev 28 this is NOT about the toast
-  // claim — entitlement consumption is intentional and delivery-agnostic.
-  const toastAdapter = createToastAdapter(input.client);
-  if (toastAdapter !== null) registerToastAdapter(toastAdapter);
-
-  let state: SAMSPluginState;
-  try {
-    state = initializePlugin({
-      projectPath: input.directory ?? process.cwd(),
-      acquireConfiguredRoster: () => acquireConfiguredRoster(input.client),
-      onLocalBrokerNotice: createLocalBrokerNotice(input.client),
-    });
-  } catch (err) {
-    // AUDIT FINDING SF-03 — CP-062 added a throw path into this PRE-EXISTING
-    // general startup catch, which logs a raw message, a stack slice, and the
-    // project directory. Under SAMS debug — precisely the privacy-child
-    // configuration — a V-22 incompatible-health failure would therefore write
-    // an absolute source stack and the project path into the SAMS log
-    // (§11.3 item 15; §16.1 criterion 23).
-    //
-    // The health path takes a typed, content-free diagnostic instead. Every
-    // other startup error keeps the existing diagnostic unchanged: CP-062 must
-    // not broaden its footprint into unrelated startup behaviour, and the raw
-    // detail is genuinely useful for the failures that predate this CP.
-    //
-    // The rethrow is preserved either way — V-22 requires initialization to
-    // FAIL loudly, before any provider is constructed. The loud failure is the
-    // report; the log line is not.
-    if (err instanceof EmbeddingHealthIncompatibleError) {
-      samsDebug.error('plugin', 'embedding_health_singleton_incompatible');
-    } else {
-      samsDebug.error('plugin', 'Plugin initialization FAILED', {
-        error: err instanceof Error ? err.message : String(err),
-        stack: err instanceof Error ? err.stack?.split('\n').slice(0, 5).join(' | ') : undefined,
-        directory: input.directory,
-      });
-    }
-    throw err;
-  }
-
-  // Store client in plugin state (CP-022.08)
-  state.client = input.client;
-
-  // CP-022.12: Register shutdown handlers (OpenCode has no shutdown hook).
-  // 'beforeExit' for normal exit (allows async), per instance. SIGINT/SIGTERM go through one
-  // process-global handler pair shared by every SAMS module copy (CP-stm-092 P4,
-  // signal-registry.ts): it defers to any other listener; otherwise it shuts down every registered
-  // instance and ends the process the platform's ordinary way (POSIX re-raise, Windows exit(0)).
-  // Shutdown closes DB connections, stops the file watcher, runs the WAL checkpoint.
-  process.on('beforeExit', () => {
-    shutdownPlugin(state);
-  });
-  state.signalDeregister = registerSignalCleanup(() => shutdownPlugin(state));
-
-  // Create OpenCode tool definitions
-  const tools = createOpenCodeTools({
-    db: state.db!,
-    readDb: state.readDb!,
-    embeddingProvider: state.embeddingProvider,
-    sessionManager: state.sessionManager,
-    federationDb: state.federationDb,
-    federationReadDb: state.federationReadDb,
-    federation: state.federation,  // CP-stm-094 A: live federation facts for sams_status
-    projectPath: state.projectPath,
-    sessionDb: state.sessionDb,
-    sessionOwnership: state.sessionOwnership,  // CP-stm-094 E4 (audit M-E4): listing shares the indexer's ownership
-    vecAvailable: state.vecAvailable,
-    resolvedConfig: state.resolvedConfig,  // CP-050: config authority for search/file/session limits + decay
-    sessionPipeline: state.sessionPipeline,  // S3: liveness annotation on session_* tools
-  });
-
-  const stateManagerConfigHook = createWriteToolConfigHook({
-    definitionMode: state.resolvedConfig.state_manager_definition,
-    configDir: state.openCodeConfigDir,
-    onFailure: message => (input.client as any).tui?.showToast?.({ body: {
-      title: 'SAMS state-manager unavailable', message, variant: 'error', duration: 10000,
-    } }),
-  });
-  return {
-    tool: tools,
-
-    config: stateManagerConfigHook,
-
-    'experimental.chat.system.transform': async (input: any, output: any) => {
-      // A real current blocker remains visible even with behavioral hooks switched off.
-      if (stateManagerConfigHook.failure) output.system.push(stateManagerConfigHook.failure);
-      samsDebug.debug('plugin', 'system.transform hook fired', { sessionID: input?.sessionID });
-      if (handleSystemTransform(state, input, output)) {
-        samsDebug.info('plugin', 'System instructions pushed', {
-          bytes: output.system[output.system.length - 1]?.length ?? 0,
-        });
-      } else {
-        samsDebug.debug('plugin', 'System instructions excluded or withheld', { sessionID: input?.sessionID });
-      }
-    },
-
-    'experimental.chat.messages.transform': async (input: any, output: TransformOutput) => {
-      samsDebug.debug('plugin', 'messages.transform hook fired', { messageCount: output?.messages?.length });
-      if (state.messageHandler) {
-        // CP-022.02/CP-022.15: handleTransform mutates output in-place.
-        // Return value discarded by OpenCode (void hook) — do not return.
-        await state.messageHandler.handleTransform(input, output);
-      }
-    },
-
-    // CP-stm-078 §4.2: on a host with stored notices (output.notices present, H10), supply the
-    // session's start block at the admission of its first real user message. No-op elsewhere.
-    'chat.message': async (input: any, output: any) => {
-      if (state.messageHandler) {
-        await state.messageHandler.handleChatMessage(input, output);
-      }
-    },
-
-    // CP-stm-078 §4.6: copy the delivery records the forked history carries; awaited by OpenCode.
-    'experimental.session.forked': async (input: any) => {
-      if (state.messageHandler) {
-        await state.messageHandler.handleSessionForked(input);
-      }
-    },
-
-    event: async (input: { event: any }) => {
-      if (!state.resolvedConfig.hook_enabled) return;
-      const event = input?.event;
-
-      // ─── CP-stm-077: native compaction completed / saved history removed ────
-      // Recorded synchronously (before any await) into the session-keyed pending-signal map,
-      // whether or not a SessionContext exists; the next transform for that session acts on
-      // them behind its gates. No selection or DB write happens here.
-      if (recordHostSignal(state, event)) return;
-
-      if (event?.type === 'session.created') {
-        // CP-022.07: session ID is at event.properties.info.id, not event.session_id
-        const sessionId = event?.properties?.info?.id;
-        const parentId = event?.properties?.info?.parentID;
-        samsDebug.info('plugin', 'session.created event received', { sessionId, parentId: parentId ?? 'none' });
-        if (sessionId && state.db) {
-          state.sessionManager.getOrCreateSession(state.db, sessionId, state.projectPath);
-          // If parentID exists, this is a subagent session — add to session tree
-          if (parentId) {
-            state.sessionManager.addToSessionTree(parentId, sessionId, 'unknown', 'unknown', state.db);
-          }
-        }
-      }
-
-      // ─── Real-time session indexing (message.part.updated) ────
-      // Index non-empty text parts into FTS5 + vec0 as they're written to OpenCode's DB.
-      // Role-specific completion logic lives in indexSessionPart(): user text may lack
-      // time.end, while assistant text must be complete before indexing.
-      // ICM never modifies the DB — only the in-memory array in messages.transform.
-      // Fire-and-forget: don't block the event hook on indexing.
-      if (event?.type === 'message.part.updated'
-        && state.db && state.sessionDb) {
-        const part = event?.properties?.part;
-        if (part?.type === 'text' && part?.text) {
-          // S3: pipeline flip — stop feeding stale V1 parts into the index (log once).
-          if (state.sessionPipeline.status === 'v2-suspected') {
-            if (!state.sessionPipeline.indexingSkipLogged) {
-              state.sessionPipeline.indexingSkipLogged = true;
-              samsDebug.warn('liveness', 'Skipping real-time session indexing — V1/V2 pipeline divergence (v2-suspected)', {
-                sessionId: part.sessionID,
-              });
-            }
-            return;
-          }
-
-          // CP-stm-094 E (replacing CP-040's project id): fail closed unless the session is
-          // admitted here - this start directory under recorded tenure, or an own certificate.
-          const gate = realtimeRetryGate(state, part.sessionID ?? '');
-          if (!gate()) {
-            samsDebug.debug('plugin', 'Skipping session part not admitted to this project', { sessionId: part.sessionID });
-            return;
-          }
-
-          indexSessionPart({
-            samsDb: state.db,
-            sessionDb: state.sessionDb,
-            part: {
-              id: part.id ?? '',
-              sessionID: part.sessionID ?? '',
-              messageID: part.messageID ?? '',
-              type: part.type,
-              text: part.text,
-              time: part.time,
-            },
-            embeddingProvider: state.embeddingProvider,
-            vecAvailable: state.vecAvailable,
-            ownership: state.sessionOwnership,
-            eligible: gate,
-          }).catch((err: unknown) => {
-            samsDebug.warn('plugin', 'Real-time session indexing error (non-fatal)', {
-              error: err instanceof Error ? err.message : String(err),
-            });
-          });
-        }
-      }
-    },
-
-    // CP-stm-077: pre-compaction hook marks ONLY the summarizing request. Fresh selection
-    // waits for session.compacted (completion); a stopped or failed summary publishes none.
-    'experimental.session.compacting': async (input: { sessionID: string }) => {
-      recordCompactionRequest(state, input);
-    },
-
-    'tool.execute.after': async (input: any, output: any) => {
-      if (!state.resolvedConfig.hook_enabled) return;
-      samsDebug.debug('plugin', 'tool.execute.after fired', { tool: input?.tool, sessionID: input?.sessionID });
-      // CP-022.09: subagent_type is in input.args (task arguments), not output.metadata
-      // Only update agent name for non-Task tools. For Task tool, subagent_type refers to
-      // the CHILD agent — updating the parent session's name would be incorrect.
-      const subagentType = input?.args?.subagent_type;
-      if (input?.sessionID && subagentType && input?.tool !== 'task') {
-        state.sessionManager.updateAgentName(
-          input.sessionID, subagentType, state.db ?? undefined,
-        );
-      }
-      if (input?.tool === 'task' && output?.metadata) {
-        const callerSessionId = input.sessionID;
-        // CP-022.09: child session ID is output.metadata.sessionId (camelCase), not task_id/session_id
-        const childSessionId = output.metadata?.sessionId;
-        // CP-022.09: agent name from input.args.subagent_type, not output.metadata
-        const agentName = input?.args?.subagent_type ?? 'unknown';
-        const model = output.metadata?.model ?? 'unknown';
-        if (callerSessionId && childSessionId) {
-          samsDebug.info('plugin', 'Delegation detected', {
-            callerSessionId,
-            childSessionId,
-            agentName,
-            model,
-          });
-          state.sessionManager.addToSessionTree(callerSessionId, childSessionId, agentName, model, state.db ?? undefined);
-          if (state.db) {
-            try {
-              const delegationId = `del_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-              // callee = agentName (subagent_type — the delegated-to agent)
-              // caller = current agent identity from session tree, or 'primary'
-              const callerNode = state.sessionManager.getSessionTree().get(callerSessionId);
-              const callerAgentName = callerNode?.agentName ?? 'primary';
-              state.db.query(
-                `INSERT OR IGNORE INTO delegation_events (
-                  delegation_id, session_id, caller_agent_id, callee_agent_id,
-                  output_mode, outcome_status
-                ) VALUES (?, ?, ?, ?, 'unknown', 'completed')`
-              ).run(delegationId, callerSessionId, callerAgentName, agentName);
-            } catch (err) {
-              samsDebug.warn('plugin', 'delegation_events insert failed', {
-                error: err instanceof Error ? err.message : String(err),
-                callerSessionId,
-                agentName,
-              });
-            }
-          }
-        }
-      }
-    },
-  };
-}
-
-// ─── Legacy Plugin Object (backward compat / testing) ───────
-
-/**
- * Legacy plugin registration format.
- * Returns { name, onLoad, onUnload } for backward compatibility with tests
- * and any existing integration that uses this format.
- * New integrations should use samsPlugin() directly.
- */
-export function registerPlugin(): {
-  name: string;
-  onLoad: (context: any) => void;
-  onUnload?: () => void;
-} {
-  return {
-    name: 'sams',
-    onLoad(context: any) {
-      const state = initializePlugin({
-        projectPath: context?.cwd ?? process.cwd(),
-      });
-      if (context?.hooks) {
-        registerHooks(state, context.hooks);
-      }
-    },
-    onUnload() {
-      shutdownPlugin();
-    },
-  };
 }
 
 // ─── _dev-registry Pseudo-Project (§8.6.6) ─────────────────

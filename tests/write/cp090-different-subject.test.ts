@@ -2,8 +2,9 @@
  * CP-stm-090 B-D (8 T-B13, with T-B5's write-path half): the different-subject declaration at sams_supersede and
  * sams_merge. true writes `subject_continuity: 'different'` and reports subject_continues false; explicit false reports
  * true; omission preserves the default output shape and has no `subject_continues` field. Neither false nor omission
- * writes anything. A non-boolean is refused before any write by the native tool and the scaffold; a misspelled key is
- * refused by the native wrapper. A later sams_update keeps the flag; a later successor does not inherit it, so the cut
+ * writes anything. A non-boolean is refused before any write by the native tool (the MCP scaffold's arm of that check was
+ * retired with src/plugin/mcp-bridge.ts, E1-B; both ran the same core check); a misspelled key is refused by the native
+ * wrapper. A later sams_update keeps the flag; a later successor does not inherit it, so the cut
  * stays on the edge where it was declared, also when older builds update, supersede or merge (audit S4).
  * Author: Partner-Opus 2026-10-19 (ses_eae5758c2ffe5Tn7J1JtWB2Wh9)
  */
@@ -11,21 +12,12 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { fixture, seed, body, snapshot, tools, ctx, UUID } from '../fixtures/cp084.js';
 import { readCarriedRatings, readSnapshotData } from '../../src/injection/snapshot-data.js';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { SUPERSEDE_DESCRIPTION, SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION, MERGE_DIFFERENT_SUBJECT_DESCRIPTION } from '../../src/plugin/tools.js';
-import type { SessionContext } from '../../src/types.js';
 
 let db: Database;
 beforeEach(() => { db = fixture().db; });
 afterEach(() => db.close());
 
-const session: SessionContext = {
-  session_id: 'cp084-session', project_path: 'C:/cp084-fixture', session_index: 25, session_injected: true, agent_name: 'state-manager',
-  entries_created: 0, entries_modified: 0, entries_accessed: 0, queries_executed: 0, entries_loaded: 0, context_peak_pct: null,
-  last_activity_at: '2026-10-19T00:00:00', recent_term_windows: new Map(), recentTurns: [], last_critical_check_at: null, message_count: 0,
-};
-const scaffold = (name: string) => createMCPTools({ db, readDb: db, embeddingProvider: null, sessionContext: session })
-  .find(tool => tool.name === name)!;
 const metadata = (id: string) => JSON.parse(body(db, id).metadata ?? '{}');
 const supersede = async (args: Record<string, unknown>) => JSON.parse(await tools(db).sams_supersede.execute(
   { new_content: 'A changed account of the same question, with its new evidence.', reason: 'cp090 test', ...args } as never, ctx));
@@ -52,16 +44,13 @@ describe('T-B13 sams_supersede', () => {
     expect(metadata(omitted.new_entry_id)).not.toHaveProperty('subject_continuity');
   });
 
-  test('a non-boolean is refused before any write, natively and through the scaffold; a misspelling is an unknown parameter', async () => {
+  test('a non-boolean is refused before any write; a misspelling is an unknown parameter', async () => {
     const old = seed(db, 1);
     const before = snapshot(db);
     for (const value of ['true', 1]) {
       const refused = await supersede({ entry_id: old, different_subject: value });
       expect(refused.error ?? refused.message ?? JSON.stringify(refused)).toContain('different_subject');
       expect(refused.new_entry_id).toBeUndefined();
-      expect(snapshot(db)).toBe(before);
-      await expect(scaffold('sams_supersede').handler({ entry_id: old, new_content: 'x'.repeat(40), reason: 'r', different_subject: value }))
-        .rejects.toThrow('different_subject');
       expect(snapshot(db)).toBe(before);
     }
     const misspelled = await supersede({ entry_id: old, differentSubject: true });
@@ -96,14 +85,11 @@ describe('T-B13 sams_merge', () => {
     expect(metadata(plain.new_entry_id).merge_sources).toEqual([c, d]);
   });
 
-  test('confusable: a string flag is refused before any write, natively and through the scaffold', async () => {
+  test('confusable: a string flag is refused before any write', async () => {
     const a = seed(db, 1); const b = seed(db, 2);
     const before = snapshot(db);
     const refused = await merge({ source_entry_ids: [a, b], different_subject: 'yes' });
     expect(refused.new_entry_id).toBeUndefined();
-    expect(snapshot(db)).toBe(before);
-    await expect(scaffold('sams_merge').handler({ content: 'x'.repeat(40), source_entry_ids: [a, b], different_subject: 'yes' }))
-      .rejects.toThrow('different_subject');
     expect(snapshot(db)).toBe(before);
   });
 });
@@ -168,12 +154,10 @@ describe('older writers keep a declared cut on its original edge (audit S4; T-W1
 });
 
 describe('model-visible text', () => {
-  test('the native and scaffold schemas carry the same descriptions; SUPERSEDE_DESCRIPTION names the carry', () => {
+  test('the native schema carries the different_subject descriptions; SUPERSEDE_DESCRIPTION names the carry', () => {
     const native = tools(db);
     expect((native.sams_supersede.args as any).different_subject.description).toBe(SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION);
     expect((native.sams_merge.args as any).different_subject.description).toBe(MERGE_DIFFERENT_SUBJECT_DESCRIPTION);
-    expect((scaffold('sams_supersede').inputSchema as any).properties.different_subject).toEqual({ type: 'boolean', description: SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION });
-    expect((scaffold('sams_merge').inputSchema as any).properties.different_subject).toEqual({ type: 'boolean', description: MERGE_DIFFERENT_SUBJECT_DESCRIPTION });
     expect(SUPERSEDE_DESCRIPTION.endsWith(' The old entry\'s ratings can count for the successor unless different_subject is true.')).toBe(true);
     expect(SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION).toContain('whenever you are unsure');
     expect(SUPERSEDE_DIFFERENT_SUBJECT_DESCRIPTION).toContain('it cannot be changed afterwards');

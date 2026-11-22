@@ -1,6 +1,5 @@
 import {
   initializePlugin,
-  samsPlugin,
   type InitializePluginOptions,
   type SAMSPluginState,
 } from '../../src/plugin/index.js';
@@ -20,10 +19,5 @@ export function initializeTestPlugin(
   });
 }
 
-export async function invokeTestSamsPlugin(
-  input: Parameters<typeof samsPlugin>[0],
-): Promise<Awaited<ReturnType<typeof samsPlugin>>> {
-  assertPathInsideIsolationRoot(input.directory);
-  assertPathInsideIsolationRoot(input.worktree);
-  return samsPlugin(input);
-}
+// The v1 invoker (invokeTestSamsPlugin, a wrapper over samsPlugin) is retired with the v1 plugin entry (release E1-B).
+// Tests that need a host build an explicit fake one: tests/host/v2/fake-host.ts.

@@ -23,7 +23,7 @@ import { enterUnavailable, getEmbeddingAvailability, resetEmbeddingHealthForTest
 import * as oplog from '../../src/core/embedding-operational-log.js';
 import type { EmbeddingProvider, QueryEmbeddingMissDetail } from '../../src/types.js';
 import { checkAUDN } from '../../src/write/audn.js';
-import { checkFalseCoherence } from '../../src/lifecycle/archival.js';
+import { mergeEntries } from '../../src/write/tools.js';
 
 const ATTR = { binding: 'webgpu/fp16', modelArtifactManifest: 'cp106-model-a', tokenizerArtifactManifest: 'cp106-tokenizer-a' };
 const SPACE = spaceFromAttribution(ATTR)!;
@@ -97,6 +97,12 @@ function search(db: Database, p: EmbeddingProvider, family: 'r0f' | 'l1' | 'b2c'
   return hybridSearch(db, { query: QUERY, max_results: 10, ...extra }, p, CTX, true, null, undefined, undefined, { family, trace });
 }
 
+function mergeFixture(db: Database, source_entry_ids: string[]) {
+  // The source rows in these fixtures are inserted directly, not allocated by the writer.
+  db.query("INSERT OR REPLACE INTO project_meta (key,value) VALUES ('entry_sequence','3000')").run();
+  return mergeEntries(db, { source_entry_ids, content: 'A combined fixture entry with the selected evidence.' }, null);
+}
+
 describe('G-QUERY: native cuts and physical B2c populations', () => {
   test('U3R S-A: failed physical batch read reaches start checking; healthy and optional readers discriminate', async () => {
     const db = fixture(); const id = state(db, 'home:1', 0.99);
@@ -120,7 +126,9 @@ describe('G-QUERY: native cuts and physical B2c populations', () => {
     try { expect(() => getEligibleVectors(faulty, 'vec_state_entries', [id], SPACE)).toThrow(); expect(db.inTransaction).toBe(true); }
     finally { db.exec('ROLLBACK'); }
     expect(checkAUDN(faulty, 'different text', 'different hash', unit(), { type: 'observation', vectorSpace: SPACE }).action).toBe('CREATE');
-    expect((await checkFalseCoherence(faulty, ['home:1', 'home:2'])).has_low_coherence).toBe(false);
+    const merged = await mergeFixture(faulty, ['home:1', 'home:2']);
+    expect(merged.new_entry_id).toBeTruthy();
+    expect(merged.warning).toBeUndefined();
   });
   test('U3 M2: start and scoped readers execute eligibility a bounded number of times at 2000 entries', async () => {
     const db = fixture();
@@ -148,7 +156,9 @@ describe('G-QUERY: native cuts and physical B2c populations', () => {
       const decision = checkAUDN(db, 'different text', 'different hash', unit(), { type: 'observation', section: 'selected', vectorSpace: SPACE });
       expect(decision.action).toBe('MERGE_SUGGESTED'); expect(executions).toBeGreaterThan(0); expect(executions).toBeLessThanOrEqual(4);
       executions = 0;
-      expect((await checkFalseCoherence(db, data.rows.slice(0, 20).map(row => row.entry_id))).pair_similarities).toHaveLength(190);
+      const merged = await mergeFixture(db, data.rows.slice(0, 20).map(row => row.entry_id));
+      expect(merged.new_entry_id).toBeTruthy();
+      expect(merged.warning).toBeUndefined();
       expect(executions).toBeGreaterThan(0); expect(executions).toBeLessThanOrEqual(4);
     } finally { for (const spy of spies) spy.mockRestore(); }
   });
@@ -222,12 +232,16 @@ describe('G-QUERY: native cuts and physical B2c populations', () => {
     const noQuery = readStartIndexEvidence(db, data, data.rows, [], 'home', null, new Map(), []);
     expect(noQuery.queryEvaluated).toBe(false); expect(noQuery).not.toHaveProperty('meaning_skipped');
   });
-  test('U3 S4 row 10: maintenance coherence excludes ineligible vectors, with the identical admitted-vector control', async () => {
-    const db = fixture(); state(db, 'home:1', 1); const other = state(db, 'home:2', 0);
-    offspace(db, 'vec_state_entries', other);
-    expect((await checkFalseCoherence(db, ['home:1', 'home:2'])).pair_similarities).toEqual([]);
-    db.query("UPDATE vector_provenance SET space_id=? WHERE vec_table='vec_state_entries' AND vec_rowid=?").run(SPACE.spaceId, other);
-    expect(await checkFalseCoherence(db, ['home:1', 'home:2'])).toMatchObject({ has_low_coherence: true, low_pair_count: 1, min_similarity: 0 });
+  test('U3 S4 row 10: merge coherence excludes ineligible vectors, with the identical admitted-vector control', async () => {
+    for (const admitted of [false, true]) {
+      const db = fixture(); state(db, 'home:1', 1); const other = state(db, 'home:2', 0);
+      offspace(db, 'vec_state_entries', other);
+      if (admitted) db.query("UPDATE vector_provenance SET space_id=? WHERE vec_table='vec_state_entries' AND vec_rowid=?").run(SPACE.spaceId, other);
+      const result = await mergeFixture(db, ['home:1', 'home:2']);
+      expect(result.new_entry_id).toBeTruthy();
+      if (admitted) expect(result.warning?.low_pairs).toEqual([{ entry_a: 'home:1', entry_b: 'home:2', similarity: 0 }]);
+      else expect(result.warning).toBeUndefined();
+    }
   });
 
   test('novelty never compares an ineligible context vector; admitting it restores suppression', () => {

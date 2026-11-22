@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
-import { parseCp060SkillForOpenCodeDiscovery } from '../../src/migration/agent-identity.js';
+import { parseCp060SkillForOpenCodeDiscovery } from '../fixtures/skill-discovery.js';
 
 // The package's own canonical copy; the staging copy lives in the private parent and is only counted here.
 const PACKAGE_ROOT = resolve(import.meta.dir, '../..');

@@ -2724,13 +2724,8 @@ export function executeSamsSQL(
   const mode: unknown = rawMode ?? 'read';
   const target: unknown = rawTarget ?? 'project';
 
-  // CP-052 (C-02): maintenance mode must NEVER reach executeSamsSQL. It routes only through the
-  // sams_sql plugin handler (mode:'maintenance' → ctx.ask → executeMaintenanceSQL). This fail-closed
-  // guard is both a type necessity (mode is now 3-valued) and defense-in-depth: it also protects the
-  // retained MCP tool-definition scaffold's sams_sql definition (plugin/mcp-bridge.ts), whose
-  // in-process handler calls executeSamsSQL directly with NO ctx.ask. That scaffold definition
-  // stays intentionally read/write-only; no MCP transport is implemented or deployed, and the
-  // deployed OpenCode plugin does not expose it.
+  // CP-052 (C-02): maintenance mode routes through the sams_sql plugin handler to
+  // executeMaintenanceSQL. Ordinary executeSamsSQL refuses it even on direct calls.
   if (mode === 'maintenance') {
     throw new SqlSecurityError(
       'maintenance mode must route through the sams_sql plugin handler',

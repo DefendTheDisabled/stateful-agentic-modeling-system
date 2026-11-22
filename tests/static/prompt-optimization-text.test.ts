@@ -15,7 +15,7 @@ import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import matter from 'gray-matter';
-import { parseCp060SkillForOpenCodeDiscovery } from '../../src/migration/agent-identity.js';
+import { parseCp060SkillForOpenCodeDiscovery } from '../fixtures/skill-discovery.js';
 import { EPISTEMIC_STATUSES, SUBJECT_TYPES } from '../../src/types.js';
 import { PACKAGE_ROOT, privateParent, skipWithout } from '../fixtures/external-material.js';
 

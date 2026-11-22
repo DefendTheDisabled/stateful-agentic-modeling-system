@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import type { SamsConfig } from '../../plugin/config.js';
-import type { SessionIndexRunner } from '../../session/session-index-run.js';
+import type { SessionIndexRunner } from '../../session/session-index-contract.js';
 import type { SessionPipelineState } from '../../plugin/liveness.js';
 import { createLivenessState } from '../../plugin/liveness.js';
 import type { Activation, OwnedRun } from './activation.js';

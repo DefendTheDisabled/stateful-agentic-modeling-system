@@ -1,10 +1,8 @@
-import { describe, expect, spyOn, test } from 'bun:test';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { describe, expect, test } from 'bun:test';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { resolveStateManagerDefinition as resolve } from '../../src/plugin/state-manager-definition.js';
-import { createWriteToolConfigHook, STATE_MANAGER_DELIVERY_FAILURE } from '../../src/plugin/config-hook.js';
-import { SAMS_WRITE_TOOLS } from '../../src/constants.js';
 import { installTemplates, syncFile } from '../../src/plugin/installer.js';
 import { resolveConfig } from '../../src/plugin/config.js';
 import matter from 'gray-matter';
@@ -175,91 +173,48 @@ function world() {
   return { root, templates, config };
 }
 
-describe('CP-stm-112 config hook delivery and failure', () => {
-  test('registers absent canonical agent, preserves clone prompt and denies non-role writes', async () => {
-    const w = world();
-    const cfg: any = { permission: 'allow', agent: { ordinary: { permission: { '*': 'allow', sams_write: 'allow' } }, 'my-state-manager': { prompt: 'CLONE', permission: 'allow' } } };
-    const hook = createWriteToolConfigHook({ configDir: w.config, templatesDir: w.templates });
-    await hook(cfg);
-    expect(hook.failure).toBeNull();
-    expect(cfg.agent['state-manager'].prompt).toBe('NEW-MARKER');
-    expect(cfg.agent['my-state-manager'].prompt).toBe('CLONE');
-    for (const t of SAMS_WRITE_TOOLS) {
-      expect(cfg.agent['state-manager'].permission[t]).toBe('allow');
-      expect(cfg.agent.ordinary.permission[t]).toBe('deny');
-    }
-    expect(cfg.agent['state-manager'].permission['sams_sql:maintenance']).toBeUndefined();
+// The v1 config hook (createWriteToolConfigHook) that projected this definition into host config, denied non-role writes
+// and published a debug-independent delivery failure is retired with the v1 plugin entry (release E1-B). Its predicates
+// live in v2: the canonical agent is registered natively (src/host/v2/templates.ts registerTemplates; tests/host/v2/
+// p5-templates.test.ts P5-T1), skipped under state_manager_definition 'external' with the skills still registered
+// (tests/host/v2/n2-resources.test.ts 'N2 CP112 external definition skips only the bundled agent; canonical skills stay
+// natively registered'), and write tools are hidden from non-role agents in request shaping (tests/host/v2/
+// p2-shaping.test.ts P2-T4). What stays here is the shared deployed-tier repair path (src/plugin/installer.ts syncFile
+// and installTemplates) and the config selection.
+describe('CP-stm-112 deployed-tier repair and config selection', () => {
+  test('external mode: the installer neither installs nor touches the canonical agent file; bundled mode installs it', () => {
+    const bundled = world(), external = world();
+    expect(installTemplates(bundled.config, bundled.templates, 'bundled'))
+      .toEqual([{ target: 'agent/state-manager.md', action: 'installed' }]);
+    expect(readFileSync(join(bundled.config, 'agent/state-manager.md'), 'utf8')).toBe(bundle);
+
+    const target = join(external.config, 'agent/state-manager.md');
+    expect(installTemplates(external.config, external.templates, 'external')).toEqual([]);
+    expect(existsSync(target)).toBe(false);
+    const local = old('model: test/mine\n');
+    writeFileSync(target, local);
+    expect(installTemplates(external.config, external.templates, 'external')).toEqual([]);
+    expect(readFileSync(target, 'utf8')).toBe(local);
   });
-  test('disable remains deliberate; external canonical prompt is not replaced or installed', async () => {
-    const w = world();
-    const cfg: any = { agent: { 'state-manager': { prompt: 'LOCAL', disable: true } } };
-    await createWriteToolConfigHook({ configDir: w.config, templatesDir: w.templates })(cfg);
-    expect(cfg.agent['state-manager'].disable).toBe(true);
-    expect(cfg.agent['state-manager'].permission.sams_write).toBe('deny');
-    const external: any = { agent: { 'state-manager': { prompt: 'LOCAL', mode: 'subagent', permission: { 'sams_sql:maintenance': 'deny' } } } };
-    installTemplates(w.config, w.templates, 'external');
-    await createWriteToolConfigHook({ definitionMode: 'external', configDir: w.config, templatesDir: w.templates })(external);
-    expect(external.agent['state-manager'].prompt).toBe('LOCAL');
-    expect(external.agent['state-manager'].permission['sams_sql:maintenance']).toBe('deny');
-  });
-  test.each(['missing', 'exception'])('projection failure %s denies stale allows and publishes a debug-independent fault', async failure => {
-    const w = world();
-    const cfg: any = { permission: { '*': 'allow' }, agent: { 'state-manager': { prompt: 'OLD', permission: { '*': 'allow', sams_write: 'allow' } }, 'clone-state-manager': { permission: 'allow' } } };
-    const hook = createWriteToolConfigHook({ configDir: w.config, templatesDir: failure === 'missing' ? join(w.root, 'missing') : w.templates,
-      ...(failure === 'exception' ? { resolve: () => { throw Error('injected'); } } : {}) });
-    await hook(cfg); // No exception is needed for fail-closed; host would swallow one.
-    expect(hook.failure).toBe(STATE_MANAGER_DELIVERY_FAILURE);
-    expect(cfg.agent['state-manager'].disable).toBe(true);
-    for (const t of SAMS_WRITE_TOOLS) {
-      expect(cfg.permission[t]).toBe('deny');
-      expect(cfg.agent['clone-state-manager'].permission[t]).toBe('deny');
-    }
-  });
-  test('malformed disabled YAML still refuses after the installer has already parsed and rejected it', async () => {
+  test('malformed disabled YAML is refused by the installer with a content-free code, and the deployed file is left untouched', () => {
     const w = world();
     const path = join(w.config, 'agent/state-manager.md');
     const invalid = old('disable: true\nmodel: test/custom\nmode: subagent\ndescription: CP112_PRIVATE_CANARY\n');
     writeFileSync(path, invalid);
-    expect(() => syncFile(bundle, path, true)).toThrow('state_manager_deployed_yaml_invalid');
-    const cfg: any = { agent: {} }; // Host skipped this malformed file: disabling is not present in effective config.
-    const hook = createWriteToolConfigHook({ configDir: w.config, templatesDir: w.templates });
-    const log = spyOn(console, 'error').mockImplementation(() => {});
-    try {
-      await hook(cfg);
-      expect(hook.failureCode).toBe('state_manager_deployed_yaml_invalid');
-      expect(hook.failure).toBe(STATE_MANAGER_DELIVERY_FAILURE);
-      expect(cfg.agent['state-manager'].disable).toBe(true);
-      for (const tool of SAMS_WRITE_TOOLS) expect(cfg.agent['state-manager'].permission[tool]).toBe('deny');
-      expect(log.mock.calls.flat().join(' ')).toContain('state_manager_deployed_yaml_invalid');
-      expect(log.mock.calls.flat().join(' ')).not.toContain('CP112_PRIVATE_CANARY');
-    } finally { log.mockRestore(); }
+    let refusal: unknown;
+    try { syncFile(bundle, path, true); } catch (error) { refusal = error; }
+    expect(refusal).toBeInstanceOf(Error);
+    expect((refusal as Error).message).toBe('state_manager_deployed_yaml_invalid');
+    expect(String(refusal)).not.toContain('CP112_PRIVATE_CANARY');
+    expect(readFileSync(path, 'utf8')).toBe(invalid);
   });
-  test('installer and later hook preserve BOM-file disabling even without an effective agent key', async () => {
+  test('the installer preserves BOM-file disabling even without an effective agent key', () => {
     const w = world();
     const path = join(w.config, 'agent/state-manager.md');
     writeFileSync(path, '\uFEFF' + old('model: test/custom\nvariant: low\ndisable: true\n'));
     expect(syncFile(bundle, path, true)).toBe('updated');
     expect(readFileSync(path, 'utf8')).toContain('disable: true');
     expect(syncFile(bundle, path, true)).toBe('skipped');
-    const cfg: any = { agent: {} };
-    const hook = createWriteToolConfigHook({ configDir: w.config, templatesDir: w.templates });
-    await hook(cfg);
-    expect(hook.failure).toBeNull();
-    expect(cfg.agent['state-manager']).toMatchObject({ model: 'test/custom', variant: 'low', disable: true });
-    for (const tool of SAMS_WRITE_TOOLS) {
-      expect(cfg.permission[tool]).toBe('deny');
-      expect(cfg.agent['state-manager'].permission[tool]).not.toBe('allow');
-    }
-  });
-  test('an invalid earlier-plugin permission cannot make the denial catch throw or preserve a stale privileged agent', async () => {
-    const w = world();
-    const cfg: any = { agent: { aaa: { permission: 5 }, broken: null, 'state-manager': { prompt: 'OLD', permission: { '*': 'allow' } }, 'clone-state-manager': { permission: { '*': 'allow' } } } };
-    const hook = createWriteToolConfigHook({ configDir: w.config, templatesDir: w.templates });
-    await hook(cfg);
-    expect(hook.failureCode).toBe('state_manager_permission_invalid');
-    expect(cfg.agent['state-manager'].disable).toBe(true);
-    expect(cfg.agent.broken.disable).toBe(true);
-    for (const tool of SAMS_WRITE_TOOLS) expect(cfg.agent['clone-state-manager'].permission[tool]).toBe('deny');
   });
   test.each(['', 'body without frontmatter'])('a managed file with no controls repairs: %s', text => {
     const w = world();
@@ -267,14 +222,6 @@ describe('CP-stm-112 config hook delivery and failure', () => {
     writeFileSync(path, text);
     expect(syncFile(bundle, path, true)).toBe('updated');
     expect(readFileSync(path, 'utf8')).toBe(bundle);
-  });
-  test('failure notification never blocks bootstrap, even when a client request never settles', async () => {
-    const w = world();
-    const hook = createWriteToolConfigHook({ configDir: w.config, templatesDir: join(w.root, 'absent'), onFailure: () => new Promise(() => {}) });
-    const cfg: any = {};
-    const settled = await Promise.race([hook(cfg).then(() => true), Bun.sleep(100).then(() => false)]);
-    expect(settled).toBe(true);
-    expect(cfg.agent['state-manager'].disable).toBe(true);
   });
   test('config mode is global/custom/project scoped and defaults to bundled', () => {
     const w = world();

@@ -36,8 +36,7 @@ import {
   STATUS_MULTIPLIERS,
   SESSION_ESTIMATE_DAYS_PER_SESSION,
 } from '../../src/constants.js';
-import { computeStability, computeRetrievalStrength, computeHybridDecay } from '../../src/scoring/accessibility.js';
-import { computeRawBaseScore, computePhaseBoost } from '../../src/scoring/relevance.js';
+import { computeStability, computeRetrievalStrength, computeHybridDecay, computeRawBaseScore, computePhaseBoost } from '../fixtures/cte-scoring-oracle.js';
 import { effectiveConfidence, statusMultiplier } from '../../src/utils/scoring-helpers.js';
 import type { CTEParams, EpistemicStatus } from '../../src/types.js';
 

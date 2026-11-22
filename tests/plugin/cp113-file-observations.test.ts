@@ -9,7 +9,6 @@ import { initializeProjectDatabase } from '../../src/core/migrations.js';
 import { applyConnectionPragmas } from '../../src/core/database.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS, resolveConfig } from '../../src/plugin/config.js';
 import * as observations from '../../src/plugin/search-observations.js';
@@ -21,7 +20,7 @@ import { getStatus } from '../../src/read/status.js';
 import { projectConsole } from '../../src/console/console.js';
 import { openFederation, registerProject } from '../../src/core/federation.js';
 import { applySchema } from '../../src/core/schema.js';
-import type { FileSearchOutput, SessionContext } from '../../src/types.js';
+import type { FileSearchOutput } from '../../src/types.js';
 
 const UUID = 'c1130000-0000-4000-8000-000000000001';
 const REMOTE = 'c1130000-0000-4000-8000-000000000002';
@@ -42,12 +41,9 @@ function fixture() {
   host.exec("CREATE TABLE session(id TEXT PRIMARY KEY,parent_id TEXT); INSERT INTO session VALUES('root',NULL),('child','root')");
   const ctx = { sessionID: 'child', messageID: 'message', agent: 'partner-gpt', callID: 'host-call',
     directory: 'cp113', worktree: 'cp113', abort: new AbortController().signal, metadata() {}, async ask() {} };
-  const context = { session_id: 'child' } as SessionContext;
   const native = createOpenCodeTools({ db, readDb: db, embeddingProvider: null, sessionManager: new SessionManager(),
     sessionDb: host, projectPath: 'cp113', federationDb: null, resolvedConfig: CONFIG_DEFAULTS });
-  const bridge = createMCPTools({ db, readDb: db, embeddingProvider: null, sessionDb: host,
-    sessionContext: context, resolvedConfig: CONFIG_DEFAULTS }).find(t => t.name === 'file_search')!;
-  return { db, host, ctx, native, bridge };
+  return { db, host, ctx, native };
 }
 function output(long = false): FileSearchOutput {
   return { results: [{ project_id: 'cp113', file_path: 'case.md', section_heading: 'Claim 🧭', chunk_content: long ? 'claim 🧭 '.repeat(2000) : 'claim 🧭 facts',
@@ -59,53 +55,47 @@ const payload = (db: Database) => JSON.parse(events(db).at(-1).payload_json);
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 
 describe('CP113 wrappers', () => {
-  for (const surface of ['native', 'mcp_bridge'] as const) {
-    test(`${surface}: bytes identical with recording on, off and forced to fail; hashes and identity captured once`, async () => {
-      const { db, native, bridge, ctx } = fixture();
-      const raw = output(true), search = spyOn(files, 'executeFileSearchAsync').mockResolvedValue(raw);
-      const call = async () => surface === 'native'
-        ? native.file_search.execute({ query: 'claim' } as never, ctx as never)
-        : JSON.stringify(await bridge.handler({ query: 'claim' }));
-      try {
-        const beforeA2 = { ...observations.searchObservationProcessCounters };
-        const on = await call();
-        expect(events(db)).toHaveLength(1);
-        const row = events(db)[0], p = payload(db);
-        expect(row).toMatchObject({ owner_project_uuid: UUID, executor_session_id: 'child', root_session_id: 'root', payload_version: 3 }); // CP-stm-125 F; CP-stm-132 v3 adds request.off_space
-        expect(JSON.parse(row.root_evidence_json)).toMatchObject({ status: 'root', chain: ['child', 'root'] });
-        expect(row.executor_message_id).toBe(surface === 'native' ? 'message' : null);
-        expect(row.observed_agent_id).toBe(surface === 'native' ? 'partner-gpt' : null);
-        expect(row.host_call_id).toBe(surface === 'native' ? 'host-call' : null);
-        expect(p.surface).toBe(surface);
-        expect(p.page[0]).toMatchObject({ rank: 1, source_start_utf16: 20, source_end_utf16: 40,
-          section_heading_sha256: hash(raw.results[0].section_heading!), chunk_sha256: hash(raw.results[0].chunk_content),
-          section_heading_units: raw.results[0].section_heading!.length, chunk_units: raw.results[0].chunk_content.length });
-        expect(p.produced.utf8_bytes).toBe(Buffer.byteLength(on));
-        expect(row.stored_payload_bytes).toBe(Buffer.byteLength(row.payload_json));
-        const noRecord = spyOn(observations, 'recordFileSearchObservation').mockReturnValue(false);
-        let off: string;
-        try { off = await call(); } finally { noRecord.mockRestore(); }
-        const lost = observations.fileSearchObservationProcessCounters.lost;
-        db.exec("CREATE TRIGGER fail_file_record BEFORE INSERT ON file_search_observations BEGIN SELECT RAISE(ABORT,'forced'); END");
-        const failed = await call();
-        expect(off!).toBe(on); expect(failed).toBe(on);
-        expect(events(db)).toHaveLength(1);
-        expect(observations.fileSearchObservationProcessCounters.lost).toBe(lost + 1);
-        expect(observations.searchObservationProcessCounters).toEqual(beforeA2);
-      } finally { search.mockRestore(); }
-    });
-  }
+  // The MCP scaffold's wrapper arms (surface 'mcp_bridge') were retired with src/plugin/mcp-bridge.ts, E1-B.
+  test('native: bytes identical with recording on, off and forced to fail; hashes and identity captured once', async () => {
+    const { db, native, ctx } = fixture();
+    const raw = output(true), search = spyOn(files, 'executeFileSearchAsync').mockResolvedValue(raw);
+    const call = async () => native.file_search.execute({ query: 'claim' } as never, ctx as never);
+    try {
+      const beforeA2 = { ...observations.searchObservationProcessCounters };
+      const on = await call();
+      expect(events(db)).toHaveLength(1);
+      const row = events(db)[0], p = payload(db);
+      expect(row).toMatchObject({ owner_project_uuid: UUID, executor_session_id: 'child', root_session_id: 'root', payload_version: 3 }); // CP-stm-125 F; CP-stm-132 v3 adds request.off_space
+      expect(JSON.parse(row.root_evidence_json)).toMatchObject({ status: 'root', chain: ['child', 'root'] });
+      expect(row.executor_message_id).toBe('message');
+      expect(row.observed_agent_id).toBe('partner-gpt');
+      expect(row.host_call_id).toBe('host-call');
+      expect(p.surface).toBe('native');
+      expect(p.page[0]).toMatchObject({ rank: 1, source_start_utf16: 20, source_end_utf16: 40,
+        section_heading_sha256: hash(raw.results[0].section_heading!), chunk_sha256: hash(raw.results[0].chunk_content),
+        section_heading_units: raw.results[0].section_heading!.length, chunk_units: raw.results[0].chunk_content.length });
+      expect(p.produced.utf8_bytes).toBe(Buffer.byteLength(on));
+      expect(row.stored_payload_bytes).toBe(Buffer.byteLength(row.payload_json));
+      const noRecord = spyOn(observations, 'recordFileSearchObservation').mockReturnValue(false);
+      let off: string;
+      try { off = await call(); } finally { noRecord.mockRestore(); }
+      const lost = observations.fileSearchObservationProcessCounters.lost;
+      db.exec("CREATE TRIGGER fail_file_record BEFORE INSERT ON file_search_observations BEGIN SELECT RAISE(ABORT,'forced'); END");
+      const failed = await call();
+      expect(off!).toBe(on); expect(failed).toBe(on);
+      expect(events(db)).toHaveLength(1);
+      expect(observations.fileSearchObservationProcessCounters.lost).toBe(lost + 1);
+      expect(observations.searchObservationProcessCounters).toEqual(beforeA2);
+    } finally { search.mockRestore(); }
+  });
 
-  test('native JSON error preserved; bridge rethrows the identical error object; both record error code', async () => {
-    const { db, native, bridge, ctx } = fixture();
+  test('native JSON error preserved and its error code recorded', async () => {
+    const { db, native, ctx } = fixture();
     const error = Object.assign(new Error('opaque failure'), { code: 'CP113_TEST' });
     const search = spyOn(files, 'executeFileSearchAsync').mockRejectedValue(error);
     try {
       expect(await native.file_search.execute({ query: 'bad' } as never, ctx as never)).toBe(JSON.stringify({ error: 'opaque failure' }));
-      let caught: unknown;
-      try { await bridge.handler({ query: 'bad' }); } catch (e) { caught = e; }
-      expect(caught).toBe(error);
-      expect(events(db).map(e => JSON.parse(e.payload_json).error_code)).toEqual(['CP113_TEST', 'CP113_TEST']);
+      expect(events(db).map(e => JSON.parse(e.payload_json).error_code)).toEqual(['CP113_TEST']);
       expect(events(db).every(e => JSON.parse(e.payload_json).page.length === 0)).toBe(true);
     } finally { search.mockRestore(); }
   });

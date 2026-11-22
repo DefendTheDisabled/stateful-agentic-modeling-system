@@ -4,6 +4,8 @@
 
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createTestDb, seedEntries, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';
 import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
 import { executeMaintenanceSQL, executeSamsSQL } from '../../src/read/tools.js';
@@ -1107,6 +1109,16 @@ describe('CP-070: maintenance state references and the retired physical column',
       ['state_edges'],
     );
     expect(edge.row_count).toBe(1);
+  });
+
+  test('the graph reference exclusion still has no live population or query', () => {
+    const src = join(import.meta.dir, '../../src');
+    const graphUse = /\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|FROM|JOIN)\s+["`\[]?(?:state_nodes|state_edges)\b/i;
+    // A new live graph route requires re-evaluating the physical-only exclusion.
+    expect(graphUse.test('INSERT INTO state_nodes (name) VALUES (?)')).toBe(true);
+    expect(graphUse.test('UPDATE state_edges SET is_dormant = 1')).toBe(false);
+    expect(readdirSync(src, { recursive: true }).filter(path => path.endsWith('.ts')
+      && graphUse.test(readFileSync(join(src, path), 'utf8')))).toEqual([]);
   });
 
   test('state_entries UPDATE refuses an inactive direct target while the active control succeeds', () => {

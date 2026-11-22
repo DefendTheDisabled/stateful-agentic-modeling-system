@@ -66,11 +66,6 @@ const EXCEPTIONS: { id: string; file: string; what: string; operation: string; m
     reason: "Release item L's `_dev-registry` pseudo-project block: it opens that database. Not one of D's paths.",
   },
   {
-    id: 'opencode-history', file: 'src/plugin/index.ts', what: 'new Database', marker: 'opencode-history',
-    operation: "sessionDb = track(watchStatements(new Database(candidatePath, { readonly: true }), 'opencode-v1-read'));",
-    reason: "OpenCode's own session database (v1 history), opened read-only. Not one of D's paths.",
-  },
-  {
     id: 'admission-model', file: 'src/host/v2/admission.ts', what: 'new Database', marker: null,
     operation: "const model = new Database(':memory:');",
     reason: 'An in-memory database (the schema model admission compares with); it touches no file. The file is '

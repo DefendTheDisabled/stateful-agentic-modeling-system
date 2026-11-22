@@ -33,9 +33,8 @@ import {
 } from '../session/session-test-helpers.js';
 import { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { initializeTestPlugin, invokeTestSamsPlugin } from '../fixtures/plugin-test-helpers.js';
-import type { SessionSearchParams } from '../../src/index.js';
-import { hybridSearch } from '../../src/read/search.js';
+import { initializeTestPlugin } from '../fixtures/plugin-test-helpers.js';
+import type { SessionSearchParams } from '../../src/types.js';
 import { SEARCH_RANKING_FAMILY } from '../../src/constants.js';
 import { certifyTestSessions } from '../session/session-test-helpers.js';
 
@@ -668,53 +667,14 @@ describe('createOpenCodeTools', () => {
   });
 });
 
-// ─── samsPlugin Integration Tests ───────────────────────────
+// --- v1 samsPlugin integration (retired, release E1-B) -------
 
-describe('samsPlugin', () => {
-  let tempDir: string;
-
-  afterEach(() => {
-    shutdownPlugin();
-    if (tempDir) removeTempDir(tempDir);
-  });
-
-  test('samsPlugin returns hooks with tool map', async () => {
-    tempDir = createTempDir('plugin-fn');
-    const hooks = await invokeTestSamsPlugin({
-      client: null as unknown,
-      project: null as unknown,
-      directory: tempDir,
-      worktree: tempDir,
-      serverUrl: new URL('http://localhost:3000'),
-      $: null as unknown,
-    });
-
-    expect(hooks.tool).toBeDefined();
-    const toolMap = hooks.tool as Record<string, unknown>;
-    expect(Object.keys(toolMap).length).toBe(19); // release item M adds sams_adopt; CP-stm-104 adds sams_finding; CP-stm-109 C2 adds sams_citers; CP-stm-126 adds sams_assessment; CP-stm-128 C9 adds sams_links
-    expect(toolMap.sams_write).toBeDefined();
-    expect(toolMap.sams_search).toBeDefined();
-    expect(toolMap.session_list).toBeDefined();
-    expect(toolMap.file_search).toBeDefined();
-  });
-
-  test('samsPlugin returns lifecycle hooks', async () => {
-    tempDir = createTempDir('plugin-hooks');
-    const hooks = await invokeTestSamsPlugin({
-      client: null as unknown,
-      project: null as unknown,
-      directory: tempDir,
-      worktree: tempDir,
-      serverUrl: new URL('http://localhost:3000'),
-      $: null as unknown,
-    });
-
-    expect(hooks['experimental.chat.system.transform']).toBeDefined();
-    expect(hooks['experimental.chat.messages.transform']).toBeDefined();
-    expect(hooks['event']).toBeDefined();
-    expect(hooks['tool.execute.after']).toBeDefined();
-  });
-});
+// The samsPlugin entry and the hook map it returned are gone with the v1 plugin entry. Its two arms are carried
+// elsewhere. The registered tool set (the former count of 19) is the exact name list pinned by 'T-01: sams_sql always
+// registered; no separate sams_maintenance_sql tool (CP-052 fold)' above, and its native registration is
+// tests/host/v2/p2-tools.test.ts ('P2-T1: all nineteen direct definitions ...', 'P2-T8: setup exposes only the native
+// twenty tools ...'). The v1 lifecycle hook names have no v2 counterpart: v2 registers its shaping, work, delegation and
+// event consumers through the host (tests/host/v2/p2-shaping.test.ts 'P2-T6', p3-notices-events.test.ts).
 
 // ─── Tool Execute Integration Tests ─────────────────────────
 //
@@ -1738,10 +1698,6 @@ describe('CP-stm-080 Phase 1: sams_search tool wrapper', () => {
     const plain = await search({ query: 'depositions', max_results: 5 });
     expect(plain.results.length).toBeGreaterThan(0);
     for (const row of plain.results) expect(Object.keys(row)).not.toContain('scoring_breakdown');
-  });
-  test('the package root still exports the same hybridSearch', async () => {
-    const root = await import('../../src/index.js');
-    expect(root.hybridSearch).toBe(hybridSearch);
   });
 });
 

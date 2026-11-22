@@ -5,8 +5,9 @@
  * Three groups, none needing a migrated database (written when CP-111 was numbered 21 after CP-108's 20; since the
  * ISC 12723 renumber to 19 a migrated fixture is available, but these tests still build tools over an empty in-memory
  * database or use no database at all):
- *   1. the native tool and the MCP bridge publish one description, one path-pattern text, one heading text and the
- *      DDL's categories, and a drifted copy is detected;
+ *   1. the native tool publishes the one description, path-pattern text and heading text, and the typed category list
+ *      is the DDL's (the MCP scaffold's second copy of these, and the drift check between the two, were retired with
+ *      src/plugin/mcp-bridge.ts in E1-B);
  *   2. the facts those texts claim are true of the real mechanisms they describe (SQLite GLOB, the label bound, the
  *      chunker's UTF-16 offsets and one-line-many-chunks behaviour);
  *   3. offsets and qualifiers reach the agent in whole rows and in CP-099 location rows, while legacy rows and the
@@ -18,7 +19,6 @@ import { describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { readFileSync } from 'node:fs';
 import { createOpenCodeTools } from '../../src/plugin/tools.js';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import {
@@ -34,52 +34,28 @@ import { createTestDb, cleanupDb } from '../fixtures/test-helpers.js';
 
 const read = (relative: string) => readFileSync(new URL(`../../${relative}`, import.meta.url), 'utf8');
 
-// ─── 1. One description, two surfaces ───────────────────────────────────────────────────────────────────────────
+// ─── 1. One description ──────────────────────────────────────────────────────────────────────────────────────────
 
-/** The cross-project paragraph exactly as Build N shipped it (tools.ts and mcp-bridge.ts were byte-identical); CP §8.1 retains it verbatim. */
+/** The cross-project paragraph exactly as Build N shipped it (tools.ts and the since-retired mcp-bridge.ts were byte-identical); CP §8.1 retains it verbatim. */
 const BASE_CROSS_PROJECT_TEXT = 'project_ids (or project_group when project_ids is not given) searches exactly those projects, this project only if named; cross_project alone searches every active project, this one included; cross_project: false keeps the search in this project. Every project is searched the same way and results are merged by score. Searches that ask for other projects return sources: each project searched, how, and its root directory when known (file paths are relative to it), and any that could not be searched or were searched only in part. sources records what was searched, not what exists: a searched project with no rows on the page may still hold relevant files beyond the top results.';
 
 const db = new Database(':memory:');
 const nativeTool = createOpenCodeTools({ db, readDb: db, embeddingProvider: null, sessionManager: new SessionManager(), federationDb: null,
   projectPath: 'cp111-adapters', sessionDb: null, resolvedConfig: CONFIG_DEFAULTS }).file_search!;
-const mcpTool = createMCPTools({ db, readDb: db, embeddingProvider: null }).find(tool => tool.name === 'file_search')!;
 db.close();
 
-/** What each surface publishes for the three texts and the category enum, read from the live definitions (not from source text). */
-function published(surface: 'native' | 'mcp', override?: { mcpProperties?: Record<string, { description?: string; enum?: unknown }> }) {
-  if (surface === 'native') {
-    const args = nativeTool.args as Record<string, { description?: string }>;
-    return { description: nativeTool.description, path: args.file_path_pattern!.description, heading: args.section_heading!.description };
-  }
-  const properties = (override?.mcpProperties ?? (mcpTool.inputSchema as { properties: Record<string, { description?: string }> }).properties);
-  return { description: mcpTool.description, path: properties.file_path_pattern!.description, heading: properties.section_heading!.description };
+/** What the native tool publishes for the three texts, read from the live definition (not from source text). */
+function published() {
+  const args = nativeTool.args as Record<string, { description?: string }>;
+  return { description: nativeTool.description, path: args.file_path_pattern!.description, heading: args.section_heading!.description };
 }
 
-/** The parity check: names every text on which the two surfaces differ. */
-function textsThatDiffer(a: ReturnType<typeof published>, b: ReturnType<typeof published>): string[] {
-  return (['description', 'path', 'heading'] as const).filter(key => a[key] !== b[key]);
-}
-
-describe('CP-stm-111 §8.1 — the native tool and the MCP bridge publish the same file_search texts', () => {
-  test('description, file_path_pattern and section_heading are equal on both surfaces and equal the one exported text', () => {
-    const native = published('native');
-    const mcp = published('mcp');
-    expect(textsThatDiffer(native, mcp)).toEqual([]);
+describe('CP-stm-111 §8.1 — the native file_search texts and the typed category list', () => {
+  test('the native description, file_path_pattern and section_heading equal the one exported text', () => {
+    const native = published();
     expect(native.description).toBe(FILE_SEARCH_DESCRIPTION);
     expect(native.path).toBe(FILE_SEARCH_PATH_PATTERN_DESCRIPTION);
     expect(native.heading).toBe(FILE_SEARCH_SECTION_HEADING_DESCRIPTION);
-  });
-
-  test('negative control: a schema copy that drifted on either surface is reported, one text at a time', () => {
-    const native = published('native');
-    const properties = (mcpTool.inputSchema as { properties: Record<string, { description?: string }> }).properties;
-    // The pre-CP-111 MCP wording, as someone copying the old schema would reintroduce it.
-    const legacyPath = published('mcp', { mcpProperties: { ...properties, file_path_pattern: { description: 'Glob pattern to filter by file path.' } } });
-    expect(textsThatDiffer(native, legacyPath)).toEqual(['path']);
-    const legacyHeading = published('mcp', { mcpProperties: { ...properties, section_heading: { description: 'Filter by section heading (substring match).' } } });
-    expect(textsThatDiffer(native, legacyHeading)).toEqual(['heading']);
-    expect(textsThatDiffer({ ...native, description: native.description.replace('beyond the top results.', 'beyond the top result.') }, published('mcp')))
-      .toEqual(['description']);
   });
 
   test("the description is CP §8.1's three new sentences followed by the whole cross-project paragraph, verbatim", () => {
@@ -92,17 +68,18 @@ describe('CP-stm-111 §8.1 — the native tool and the MCP bridge publish the sa
     expect(FILE_SEARCH_DESCRIPTION).not.toContain('Search project file contents');
   });
 
-  test("the parameter texts are CP §8.1's, and the old Glob wording is gone from both surfaces", () => {
+  test("the parameter texts are CP §8.1's, and the old Glob wording is gone from the native tool", () => {
     expect(FILE_SEARCH_PATH_PATTERN_DESCRIPTION).toBe('SQLite GLOB path filter (case-sensitive; * crosses /; *.md matches root and nested files).');
     expect(FILE_SEARCH_SECTION_HEADING_DESCRIPTION).toBe('Substring of the indexed heading label (rebuilt indexes: at most 512 UTF-16 units).');
-    for (const source of [read('src/plugin/tools.ts'), read('src/plugin/mcp-bridge.ts')]) {
-      expect(source).not.toContain('Glob pattern for file path filter');
-      expect(source).not.toContain('Glob pattern to filter by file path');
-      expect(source).not.toContain('Filter by section heading (substring match)');
-    }
+    const source = read('src/plugin/tools.ts');
+    expect(source).not.toContain('Glob pattern for file path filter');
+    expect(source).not.toContain('Glob pattern to filter by file path');
+    expect(source).not.toContain('Filter by section heading (substring match)');
   });
 
-  test('the MCP file_category enum is the DDL\'s five categories in order, taken from the typed list; no sams_export', () => {
+  // The native file_search publishes file_category as a plain string; this typed list (src/types.ts FILE_CATEGORIES) had one
+  // consumer, the MCP scaffold's enum, and this is its DDL parity check, kept when that scaffold was retired (E1-B).
+  test("the typed file-category list is the DDL's five categories in order; no sams_export", () => {
     const { db: schemaDb } = createTestDb(); // applySchema only: the DDL as the source defines it, no migration runner
     try {
       const ddl = schemaDb.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'project_file_manifest'").get()!.sql;
@@ -110,15 +87,12 @@ describe('CP-stm-111 §8.1 — the native tool and the MCP bridge publish the sa
       expect(checked).not.toBeNull(); // the parser found the constraint, so the comparison below is not vacuous
       const fromDdl = [...checked![1]!.matchAll(/'([^']+)'/g)].map(match => match[1]);
       expect(fromDdl).toHaveLength(5);
-      const enumeration = (mcpTool.inputSchema as { properties: { file_category: { enum: string[] } } }).properties.file_category.enum;
-      expect(enumeration).toEqual(fromDdl);
-      expect(enumeration).toEqual([...FILE_CATEGORIES]);
-      expect(enumeration).toContain('spec');
-      expect(enumeration).not.toContain('sams_export');
+      const categories = [...FILE_CATEGORIES];
+      expect(categories).toEqual(fromDdl);
+      expect(categories).toContain('spec');
+      expect(categories).not.toContain('sams_export');
       // control: Build N's list differs from the DDL, so this comparison discriminates
       expect(['project_file', 'config', 'todo_registry', 'roadmap', 'sams_export']).not.toEqual(fromDdl);
-      // the enum is a copy: mutating the published list cannot change the shared typed list
-      expect(enumeration).not.toBe(FILE_CATEGORIES as unknown);
     } finally {
       cleanupDb(schemaDb);
     }

@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { bundleDirectoryHoldsOnlyPinned, QWEN3_06B_GGUF, QWEN3_4B_GGUF, QWEN3_8B_GGUF, type ModelArtifact } from '../../src/core/model-artifacts.js';
 import { bindingDescription } from '../../src/embedding/vector-space.js';
 import { linuxGpuSharing, wslSharedFreeMiB, WSL_NVIDIA_SMI_ARGUMENTS } from '../../src/embedding/broker/llama-native.js';
-import { measureLinuxGpu } from '../../src/embedding/gpu-detection-linux.js';
+import { measureLinuxGpu } from '../../src/embedding/gpu-detection.js';
 import { facts } from '../fixtures/cp121-selection.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 

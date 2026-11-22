@@ -4,8 +4,10 @@
  * Source: state-model repository, commit 63c8a36d8, `Artifacts_Agents/evidence/cp128/stage6-texts/final/strings.json`
  * (session 5 accepted the texts, ISC 19341; `strings-check.ts` beside it rebuilds each value from proposal §3.5, session
  * 5's overlay and the existing constant). `tests/fixtures/cp128/final-strings.json` is a byte copy, held to its digest
- * below so that it cannot drift from that file unnoticed. Each string is compared as both registrations render it:
- * the native tool (plugin/tools.ts, through the JSON schema a host is shown) and the scaffold (plugin/mcp-bridge.ts).
+ * below so that it cannot drift from that file unnoticed. Each string is compared as the native tool renders it
+ * (plugin/tools.ts, through the JSON schema a host is shown). The file also names a second registration, the MCP
+ * scaffold (plugin/mcp-bridge.ts), which E1-B retired with that file: its row stays in the digest-held fixture and is
+ * checked below only as a row of the file, not as a registration.
  * Every row of the file must be matched here, so a string added to the file without a home in the code fails too.
  * Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
  */
@@ -19,7 +21,6 @@ import {
   AS_ON_SUPERSEDE_DESCRIPTION, createOpenCodeTools, LINKS_ARGS, LINKS_DESCRIPTION, SEARCH_LINKS_CLAUSE,
   SUPERSEDE_LINKS_CHANGE_DESCRIPTION, SUPERSEDE_LINKS_DESCRIPTION, UPDATE_LINKS_DESCRIPTION, WRITE_LINKS_DESCRIPTION,
 } from '../../src/plugin/tools.js';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { SessionManager } from '../../src/plugin/session.js';
 import { CONFIG_DEFAULTS } from '../../src/plugin/config.js';
 import { pendingObservationHost, pendingSessionOperations } from '../../src/host/v2/tools.js';
@@ -67,13 +68,6 @@ function nativeTools() {
     (z.toJSONSchema(z.object(tools[name].args)) as { properties: Record<string, { description?: string }> }).properties;
   return { tools, rendered };
 }
-function scaffoldTools() {
-  const db = database();
-  const tools = createMCPTools({ db, readDb: db, embeddingProvider: null });
-  const byName = (name: string) => tools.find(tool => tool.name === name)!;
-  const rendered = (name: string) => (byName(name).inputSchema as { properties: Record<string, { description?: string }> }).properties;
-  return { byName, rendered };
-}
 
 test('the fixture is the text track\'s file, unchanged', () => {
   expect(createHash('sha256').update(bytes).digest('hex')).toBe(FIXTURE_SHA256);
@@ -84,9 +78,8 @@ describe('tool texts', () => {
     WRITE_LINKS_DESCRIPTION, UPDATE_LINKS_DESCRIPTION, SUPERSEDE_LINKS_DESCRIPTION, SUPERSEDE_LINKS_CHANGE_DESCRIPTION, AS_ON_SUPERSEDE_DESCRIPTION,
   };
 
-  test('each write-tool link text: its constant, and every use as the native tool and the scaffold render it', () => {
+  test('each write-tool link text: its constant, and every use as the native tool renders it', () => {
     const native = nativeTools();
-    const scaffold = scaffoldTools();
     expect(Object.keys(FINAL.toolTexts).sort()).toEqual(Object.keys(CONSTANTS).sort());
     let uses = 0;
     for (const [name, { text, uses: places }] of Object.entries(FINAL.toolTexts)) {
@@ -94,7 +87,6 @@ describe('tool texts', () => {
       for (const place of places) {
         const [tool, argument] = place.split('.');
         expect(native.rendered(tool)[argument].description).toBe(text);
-        expect(scaffold.rendered(tool)[argument].description).toBe(text);
         uses++;
       }
     }
@@ -102,34 +94,29 @@ describe('tool texts', () => {
     expect(uses).toBe(7);
   });
 
-  test('sams_links: the description and each argument, native and scaffold (the scaffold has no paging)', () => {
+  test('sams_links: the description and each argument, as the native tool renders them', () => {
     const native = nativeTools();
-    const scaffold = scaffoldTools();
     expect(LINKS_DESCRIPTION).toBe(FINAL.samsLinks.description);
     expect(native.tools.sams_links.description).toBe(FINAL.samsLinks.description);
-    expect(scaffold.byName('sams_links').description).toBe(FINAL.samsLinks.description);
     expect(Object.keys(LINKS_ARGS).sort()).toEqual(Object.keys(FINAL.samsLinks.args).sort());
     expect(Object.keys(native.rendered('sams_links')).sort()).toEqual(Object.keys(FINAL.samsLinks.args).sort());
     for (const [argument, text] of Object.entries(FINAL.samsLinks.args)) {
       expect((LINKS_ARGS as Record<string, string>)[argument]).toBe(text);
       expect(native.rendered('sams_links')[argument].description).toBe(text);
-      if (argument === 'output_cursor') expect(scaffold.rendered('sams_links')[argument]).toBeUndefined();
-      else expect(scaffold.rendered('sams_links')[argument].description).toBe(text);
     }
     expect(READ_FROM_CONTINUE_WITH).toBe(FINAL.samsLinks.args.output_cursor);
   });
 
-  test('sams_search: session 3\'s clause, after the ID-lookup sentence and before the project sentence, once in each registration', () => {
+  test('sams_search: session 3\'s clause, after the ID-lookup sentence and before the project sentence, once in the native registration', () => {
     expect(SEARCH_LINKS_CLAUSE).toBe(FINAL.samsSearchClause.text);
     const native = nativeTools().tools.sams_search.description;
-    const scaffold = scaffoldTools().byName('sams_search').description;
+    // The file's two places are the native tool and the retired MCP scaffold; the fixture is held to its digest, so the
+    // second row stays and every row is still held to the clause, but only the first (src/plugin/tools.ts) is a registration.
     expect(FINAL.samsSearchClause.places.map(place => place.file)).toEqual(['src/plugin/tools.ts', 'src/plugin/mcp-bridge.ts']);
-    FINAL.samsSearchClause.places.forEach((place, index) => {
-      const description = index === 0 ? native : scaffold;
-      expect(place.insertAfterAnchor).toBe(` ${FINAL.samsSearchClause.text}`);
-      expect(description).toContain(`${place.anchor}${place.insertAfterAnchor} ${place.sentenceAfter}`);
-      expect(description.split(FINAL.samsSearchClause.text)).toHaveLength(2);
-    });
+    for (const place of FINAL.samsSearchClause.places) expect(place.insertAfterAnchor).toBe(` ${FINAL.samsSearchClause.text}`);
+    const [nativePlace] = FINAL.samsSearchClause.places;
+    expect(native).toContain(`${nativePlace.anchor}${nativePlace.insertAfterAnchor} ${nativePlace.sentenceAfter}`);
+    expect(native.split(FINAL.samsSearchClause.text)).toHaveLength(2);
   });
 
   test('the note on links in sams_get_state, and sams_sql\'s message for the links column', () => {

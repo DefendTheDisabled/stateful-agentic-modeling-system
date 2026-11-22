@@ -5,7 +5,6 @@ import { getState, resolveEntryIds, executeSamsSQL } from '../../src/read/tools.
 import { writeEntry, updateEntry, supersedeEntry, mergeEntries } from '../../src/write/tools.js';
 import { rateRetrieval } from '../../src/read/feedback.js';
 import { logMode3Retrievals } from '../../src/plugin/tools.js';
-import { createMCPTools } from '../../src/plugin/mcp-bridge.js';
 import { fixture, seed, body, snapshot, tools, ctx, UUID, OTHER, federationFixture, longContent } from '../fixtures/cp084.js';
 let db: Database;
 beforeEach(() => { db = fixture().db; });
@@ -98,7 +97,7 @@ for (const reverse of [false, true]) test(`[CHANGE T-A1a] ${reverse ? 'reversed'
   expect(logs.every(row => row.carrier_message_id === ctx.messageID && row.observed_revision !== null)).toBe(true);
   expect(db.query<any, []>('SELECT COUNT(*) AS n FROM transition_counts').get().n).toBe(0);
 });
-test('[CHANGE T-A1a] remote error does not suppress local bookkeeping in OpenCode and MCP', async () => {
+test('[CHANGE T-A1a] remote error does not suppress local bookkeeping in OpenCode', async () => {
   const id = seed(db, 1);const fed=federationFixture();const remote=fed.project('other',OTHER);
   try {
     const openCode=JSON.parse(await tools(db,{federationDb:fed.fed}).sams_get_state.execute({ entry_ids: ['other:999', id] }, ctx));
@@ -106,12 +105,6 @@ test('[CHANGE T-A1a] remote error does not suppress local bookkeeping in OpenCod
     expect(openCode.entries.find((row:any)=>row.error)).toMatchObject({entry_id:'other:999',error:expect.stringContaining('Entry not found')});
     expect(body(db,id).access_count).toBe(0); // CP-stm-090 A-W1: the local row is logged, not counted
     expect(db.query<any, []>("SELECT COUNT(*) AS n FROM injection_log WHERE injection_type='mode3_retrieval'").get().n).toBe(1);
-    const mcp = createMCPTools({ db, readDb: db, federationDb:fed.fed, embeddingProvider: null, sessionContext: { session_id: ctx.sessionID } as any });
-    const scaffold:any=await mcp.find(tool => tool.name === 'sams_get_state')!.handler({ entry_ids: [id, 'other:999'] });
-    expect(scaffold.entries.filter((row:any)=>row.error)).toHaveLength(1);
-    expect(scaffold.entries.find((row:any)=>row.error)).toMatchObject({entry_id:'other:999',error:expect.stringContaining('Entry not found')});
-    expect(body(db, id).access_count).toBe(0);
-    expect(db.query<any, []>("SELECT COUNT(*) AS n FROM injection_log WHERE injection_type='mode3_retrieval'").get().n).toBe(2);
   } finally {remote.db.close();fed.close();}
 });
 test('[PRESERVE T-A1a] malformed successful-looking row still aborts the full Mode3 preflight', () => {
