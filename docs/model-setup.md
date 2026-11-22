@@ -16,16 +16,17 @@ runs it with the user, or an operator runs the command line.
 **First run.** With no SAMS entry in the OpenCode config, or no `projectRoots`, SAMS is off and the tool does not
 exist. Follow [Installing](requirements-and-setup.md#installing) to add the entry and name the project roots; the command
 line's `check`, run from the clone after `bun install --frozen-lockfile`, prints that entry and writes no OpenCode
-configuration. Once the service has started in a project inside the roots, `sams_model_setup` can install a model there;
+configuration. Once SAMS is running in an admitted project (inside the roots, set up without a refusal), `sams_model_setup` can install a model there;
 apply any configuration change it names, and restart the service after the install finishes. To install before the
-first start instead, use the command line with the folders the service uses: under the acf-opencode launcher's default
-layout, `--models-root` and `--runtime-root` with the launcher home's model and broker folders. The first start can use
-that install when the model files and, for GPU selection, the measurement record are where the service looks and the
-service's settings select that option. Later changes go through the tool, whose `check` also shows the service's roots.
+first start instead, use the command line, passing whichever of `--models-root` and `--runtime-root` the shell resolves
+differently from the service (under the acf-opencode launcher's default layout, the launcher home's model and broker
+folders). The first start can use that install when the model files and any GPU measurement needed to choose a GPU model
+are where the service looks and the service's settings select that option. Later changes go through the tool, whose `check` also shows the service's roots.
 
 Files go to the shared model folder **M** (`SAMS_MODELS_ROOT`, otherwise `<XDG_CACHE_HOME or %LOCALAPPDATA%>/sams/models`).
-Several OpenCode homes can share one M. Setup writes only under `M/.sams-setup/` until a file is verified, then places
-it at its pinned path without replacing anything.
+Several OpenCode homes can share one M. Setup stages and verifies files under `M/.sams-setup/`, then places each at its
+pinned path without replacing anything; on Linux it also creates the engine's pinned relative library links. GPU
+detection records go in the broker runtime folder.
 
 ## Options and sizes
 
