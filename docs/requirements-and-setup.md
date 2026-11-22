@@ -10,7 +10,7 @@
 |---|---|
 | **Windows x64** | Supported; SAMS is developed and used on Windows 10. Needs Windows 10 / Server 2016 or newer. |
 | **Linux x64 (glibc)** | Experimental. Tested only under WSL2 with Ubuntu 24.04, not on native Linux hardware; reports are welcome. GPU embedding needs an NVIDIA card (see the next table), an NVIDIA driver R580 or newer (CUDA 13; under WSL this is the Windows driver, and no NVIDIA driver is installed inside Linux), glibc 2.38 or newer, the C++ runtime of GCC 13 or newer (`GLIBCXX_3.4.32`), the OpenMP runtime `libgomp.so.1` and OpenSSL 3. Stock WSL Ubuntu 24.04 lacks libgomp: install it with `sudo apt install libgomp1`. Ubuntu 22.04, Debian 12 and RHEL 9 are too old for the GPU path, but not for CPU embedding. If `/etc/llama.cpp/config.ini` exists, SAMS refuses the GPU model, because llama.cpp would read that file. |
-| **macOS** | Untested, not blocked. Model setup offers no embedding model there, so expect keyword search only; Apple's system SQLite may also need replacing to load the vector extension. |
+| **macOS** | Untested, not blocked. The embedding service has no macOS build and model setup offers no model there, so expect keyword search only; Apple's system SQLite may also need replacing to load the vector extension. |
 | **Linux on arm64, Alpine (musl)** | Not supported. |
 
 **Embeddings and GPUs**
