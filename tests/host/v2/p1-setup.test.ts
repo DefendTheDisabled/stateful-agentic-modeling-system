@@ -31,6 +31,8 @@ function fixture(label: string, debug = false) {
 test('P1-T1/T8/T10: async setup resolves to Cleanup; synchronous memoized shutdown; Location not canonical/cwd', async () => {
   const f = fixture('cp107-setup');
   const host = fakeHost(f.directory, f.root);
+  const toolHook = spyOn(host.tool, 'hook');
+  cleanups.push(() => { toolHook.mockRestore(); });
   let state!: SAMSPluginState;
   const cleanup = await host.mount(context => setup(context, { environment: f.environment, embeddingProvider: null, observe: (_a, s) => { state = s; } }));
   cleanups.push(cleanup);
@@ -41,6 +43,12 @@ test('P1-T1/T8/T10: async setup resolves to Cleanup; synchronous memoized shutdo
   // P7 supplies the native runner without opening the legacy v1 session handle.
   expect(state.sessionRuntimeUnavailable).toBeUndefined();
   expect(host.generationCalls).toBe(0);
+  // CP-062 V-21: pin the hooks actually registered by the shipped v2 entry,
+  // not the retired v1 hook object. Check counts as well as names.
+  expect([...host.hooks].map(([name, callbacks]) => [name, callbacks.length]).sort()).toEqual([
+    ['compaction', 2], ['context', 2], ['fork', 1], ['generate', 1], ['prompt', 1],
+  ]);
+  expect(toolHook.mock.calls.map(([name]) => name)).toEqual(['execute.after']);
   const first = host.evict(); // actual stored disposer, with no replacement setup
   expect(cleanup()).toBe(first);
   await first;

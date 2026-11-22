@@ -473,25 +473,6 @@ const FROZEN_TOOL_NAMES = [
   'sams_adopt',
 ] as const;
 
-/**
- * Every registered hook. CP-062 registers none (§10.8).
- *
- * CP-stm-078 (§6 Hooks) adds `chat.message` (the start block at admission, H10) and
- * `experimental.session.forked` (copying delivery records to a fork), under its own authority.
- * It also widened the extractor below from `'experimental.*'` to any quoted dotted key: the old
- * pattern could not see `'tool.execute.after'`, registered since before baseline 0728e601, and
- * would not have seen `'chat.message'` either.
- */
-const FROZEN_HOOK_KEYS = [
-  'tool', 'config', 'event',
-  'experimental.chat.system.transform',
-  'experimental.chat.messages.transform',
-  'chat.message',
-  'experimental.session.forked',
-  'experimental.session.compacting',
-  'tool.execute.after',
-] as const;
-
 describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
   test('MIGRATIONS is byte-identical and still exactly ten versions', () => {
     const source = readFileSync(join(SRC_ROOT, 'core', 'migrations.ts'), 'utf8');
@@ -755,13 +736,11 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
       .toBe('a535d9c0b92c6c5dab10bf33307ba7dd958be2dbd52eeebebb89dfa0b0a971c3');
   });
 
-  test('the registered hook set is frozen - none added', () => {
+  test('the retired v1 entry and hook adapter stay absent', () => {
+    // The positive hook inventory now runs through actual native setup in P1-T1/T8/T10.
+    expect(existsSync(join(SRC_ROOT, 'plugin-entry.ts'))).toBe(false);
     const code = codeOnly(readFileSync(join(SRC_ROOT, 'plugin', 'index.ts'), 'utf8'));
-    const keys = [...code.matchAll(/^\s{4}('[\w.]+'|tool|config|event|auth)\s*:/gmu)]
-      .map(m => m[1].replace(/'/gu, '')).sort();
-    // Equality against a non-empty frozen set is self-calibrating: a broken
-    // extractor yields [] and fails rather than passing vacuously.
-    expect(keys).toEqual([...FROZEN_HOOK_KEYS].sort());
+    expect(code).not.toMatch(/\b(?:samsPlugin|registerPlugin|registerHooks)\b/u);
   });
 
   test('the new CP-062 modules register no hook and append no message part', () => {
@@ -772,7 +751,7 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     ];
     for (const file of newModules) {
       const code = codeOnly(readFileSync(join(PACKAGE_ROOT, file), 'utf8'));
-      expect({ file, hook: /experimental\.chat|\.transform\s*[:=]|registerHook/u.test(code) })
+      expect({ file, hook: /experimental\.chat|\.transform\s*[:=]|registerHook|\.(?:session|tool)\.hook\s*\(/u.test(code) })
         .toEqual({ file, hook: false });
       expect({ file, part: /parts\.push|message\.parts|appendPart/u.test(code) })
         .toEqual({ file, part: false });
