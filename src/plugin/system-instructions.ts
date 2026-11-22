@@ -532,6 +532,7 @@ export class SystemInstructionHandler {
           SELECT entry_id, estimated_tokens, title
           FROM state_entries
           WHERE ${PENDING_SUMMARY_WHERE}
+            AND injection_priority != 'ARCHIVE'
           ORDER BY estimated_tokens DESC
           LIMIT 50
         `).all(...ENTRY_TYPES);

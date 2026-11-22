@@ -245,6 +245,19 @@ describe('CP-stm-079 T-B2 — pending summaries are part of the snapshot', () =>
     expect(h.getInstructions('real-primary', false, 'primary')).not.toContain('Pending compact_summary Generation');
     expect(backlogReads).toBe(count);
   });
+  test('an archived entry awaiting a summary is not listed; the same entry searchable is (release design, porter ISC 18533)', () => {
+    pending('cp079-project:1'); pending('cp079-project:2');
+    db.query("UPDATE state_entries SET injection_priority = 'ARCHIVE' WHERE entry_id = ?").run('cp079-project:2');
+    const archived = handler().getInstructions('state-manager', true, 'archived') ?? '';
+    expect(archived).toContain('| cp079-project:1 | 9000 | Pending title |');
+    expect(archived).not.toContain('cp079-project:2');
+    // Confusable control: the same row at SEARCH_AVAILABLE is listed, so only the priority decides.
+    db.query("UPDATE state_entries SET injection_priority = 'SEARCH_AVAILABLE' WHERE entry_id = ?").run('cp079-project:2');
+    expect(handler().getInstructions('state-manager', true, 'searchable')).toContain('| cp079-project:2 | 9000 | Pending title |');
+    // Only archived rows pending: no table at all.
+    db.query("UPDATE state_entries SET injection_priority = 'ARCHIVE'").run();
+    expect(handler().getInstructions('state-manager', true, 'none')).not.toContain('Pending compact_summary Generation');
+  });
   test('T-B5b: a pre-adoption snapshot keeps no table after adoption; next session gets it', () => {
     pending(); status('not_started'); const h = handler();
     const first = h.getInstructions('state-manager', true, 'pre');
