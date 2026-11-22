@@ -184,7 +184,7 @@ export function linuxGpuSetupAction(cause?: string): string {
 /** model_setup_refused (2.2.5): binds this OpenCode process until a model file changes (broker/space-refusal.ts). */
 export function modelSetupRefusedText(model: string, cause?: string): string {
   if (cause === 'binding_not_admitted' && model !== 'Qwen3-8B') return `This SAMS build has not yet enabled and admitted the ${model} binding. Meaning search in this model is unavailable until its setup and admission are complete; keyword search continues.`;
-  if (cause === 'binding_not_admitted') return 'This SAMS build has not yet admitted the Linux 8B binding. Meaning search with the 8B is unavailable on this computer until an update admits it; set embedding mode to processor to use meaning search meanwhile.';
+  if (cause === 'binding_not_admitted') return 'This SAMS build has not admitted an 8B binding for this computer. Meaning search with the 8B is unavailable on this computer until an update admits it; set embedding mode to processor to use meaning search meanwhile.';
   // CP-stm-097 B §8.2: missing or different model or engine files are this computer's setup, not a SAMS observation.
   if (cause === 'artifact') return `The ${model} embedding service refused to start: its model or engine files are missing or differ from SAMS's pinned files, or its engine folder holds another entry. Keyword search continues. ${movedProjects(model)} Run sams_model_setup with check and discuss installing this model with the user; if check reports different files at a pinned path, or another entry in the engine folder, the user decides whether to move them aside.`;
   const why = process.platform === 'linux' && cause === 'artifact' ? 'a model or runtime artifact cannot be verified'

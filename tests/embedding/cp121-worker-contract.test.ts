@@ -74,7 +74,7 @@ test('Closed setup refusal vocabulary round-trips, never GPU incidents or free-t
   // composed actor 'unadmitted').
   expect(() => requireLlamaBinding(buildLlamaComparedCore(1, 'linux'))).not.toThrow();
   expect(() => requireLlamaBinding(buildLlamaComparedCore(1, 'win32'))).not.toThrow();
-  expect(modelSetupRefusedText('Qwen3-8B', 'binding_not_admitted')).toBe('This SAMS build has not yet admitted the Linux 8B binding. Meaning search with the 8B is unavailable on this computer until an update admits it; set embedding mode to processor to use meaning search meanwhile.');
+  expect(modelSetupRefusedText('Qwen3-8B', 'binding_not_admitted')).toBe('This SAMS build has not admitted an 8B binding for this computer. Meaning search with the 8B is unavailable on this computer until an update admits it; set embedding mode to processor to use meaning search meanwhile.');
   await checkLlamaSystemConfig(join(root, 'absent'));
   writeFileSync(join(root, 'config.ini'), 'public fixture');
   for (const path of [join(root, 'config.ini'), `${root}\0uncheckable`]) {
