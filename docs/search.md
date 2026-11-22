@@ -8,14 +8,14 @@
 
 ## Ranking state entries
 
-Which ranking applies depends on the embedding model usable for the whole search. Where the projects searched share a Qwen3-Embedding model, SAMS ranks each entry by two measures:
+Which ranking applies depends on the embeddings usable for the whole search. Where the projects searched share an active Qwen3-Embedding vector space and the query can be embedded in it, SAMS ranks each entry by two measures:
 
 - **Words:** how much of the query's distinctive vocabulary (weighted by rarity) appears together in one passage of the entry, including its title, summary, subject, section and tags.
 - **Semantic:** the embedding similarity between the query and the entry's opening passage, measured against how similar the query typically is to the entries being searched.
 
-An entry is admitted when its semantic similarity passes a threshold set from measurements, it matches the query's keywords, one of its declared trigger phrases matches, or a query word appears in its summary or subject. A long entry whose best match lies further into its text can appear after the ranked rows as a separate, unranked row. Entry type, confidence and status are shown on each result but do not affect this ranking. With the CPU model, an earlier ranking applies that also weighs entry type, confidence and status.
+An entry is admitted when its semantic similarity passes a threshold set from measurements, it matches the query's keywords, one of its declared trigger phrases matches, or a query word appears in its summary or subject. A long entry whose best match lies further into its text can appear after the ranked rows as a separate, unranked row. Entry type, confidence and status are shown on each result but do not affect this ranking. Otherwise (nomic embeddings, or keywords alone) an earlier ranking applies that also weighs entry type, confidence and status.
 
-With the Qwen3 ranking, a query that is exactly one double-quoted phrase returns only the entries containing that phrase (or an ordinary ranked page if none does). With either ranking, a query that is exactly an entry ID returns that entry alone when the ID resolves to one entry in the projects searched and it matches the filters; otherwise it is an ordinary search. Results can be filtered by type, section, tags, epistemic status, confidence, date and archived status. When semantic search is unavailable, search continues on words alone and says so in the result.
+With the Qwen3 ranking, a query that is exactly one double-quoted phrase, or one change-proposal ID such as `CP-stm-097`, returns only the entries containing it (or an ordinary ranked page if none does). With either ranking, a query that is exactly an entry ID returns that entry alone when the ID resolves to one entry in the projects searched and it matches the filters; otherwise it is an ordinary search. Results can be filtered by type, section, tags, epistemic status, confidence, date and archived status. When semantic search is unavailable, search continues on words alone and says so in the result.
 
 ## Semantic search
 

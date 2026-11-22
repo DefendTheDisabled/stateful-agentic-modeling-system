@@ -81,7 +81,7 @@ In these areas a change starts as an issue whatever its size, and its pull reque
 
 **Some positions are settled.** To change one, a proposal needs evidence, not only argument:
 - mid-session surfacing of entries by similarity is off by default;
-- on a GPU machine, a GPU outage pauses semantic search rather than falling back to the CPU model;
+- a GPU outage never makes SAMS switch to the CPU model;
 - one designated agent writes state, and every other agent reads it;
 - links between entries are written deliberately, never inferred;
 - SAMS's schema and language stay general-purpose rather than specialised to one discipline.
@@ -165,7 +165,7 @@ A pull request that does any of these will be declined, however good the rest of
 - Share only the relevant excerpt, counts or error text, with project names, paths, entry content and queries removed or replaced.
 - If you cannot show the problem without private material, say what you left out rather than posting it.
 
-**Always include** the SAMS release, the acf-opencode release, and your OS and version. The SAMS release is what `git describe --tags --always --dirty` prints in the clone, or the `version` in its `package.json`.
+**Always include** the SAMS release, the acf-opencode release, and your OS and version. Give the SAMS release tag or, for another checkout, what `git describe --tags --always --dirty` prints; you can also include the `version` in its `package.json`.
 
 SAMS's own logs are in `opencode/logs/sams/` under the configuration folder (`XDG_CONFIG_HOME`, otherwise `~/.config`); under acf-opencode's launcher that is `<launcher home>/config/opencode/logs/sams/`. The embedding service's log is `embedding-operational.log`, and the log of database statements that took longer than a second is `sams-slow-statements.log` (an older one is kept as `.1`). GPU incidents are recorded in `gpu-incidents.jsonl` in the embedding service's runtime folder; `sams_status` shows its path. The slow-statement log records the start of each slow statement, which can include stored text or file paths, so share only the relevant lines, with those removed.
 

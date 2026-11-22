@@ -47,7 +47,7 @@ The `sams_links` tool follows links in either direction — what an entry rests 
 
 ## Session-start state
 
-**Every session begins with a session-start state: a selection from the whole project's entries, composed by fixed rules, not just the results of a query.** When a new session receives its first message, SAMS composes the session-start state from the database and stores it in the conversation as a message, in this order:
+**In an adopted project, a session normally begins with a session-start state: a selection from the whole project's entries, composed by fixed rules, not just the results of a query.** When a new session of an agent that receives SAMS's state gets its first message, SAMS composes the session-start state from the database and stores it in the conversation as a message, in this order:
 
 1. **Entries named in the opening message** — a user, or an agent handing work over, can name entries by ID in a session's first message to point the new session at them. For entries of this project named by ID, a line each saying whether the entry is still current (and its successor or location, where recorded) and, as space allows, a summary and its size, so the agent can fetch what it needs; a standing limit named there is shown in full when it applies to the work.
 2. **The project** — identity and purpose; current status and open workstreams.
@@ -61,7 +61,7 @@ The `sams_links` tool follows links in either direction — what an entry rests 
 
 By default the opening-message entries and the index share a fixed limit of 8,000 tokens, and the other sections an allowance of about 25,000 tokens; both are configurable. The allowance is a target, not a cap: identity, status and standing limits are never shortened, so those sections can exceed it, and the session-start state's last lines report any overage. This context is spent by design: the aim is to equip complex reasoning, not to minimize tokens.
 
-The session-start state is stored in the conversation, so resuming a session does not recompose it. SAMS composes a fresh one after the conversation is compacted (OpenCode summarizes a long conversation to free space), or after it is rewound (the user returns to an earlier message) to a point before it. The rule that some entries are never shortened applies when SAMS composes the session-start state; once it is in the conversation, a context manager such as ACF's ICM can summarize or remove it like any other content.
+The session-start state is stored in the conversation, so resuming a session does not recompose it. SAMS composes a fresh one after the conversation is compacted (OpenCode summarizes a long conversation to free space), after it is rewound (the user returns to an earlier message) to a point before it, or, on a best-effort basis, after the agent reloads its instructions; a fresh one supersedes the earlier one, which stays in the conversation. The rule that some entries are never shortened applies when SAMS composes the session-start state; once it is in the conversation, a context manager such as ACF's ICM can summarize or remove it like any other content.
 
 ## Change notices
 
