@@ -1,14 +1,14 @@
 # GPU embedding incident diagnosis (read-only)
 
 Author: Associate-GPT 2026-10-24T23:13-05:00
-Edited by: Associate-GPT ses_e5d2a9cf3ffe6GVpiWeOBPLpe4 2026-11-03T15:50:16-06:00 — CP-stm-121 audit: admission-aware selection and target-metadata refusal.
+Edited by: Partner-GPT 2026-11-22T01:24-06:00 — use the installation's own incident records and project state.
 
 SAMS keeps retrying GPU embedding while eligible work waits. Text remains saved and pending; search works by words meanwhile. Four failed service generations in one incident mean **needs attention**, not that SAMS has stopped retrying. This procedure investigates a cause; it authorizes no broker termination, configuration change, driver operation, reboot or re-embedding.
 
 ## Lead agent: report once per incident
 
-1. Read `sams_status.embedding_service`. Record the incident's start time, failure times/causes, mode, realm log path and retained-log covered interval. Search SAMS for an observation naming that incident start. If already reported, report only a changed cause or material new evidence. Other agents continue their work and disclose words-only search in their reports.
-2. Read `gpu-incidents.jsonl` and `.1` in **each** runtime realm on the computer, including a separate v2 instance under `oc-home` when present. Use the paths supplied by each realm, not a guessed production root. Missing/rotated history means **not retained**, never zero failures. Each line describes a worker failure, so several lines may belong to one failed service generation. `servedStable` requires 15 minutes since READY **and at least one successful request**; idle time alone is not service evidence.
+1. Read `sams_status.embedding_service`. Note the incident's start time, failure times and causes, mode, realm log path and the interval covered by retained logs. Look for a prior observation naming that incident start in the scope the status message indicates. If already reported, report only a changed cause or material new evidence. Other agents continue their work and disclose words-only search in their reports.
+2. Read `gpu-incidents.jsonl` and `.1` from the relevant runtime realms you can access on this computer, including separately configured instances when relevant. Use the paths reported by those instances. Missing or rotated history means **not retained**, never zero failures. Each line describes a worker failure, so several lines may belong to one failed service generation. `servedStable` requires 15 minutes since READY **and at least one successful request**; idle time alone is not service evidence.
 3. On Windows, inspect events within **two minutes before and after** each recorded `at`. Use absolute times with their actual offset; do not assume the machine's seasonal offset. A bounded read-only example, replacing the sample times with the recorded values:
 
    ```powershell
@@ -18,15 +18,14 @@ SAMS keeps retrying GPU embedding while eligible work waits. Text remains saved 
    ```
 
    Look for Display event **4101** (display driver stopped responding/recovered), the GPU vendor's driver provider, Kernel-Power **42/107** (sleep/resume), and Application/Windows Error Reporting **LiveKernelEvent 141/117**. Event payload can contain user paths or other sensitive data: do not paste raw events into persistent SAMS entries or embedding logs. Summarize the relevant event class, time and relationship only.
-4. Compare the classes and phases: out-of-memory while loading/serving suggests GPU pressure; driver timeout or custody-deadline with large work suggests a long dispatch; a failure after resume suggests a sleep transition; a crash while **retiring** can be the known orderly-exit fp16 panic rather than a failure of serving. These are hypotheses to test, not causes established by the label alone. A log with cause `none` means the classifier found no known pattern, not that the GPU was healthy. Cause `port_unavailable` (an embedding realm other than nomic, CP-stm-108) means no free loopback port in five tries: not a GPU fault; look for software holding or blocking local ports. The classifier does not retain the native error text.
-5. Tell Sean the likely cause once, its evidence and uncertainty, and what action (if any) requires him. Have state-manager record the incident observation. A recurring cause becomes its own CP with evidence, owned by the SAMS-front Principal. Repeat the retained-history review at the consolidated build's day-14/28/42 reviews.
+4. Compare the classes and phases: out-of-memory while loading or serving suggests GPU pressure; driver timeout or a worker deadline with large work suggests a long dispatch; a failure after resume suggests a sleep transition; a crash while **retiring** can be the known orderly-exit fp16 panic rather than a failure of serving. These are hypotheses to test, not causes established by the label alone. A log with cause `none` means the classifier found no known pattern, not that the GPU was healthy. Cause `port_unavailable` means no free loopback port in five tries: not a GPU fault; look for software holding or blocking local ports. The classifier does not retain the native error text.
+5. Tell the user the likely cause, the evidence and uncertainty, and which action (if any) needs their decision. Have state-manager record the observation in the current project. The observation is a local record, not a public report.
 
 ## Boundaries
 
-- Do not kill broker processes or change SAMS configuration. A reboot or driver change is Sean's/operator's decision.
+- Do not stop broker processes or change SAMS configuration to diagnose an incident. A reboot or driver change is the user's decision.
 - CPU-only is **not** a remedy for a failing GPU. Existing GPU-space entry/file/session vectors stay words-only on a CPU-only installation until an authorized re-spacing mechanism exists.
 - Linux GPU mode serves Qwen3 models through llama/CUDA (NVIDIA only), each only after its binding is admitted: in this build the 8B and the 0.6B (the 4B is not yet admitted on Linux); nomic has no Linux GPU build. Under WSL, after its model-free checks and before each model load, a start reads the whole GPU's free memory with the Windows driver's `/usr/lib/wsl/lib/nvidia-smi` and needs the model's full requirement free (its memory plus a 1,024 MiB margin), so Windows programs keep headroom. Too little is an ordinary `gpu_out_of_memory` start failure that is retried later, never a switch to the processor or a smaller model; an unreadable figure refuses (`device`). It is a point-in-time check, not a reservation, and it was tested with one NVIDIA GPU. A genuinely CPU-only computer can explicitly choose CPU in global configuration; that is installation setup, not failure fallback. macOS broker support remains unavailable; explicit in-process GPU rollback tries WebGPU only.
-- Deployment is one selector switch followed immediately by reboot, before opening any window. Old windows kept across the switch are outside this build's guarantee. After using a rollback build, run the currency audit for affected projects on roll-forward under the owning maintenance procedure.
 
 ## Linux: read-only diagnosis and setup refusals
 

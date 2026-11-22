@@ -147,12 +147,12 @@ export function listWords(items: readonly string[], conjunction = 'and'): string
 }
 const count = (n: number) => n.toLocaleString('en-US');
 
-/** The wrapper of every computer-wide condition (2.14): one report per computer, recorded where SAMS is developed.
+/** The wrapper of every computer-wide condition (2.14): check for a prior report, record in the current project.
  * `subject` names what to search for (a GPU incident adds its start time). */
 export function computerWideAction(instruction: string, subject = 'this condition on this computer'): string {
   return `Lead agent: first search SAMS across all projects (\`sams_search\` with \`cross_project: true\`) for an observation of ${subject}; `
-    + 'if one exists, it has been reported, so add only a changed cause. Otherwise '
-    + `${instruction}, and have state-manager record the observation in state-model (\`target_project: state-model\`).`;
+    + 'if one exists, it has been reported, so record only a changed cause in the current project. Otherwise '
+    + `${instruction}, and have state-manager record the observation in the current project.`;
 }
 /** §12.7: while a project keeps its nomic family (until the move off nomic is finalised), its searches use it whenever
  * the newer model cannot serve them; after finalisation they match words only. */
@@ -331,7 +331,7 @@ export function withheldText(consumer: ConsumerName, cause: WithheldCause, since
 export function checkFailedText(consumer: ConsumerName, model: string, activeModel: string, cause: string, at?: string): string {
   return `The switch of this project's ${consumer} to the ${model} model is waiting: its pre-switch check failed (${cause})`
     + `${at ? ` at ${at}` : ''}. Searches continue on the ${activeModel} model. Lead agent: have state-manager record it as an `
-    + 'observation in state-model (`target_project: state-model`), where SAMS is developed, and tell the user; the check re-runs '
+    + 'observation in the current project, and tell the user; the check re-runs '
     + "at this project's next open.";
 }
 
@@ -349,6 +349,5 @@ export function retryingRowsText(consumer: ConsumerName, model: string, n: numbe
     : `a rollback would find ${them} by words until ${one ? 'it is' : 'they are'} made`;
   return `${count(n)} ${rowNoun(consumer, n)} failed to embed in the ${model} model three or more times while its service was `
     + `serving; ${one ? 'it is' : 'each is'} retried alone with growing delays (up to a day), and ${effect}: ${ids.join(', ')}${ids.length < n ? ', …' : ''}. `
-    + `Lead agent: have state-manager record ${them} as an observation in state-model (\`target_project: state-model\`), where SAMS `
-    + `is developed; ${one ? 'it needs' : 'they need'} no other action.`;
+    + `Lead agent: have state-manager record ${them} as an observation in the current project; ${one ? 'it needs' : 'they need'} no other action.`;
 }

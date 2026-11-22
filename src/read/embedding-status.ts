@@ -351,8 +351,8 @@ export function gpuStatusSetupAction(gpu: Record<string, unknown>,
     : 'find the cause read-only: compare the failure times listed here with the Windows System log')
     + (existsSync(guide) ? `, following ${guide}` : '') + ', then tell the user the likely cause once';
   const lead = model === undefined
-    ? `Lead agent: first search SAMS for an observation of this incident (start time ${start}); if one exists, it has been `
-      + `reported, so add only a changed cause. Otherwise ${find} and have state-manager record the observation.`
+    ? `Lead agent: first search the current project's SAMS state for an observation of this incident (start time ${start}); if one exists, it has been `
+      + `reported, so record only a changed cause. Otherwise ${find} and have state-manager record the observation in the current project.`
     : computerWideAction(find, `this incident on this computer (start time ${start})`);
   const harm = listWords(['stop broker processes', 'change SAMS configuration', 'switch to CPU-only', 'set `embedding_gpu_space`',
     'disable the broker', ...(other ? ['roll a project back'] : [])], 'or');

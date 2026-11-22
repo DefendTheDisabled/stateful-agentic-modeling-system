@@ -55,7 +55,8 @@ test('computer-wide conditions are wrapped; window and project conditions are no
   const wrapped = [modelSetupRefusedText('Qwen3-8B', 'sentinel'), modelSetupRefusedText('Qwen3-8B'), insufficientGpuMemoryText('Qwen3-8B', 12_282, 10_996)];
   for (const text of wrapped) {
     expect(text).toContain(WRAPPER);
-    expect(text).toEndWith(', and have state-manager record the observation in state-model (`target_project: state-model`).');
+    expect(text).toEndWith(', and have state-manager record the observation in the current project.');
+    expect(text).not.toMatch(/target_project|state-model/);
   }
   expect(wrapped[0]).toStartWith('The Qwen3-8B embedding service refused to start: its reference check failed. Retrying will not fix it;');
   expect(wrapped[0]).toContain('Otherwise tell the user this cause (do not edit model files or SAMS configuration)');
@@ -100,22 +101,22 @@ test('GPU setup action: absolute path and 2.14 harm guard in every form; at rest
   // lead-agent instruction, with the run-time absolute path and 2.14's harm guard.
   const atRest = gpuStatusSetupAction(gpu);
   expect(atRest).toBe('GPU embedding has failed 4 times since 2026-11-01T09:00:00-05:00; last cause: device_lost. SAMS keeps retrying every '
-    + '10 minutes while work waits, and at once after a reboot; nothing is lost meanwhile. Lead agent: first search SAMS for an observation '
-    + 'of this incident (start time 2026-11-01T09:00:00-05:00); if one exists, it has been reported, so add only a changed cause. Otherwise '
+    + "10 minutes while work waits, and at once after a reboot; nothing is lost meanwhile. Lead agent: first search the current project's SAMS state for an observation "
+    + 'of this incident (start time 2026-11-01T09:00:00-05:00); if one exists, it has been reported, so record only a changed cause. Otherwise '
     + `find the cause read-only: compare the failure times listed here with the ${events}, following ${path}, then tell the user `
-    + "the likely cause once and have state-manager record the observation. A reboot or driver change is the user's to do. Other agents: "
+    + "the likely cause once and have state-manager record the observation in the current project. A reboot or driver change is the user's to do. Other agents: "
     + `continue, and note words-only search in your reports. ${guard}`);
   // The repo-relative form must not appear. Remove the absolute path first: on Linux, a checkout named `sams` makes the
   // absolute path itself contain 'sams/docs/…' (Windows paths use backslashes, so this only surfaced on Linux).
   expect(atRest.replace(path, '')).not.toContain('sams/docs/gpu-incident-diagnosis.md');
   expect(atRest).not.toContain('first search SAMS across all projects');
-  // Named (a second model in play): a computer-wide incident, so the instruction is wrapped (P5) and recorded in state-model.
+  // Named (a second model in play): computer-wide deduplication (P5), without a cross-project recording instruction.
   const alone = gpuStatusSetupAction(gpu, { model: 'nomic' });
   expect(alone).toStartWith('The nomic embedding service has failed 4 times since 2026-11-01T09:00:00-05:00; last cause: device_lost.');
   expect(alone).toContain(`${WRAPPER} for an observation of this incident on this computer (start time 2026-11-01T09:00:00-05:00); `
-    + 'if one exists, it has been reported, so add only a changed cause. Otherwise find the cause read-only: compare the failure times '
+    + 'if one exists, it has been reported, so record only a changed cause in the current project. Otherwise find the cause read-only: compare the failure times '
     + `listed here with the ${events}, following ${path}, then tell the user the likely cause once, and have state-manager `
-    + 'record the observation in state-model (`target_project: state-model`).');
+    + 'record the observation in the current project.');
   expect(alone).toEndWith(guard);
   for (const absent of ['the other embedding service', 'roll a project back']) expect(alone).not.toContain(absent);
   const paired = gpuStatusSetupAction(gpu, { model: 'Qwen3-8B', other: 'nomic' });
