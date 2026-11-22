@@ -44,7 +44,7 @@ const SHAPE_CASES: [string, string, string | null | undefined, 'cites' | 'may_ci
   ['S14', 'a live deployment.1241 holds', 'runon', 'may_cite'],
   ['S15', 'opencode-pr:1241a', null, 'none'],
   ['S16', 'src/x.ts:1241', null, 'none'],
-  ['S17', 'ses_eba1241bf6ffe', null, 'none'],
+  ['S17', 'ses_Fixturea1241bExample', null, 'none'],
   ['S18', '1241 tokens', null, 'none'],
   // Revision 1 (cross-family review): a comma without a colon after an own citation can begin a count; a long list
   // is still followed back to its prefix.

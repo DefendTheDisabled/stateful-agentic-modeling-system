@@ -6,7 +6,7 @@
  * (which keeps its low index) wrote a backup that sorted first and was deleted straight after it was made; and every
  * project writing to one backup_path shared one folder, names and rotation.
  *
- * Author: Partner-Opus 2026-11-20 (ses_e051e197dffe), SAMS release item D.
+ * Author: Partner-Opus 2026-11-20, SAMS release item D.
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

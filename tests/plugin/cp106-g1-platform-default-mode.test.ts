@@ -92,7 +92,7 @@ test('G1 option 3: the in-process rollback path follows the same platform defaul
 });
 
 /**
- * CP-stm-106 G1 M2 (cross-family review, Associate-GPT ses_e87a0c25affe, relay 2026-10-26T08-51 Appendix B,
+ * CP-stm-106 G1 M2 (cross-family review, Associate-GPT, relay 2026-10-26T08-51 Appendix B,
  * verbatim): on 1b10fda a project changing only `embedding_broker_enabled` made the resolver read the other
  * computer key and fall back to the platform default, turning a CPU-only computer into GPU mode. The control
  * (a project device key without a transport change) stayed CPU-only on both trees.

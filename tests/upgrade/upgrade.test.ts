@@ -3,7 +3,7 @@
  * to the tip through the v2 host's own setup, with its state, the tip schema and a verified pre-migration backup;
  * the refusals; and negative controls showing the checks fail when they should.
  *
- * Author: Partner-Opus 2026-11-20 (ses_e051e197dffe), SAMS release item D.
+ * Author: Partner-Opus 2026-11-20, SAMS release item D.
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

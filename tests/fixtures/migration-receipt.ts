@@ -11,8 +11,8 @@
  * `applySchema`, `stampAsWriteTarget` adds this build's stamps for a cross-project write test. It claims migrations
  * that did not run (the file-layout receipt, for one), so a database it stamps must not then have its files indexed.
  *
- * Author: Partner-Opus 2026-11-20 (ses_e051e197dffe), SAMS release item D.
- * Edited by: Partner-Opus 2026-11-20 (ses_e0390f4a9ffe) — round 5: the real sequence replaces the stand-in receipt.
+ * Author: Partner-Opus 2026-11-20, SAMS release item D.
+ * Edited by: Partner-Opus 2026-11-20 — round 5: the real sequence replaces the stand-in receipt.
  */
 import type { Database } from 'bun:sqlite';
 import { dirname, resolve } from 'node:path';

@@ -2,7 +2,7 @@
  * Release item D: restore-backup.ts checks a backup's migration stamps against this build before it touches the
  * live database, and the stamp check itself (src/core/stamp-check.ts).
  *
- * Author: Partner-Opus 2026-11-20 (ses_e051e197dffe), SAMS release item D.
+ * Author: Partner-Opus 2026-11-20, SAMS release item D.
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

@@ -7,7 +7,7 @@
  * Keep it runnable on older builds: make-fixture.ts runs this file at a release commit, against that build's code.
  * Use only APIs that exist there, and feature-test anything newer (links arrived with schema 23).
  *
- * Author: Partner-Opus 2026-11-20 (ses_e051e197dffe), SAMS release item D.
+ * Author: Partner-Opus 2026-11-20, SAMS release item D.
  */
 import type { Database } from 'bun:sqlite';
 import { writeEntry, updateEntry, supersedeEntry } from '../../src/write/tools.js';

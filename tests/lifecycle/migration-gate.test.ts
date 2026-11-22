@@ -14,8 +14,8 @@
  * - the static check that every source caller of the runner classifies first, and that the check can fail.
  * The v2 host's composition (setup), the storage boundary and the round-4 witnesses on both tips: tests/upgrade.
  *
- * Author: Partner-Opus 2026-11-20 (ses_e051e197dffe), SAMS release item D.
- * Edited by: Partner-Opus 2026-11-20 (ses_e0390f4a9ffe) — round 5: the sequence replaces round 3's receipts.
+ * Author: Partner-Opus 2026-11-20, SAMS release item D.
+ * Edited by: Partner-Opus 2026-11-20 — round 5: the sequence replaces round 3's receipts.
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

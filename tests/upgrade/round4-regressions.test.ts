@@ -58,7 +58,7 @@
  * after a .state alias is retired) and the R13-S2 wording. Each regression fails on the round-13 member (eada8869) and
  * passes on round 14, each control on both.
  *
- * Author: Partner-Opus 2026-11-20 (ses_e0390f4a9ffe), SAMS release item D round 5; round 6 2026-11-21.
+ * Author: Partner-Opus 2026-11-20, SAMS release item D round 5; round 6 2026-11-21.
  */
 import { expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

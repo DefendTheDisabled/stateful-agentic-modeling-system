@@ -2,7 +2,7 @@
  * Release item D: the pre-migration backup's own behaviour (the end-to-end upgrade checks are tests/upgrade), the
  * cross-project and operator-CLI migration paths. Restore's schema check: restore-schema-check.test.ts.
  *
- * Author: Partner-Opus 2026-11-20 (ses_e051e197dffe), SAMS release item D.
+ * Author: Partner-Opus 2026-11-20, SAMS release item D.
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

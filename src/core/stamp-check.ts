@@ -2,7 +2,7 @@
  * Whether a database's migration stamps are ones this build can open and upgrade (SAMS release item D; used by
  * scripts/restore-backup.ts before it touches a live database).
  *
- * Author: Partner-Opus 2026-11-20 (ses_e051e197dffe), SAMS release item D.
+ * Author: Partner-Opus 2026-11-20, SAMS release item D.
  */
 import type { Database } from 'bun:sqlite';
 import { getMigrationManifest } from './migrations.js';

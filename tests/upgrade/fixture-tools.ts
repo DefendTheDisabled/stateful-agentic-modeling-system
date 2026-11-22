@@ -2,7 +2,7 @@
  * Release item D: shared by make-fixture.ts (which may run at an older release commit) and upgrade.test.ts. Plain
  * SQLite reads only, so it runs on any build.
  *
- * Author: Partner-Opus 2026-11-20 (ses_e051e197dffe), SAMS release item D.
+ * Author: Partner-Opus 2026-11-20, SAMS release item D.
  */
 import type { Database } from 'bun:sqlite';
 

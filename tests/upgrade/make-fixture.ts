@@ -13,7 +13,7 @@
  * make-fixture.ts, seed.ts and fixture-tools.ts into that commit's checkout and run it there with
  * `--out <this repository's tests/upgrade/fixtures>`; seed.ts feature-tests what that build lacks.
  *
- * Author: Partner-Opus 2026-11-20 (ses_e051e197dffe), SAMS release item D.
+ * Author: Partner-Opus 2026-11-20, SAMS release item D.
  */
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
