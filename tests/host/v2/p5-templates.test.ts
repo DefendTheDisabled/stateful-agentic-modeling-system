@@ -15,6 +15,7 @@ const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 const template = () => readFileSync(join(getTemplatesDir(), 'agent/state-manager.md'), 'utf8');
 const profiles = [
+  { alias: 'gpt-6.2-sol', model: { providerID: 'openai', id: 'gpt-6.2-sol', variant: 'xhigh' } },
   { alias: 'gpt-6.1-sol', model: { providerID: 'openai', id: 'gpt-6.1-sol', variant: 'xhigh' } },
   { alias: 'opus-5-5', model: { providerID: 'anthropic', id: 'opus-5-5', variant: 'high' } },
 ];
@@ -49,7 +50,7 @@ test('P5-T1 runtime: canonical body, model ref, request and appended Ruleset pre
   expect((await host.agent.list()).data).toContainEqual(agent);
   const parsed = matter(template());
   expect(agent.system).toBe(parsed.content.trim());
-  expect(agent.model).toEqual({ providerID: 'openai', id: 'gpt-6.1-sol', variant: 'xhigh' });
+  expect(agent.model).toEqual({ providerID: 'openai', id: 'gpt-6.2-sol', variant: 'xhigh' });
   expect(migrateAgentTemplate(template()).modelProfiles).toEqual(profiles);
   expect(agent.modelProfiles).toEqual(profiles);
   expect(agent.request).toEqual({ settings: {}, headers: {}, body: {} });
@@ -104,12 +105,14 @@ test('P5-T1 profile migration uses the scalar provider normalization', () => {
   }
 });
 
-test('P5-T1 configured roster lists both bundled state-manager profiles in order', async () => {
+test('P5-T1 configured roster lists all three bundled state-manager profiles in order', async () => {
   const { host } = await registered();
   const roster = await acquireConfiguredRoster(host);
   expect(roster).toEqual({ status: 'known', agents: [{ name: 'state-manager', models: [
+    'gpt-6.2-sol: openai/gpt-6.2-sol (variant xhigh)',
     'gpt-6.1-sol: openai/gpt-6.1-sol (variant xhigh)', 'opus-5-5: anthropic/opus-5-5 (variant high)',
   ], keys: [
+    { alias: 'gpt-6.2-sol', model: 'openai/gpt-6.2-sol', variant: 'xhigh' },
     { alias: 'gpt-6.1-sol', model: 'openai/gpt-6.1-sol', variant: 'xhigh' },
     { alias: 'opus-5-5', model: 'anthropic/opus-5-5', variant: 'high' },
   ] }] });

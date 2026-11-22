@@ -207,13 +207,14 @@ test('packet c home model without a variant clears bundled profiles and inherits
   expect(agent.model).toEqual({ providerID: 'openai', id: 'gpt-6.1-sol' });
 });
 
-test('packet c permissions-only home preserves both bundled profiles and appends its rules', async () => {
+test('packet c permissions-only home preserves all three bundled profiles and appends its rules', async () => {
   const f = home('packet-c-agent-permissions-only'), permissions: PermissionRule[] = [
     { action: 'subagent', resource: '*', effect: 'deny' },
   ];
   const { h } = await start(f, f.directory, { projectRoots: [f.directory], stateManager: { permissions } });
   const agent = h.registeredAgents.get('state-manager')!;
   expect(agent.modelProfiles).toEqual([
+    { alias: 'gpt-6.2-sol', model: { providerID: 'openai', id: 'gpt-6.2-sol', variant: 'xhigh' } },
     { alias: 'gpt-6.1-sol', model: { providerID: 'openai', id: 'gpt-6.1-sol', variant: 'xhigh' } },
     { alias: 'opus-5-5', model: { providerID: 'anthropic', id: 'opus-5-5', variant: 'high' } },
   ]);
