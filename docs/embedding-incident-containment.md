@@ -1,12 +1,10 @@
 # SAMS - Embedding Incident Containment (Developer Contract)
-Author: Partner-Opus 2026-08-27T05:47-05:00
-Edited by: Associate-GPT 2026-10-24T23:13-05:00 — CP-stm-106 GPU-only recovery and narrowly scoped incident-time amendment.
 
 ---
 
 ## Purpose
 
-Developer-facing contract for the WebGPU embedding containment and visibility path (CP-062). This is a **research/design source for developers working on SAMS**, not a runtime template and not an installed prompt or skill asset. For operator procedures, see [GPU embedding incident diagnosis](gpu-incident-diagnosis.md).
+Developer-facing contract for the WebGPU embedding containment and visibility path (CP-062). This is a **research/design source for developers working on SAMS**, not a runtime template and not an installed prompt or skill asset. Identifiers such as CP-062, CP-stm-106, DD-22 or Rev 33 name SAMS's internal design records and revisions, which are not published. For operator procedures, see [GPU embedding incident diagnosis](gpu-incident-diagnosis.md).
 
 Read this before changing anything under `src/write/embedding*.ts`, `src/core/embedding-health.ts`, or `src/core/embedding-operational-log.ts`.
 
