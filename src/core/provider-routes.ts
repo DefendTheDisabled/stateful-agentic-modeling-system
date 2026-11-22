@@ -1,17 +1,12 @@
 /**
- * CP-stm-126 v0.5.1: one model, one key across the v1 -> v2 provider-route rename.
+ * CP-stm-126 v0.5.1: one model, one key across a provider rename between OpenCode v1 and v2.
  *
- * v1 served the gateway Gemini models under provider `google` (the vendored gateway plugin added them to
- * v1's `google` provider); the v2 home registers the same models, over the same gateway route, under provider
- * `google-gateway` (reviewed plugin `google-gateway`). Same model, same route, two provider IDs: without this
- * table one model's evidence would split across two agent:model keys. The director's ruling (session 5, phase-1 record
- * section 11 item 4): ported and derived rows carry the v2 served key; the original key is kept in `model_evidence`.
+ * Maps model keys recorded before a provider was renamed for OpenCode v2 to their v2 keys, so history imported from v1
+ * counts each model under one key; keys not listed pass through unchanged. Ported and derived rows carry the v2 served
+ * key, and the original key is kept in `model_evidence`.
  *
- * The table is explicit and frozen. Each pair is one that BOTH configurations confirm: the model ID appears under
- * provider `google` in the v1 configuration history (config master) and in the v2 home configuration's
- * `google-gateway` model catalogue (config branch v2). The port's timeline builder re-checks every pair against both
- * configurations, and the historical port refused to plan if a pair was not confirmed.
- * A key not in the table is left exactly as served and reported by the port. Nothing is parsed from model names.
+ * The table is explicit and frozen: each pair was confirmed in both the v1 and the v2 configuration when it was made,
+ * and nothing is parsed from model names.
  */
 
 /**
