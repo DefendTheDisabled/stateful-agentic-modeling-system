@@ -1,0 +1,48 @@
+name: Bug report
+description: SAMS does something other than what its README, docs, tool descriptions or tests say. Lead with what happened.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A possible vulnerability does not go here: see "What counts as a vulnerability in SAMS" in CONTRIBUTING.md and report it privately. Data loss or corruption from ordinary use is an ordinary bug and does belong here.
+        Reproduce on a fresh test project, inside a `projectRoots` folder of its own, never on a project you or other sessions are using. Never attach a `sams.db`, its backups, conversation exports or entries from a private project; remove project names, paths, entry content and queries from anything you quote.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+
+  - type: textarea
+    id: versions
+    attributes:
+      label: Versions and setup
+      description: "SAMS from `git describe --tags --always --dirty` in the clone (or package.json `version`); the acf-opencode release; OS and version, and `bun --version` (SAMS uses Bun 1.4.4); the model and variant state-manager ran on, if it was involved; for search, embedding or performance problems, the GPU and driver and the embedding models `sams_status` shows; any plugin options or `sams.json` settings that differ from the defaults (paths removed)."
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: The fewest steps that show it, from a fresh test project. If you can't reproduce it, how often it happened and under what conditions.
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: "The error as it appeared, and the relevant lines, screened, of SAMS's logs in `opencode/logs/sams/` under the configuration folder (`<launcher home>/config/opencode/logs/sams/` under acf-opencode's launcher): `embedding-operational.log`, and `sams-slow-statements.log`, which can hold fragments of stored text or paths. For a folder where SAMS stayed off, the `SAMS is off in ...` line from OpenCode's service log. For database errors, which SAMS releases have opened the project and, if you can, `PRAGMA quick_check` on a copy."
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: checked
+    attributes:
+      label: What you checked
+      description: Anything you tried that narrows the cause, such as whether it still happens with SAMS turned off (for a problem that might be acf-opencode's).
+    validations:
+      required: false

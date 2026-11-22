@@ -1,0 +1,43 @@
+name: Behaviour report
+description: An agent acted wrongly because of SAMS's text - state-manager's instructions, a skill, a tool description, the session start, a notice or a tool result.
+body:
+  - type: textarea
+    id: given
+    attributes:
+      label: What the agent was given
+      description: Its role (a director, state-manager or another agent); the SAMS release and acf-opencode release; the model and variant it ran on; the SAMS text or tool result it acted on, and any entries that shaped its action, described rather than pasted when they are private.
+    validations:
+      required: true
+
+  - type: textarea
+    id: did
+    attributes:
+      label: What it did, and what the text says or implies it should have done
+      description: Quote the SAMS text involved (it is in `src/prompts/`, `src/templates/` or the tool descriptions in `src/plugin/tools.ts`).
+    validations:
+      required: true
+
+  - type: textarea
+    id: rate
+    attributes:
+      label: How often
+      description: The runs and models you tried, and each outcome.
+    validations:
+      required: true
+
+  - type: textarea
+    id: excerpt
+    attributes:
+      label: Excerpt of one failure
+      description: Screened; no entry content, paths, session IDs or other people's messages.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Short proposal (optional)
+      description: The text change you suggest, current and proposed lines.
+    validations:
+      required: false

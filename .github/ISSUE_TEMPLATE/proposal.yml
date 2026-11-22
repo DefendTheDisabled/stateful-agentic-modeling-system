@@ -1,0 +1,30 @@
+name: Proposal
+description: A change to what SAMS does, a tool or setting, or a design-first area (stored data and migrations, backup and restore, the embedding broker, search and the session start, model-visible text). A paragraph each is enough until a maintainer answers.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        CONTRIBUTING.md lists SAMS's design-first areas, the positions that are settled and what a pull request must never do. In a design-first area a change starts here whatever its size; open the pull request only after this issue is labelled `wanted`, or `design agreed` where a design was asked for. A proposal that revisits a settled position needs evidence, not only argument.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and evidence
+      description: The failure you observed or the case SAMS doesn't serve, with a screened excerpt or a reproduction from a fresh test project.
+    validations:
+      required: true
+
+  - type: textarea
+    id: direction
+    attributes:
+      label: Proposed direction
+    validations:
+      required: true
+
+  - type: textarea
+    id: reach
+    attributes:
+      label: Reach
+      description: The design-first areas it touches, as far as you know. For stored data, which tables hold unique data and which hold data that can be rebuilt. For search or the session start, the claim you would test, stated before you measure. For model-visible text, the exact current and proposed lines. Its cost when nothing fails, if it runs in every session or turn. "Unknown" is a fine answer.
+    validations:
+      required: true
