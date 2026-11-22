@@ -1,5 +1,4 @@
 # Running the SAMS tests
-Author: Partner-Opus 2026-11-20T16:44-06:00
 
 You need Git, Bun and a clone with its full history (not `--depth`): a few tests read an earlier version of SAMS's own source from Git. The suite is qualified on Windows with Bun 1.4.4 and 1.4.2.
 
@@ -37,7 +36,7 @@ A skip is never a pass. The variables below are passed through the supervisor; e
 
 | Variable or tool | What it is | Used by |
 |---|---|---|
-| `SAMS_TEST_PRIVATE_PARENT` | The SAMS authors' private parent repository (the specification and the staging copy of the shipped prompts and skills). Not public. When unset, the folder containing this repository is used if it is that repository. | Parity and documentation checks in `tests/static/` and a few in `tests/integration/` |
+| `SAMS_TEST_PRIVATE_PARENT` | The SAMS authors' private parent repository (the specification, the staging copy of the shipped prompts and skills, and a few private test records). Not public. When unset, the folder containing this repository is used if it is that repository. | Parity and documentation checks in `tests/static/`, the CP-061 traceability-record checks, and a few in `tests/integration/` |
 | `SAMS_TEST_OPENCODE_CORE` | An OpenCode checkout with its dependencies installed (it contains `packages/core`). Some tests also require a particular commit and say so when it differs. | Real-Core tests in `tests/host/v2/` |
 | `SAMS_TEST_SAMS_CONTROL` | A clean checkout of an earlier SAMS build (commit `47085def`, from this repository's history) with its dependencies installed, used as an oracle. | Comparisons in three `tests/host/v2/` files; the rest of those tests run without it |
 | `SAMS_TEST_DTD_SERVICE_CONFIG` | The SAMS authors' own OpenCode service configuration file (`service.jsonc`), read only. Not public. Set to a missing file, the checks fail. | Two daily-configuration checks in `tests/host/v2/release-m.test.ts` |

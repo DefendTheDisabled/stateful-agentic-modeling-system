@@ -82,7 +82,8 @@ test('CP-stm-083 static: full native state/file descriptions and input surfaces 
   // after it; nothing else changed. Previous pin 8604a8e3..
   // CP-stm-128 b2 re-pin (audit of 4db8dc80, ruling of 17:32 and 18:34): LINKS_PART_HEADER, sams_links' part-header
   // words, added before READ_HOW_MESSAGES; nothing else changed. Previous pin 874435f6..
-  expect(hash(text('plugin/read-output-text.ts'))).toBe('d7436203c11b816e73164c6500053f58efac0578d9a3e807ab0e0588c41adb67');
+  // Release item F: the file header's Author line drops a session ID; no model-visible string changed. Previous pin d7436203..
+  expect(hash(text('plugin/read-output-text.ts'))).toBe('8422ea69761067fa7bfce1ba26b912dd2c4c13bae21d97fc40b9926d061f158f');
   for (const setting of ['idLookup', 'kFts', 'kVector', 'kImportance', 'importanceCredit', 'candidateSource', 'typeBoost', 'minListDepth', 'asOf', 'expectedEntryIds', 'SearchTuning', 'forceCoverageUncached', 'family:']) {
     for (const surface of [input, native, nativeFile, text('plugin/config.ts')]) expect(surface.includes(setting)).toBe(false);
   }

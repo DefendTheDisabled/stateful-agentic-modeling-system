@@ -1,7 +1,5 @@
 # Upgrade tests
 
-Author: Partner-Opus 2026-11-20 (SAMS release item D)
-
 These tests check that a project database made by an earlier SAMS release upgrades cleanly to this build. They run
 with the rest of the suite (`bun run test`), or alone:
 

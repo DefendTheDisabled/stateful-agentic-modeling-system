@@ -535,8 +535,10 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // CP-stm-107 M1: only the import of SESSION_INDEX_DIRECTORIES_DDL changes. Migration code
     // and SQL are unchanged; the schema arm below pins the relocated literal to its original bytes.
     // Previous pin 28e4697e..
+    // Release item F: comment-only privacy edit (one internal entry-ID citation removed); code unchanged.
+    // Previous pin 38eccab3..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('38eccab33cbccee10200ccc98a82709e8454442846485ac06a4d882fe606be73');
+      .toBe('7c674457464f184cf692c2be39bc39c7a1bf32512a1fb334e0c05cf1f8fa2439');
     // NOTE ON WHAT THIS REGEX CAN AND CANNOT SEE — recorded because the arm's title is now
     // narrower than it sounds. `/version:\s*(\d+)/` matches NUMERIC LITERALS only. Both
     // CP-068 and CP-063 declare their slots as named constants (`version:
@@ -631,8 +633,10 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // CP-stm-107 M1 moves one existing catalog DDL literal to session-directory.ts, so the reader
     // need not load the schema initializer. Compare the moved literal to the original runtime
     // bytes at 6ca903df as well as pinning the new schema.ts. Previous schema pin 722603f0..
+    // Release item F: comment-only privacy edits (internal entry-ID citations removed); no DDL change.
+    // Previous pin a9713ace..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('a9713ace86ca1e97547fb1dce9dec78d64d53af1de937ad1716d6c7f43d610a9');
+      .toBe('5cbd4abd812e3130517390a6849017f0ff568b18885c0678409497f6ec4bffdb');
     expect(createHash('sha256').update(SESSION_INDEX_DIRECTORIES_DDL, 'utf8').digest('hex'))
       .toBe('5836a0e8eadc79847dfafabbbb828913202d19f201fda14aa38d7da2c75cc4e9');
   });

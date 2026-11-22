@@ -1,7 +1,4 @@
 # Known test failures
-Author: Partner-Opus 2026-11-20T19:40-06:00
-Edited by: Partner-GPT 2026-11-21T16:05-06:00 - retain remaining known failures after moving private packet checks and retiring the prebuild CLI.
-Edited by: Partner-Opus 2026-11-22T02:54-06:00 - release item A's two setup-test findings fixed (proxy refusal on Bun 1.4.4; isolated T-BOOT child); entries and the before-publication bullet removed.
 
 This lists every test that fails, or may fail, on a clean clone of this repository for a reason we know, with the cause. Compare a run's failures with it: a failure listed here, on a Bun it names, is expected; any other failure is new, so please report it (tests/README.md, *Known failures*).
 
