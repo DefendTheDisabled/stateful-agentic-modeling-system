@@ -17,10 +17,10 @@ export type L1Kind = 'stale' | 'unfindable';
 
 /**
  * The ownership cue (§3.4): words that make a citation name an owner or governing source, and a cited ID followed by
- * the verb "own" ("opencode-pr:1849 and opencode-pr:1854 own …"; G-ORACLE). Admits and orders; never closes.
+ * the verb "own" ("p:1849 and p:1854 own …"; G-ORACLE). Admits and orders; never closes.
  *
  * `remain`/`remains` (CP-104 day-14 §6, line-359 admission decision): the day-14 recall miss "… action grants remain
- * (opencode-pr:2109, …)" is a current-authority pointer with no other cue. Of 95 window redirect sentences the word
+ * (p:2109, …)" is a current-authority pointer with no other cue. Of 95 window redirect sentences the word
  * newly admits, 12–14 are history ("remains dated evidence in …"); those are closed by diagnosis, as the cue never closes.
  */
 export const OWNERSHIP_CUE = /\b(?:owns|owned|owner|belongs? to|see|per|governs?|remains?)\b|\d\s+own\b/i;

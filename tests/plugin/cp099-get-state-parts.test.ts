@@ -1,6 +1,6 @@
 /**
  * CP-stm-099 Part B (§5; gates G-B2–G-B6): sams_get_state delivers every result, in byte parts when large.
- * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24T00:24-05:00
+ * Author: Partner-Opus 2026-10-24T00:24-05:00
  *
  * Through the real native tool: one entry per line; a result over the budget arrives in parts whose first line names
  * the overlapping entries (status, validity, replacement; never version) and the exact next call; following

@@ -1,7 +1,7 @@
 /**
  * CP-stm-087: B2c word coverage for one request, computed either from the same-database posting store
  * (indexed hybrid) or by exact tokenization (uncached). Both produce the frozen e1060cb values.
- * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T17:15-05:00
+ * Author: Partner-Opus 2026-10-16T17:15-05:00
  *
  * Frozen definition (e1060cb search.ts experimentalSearch + search-experiment.ts): for query terms
  * T = queryTerms(query) in order, DF population P = current active-type rows (invalid_at IS NULL) before

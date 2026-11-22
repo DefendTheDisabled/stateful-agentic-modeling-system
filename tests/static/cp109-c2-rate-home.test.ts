@@ -2,7 +2,7 @@
  * CP-stm-109 C2 (rate home): what a rating does has one home, the `sams_rate_retrieval` description, instead of
  * `/sams-schema` Rating Effects, so ordinary writes need not load the skill to read carried listings; and the
  * search_ref convention that report 75's contribution labels depend on (session 3, ISC 12457) keeps both its homes.
- * Author: Partner-Opus (ses_e804b74a4ffej5J9MkIU2jhlyn) 2026-10-27
+ * Author: Partner-Opus 2026-10-27
  */
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';

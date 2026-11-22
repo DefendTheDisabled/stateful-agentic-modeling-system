@@ -2,7 +2,7 @@
  * CP-stm-109 text candidate C5: the subject decision's wording at its three homes.
  *
  * The decision is whether an agent that found the old entry useful would find the successor useful for the same
- * question and work (Sean's subject-usefulness semantics, state-model:1337), not how much of the old entry the successor keeps.
+ * question and work (the user's subject-usefulness semantics), not how much of the old entry the successor keeps.
  * These pins keep the three homes on one test, keep frequency words that pre-form the answer out, and make the
  * closure disposition a deliberate, visible choice: flipping it means changing the pins below.
  */

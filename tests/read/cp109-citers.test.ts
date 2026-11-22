@@ -1,6 +1,6 @@
 /**
  * CP-stm-109 C2: `sams_citers` — shape rules, lookup, exclusions, output and registration.
- * Author: Partner-Opus (ses_e804b74a4ffej5J9MkIU2jhlyn) 2026-10-27
+ * Author: Partner-Opus 2026-10-27
  *
  * The S, P and X cases mirror the calibration registered before the tool first ran (S19-S20: revision 1)
  * (state-model Artifacts_Agents/evidence/cp109/c2/calibration/cases.json, synthetic section); the real-data cases

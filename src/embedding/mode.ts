@@ -22,7 +22,7 @@ export const PROJECT_CPU_MODE_ANOMALY = "This project's configuration sets CPU-o
 
 /**
  * Nomic GPU capability stays Windows-only. The engine has a separate static platform fact below.
- * Neither is hardware detection or a failure-driven mode switch (state-model:1558).
+ * Neither is hardware detection or a failure-driven mode switch.
  * GPU_EMBEDDING_PLATFORMS/buildHasGpuEmbedding remain compatibility names for the nomic capability.
  */
 export const GPU_EMBEDDING_PLATFORMS: readonly string[] = Object.freeze(['win32']);

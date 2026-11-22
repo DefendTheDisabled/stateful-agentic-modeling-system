@@ -1,7 +1,7 @@
 /**
  * CP-stm-114 I1 (redesign 1, F1; test build only, like the corpus cache whose trust it borrows): a per-connection memo of the
  * state_entries facts the search page phase reads again on every call. A computation-only revision: every page, lane and
- * rendered output equals the unmemoised path's (PAGE_MEMO.mode 'off'). Author: Assistant-Sonnet (ses_e6e2c20c5ffeMeGlRcnYSUXIHM) 2026-10-31T07:24-05:00
+ * rendered output equals the unmemoised path's (PAGE_MEMO.mode 'off'). Author: Assistant-Sonnet 2026-10-31T07:24-05:00
  * Edited by: Partner-GPT 2026-11-01T20:11-06:00 - audit F3: describe the shared B2c/OWL memo eligibility (comments only)
  *
  * Why: the page phase of an include_archived OWL call walks the supersession chain of each archived page row (two reads per hop,

@@ -2,7 +2,7 @@
  * CP-stm-096 §8 T27 (G-COMPOSE, composed tree only: CP-096 + CP-090 U2-C revision 1 + CP-095): an edited supersede
  * with different_subject omitted, false and true records U2-C's metadata and subject_continues and carries CP-096's
  * receipt; a stale-version refusal leaves no successor, metadata, lineage or continuity effect.
- * Author: Partner-Opus (ses_ea4f2702bffeA9mLKPz6r5Gh3r) 2026-10-20T16:35-05:00
+ * Author: Partner-Opus 2026-10-20T16:35-05:00
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

@@ -13,7 +13,7 @@
  * row id), and the nudge pass skips the files step and the currency job. A whole-table nomic read is one of
  * embeddingDrainWork's counts, the watcher's or the pending-only drain's claim over every pending row, or the job's
  * legacy-cohort query; the by-id claim (json_each) is the confusable negative. Non-nudge triggers keep both steps.
- * Author: Associate-Opus (CP-108 C8 F1, ses_e64abff4affehyTp0fbEKswo0F) 2026-11-02 */
+ * Author: Associate-Opus (CP-108 C8 F1) 2026-11-02 */
 import { describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { loadExtensions } from '../../src/core/database.js';

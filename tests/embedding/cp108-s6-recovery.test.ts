@@ -1,4 +1,4 @@
-/** CP-stm-108 S6 (a): Sean's game scenario on the 8B realm, through the real elector and providerForSpace.
+/** CP-stm-108 S6 (a): the user's game scenario on the 8B realm, through the real elector and providerForSpace.
  * The 8B was idle-retired; a game holds GPU memory; each admitted search's attempt fails as CP-106's
  * out-of-memory incident (gpu_context_lost marker). No timer, no probe, no operator act: once CP-106's
  * deadline is due, the next search is admitted and starts the attempt — before AND after "needs attention".

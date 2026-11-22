@@ -6,7 +6,7 @@
  * CP-stm-102 §7.4: the one warranted second reader is the `carried_unrenewed` curation class inside
  * getMaintenanceCandidates (it returns an empty class without reading when carry is off). Nothing else may read the
  * switch, and the carried life (CARRIED_RATING_LIFE_ACTIVE_DAYS) is a compiled constant with the same privacy.
- * Author: Partner-Opus 2026-10-19 (ses_eae5758c2ffe5Tn7J1JtWB2Wh9)
+ * Author: Partner-Opus 2026-10-19
  * Edited by: Assistant-Sonnet 2026-10-25T02:03-05:00 - CP-stm-102: admit the carried_unrenewed reader; pin the life constant's privacy
  */
 import { describe, expect, test } from 'bun:test';

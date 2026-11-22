@@ -2,7 +2,7 @@
  * CP-stm-128 A2: validation of both write paths. Each refusal row of §3.1 refuses in its §3.5 item 14 text (with the
  * `checked` text as amended on Nov 16), naming the argument and the item counted from 1, and leaves the database
  * byte-identical. Address resolution: held links first, then this project's forms, then the registry.
- * Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * Author: Partner-Opus 2026-11-16.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

@@ -2,7 +2,7 @@
  * CP-stm-128 audit S1 and dispositions item 5 (2026-11-16): what an update does to the full-text index, and the work a
  * write involving no links does not do. The statements a write sends are recorded through a proxy of its connection,
  * so the test sees FTS work that leaves equal index values behind (comparing index values alone would pass a write that
- * still drops the trigger and rewrites the postings). Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * still drops the trigger and rewrites the postings). Author: Partner-Opus 2026-11-16.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

@@ -249,7 +249,7 @@ describe('session_list', () => {
     expect(ids).toContain(SESSION_IDS.S4);
   });
 
-  // Bounds are converted to the stored SQLite UTC form before comparison (state-model:890);
+  // Bounds are converted to the stored SQLite UTC form before comparison;
   // a value without an offset is UTC.
   test('ISO T, Z and offset forms of from_date select the same sessions as the date alone', () => {
     const expected = sessionList(sessionDb, { from_date: '2026-01-16' }).map(r => r.session_id).sort();

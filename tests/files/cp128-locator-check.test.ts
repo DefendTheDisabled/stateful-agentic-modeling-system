@@ -1,7 +1,7 @@
 /**
  * CP-stm-128 A5, the locator check on its own (C6 file side, §3.2 and §3.7): each step's outcome through the facade,
  * the calls each step makes, the fold, the limits and their precedence, and the same checks on the real filesystem.
- * Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * Author: Partner-Opus 2026-11-16.
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';

@@ -2,7 +2,7 @@
  * CP-stm-099 Parts C and D through the real native tools: `session_read` in byte parts (G-C1-G-C3) and
  * `session_search` pages with matched excerpts, paging and the object shape (G-D1 (i), G-D2). (The MCP scaffold's
  * session_search arm was retired with src/plugin/mcp-bridge.ts, E1-B.)
- * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24T00:56-05:00
+ * Author: Partner-Opus 2026-10-24T00:56-05:00
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

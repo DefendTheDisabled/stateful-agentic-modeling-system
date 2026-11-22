@@ -3,7 +3,7 @@
  * to-dos unchanged for 30 days or more, and standing limits missing CP-stm-118's reach tag or scoped without triggers —
  * when a state-manager session's instructions are composed (C2), and in `sams_status` `curation.maintenance` (C3).
  * Read-only; no schema, record or claim. State-manager decides what to do with each item (state-manager.md, Maintenance).
- * Author: Partner-Opus 2026-11-01T20:05-06:00 (ses_e6606cc3bffe4R24XdBP5nMGjR)
+ * Author: Partner-Opus 2026-11-01T20:05-06:00
  */
 import type { Database } from 'bun:sqlite';
 import type { MaintenanceCurationReport, MaintenanceKindReport } from '../types.js';

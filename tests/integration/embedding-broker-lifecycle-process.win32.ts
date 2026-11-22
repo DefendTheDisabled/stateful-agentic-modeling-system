@@ -1028,8 +1028,8 @@ describe('CP-063 §4.8 step 5 — the eager worker start', () => {
     await cpu.exit;
 
     /* ---- webgpu under the SAME posture: stays webgpu (CP-stm-106) ----------- */
-    // CP-stm-106 G1 (§2.2, §2.8 "Removes: CPU fallback by mechanism", Sean's GPU-only decision
-    // state-model:1558): a historical `blocked` posture no longer changes the requested device
+    // CP-stm-106 G1 (§2.2, §2.8 "Removes: CPU fallback by mechanism", the GPU-only decision):
+    // a historical `blocked` posture no longer changes the requested device
     // class. The supervisor launches the webgpu binding and reports no fallback. This fixture's
     // echo worker can only report the CPU profile, so the host refuses it as a cross-class binding
     // and the GPU service failure (the recovery path) is recorded instead of a CPU serve. Before

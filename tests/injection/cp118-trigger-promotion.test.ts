@@ -1,7 +1,7 @@
 /**
  * CP-stm-118 §2.2: a scoped limit also renders in full when one of its triggers occurs in the opening message, by the
  * same case-insensitive matcher search uses (hasTriggerMatch, shared, not duplicated). No model is involved.
- * Author: Partner-Opus 2026-10-31T19:25-05:00 (ses_e6bb62b75ffebjL8IyYoQMySAr)
+ * Author: Partner-Opus 2026-10-31T19:25-05:00
  */
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

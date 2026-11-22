@@ -345,7 +345,7 @@ export const VEC0_MAX_K = 4096;
  * Search-only gate, on the true-cosine scale (unit vectors; vec0's default L2).
  * nomic-embed-text-v1.5, query embedded as written. 0.57 is CP-stm-080 C2's
  * separating value on the original calibration controls. The pooled rule gave
- * 0.63, which fails criterion 2 by rejecting system-management:36 (0.6063).
+ * 0.63, which fails criterion 2 by rejecting one calibration control (0.6063).
  * Kept recall-first per DD19 (CP v0.6 §5.3); threshold redesign is CP-stm-081.
  * Evidence: Artifacts_Agents/evidence/cp080/CP-stm-080-calibration-evidence.md §4;
  * Artifacts_Agents/evidence/cp080/recalibration/CP-stm-080-recalibration-evidence.md
@@ -635,7 +635,7 @@ export const LAPLACE_SMOOTHING_SCALE = 0.95;
 
 /** The marginal_utility rating zone's lower bound (§5.1); below it a rating reports 'low_utility'.
  * CP-stm-090: no state_entries metric reads or writes it; the negative-feedback threshold and
- * dampening constants were removed with the negative category (state-model:1337). */
+ * dampening constants were removed with the negative category. */
 export const UTILITY_THRESHOLD = 0.1;
 
 // ─── Epistemic Status Multipliers (§6.2) ─────────────────────

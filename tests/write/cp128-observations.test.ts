@@ -3,7 +3,7 @@
  * byte-bound rows with observations: entry outcomes and `after_check` kinds against readSnapshotData's event rule, the
  * dates note, file outcomes against the project folder (the target's on a `target_project` write), the limits and their
  * precedence, `changed_again`, faults that never fail a stored write, and D18 (a write checks only the links it gave).
- * Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * Author: Partner-Opus 2026-11-16.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

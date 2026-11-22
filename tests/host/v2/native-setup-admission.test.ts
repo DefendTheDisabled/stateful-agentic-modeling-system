@@ -3,7 +3,7 @@
  * the order it exists for. Real v2 setup, then its cleanup, then a legacy open of another project's database, on a
  * synthetic world and against the real admission predicate (nothing below stands in for it).
  *
- * Author: Assistant-Sonnet 2026-11-22T01:37-06:00 (ses_dfde35c9bffeg48Hit2qu0H5oq), for Partner-GPT's E1-C lane.
+ * Author: Assistant-Sonnet 2026-11-22T01:37-06:00, for Partner-GPT's E1-C lane.
  */
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

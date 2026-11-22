@@ -6,7 +6,7 @@ import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 test('delivery environment is explicit and owned; a wrong live-root string refuses before SAMS composition', async () => {
   const root = createIsolatedTestDir('cp122-delivery-guard-'), environment = createDeliveryEnvironment(root);
   expect(() => createDeliveryEnvironment(root)).toThrow();
-  await expect(runDelivery({ tree: root, environment: { ...environment, XDG_STATE_HOME: 'C:/ai-work/DTD/test-home/state' },
+  await expect(runDelivery({ tree: root, environment: { ...environment, XDG_STATE_HOME: 'C:/live-opencode-home/state' },
     modelsRoot: root, spaceLabel: 'unknown', textsJson: join(root, 'never-read.json'), output: join(root, 'out') })).rejects.toThrow('ENVIRONMENT');
 });
 for (const mode of ['good', 'sentinel', 'memory']) test.skipIf(process.platform !== 'win32')(`delivery driver against recording fake Vulkan server: ${mode}`, async () => {

@@ -10,7 +10,7 @@
  * Timeline: the call time is T = 2026-10-14T12:00Z (fake clock) with one session start (10:00) on each of the 71 UTC days up
  * to T's day, so a rating dated k calendar days before T's day has exactly k subsequent active days.
  * Equal-time ties follow the rated-useful list: foundational first, then newest creation and highest numeric row ID.
- * Author: Assistant-Sonnet 2026-10-25T02:03-05:00 (ses_e8e2e0d17ffeKf0EwUnzma3o7r), for the CP-stm-102 implementer
+ * Author: Assistant-Sonnet 2026-10-25T02:03-05:00, for the CP-stm-102 implementer
  */
 import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

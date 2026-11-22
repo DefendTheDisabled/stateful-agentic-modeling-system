@@ -126,8 +126,8 @@ export function readStartIndexEvidence(
       meaningSkipped = { reason: 'checking', scope: 'entries' };
     }
   }
-  // CP-stm-100 C-B5 (state-model:1517): the lane's name-only form, matched case-insensitively; the address is built
-  // from the configured name, so `State-model:42` and `state-model:42` count as the same citation.
+  // CP-stm-100 C-B5: the lane's name-only form, matched case-insensitively; the address is built
+  // from the configured name, so `Notes:42` and `notes:42` count as the same citation.
   const pattern = ownCitationPattern(project);
   const byOwner = owners.map(owner => new Set([...owner.content.matchAll(pattern)].map(match => `${project}:${match[1]}`)));
   const addresses = [...new Set(byOwner.flatMap(ids => [...ids]))];

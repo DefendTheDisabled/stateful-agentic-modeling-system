@@ -62,7 +62,7 @@ export function entryLinksPredecessorConflict(db: Database): string | null {
     : `CP128_PREDECESSOR_MISSING_OR_FOREIGN: requires ${SERVED_MODEL_MIGRATION_VERSION} '${SERVED_MODEL_MIGRATION_NAME}' before ${ENTRY_LINKS_MIGRATION_VERSION} '${ENTRY_LINKS_MIGRATION_NAME}'; use the composed owning build or a compatible backup; do not edit migration stamps`;
 }
 
-/** Slot 23 is bound to its name before any migration runs and again under the migration lock (state-model:1460). */
+/** Slot 23 is bound to its name before any migration runs and again under the migration lock. */
 export function entryLinksSlotConflict(db: Database): string | null {
   if (!one(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'")) return null;
   const own = one(db, 'SELECT name FROM schema_migrations WHERE version=?', ENTRY_LINKS_MIGRATION_VERSION);

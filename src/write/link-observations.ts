@@ -2,7 +2,7 @@
  * CP-stm-128 C6 (§3.2 Observations, §3.3 Caps, §3.7 Limits): what SAMS sees at the targets of the links a write gave,
  * added to the write result by the tool handlers after the write function returns (only they hold the project folder).
  * An observation reports what was seen at the time of the call; it never says that a link was reviewed, or that words
- * support an entry. Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * support an entry. Author: Partner-Opus 2026-11-16.
  *
  * - Which links: those the write gave (a `links` list, a `links_change` `add`), recorded by the write function with the
  *   result (`linksToObserve`). Carried links are not checked; the write function already lists them `not_checked: carried`.

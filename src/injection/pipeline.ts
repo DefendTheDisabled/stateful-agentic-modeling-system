@@ -203,7 +203,7 @@ export function resolveSessionBoundary(db: Database, sessionId: string): string 
   if (prevClosed?.ended_at) return prevClosed.ended_at;
 
   // Step 2: Most recent activity from any previous session. datetime() normalizes the stored
-  // ISO 'T' and space forms (state-model:1968): a raw MAX ranks a same-date 'T' value above a
+  // ISO 'T' and space forms: a raw MAX ranks a same-date 'T' value above a
   // later space-form one, and the boundary is compared with space-form modified_at.
   const prevActivity = db.query<{ max_activity: string | null }, [string]>(`
     SELECT MAX(datetime(last_activity_at)) as max_activity FROM sessions

@@ -2,8 +2,8 @@
  * CP-stm-081 Phase 1 — C2 whole-query entry-ID lookup and C5 result status / successor fields,
  * exercised at the `hybridSearch` layer over output of the REAL writers.
  *
- * Author: Assistant-Sonnet 2026-10-11T22:19-05:00 — coauthored for Partner-GPT (ses_ed1ff25e2ffegFPSB7Vpu38kI3),
- * who directs the implementation for Principal-Opus (ses_ed2300fb8ffemtPE4o05VTgpCs). Written against the
+ * Author: Assistant-Sonnet 2026-10-11T22:19-05:00 — coauthored for Partner-GPT,
+ * who directs the implementation for Principal-Opus. Written against the
  * CP-stm-081 v0.3.6 contract (§3 C2, C5, C6; DD7, DD9) and review reasons G10, G11 (Associate-GPT) and N6
  * (Associate-Fresh), test-first. Independent final audit of these tests belongs to Principal.
  *

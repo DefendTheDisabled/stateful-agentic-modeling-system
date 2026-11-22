@@ -1,8 +1,8 @@
 /**
  * CP-stm-109 package C8r (replaces C8): a director-supplied entry text is the starting point and keeps its claims unless
  * state-manager has a reason to change them; curation keeps its discretion (correct, fit, improve); every change and
- * every supplied claim left out is reported, so the director can confirm or reverse it (Sean, 2026-10-28;
- * state-model:1789). Item 7's lifecycle-in-owner rule covers text state-manager writes or revises, and moves a claim
+ * every supplied claim left out is reported, so the director can confirm or reverse it (a user decision of
+ * 2026-10-28). Item 7's lifecycle-in-owner rule covers text state-manager writes or revises, and moves a claim
  * only to an owner that states it. The directors' guide states the same contract. These pins make a later edit of any
  * of them a deliberate one, and keep C8's closed "store as written" list from returning unnoticed.
  */

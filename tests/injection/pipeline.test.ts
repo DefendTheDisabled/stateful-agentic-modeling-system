@@ -239,7 +239,7 @@ describe('resolveSessionBoundary', () => {
     expect(boundary).not.toBeNull();
   });
 
-  test('picks the latest activity across ISO-T and space forms, returned in space form (state-model:1968)', () => {
+  test('picks the latest activity across ISO-T and space forms, returned in space form', () => {
     // A raw MAX ranks a same-UTC-date 'T' value above a later space-form one. Discriminates from 03:00 UTC.
     db.exec(`DELETE FROM sessions WHERE id != 'ses_test'`);
     const isoEarlier = new Date(Date.now() - 3 * 3_600_000).toISOString().slice(0, 19);

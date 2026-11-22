@@ -2,7 +2,7 @@
  * CP-stm-087 A2 (BD7) through the REAL native wrappers: one caller-home observation per accepted sams_search /
  * sams_get_state call, host-parent root evidence, fetch watermark and the derived route view, nonfatal loss,
  * backup counter, and sams_status's word-match-index and observation report. Also L2 (no +0.1 under b2c).
- * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T18:40-05:00
+ * Author: Partner-Opus 2026-10-16T18:40-05:00
  * Edited by: Partner-Opus 2026-10-24T00:38-05:00 - CP-stm-099: search answers carry search_ref (stripped before comparison); a fetch over the output budget arrives in parts, so the 60 KB case records in_part begins/ends with visibility unknown; fault spies target the entry object and producedTextFacts.
  */
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';

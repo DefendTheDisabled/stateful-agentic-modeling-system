@@ -4,7 +4,7 @@
  *
  * Calibration: tagged [CHANGE] tests are new behaviour and fail on d75a812 (no content_edits); [PRESERVE] tests
  * pass on both. This file deliberately imports nothing that d75a812 lacks, so its preservation tests run there.
- * Author: Partner-Opus (ses_ea4f2702bffeA9mLKPz6r5Gh3r) 2026-10-20T16:20-05:00
+ * Author: Partner-Opus 2026-10-20T16:20-05:00
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

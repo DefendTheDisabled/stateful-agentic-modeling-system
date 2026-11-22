@@ -905,7 +905,7 @@ const MIGRATIONS: Migration[] = [
   },
   {
     // CP-stm-126 C1: four nullable session_agents columns and a partial index; no existing value changes. Slot 22,
-    // registered by number and name (ISC 16470; state-model:1460), carried only on the v2 line.
+    // registered by number and name (ISC 16470), carried only on the v2 line.
     version: SERVED_MODEL_MIGRATION_VERSION,
     name: SERVED_MODEL_MIGRATION_NAME,
     apply: (db: Database) => {

@@ -6,7 +6,7 @@
  * admission compares the host's `session.directory` with the SAMS start directory - not the
  * host's repository id - subject to recorded-tenure attribution when a path was reused
  * (E3). A certificate travels with `sams.db`: a moved project keeps its own history without a
- * query-time path comparison (state-model:1377 with :1381).
+ * query-time path comparison.
  *
  * - Keys are lexical, versioned and absolute: `w1:` (Windows: `\` -> `/`, ASCII case folded) or
  *   `p1:` (POSIX, case kept). No realpath/symlink resolution, no prefix/descendant matching, no

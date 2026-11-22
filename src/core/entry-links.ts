@@ -11,7 +11,7 @@
  *
  * Parsing (format rules and the registry lookup) runs before the write's transaction. Resolution against the links the
  * entry holds, the refusals that wait on it, and the application run inside the transaction, on the in-transaction
- * image, so nothing is computed from a copy read before it. Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * image, so nothing is computed from a copy read before it. Author: Partner-Opus 2026-11-16.
  */
 import { createHash } from 'node:crypto';
 import type { Database } from 'bun:sqlite';

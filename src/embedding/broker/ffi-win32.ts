@@ -86,7 +86,7 @@ const kernel32 = dlopen('kernel32.dll', {
  * runtime directory we create, the endpoint we bind, and our own account name.
  *
  * `GetUserNameW` + `LookupAccountNameW` is how the current user's SID is obtained **without**
- * a token query. Measured (pass-3 probe Q1): `GetUserNameW` → `Sean`, `LookupAccountNameW`
+ * a token query. Measured (pass-3 probe Q1): `GetUserNameW` → the account name, `LookupAccountNameW`
  * → `S-1-5-21-…-1000` with `SidTypeUser`, and that value **agrees with the owner of a
  * freshly created directory** — two independent derivations, which is what stops §9.1 item
  * 9's *"owner is the current user's SID"* from being a comparison of a value with itself.

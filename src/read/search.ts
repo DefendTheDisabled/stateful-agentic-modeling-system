@@ -922,7 +922,7 @@ export async function searchStateProject(
     input = { ...input, tags: [...new Set(input.tags)] };
   }
 
-  // `since` is converted once to the stored SQLite UTC form (state-model:890); the local and
+  // `since` is converted once to the stored SQLite UTC form; the local and
   // federated paths below all read this input. An unparseable value throws, and the tool wrapper
   // returns it as an error.
   if (input.since) {
@@ -1190,7 +1190,7 @@ export async function searchStateProject(
     const typeBoost = typeBoostEnabled ? (TYPE_BOOSTS[c.type as keyof typeof TYPE_BOOSTS] ?? 1.0) : 1.0;
     let boostedScore = c.rrf_score * typeBoost;
 
-    // CP-stm-090 B-N2: no negative-feedback damping; ratings have no negative category (state-model:1337).
+    // CP-stm-090 B-N2: no negative-feedback damping; ratings have no negative category.
 
     // Every project's own pipeline uses multiplier 1.0; the merge adds no discount.
     const projectMultiplier = 1.0;

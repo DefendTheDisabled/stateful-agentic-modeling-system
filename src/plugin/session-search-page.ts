@@ -1,6 +1,6 @@
 /**
  * CP-stm-099 Part D: the `session_search` answer at the tool boundary (CP §7).
- * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24T00:52-05:00
+ * Author: Partner-Opus 2026-10-24T00:52-05:00
  *
  * The tool always answers with an object: every member the library returned (`index_scope`, `partial_failures`) and
  * the tool's own (`notice`), then `page` and `next_offset`, and on a non-empty page the excerpt `note`, beside

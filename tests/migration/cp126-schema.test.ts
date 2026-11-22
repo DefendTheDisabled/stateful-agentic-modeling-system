@@ -101,7 +101,7 @@ describe('CP-stm-126 T1: migration 22', () => {
   });
 });
 
-describe('CP-stm-126 T1: slot 22 bound to number and name (state-model:1460)', () => {
+describe('CP-stm-126 T1: slot 22 bound to number and name', () => {
   const at21 = () => {
     const db = fresh();
     db.exec('DELETE FROM schema_migrations WHERE version IN (22, 23)');

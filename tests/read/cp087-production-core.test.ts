@@ -2,7 +2,7 @@
  * CP-stm-087 production core: B2c indexed hybrid == exact uncached by construction (BD3), with discriminating stale-posting
  * controls; coverage-store failure stays B2 (never L1); embedding failure takes the frozen L1 fallback once; A1 labels;
  * family resolution and L1. The full 61-call equality against the frozen e1060cb kernel is gate (a), run separately.
- * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T18:25-05:00
+ * Author: Partner-Opus 2026-10-16T18:25-05:00
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

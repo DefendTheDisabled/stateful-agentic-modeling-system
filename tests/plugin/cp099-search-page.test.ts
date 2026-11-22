@@ -1,6 +1,6 @@
 /**
  * CP-stm-099 Part A (§4.1–4.4; gates G-A2, G-A5 and the Part A focused tests of §13.1): the sams_search page.
- * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24T00:21-05:00
+ * Author: Partner-Opus 2026-10-24T00:21-05:00
  * Edited by: Partner-Opus 2026-10-24T03:28-05:00 - note-clause seam test (audit confirmation F6)
  *
  * Every row the search returns appears, in its order; an entry of at most read_full_text_max_bytes is whole, a longer

@@ -1,6 +1,6 @@
 /**
  * CP-stm-099 Part E: one oversized file chunk cannot hide the rest of a `file_search` page (CP §8, D-26).
- * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-23T23:40-05:00
+ * Author: Partner-Opus 2026-10-23T23:40-05:00
  * Edited by: Assistant-Sonnet 2026-10-28T03:30-05:00 — CP-stm-111 §8.1: a location row keeps the row's source offsets and index qualifiers.
  *
  * A page whose rows all fit the one-call budget and the host's line limit is returned unchanged, byte for byte.

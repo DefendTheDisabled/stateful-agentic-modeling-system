@@ -1,7 +1,7 @@
 /**
  * CP-stm-090 B-N2 (§8 T-B12): a stored negative_feedback_count no longer changes a search score in the production
  * B2c family or in its frozen L1 fallback; confidence still orders otherwise identical entries.
- * Author: Partner-Opus 2026-10-18 (ses_eae5758c2ffe5Tn7J1JtWB2Wh9)
+ * Author: Partner-Opus 2026-10-18
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

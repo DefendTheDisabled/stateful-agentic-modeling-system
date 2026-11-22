@@ -20,7 +20,7 @@ export const CURRENCY_STATE_WORDS: Readonly<Record<'replaced' | 'retired' | 'rul
 /** Footer (§3.2, prompt-craft B2): the checked scope, printed whenever the check ran. */
 export const CURRENCY_SCOPE_LINE = "'Cited here, no longer current' lines check only this project's IDs in held entries and recent changes.";
 export const CURRENCY_FAILED_LINE = 'Cited entry IDs: currency not checked (lookup failed).';
-/** Footer (§3.2, prompt-craft B3): the status size, with no aim (state-model:1491 v3). */
+/** Footer (§3.2, prompt-craft B3): the status size, with no aim. */
 export const statusSizeLine = (tokens: number): string => `Project status: ${tokens.toLocaleString('en-US')} tokens.`;
 /** Part B (§4.1, prompt-craft B4/B5): heading, opening-sentence phrase, pointers and line words. */
 export const TASK_HEADING = "This project's entries named in this session's opening message";

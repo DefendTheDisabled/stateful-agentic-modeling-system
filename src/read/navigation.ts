@@ -3,7 +3,7 @@
  * forward from an entry (what it relies on and conflicts with, and with `depth` what those rely on in turn); reverse
  * from an entry or a project file (which entries' links name it, and with `depth` what relies on those in turn); gaps
  * over a scope (entries recording no `relies_on`, recording a conflict, holding carried links, or, with `problems`,
- * whose links report a problem). Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * whose links report a problem). Author: Partner-Opus 2026-11-16.
  *
  * - Reads the stored column only: no text scan, no reader. Reverse reads current entries of an active type, one
  *   statement per project and level; gaps reads every entry of its scope, one statement per project, with no join on

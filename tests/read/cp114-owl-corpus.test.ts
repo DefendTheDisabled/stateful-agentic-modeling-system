@@ -4,7 +4,7 @@
  * ('token' and 'validate') returns exactly the page, lane and rendered fields of the uncached path ('off'). The confusable
  * negative: the 'stale-control' mode, which trusts whatever it cached, returns a DIFFERENT page in every scenario where the
  * cache could matter, so the equality checks can see staleness.
- * Author: Partner-Opus (CP-114 build stage, ses_e7a594437ffeiC1kFZoLCdRpBF) 2026-10-29T05:40-05:00
+ * Author: Partner-Opus (CP-114 build stage) 2026-10-29T05:40-05:00
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

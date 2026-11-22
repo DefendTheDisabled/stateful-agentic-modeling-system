@@ -2,7 +2,7 @@
  * CP-stm-087 BD1/BD2/BD4/BD6: word-match-index installation, marker hooks, current-write maintenance, the external
  * drain/oracle and the backup-copy transition. Every write goes through the REAL writers (sams_write/update/supersede/
  * merge) or deliberately raw SQL standing in for an old-build or out-of-band writer.
- * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T18:05-05:00
+ * Author: Partner-Opus 2026-10-16T18:05-05:00
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

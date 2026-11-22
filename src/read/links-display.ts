@@ -1,7 +1,7 @@
 /**
  * CP-stm-128 C5 (§3.8): an entry's links as `sams_get_state` and export show them. Computed at the read from the stored
  * set; nothing is stored about the read, and no file is read or observed (a fetch makes no file observation: v1.1
- * rulings F). Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * rulings F). Author: Partner-Opus 2026-11-16.
  *
  * A link shows its relation, its target as written, `at` and `quote` where given, the writer's `checked` and `note` where
  * given (a writer who gives a held link again replaces both, so a fetch that hid `note` would let it be dropped unseen:

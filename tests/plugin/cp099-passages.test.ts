@@ -1,6 +1,6 @@
 /**
  * CP-stm-099 Part 0 (§3.4; gate G0-1): the passage selector's guarantees and bounds.
- * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24T00:18-05:00
+ * Author: Partner-Opus 2026-10-24T00:18-05:00
  *
  * The selector picks up to K disjoint windows of whole sentences (or clips of a sentence longer than W) that show the
  * query's words, rarest first, crediting only words it displays. These tests state its guarantees on the shown text.

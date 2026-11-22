@@ -11,7 +11,7 @@
  * The L = 7 alternative is checked on the shared production predicate; not covered here: the leases and pin
  * order (cp090-carry.test.ts), disputed suspension (cp102-suspension.test.ts) and the status class
  * (cp102-carried-unrenewed.test.ts).
- * Author: Assistant-Sonnet 2026-10-25T02:03-05:00 (ses_e8e2e0d17ffeKf0EwUnzma3o7r), for the CP-stm-102 implementer
+ * Author: Assistant-Sonnet 2026-10-25T02:03-05:00, for the CP-stm-102 implementer
  */
 import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

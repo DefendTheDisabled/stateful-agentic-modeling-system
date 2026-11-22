@@ -1,7 +1,7 @@
 /**
  * CP-stm-128 C3: links on a write routed to another project (target_project). The entry lives in the target project,
  * so its own forms resolve there and the writing project's name resolves through the registry; the target database
- * stores the links. Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * stores the links. Author: Partner-Opus 2026-11-16.
  */
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

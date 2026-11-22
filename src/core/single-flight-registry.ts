@@ -2,7 +2,7 @@
  * CP-stm-086 D14 — one single-flight registry per JavaScript realm.
  *
  * OpenCode loads plugins with `await import`, so two plugin instances in one process (a
- * `--port` window starts its project twice, opencode-pr:1643) share module state — and a
+ * `--port` window starts its project twice) share module state — and a
  * separately loaded copy of this module does not. The registry therefore lives on
  * `globalThis` under a `Symbol.for(...)` key, like the embedding-broker composition slot
  * (`embedding/broker/realm-slot.ts`).

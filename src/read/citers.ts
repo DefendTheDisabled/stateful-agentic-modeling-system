@@ -1,6 +1,6 @@
 /**
  * CP-stm-109 C2: `sams_citers`, state-manager's citer lookup for Cascade review.
- * Author: Partner-Opus (ses_e804b74a4ffej5J9MkIU2jhlyn) 2026-10-27
+ * Author: Partner-Opus 2026-10-27
  *
  * It replaces the GLOB recipe state-manager.md carried at 2e87a36 (Cascade review: build a scoped read-only
  * `sams_sql` scan for the entry's number in citation shapes, then a second scan for summary-only restatements).
@@ -226,7 +226,7 @@ export function findCiters(db: Database, input: CitersInput): CitersResult {
   const out: CiterRow[] = [];
   for (const row of rows) {
     // A target is not its own citer, and its own wording is not a restatement; but it can cite another target named
-    // in the same call, and a cascade over several entries needs that link (field miss: opencode-pr:2251).
+    // in the same call, and a cascade over several entries needs that link (a miss seen in use).
     const ownNumber = targetRows.get(row.id)?.number;
     const rowNumbers = ownNumber === undefined ? numberPatterns : numberPatterns.filter(w => w.number !== ownNumber);
     const rowPhrases = ownNumber === undefined ? phrasePatterns : [];

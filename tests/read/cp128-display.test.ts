@@ -1,6 +1,6 @@
 /**
  * CP-stm-128 stage 3: A6 (`sams_get_state` shows links), A7 (export), A8 (search rows untouched; a links-only update
- * touches no index, coverage row or embedding). Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * touches no index, coverage row or embedding). Author: Partner-Opus 2026-11-16.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

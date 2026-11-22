@@ -4,7 +4,7 @@
  * the experiment-profile parser, its public-tuning surface and the R1 cross-request token cache
  * are NOT ported (production design §1.1 NEW, §2.1). Coverage is computed by the caller
  * (search-coverage-postings.ts: indexed hybrid or exact uncached) and passed in.
- * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T16:55-05:00
+ * Author: Partner-Opus 2026-10-16T16:55-05:00
  */
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';

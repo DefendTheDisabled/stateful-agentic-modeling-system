@@ -623,7 +623,7 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // DDL text. Previous pin dd31e4c3..
     // Re-pinned by CP-stm-126 C1 (v2 line): ensureIndexTables also refuses a foreign or skipped slot 22, or its missing
     // predecessor 21, before reconstruction and under its existing lock (servedModelSlotConflict, read-only, declared in
-    // served-model-schema.ts; state-model:1460). Migration 22's columns and index are not in schema.ts (state-model:2143).
+    // served-model-schema.ts). Migration 22's columns and index are not in schema.ts.
     // No new table, index, trigger or DDL text. Previous pin 45fc803e..
     // Re-pinned by CP-stm-128 C1 (sams-3.x line): ensureIndexTables also refuses a foreign or skipped slot 23 before
     // reconstruction and under its existing lock (entryLinksSlotConflict, read-only, declared in entry-links-schema.ts).

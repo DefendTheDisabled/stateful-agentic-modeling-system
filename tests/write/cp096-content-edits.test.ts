@@ -3,7 +3,7 @@
  * native tool's execute with raw arguments (what the inspected host passes, §2.2).
  * Each positive case has a confusable negative. Every test here is new behaviour: on d75a812 there is no
  * src/write/content-edits.ts, so the file fails at import there.
- * Author: Partner-Opus (ses_ea4f2702bffeA9mLKPz6r5Gh3r) 2026-10-20T16:05-05:00
+ * Author: Partner-Opus 2026-10-20T16:05-05:00
  */
 import { describe, expect, test } from 'bun:test';
 import { applyContentEdits } from '../../src/write/content-edits.js';

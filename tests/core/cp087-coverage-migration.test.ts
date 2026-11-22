@@ -2,7 +2,7 @@
  * CP-stm-087 BD2 / gate (f): migrations 14 and 15 on a pre-CP-087 database. A v15 install that cannot complete rolls back
  * as a whole (no stamp, no hooks, no partial stores, source data and v14 untouched) and re-entry after the conflict is
  * removed applies it, marking every row pending; a stamped-but-damaged store is never reinstalled by startup migration.
- * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T19:25-05:00
+ * Author: Partner-Opus 2026-10-16T19:25-05:00
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

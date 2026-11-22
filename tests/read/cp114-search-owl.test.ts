@@ -2,7 +2,7 @@
  * CP-stm-114 OWL (test build): the pure contract of search-owl.ts and the presenter's lane rendering (search-page.ts).
  * Identifier tokens, header admission (positive and confusable negative), exact route, cmZ holders, the prior clamp,
  * the zero-spread sigma guard, window tie-breaks, delivery counting and partial regimes.
- * Author: Associate-Opus (CP-114 build stream A, ses_e7a4f5caeffenVWT5xlssrDCTD) 2026-10-28
+ * Author: Associate-Opus (CP-114 build stream A) 2026-10-28
  */
 import { describe, expect, test } from 'bun:test';
 import {
@@ -52,8 +52,8 @@ describe('CP114 OWL identifier tokens', () => {
   });
   test("an entry's own ID uses the entry_id suffix, never a row id", () => {
     expect(owlOwnIdTokens('State-Model', 'ce01-uuid:1467')).toEqual(['id#state-model#1467', 'id#1467']);
-    const m = owlEntryModel(text(77, { content: 'nothing numeric here' }), 'anthropic-oauth');
-    expect(m.header.has('id#anthropic-oauth#77')).toBe(true);
+    const m = owlEntryModel(text(77, { content: 'nothing numeric here' }), 'other-project');
+    expect(m.header.has('id#other-project#77')).toBe(true);
     expect(m.header.has('id#77')).toBe(true);
   });
 });

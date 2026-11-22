@@ -1,6 +1,6 @@
 /**
  * CP-stm-099 Part A: the `sams_search` results page within the output budget (CP §4.1–4.3).
- * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-23T23:32-05:00
+ * Author: Partner-Opus 2026-10-23T23:32-05:00
  *
  * Every row the search returns appears on the page, in the search's order. An entry of at most
  * `read_full_text_max_bytes` is shown whole (every caller, every surface: one threshold); a longer one as its summary

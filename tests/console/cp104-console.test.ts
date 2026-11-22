@@ -2,7 +2,7 @@
  * CP-stm-104 §3.2 / §3.7 unit tests: the console mode (only the console; ordinary status unchanged), Q-empty forms on
  * v2 observations, F-stale delivery, the SAMS check funnel (written, quoted, forwarded, lost), the output budget, the
  * ordinary start_fit view without the new sample fields, and repair verification (delivered, pending, unverified).
- * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24
+ * Author: Partner-Opus 2026-10-24
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

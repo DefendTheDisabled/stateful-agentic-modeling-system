@@ -4,7 +4,7 @@
  * config or the package entries. The verbatim frozen coverage kernel stays byte-identical. (E1-B: the package index
  * `src/index.ts` and the MCP bridge schema this once also named were retired; the check on the first is now on the root
  * entries the host loads, and the check on the second is on the native tool arguments.)
- * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T19:05-05:00
+ * Author: Partner-Opus 2026-10-16T19:05-05:00
  */
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';

@@ -49,7 +49,7 @@ describe('CP-stm-101 balanced chunker', () => {
     expect(checkSpans(text, spans)).toBeNull();
   });
 
-  test('tiny bounds terminate (state-model:1781): no window admits a cut, so bounded hard cuts tile', () => {
+  test('tiny bounds terminate: no window admits a cut, so bounded hard cuts tile', () => {
     // Each of these looped forever before: a surrogate pair defeated every window and k grew without end.
     for (const [text, limit] of [['a\u{1F600}', 2], ['ab\u{1F600}cd\u{1F600}e', 3], ['ab\u{1F600}cd\u{1F600}e', 4]] as const) {
       expect([text, limit, checkSpans(text, splitBalancedSpans(text, limit), limit)]).toEqual([text, limit, null]);

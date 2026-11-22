@@ -35,7 +35,7 @@
  * profile shape `{user, SYSTEM, BUILTIN\Administrators}`, protected and inheritance-blocked,
  * and creates `sams.db` inside it. The readback of that shape is the referent-validity
  * predicate. Recorded for the evidence report, with provenance *(Principal measured
- * 2026-09-02, `icacls`)*: the production `C:\ai-work\DTD\state-model\.state\sams.db` carries
+ * 2026-09-02, `icacls`)*: a production project's `.state\sams.db` carries
  * `BUILTIN\Administrators:(I)(F)`, `SYSTEM:(I)(F)`, `BUILTIN\Users:(I)(RX)`, and
  * `Authenticated Users:(I)(M)` by drive-root inheritance — an environmental finding about
  * this machine's disk layout, **not** something CP-063 creates, and not the bar item 9 uses.

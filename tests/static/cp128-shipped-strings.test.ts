@@ -9,7 +9,7 @@
  * scaffold (plugin/mcp-bridge.ts), which E1-B retired with that file: its row stays in the digest-held fixture and is
  * checked below only as a row of the file, not as a registration.
  * Every row of the file must be matched here, so a string added to the file without a home in the code fails too.
- * Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * Author: Partner-Opus 2026-11-16.
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';

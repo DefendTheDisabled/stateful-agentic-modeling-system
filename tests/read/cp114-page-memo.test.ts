@@ -7,8 +7,8 @@
  * 'stale-control' seam must give a DIFFERENT page, so the equality checks can see staleness) and the lineage-only writes the token
  * does not see; (3) the edge cases (transaction, reopened handle, TEMP shadow, counter-reset attempts, no token, capacity,
  * eviction); plus a differential check of the three read seams on random graphs.
- * Author: Assistant-Sonnet (ses_e6e2c20c5ffeMeGlRcnYSUXIHM) 2026-10-31T07:53-05:00
- * Edited by: Assistant-Sonnet (ses_e6dc372b6ffeF3Y83tirtHXIS2) 2026-10-31T09:02-05:00 - audit S2: the replay test now has to succeed, show the replay route and show no memo use
+ * Author: Assistant-Sonnet 2026-10-31T07:53-05:00
+ * Edited by: Assistant-Sonnet 2026-10-31T09:02-05:00 - audit S2: the replay test now has to succeed, show the replay route and show no memo use
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

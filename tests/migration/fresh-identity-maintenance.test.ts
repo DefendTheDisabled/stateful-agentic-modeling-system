@@ -70,7 +70,7 @@ WHERE id IS ?`;
 /** The exact preimage (CP-068 §7 field table). */
 const PREIMAGE = {
   id: 176,
-  session_id: 'ses_10a006292ffeWAt7llWOSyT5jl',
+  session_id: 'ses_000000000000FixtureRow0001',
   agent_id: 'principal-partner-fresh',
   agent_role: 'principal-partner',
   task_type: 'critical_review_and_integration',

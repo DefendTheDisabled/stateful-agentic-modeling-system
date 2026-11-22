@@ -2,7 +2,7 @@
  * CP-stm-128 A4, the parts stage 2 owns (lists): the `links` key's placement on every result shape, list caps and
  * `more`, echoed-string cuts, the 40,000-byte bound, `not_stored` on the three outcomes that store nothing, and the
  * echo of `at` and `quote` in `removed` and `not_held`. Ordering by observation (not-clean first) and `linked_from`
- * are stage 4's. Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * are stage 4's. Author: Partner-Opus 2026-11-16.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

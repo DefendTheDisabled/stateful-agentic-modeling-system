@@ -167,7 +167,7 @@ export interface SamsConfig {
   embedding_device: EmbeddingDevice;
   /** CP-108: label nomination or exact full ID, from global/custom layers only. Default remains nomic during rollout. */
   embedding_gpu_space: string;
-  /** CP-108: Sean-finalised move-off spaces on this computer. Exact full IDs only; labels are never expanded. */
+  /** CP-108: user-finalised move-off spaces on this computer. Exact full IDs only; labels are never expanded. */
   embedding_retired_spaces: string[];
   /**
    * CP-063: run embedding compute in the out-of-process broker (default: true).

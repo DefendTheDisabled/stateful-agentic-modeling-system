@@ -2,7 +2,7 @@
  * CP-stm-132 Part C: a v2 session_search that searched other projects' sessions says they were searched by words only.
  * Disclosure only: P7 formats, IndexNotReady/withheld behaviour and every result set are unchanged; the clause's bytes count
  * toward the page budget like any note clause (a page at the budget defers its last row to the next page).
- * Author: Partner-Opus (ses_e1c8cbb72ffe61oLYOCOvMhinV) 2026-11-16T02:32-06:00
+ * Author: Partner-Opus 2026-11-16T02:32-06:00
  *
  *   bun run test -- tests/host/v2/cp132-session-disclosure.test.ts
  */

@@ -1,6 +1,6 @@
 /**
  * CP-stm-081 Stage 2 CC hook: a tuning object that asks for CC together with explicit importance settings is rejected, before any I/O.
- * Author: Assistant-Sonnet (ses_ed0ce571effekaCt7I8H6rUfpH) 2026-10-13T08:57-05:00
+ * Author: Assistant-Sonnet 2026-10-13T08:57-05:00
  *
  * CC takes no importance points and the trigger-phrase candidate source. `importanceCredit: true` or `candidateSource: 'importance'`
  * next to a `cc` profile is a contradictory profile label (for example a whole Stage-1 profile spread beside `cc`): it throws

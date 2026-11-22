@@ -1,6 +1,6 @@
 /**
  * CP-stm-099: the single home of every model-visible string the read-tool output changes add (CP Appendix A.5-A.9).
- * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24T02:02-05:00
+ * Author: Partner-Opus 2026-10-24T02:02-05:00
  * Edited by: Assistant-Sonnet 2026-10-28T03:29-05:00 — CP-stm-111 §8.1: the file_search description and parameter texts, and the exact-offset location cue.
  *
  * Wording changes here are contained: callers import these names and add no agent-facing text of their own. What is

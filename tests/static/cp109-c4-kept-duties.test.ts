@@ -1,7 +1,7 @@
 /**
  * CP-stm-109 text candidate, package C4: sentences whose duties must survive deleting prompt text that tool
  * descriptions already carry. The behavioural set has no maintenance case, so these pins guard the kept duties
- * (Gate 1 review F15; state-model:1450). They pin wording, not behaviour: a reworded sentence that keeps its duty
+ * (Gate 1 review F15). They pin wording, not behaviour: a reworded sentence that keeps its duty
  * re-pins here, with the reason in the commit.
  */
 import { readFileSync } from 'node:fs';
@@ -11,7 +11,7 @@ import { describe, expect, test } from 'bun:test';
 const SAMS_ROOT = resolve(import.meta.dir, '../..');
 const manager = readFileSync(resolve(SAMS_ROOT, 'src/templates/agent/state-manager.md'), 'utf8');
 
-describe('CP-stm-109 C4: maintenance mode keeps its boundary, default and report (state-model:1450)', () => {
+describe('CP-stm-109 C4: maintenance mode keeps its boundary, default and report', () => {
   test('purpose: genuine recovery/correction only', () => {
     expect(manager).toContain('use it only for genuine recovery/correction, never routine state evolution.');
   });

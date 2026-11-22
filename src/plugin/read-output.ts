@@ -1,6 +1,6 @@
 /**
  * CP-stm-099 Part 0: SAMS read tools deliver within the host's output budget (CP §3.1–3.3, §3.8, Appendix A.9).
- * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-23T23:24-05:00
+ * Author: Partner-Opus 2026-10-23T23:24-05:00
  *
  * OpenCode keeps a tool result's whole lines from the top while they fit 50 KiB and 2,000 lines
  * (packages/opencode/src/tool/truncate.ts); SAMS measures the exact string it returns. `fitToolOutput` returns a

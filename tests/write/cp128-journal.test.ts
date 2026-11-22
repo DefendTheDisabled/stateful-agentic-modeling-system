@@ -2,7 +2,7 @@
  * CP-stm-128 A9, stage 1 (C4): `links` is a journaled field; the journal image works on a database with and without
  * the column; sams_sql maintenance refuses `links` with the message that names the route, and read mode returns it.
  * The write-path parts of A9 (a links change through sams_update, include_history, session start) are in
- * cp128-write-links.test.ts. Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * cp128-write-links.test.ts. Author: Partner-Opus 2026-11-16.
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

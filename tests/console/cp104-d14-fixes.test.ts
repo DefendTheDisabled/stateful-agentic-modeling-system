@@ -4,8 +4,8 @@
  * what it could not read, and a session another host store served makes a figure partial only when it is in that
  * figure's population, and nothing after the window's end is read; (3) offer-session writes split at the recorded item
  * outcomes into later reuse and a bound on recorded items' work; (4) the ownership cue admits `remain`/`remains`. The
- * independent audit's findings (M1, S2, S3) have their own cases. Real-request fixtures are short verbatim prefixes of host messages.
- * Author: Partner-Opus (ses_e387b58ccffeOcYFeM4hEQ8gDa) 2026-11-10
+ * independent audit's findings (M1, S2, S3) have their own cases. Request fixtures keep the shapes of real host messages with synthetic text.
+ * Author: Partner-Opus 2026-11-10
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
@@ -70,11 +70,11 @@ function sample(db: Database, pairs: Array<[string, 'content' | 'summary', strin
 }
 
 describe('item 1: a SAMS check heading without a closing colon', () => {
-  // Verbatim prefixes of real state-manager requests the day-14 funnel did not count (opencode.db message IDs).
-  const OCP = '## SAMS check reports\n- stale: opencode-pr:1301 — says a closed snapshot episode kills the next Anthropic turn (2/2 incidents)'; // msg_18032fa67001I5eeVrj62aBmrs
-  const CTX = "## SAMS check reports\n- stale: context-management:1314 — says execute-management is the automatic rebaseline boundary with S2's front rewrite"; // msg_18a067021001w31tlYCY9EYmVW
-  const NUMBERED = '## 3. SAMS check reports (forward verbatim)\n\nstale: opencode-pr:2060 — says the old board remains operational and the new queue is inactive'; // msg_191b2d981001EGsLWjzNoO6C14
-  const INT = '## SAMS check reports (forward and resolve)\n- stale: inter-coordination:99 — says the Interlink transfer is undecided/parked and no transfer follows'; // msg_186849ee00015eH7NXYzWrpBfe
+  // Shapes of state-manager request headings the day-14 funnel did not count, each with a synthetic report line.
+  const OCP = '## SAMS check reports\n- stale: demo-notes:1301 — says the nightly export finishes before the index rebuild (2/2 runs)';
+  const CTX = "## SAMS check reports\n- stale: field-notes:1314 — says the archive step is the automatic checkpoint boundary with B's front rewrite";
+  const NUMBERED = '## 3. SAMS check reports (forward verbatim)\n\nstale: demo-notes:2060 — says the old list remains in use and the new queue is idle';
+  const INT = '## SAMS check reports (forward and resolve)\n- stale: team-notes:99 — says the handover is undecided/parked and no handover follows';
   const LINE = 'stale: x:3 — says a; now b, per c';
 
   test('real headings without a colon forward their lines', () => {
@@ -90,11 +90,11 @@ describe('item 1: a SAMS check heading without a closing colon', () => {
   });
 
   test('confusable lines that mention SAMS check without being its heading forward nothing', () => {
-    // Real prose and inline-value lines from the same requests (verbatim), each followed by a report line.
+    // Prose and inline-value lines of the kinds such requests carry, each followed by a report line.
     for (const prose of [
-      "Return: each write's disposition and display ID, the cascade you did or left open, and any SAMS check block.",
+      "Return: each change's outcome and ID, the follow-up you did or left open, and any SAMS check block.",
       'SAMS check reports: none.', 'SAMS check: nothing misled me.', 'No SAMS check lines.',
-      '## 2. Correct state-model:1610 (CP-104): SAMS check report',
+      '## 2. Correct demo-notes:1610 (CP-104): SAMS check report',
       '## SAMS check: none', '**SAMS check: sent to state-manager**', 'SAMS check reports', '3. SAMS check reports',
       // Audit S3: a statement that also ends with a colon is still a statement.
       '## SAMS check: none:', '**SAMS check: none:**', '## 3. **SAMS check: none**',
@@ -105,7 +105,7 @@ describe('item 1: a SAMS check heading without a closing colon', () => {
     for (const heading of ['## SAMS check reports', '## 3. SAMS check reports (forward verbatim)', '**SAMS check reports**', '## SAMS check reports:',
       // Audit S3: a real numbered bold heading (diag-funnel.json), other emphasis, and an entry ID's colon.
       '**6. SAMS check reports, from the implementer:**', '__SAMS check reports__', '*SAMS check reports:*', '**SAMS check reports**:',
-      'SAMS check reports for opencode-pr:1737:', '**SAMS check reports:', 'SAMS check:',
+      'SAMS check reports for demo-notes:1737:', '**SAMS check reports:', 'SAMS check:',
       // Re-audit R1: a section number outside the emphasis (29aa72a0 accepted these; 25ff92d5 lost them).
       '## 3. **SAMS check reports**', '## 3. **SAMS check reports:**', '3. SAMS check reports:'])
       expect(isForwardHeading(heading)).toBe(true);
@@ -232,9 +232,9 @@ describe('item 3: offer-session writes split at the recorded outcomes', () => {
 
 describe('item 4: the ownership cue admits remain/remains', () => {
   test('the day-14 recall miss and its kind are admitted; other word forms are not', () => {
-    // opencode-pr:1737's sentence (day-14 review §6), the positive control.
-    expect(OWNERSHIP_CUE.test('used-capability/data/safety and separate action grants remain (opencode-pr:2109, opencode-pr:1685, opencode-pr:1714, opencode-pr:1106).')).toBe(true);
-    expect(OWNERSHIP_CUE.test('Composition acceptance and deployment remain separate under state-model:2101.')).toBe(true);
+    // A sentence of the day-14 recall-miss kind (day-14 review §6), the positive control.
+    expect(OWNERSHIP_CUE.test('used-capability/data/safety and separate action grants remain (demo-notes:2109, demo-notes:1685, demo-notes:1714, demo-notes:1106).')).toBe(true);
+    expect(OWNERSHIP_CUE.test('Composition acceptance and deployment remain separate under demo-notes:2101.')).toBe(true);
     for (const other of ['The figure remained stable (x:1).', 'The remaining work is listed in x:1.', 'The remainder is in x:1.'])
       expect(OWNERSHIP_CUE.test(other)).toBe(false);
     // Historical sentences carry the word too. They are admitted, and closed by diagnosis (the cue never closes):
@@ -242,7 +242,7 @@ describe('item 4: the ownership cue admits remain/remains', () => {
     for (const history of ['The v1 architecture remains its bounded source (x:1).', 'That checkpoint remains historical (x:1).', 'It remains a dated record in x:1.'])
       expect(OWNERSHIP_CUE.test(history)).toBe(true);
     // A grounds sentence without the word is still not admitted (CP §3.8's confusable).
-    expect(OWNERSHIP_CUE.test('read back state-model:1358 and state-model:1357 before that dependent status')).toBe(false);
+    expect(OWNERSHIP_CUE.test('read back demo-notes:1358 and demo-notes:1357 before that dependent status')).toBe(false);
   });
 
   test('a stale pointer whose only cue is remain is offered', async () => {

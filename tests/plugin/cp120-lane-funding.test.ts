@@ -1,6 +1,6 @@
 /**
  * CP-stm-120 M1: lane-funded tail displacement in the search presenter (no database).
- * Author: Partner-Opus (ses_e5fe16f8affeDudFhH2t2B66Za) 2026-11-03T02:10-06:00
+ * Author: Partner-Opus 2026-11-03T02:10-06:00
  *
  * When CP-stm-114's ranked-first fit leaves OWL lane rows out, the presenter tries to deliver more of them: those lane rows
  * show a 600-byte opening of their span and no entry summary (session 3's lean ruling, 2026-11-03), and only the k lowest

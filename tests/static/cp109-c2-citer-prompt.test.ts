@@ -1,7 +1,7 @@
 /**
  * CP-stm-109 C2 (prompt): Cascade review, item 7, item 10, the pinned-state audit and the citation-form rule call
  * `sams_citers` where the prompt carried a hand-built GLOB recipe; the judgement text stays.
- * Author: Partner-Opus (ses_e804b74a4ffej5J9MkIU2jhlyn) 2026-10-27
+ * Author: Partner-Opus 2026-10-27
  */
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';

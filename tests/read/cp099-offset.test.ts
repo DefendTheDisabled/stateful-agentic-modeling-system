@@ -1,6 +1,6 @@
 /**
  * CP-stm-099 Part A pagination (§3.5, §4.3; gate G-A3): following next_offset reproduces the unpaginated list.
- * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24T00:22-05:00
+ * Author: Partner-Opus 2026-10-24T00:22-05:00
  *
  * ≥ 47 matching entries with score ties, a budget of 8,192 so pages hold fewer rows than max_results and the byte
  * backstop defers rows; four routes (local query, merged cross-project query, local filter, merged cross-project

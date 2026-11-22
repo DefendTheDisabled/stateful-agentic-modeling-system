@@ -31,7 +31,7 @@ const cleanups:Array<()=>Promise<void>>=[];
 afterEach(async()=>{ for (const close of cleanups.splice(0).reverse()) await close(); });
 function fixture() {
   const root=mkdtempSync(join(tmpdir(),'cp107-p7-unit-'));
-  writeFileSync(join(root,'OWNER.md'),'Owner: Partner-GPT ses_e3e358164ffeMmCgmUqv6hUhpT\nSynthetic P7 unit fixture; test-owned cleanup after termination.\n');
+  writeFileSync(join(root,'OWNER.md'),'Owner: Partner-GPT\nSynthetic P7 unit fixture; test-owned cleanup after termination.\n');
   const host=v2Database(join(root,'host.db')),db=migratedDb();
   host.exec(`CREATE TABLE event_sequence(aggregate_id TEXT PRIMARY KEY,seq INTEGER);
     CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT);

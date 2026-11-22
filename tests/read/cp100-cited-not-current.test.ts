@@ -1,7 +1,7 @@
 /**
  * CP-stm-100 A-read (§3.3; §9.1 "Read field"): `cited_not_current` / `cited_currency_unverified` on `sams_search` rows
  * and `sams_get_state` entries, with CP-100's two clauses of CP-099's composed `note`, on the native tools and the bridge.
- * Author: Partner-Opus (ses_e93388df8ffeLW3rX1SNXrU89s) 2026-10-24T03:40-05:00
+ * Author: Partner-Opus 2026-10-24T03:40-05:00
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

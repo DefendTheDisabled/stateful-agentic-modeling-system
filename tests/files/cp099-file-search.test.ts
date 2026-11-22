@@ -1,6 +1,6 @@
 /**
  * CP-stm-099 Part E (§8; gate G-E1): one oversized file chunk cannot hide the rest of a file_search page.
- * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24T00:25-05:00
+ * Author: Partner-Opus 2026-10-24T00:25-05:00
  *
  * The presenter is checked on the CP's fixtures (evidence/cp099/v02-replay/harness/efit099.ts, results/efit099.txt) for
  * exact bytes, then through the real native and bridge tools on a seeded 2.1 MB chunk.

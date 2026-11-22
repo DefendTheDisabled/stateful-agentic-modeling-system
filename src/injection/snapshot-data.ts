@@ -364,7 +364,7 @@ export function readRatings(db: Database, selectedMs: number): Map<number, Ratin
 
 /**
  * CP-stm-090 B-C1: every rating of a current entry and of the versions it superseded or merged, at their original
- * times (state-model:1337: ratings follow the subject; decay, not editing, wears them down). The production form of
+ * times (ratings follow the subject; decay, not editing, wears them down). The production form of
  * report 70's carried view (frozen hook `scripts/partb-m1/r70-hooks.ts`, sha256 f49e8321…, `readEdges`/`carried`):
  * - events exactly as `readRatings` reads them (modes, finite score, time at or before selection), with feedback IDs;
  * - edges over every `state_entries` row, not only the active types: supersede A -> B when B.supersedes_id = A.id; merge

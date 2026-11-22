@@ -2,8 +2,8 @@
  * CP-stm-081 K1 + K3 — the replacement pointer (`superseded_by`) is best-effort, and a metadata-only search
  * reads each row's id with the page.
  *
- * Author: Assistant-Sonnet (ses_ed0ce571effekaCt7I8H6rUfpH) 2026-10-13T04:28-05:00 — coauthored for Partner-GPT
- * (ses_ed1ff25e2ffegFPSB7Vpu38kI3), who directs the implementation for Principal-Opus (ses_ed2300fb8ffemtPE4o05VTgpCs).
+ * Author: Assistant-Sonnet 2026-10-13T04:28-05:00 — coauthored for Partner-GPT,
+ * who directs the implementation for Principal-Opus.
  * Independent audit of these tests belongs to Principal.
  *
  * K1. `resultLifecycle` (src/read/search.ts) adds `superseded_by` by walking the entry's replacements. When that

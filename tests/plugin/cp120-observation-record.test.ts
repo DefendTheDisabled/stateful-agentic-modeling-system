@@ -1,8 +1,8 @@
 /**
  * CP-stm-120 M1/M2: what the A2 search observation records (payload version 4), at the recorder.
- * Author: Partner-Opus (ses_e5fe16f8affeDudFhH2t2B66Za) 2026-11-03T07:05-06:00
+ * Author: Partner-Opus 2026-11-03T07:05-06:00
  *
- * Audit r1 (Associate-GPT ses_e5ead96ffffeI5Mw4Hf61z1S35) F3 and F4, plus the end-to-end transfer of the per-row
+ * Audit r1 (Associate-GPT) F3 and F4, plus the end-to-end transfer of the per-row
  * `displaced_for_lane` marker the field watch reads:
  *  - `timing: null` (ranking threw) is recorded as null; an unmeasured call records no `timing` key; a measured one its value;
  *  - a ranked row stepped down for the lane carries `displaced_for_lane: true` in the payload's page, and only that row;

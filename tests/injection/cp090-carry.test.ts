@@ -8,7 +8,7 @@
  * (D-5, D-6). T-B7, T-B9 and T-B15 change deliberately to own-only. The graph, cut, cycle and diamond controls (T-B1-T-B5,
  * T-B14, D14) are unchanged except that an event taken from a replaced version now carries the mark `carried: true` (C-2);
  * `readCarriedRatings` called without `days` keeps U2-C's behaviour (no life), which those controls use.
- * Author: Partner-Opus 2026-10-19 (ses_eae5758c2ffe5Tn7J1JtWB2Wh9)
+ * Author: Partner-Opus 2026-10-19
  * Edited by: Assistant-Sonnet 2026-10-25T02:03-05:00 - CP-stm-102 §7.4: calibrated view, own-only lease and pin consumers, marks, marker
  */
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from 'bun:test';

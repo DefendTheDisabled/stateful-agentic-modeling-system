@@ -1,6 +1,6 @@
 /**
  * CP-stm-087 A2: private capture and best-effort append of search/fetch observations (production design §3; BD7).
- * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T18:05-05:00
+ * Author: Partner-Opus 2026-10-16T18:05-05:00
  *
  * Called by the native tool and MCP-bridge wrappers AFTER the original output (or error) is produced, after
  * ordinary Mode-3 logging and formatting. One caller-home event per accepted logical call, appended on the caller's

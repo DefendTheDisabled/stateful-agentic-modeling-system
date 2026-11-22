@@ -1,6 +1,6 @@
 /**
  * CP-stm-099 Part 0 (§3.2–3.3; gates G0-1, G0-2): the lined formatter and the output fitter.
- * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24T00:17-05:00
+ * Author: Partner-Opus 2026-10-24T00:17-05:00
  *
  * The fitter returns a lined result unchanged when it fits the budget and the host's 2,000 lines; otherwise one part:
  * a first line naming its bytes, the items it overlaps and the exact next call, then the bytes. Following

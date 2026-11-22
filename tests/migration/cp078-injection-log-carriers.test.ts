@@ -74,7 +74,7 @@ function stampThrough(db: Database, version: number): void {
   db.exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
       version INTEGER PRIMARY KEY, name TEXT NOT NULL,
       applied_at TEXT NOT NULL DEFAULT (datetime('now')), checksum TEXT) STRICT;`);
-  // Real stamps 1..version: CP-stm-106 refuses a lower stamp under a foreign name (state-model:1460).
+  // Real stamps 1..version: CP-stm-106 refuses a lower stamp under a foreign name.
   for (const m of getMigrationManifest()) {
     if (m.version <= version) db.query('INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (?, ?)').run(m.version, m.name);
   }

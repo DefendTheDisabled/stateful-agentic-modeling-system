@@ -3,7 +3,7 @@
  * positive control); the folded postings, rows built after a fold, dead slots and the defensive stale-row path all give the
  * uncached page and the probing presence (F1); remote-only corpora are released after the idle interval and home corpora are
  * not (F5), through the real federated dispatcher.
- * Author: Partner-Opus ses_e663650d7ffeOLxj2Zu1NSW3yz 2026-11-01T21:05-06:00
+ * Author: Partner-Opus 2026-11-01T21:05-06:00
  */
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

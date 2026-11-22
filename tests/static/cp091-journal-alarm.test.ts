@@ -3,7 +3,7 @@
  * state_entries field outside the known journaling entrances, and any state_entries column the field policy does
  * not classify. The per-path effect tests in tests/write/cp091-history.test.ts and tests/read/maintenance.test.ts
  * carry the proof; a syntactic scan cannot (P9b's function already called an audit helper that did nothing for its table).
- * Author: Partner-Opus 2026-10-19T15:20-05:00 (ses_eae5758c2ffe5Tn7J1JtWB2Wh9)
+ * Author: Partner-Opus 2026-10-19T15:20-05:00
  */
 import { describe, expect, test } from 'bun:test';
 import { readdirSync, readFileSync, statSync } from 'node:fs';

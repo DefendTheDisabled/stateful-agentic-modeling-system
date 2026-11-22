@@ -34,8 +34,8 @@ export function keyOf(agentId: string): string {
 }
 
 /**
- * Agents with no Collaborators card and no written per-model profile (session 5's 2026-11-11 decision on Sean's
- * direction). A card helps a director choose and brief a collaborator. Nobody chooses state-manager by its record:
+ * Agents with no Collaborators card and no written per-model profile (a maintainers' decision of
+ * 2026-11-11). A card helps a director choose and brief a collaborator. Nobody chooses state-manager by its record:
  * it is SAMS's only writer, and its model profiles serve availability and cross-model review. Principals are opened
  * by the user rather than tasked by a director, and their rows are mostly self-ratings; a same-model partner card,
  * where there is one, is evidence from related work, an inference rather than a measure of Principal work. Rows are

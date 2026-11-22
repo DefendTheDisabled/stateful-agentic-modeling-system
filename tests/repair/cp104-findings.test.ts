@@ -2,7 +2,7 @@
  * CP-stm-104 §3.6 / §10 unit tests: sams_finding's typed record — keys, severity, dispositions, idempotence, per-unit
  * closures that lapse when the cited entry's head moves, history-attribution binding (own, caller, director, owner),
  * write width, refusals.
- * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24
+ * Author: Partner-Opus 2026-10-24
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

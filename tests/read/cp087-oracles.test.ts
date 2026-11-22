@@ -1,6 +1,6 @@
 /**
  * CP-stm-087 independent oracles (gate (g) S1). Adapted from the gate-(g) audit oracles written by Associate-GPT
- * (ses_eb8a43593ffeGP9WoT2QXcvQ3y, `cp087-audit-oracles.original.ts`). They do NOT compare two paths that share the same
+ * (`cp087-audit-oracles.original.ts`). They do NOT compare two paths that share the same
  * scorer or population selector: each states the expected value independently, so a common wrong formula, a wrong IDF
  * population or a missing marker field fails here even when indexed and uncached coverage still agree.
  *   - numeric: alpha 0.5, cosine transform clip((c-0.4)/0.4), preference product to the power 0.5;
@@ -8,7 +8,7 @@
  *   - IDF population P: current rows, independent of request filters; dirty P-only and retired R-only exact;
  *   - the main search path counts P before request filters;
  *   - migration 15 belongs to the b2c family only.
- * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T20:45-05:00
+ * Author: Partner-Opus 2026-10-16T20:45-05:00
  */
 import { describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

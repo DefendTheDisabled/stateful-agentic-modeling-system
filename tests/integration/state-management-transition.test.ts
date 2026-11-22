@@ -9,11 +9,15 @@ import {
   isProtectedEnvironmentKey,
   PROTECTED_ENV_KEYS,
 } from '../isolation/harness.js';
+import { privateParent, privateParentPath, skipWithout } from '../fixtures/external-material.js';
 
 const ROOT = resolve(import.meta.dir, '../..');
-const TRACEABILITY = JSON.parse(
-  readFileSync(join(ROOT, 'tests/fixtures/cp061-traceability.json'), 'utf8'),
-) as {
+// The CP-061 traceability record (cp061-traceability.json) lists the SAMS authors' own projects, so it lives in the
+// private parent; its Stage 2B anchor checks are internal-only.
+const noTraceability = skipWithout(privateParent(), import.meta.path, 'CP-061 Stage 2B anchor checks');
+const TRACEABILITY = (noTraceability ? null : JSON.parse(
+  readFileSync(privateParentPath('Artifacts_Agents', 'tooling', 'sams-tests', 'fixtures', 'cp061-traceability.json'), 'utf8'),
+)) as null | {
   authoritative: { partition1StartHeads: { testing: string } };
   immutableStage2B: {
     owner: string;
@@ -22,7 +26,7 @@ const TRACEABILITY = JSON.parse(
     compositeSha256: string;
   };
 };
-const ACCEPTED_STAGE2B = {
+const ACCEPTED_STAGE2B = TRACEABILITY && {
   repository: TRACEABILITY.immutableStage2B.owner,
   commit: TRACEABILITY.immutableStage2B.head,
   path: TRACEABILITY.immutableStage2B.root.split(':', 2)[1]!.split('/artifacts/', 1)[0]!,
@@ -263,7 +267,7 @@ describe('CP-061 T-30 nested test-environment boundary', () => {
     expect(observed.descriptors).toEqual([]);
   });
 
-  test('supported command disables env files and Stage 2B fixture anchors are schema-consistent', () => {
+  test('supported command disables env files', () => {
     const packageJson = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as {
       scripts?: Record<string, string>;
     };
@@ -271,12 +275,16 @@ describe('CP-061 T-30 nested test-environment boundary', () => {
     expect(packageJson.scripts?.test).toBe('bun --no-env-file tests/isolation/supervisor.ts');
     expect(bunfig).toContain('env = false');
     expect(bunfig).toContain('tests/test-isolation-preload.ts');
-    expect(ACCEPTED_STAGE2B.repository).toBe('testing');
-    expect(ACCEPTED_STAGE2B.commit).toMatch(/^[0-9a-f]{40}$/u);
-    expect(ACCEPTED_STAGE2B.commit).toBe(TRACEABILITY.authoritative.partition1StartHeads.testing);
-    expect(ACCEPTED_STAGE2B.path).toBe('sams-test-env/v2');
-    expect(ACCEPTED_STAGE2B.artifact).toMatch(/^sams-test-env\/v2\/artifacts\/[a-z0-9-]+$/iu);
-    expect(ACCEPTED_STAGE2B.compositeSha256).toMatch(/^[0-9a-f]{64}$/u);
+  });
+
+  test.skipIf(noTraceability)('Stage 2B fixture anchors are schema-consistent', () => {
+    const accepted = ACCEPTED_STAGE2B!;
+    expect(accepted.repository).toBe('testing');
+    expect(accepted.commit).toMatch(/^[0-9a-f]{40}$/u);
+    expect(accepted.commit).toBe(TRACEABILITY!.authoritative.partition1StartHeads.testing);
+    expect(accepted.path).toBe('sams-test-env/v2');
+    expect(accepted.artifact).toMatch(/^sams-test-env\/v2\/artifacts\/[a-z0-9-]+$/iu);
+    expect(accepted.compositeSha256).toMatch(/^[0-9a-f]{64}$/u);
   });
 
   test('environment guard detects wholesale, destructured, child-process, and indirect mutations', () => {

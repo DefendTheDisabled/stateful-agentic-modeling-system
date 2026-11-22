@@ -1,6 +1,6 @@
 /**
  * Model-facing text for `sams_search` and `file_search` results (CP-stm-081 D; CP-stm-083 fix A).
- * Author: Assistant-Sonnet (ses_ed0ce571effekaCt7I8H6rUfpH) 2026-10-13T04:13-05:00
+ * Author: Assistant-Sonnet 2026-10-13T04:13-05:00
  * Edited by: Partner-GPT 2026-10-14T01:12-05:00 — name both native search tools; the plain-JSON equality contract is unchanged.
  *
  * OpenCode shortens a tool result that exceeds its output limits (2,000 lines or 50 KiB) by keeping WHOLE

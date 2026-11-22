@@ -45,7 +45,7 @@ export function migrateAgentTemplate(source: string) {
       ? [{ action: normalize(key), resource: '*', effect: rule as PermissionRule['effect'] }]
       : Object.entries(rule as Record<string, PermissionRule['effect']>)
         .map(([resource, effect]) => ({ action: normalize(key), resource, effect })));
-  // Temperature retired by Sean's decision (ISC 12077); do not map the top-level template field.
+  // Temperature is retired by the maintainers' decision (ISC 12077); do not map the top-level template field.
   const body = { ...data.options,
     ...(data.top_p === undefined ? {} : { top_p: data.top_p }) };
   const selection = (value: unknown, variant: unknown) => {

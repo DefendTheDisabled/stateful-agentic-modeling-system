@@ -1,6 +1,6 @@
 /**
  * CP-stm-099 code audit finding 1: a partial search row's summary comes from the same row read as its content (C-A4).
- * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24T01:44-05:00
+ * Author: Partner-Opus 2026-10-24T01:44-05:00
  *
  * A second connection commits a new content and summary immediately after the search has read the entry's content and
  * before it would have read anything else. Metadata (local and the reported cross-project route) and forced-L1 search

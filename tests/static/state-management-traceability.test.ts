@@ -3,14 +3,16 @@ import { createHash } from 'node:crypto';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import matter from 'gray-matter';
-import { privateParent, skipWithout } from '../fixtures/external-material.js';
+import { privateParent, privateParentPath, skipWithout } from '../fixtures/external-material.js';
 
 const ROOT = resolve(import.meta.dir, '../..');
-// Tests that read the private parent (its Git history, evidence or staging mirror) are internal-only.
+// Tests that read the private parent (its Git history, evidence, staging mirror or the CP-061 record) are internal-only.
 const PARENT = privateParent();
 const noParent = skipWithout(PARENT, import.meta.path);
 const PARENT_ROOT = PARENT.root ?? resolve(ROOT, '..');
-const FIXTURE_PATH = resolve(ROOT, 'tests/fixtures/cp061-traceability.json');
+// The CP-061 traceability record lists the SAMS authors' own projects, so it lives in the private parent.
+const FIXTURE_PATH = privateParentPath('Artifacts_Agents', 'tooling', 'sams-tests', 'fixtures', 'cp061-traceability.json');
+const FIXTURE_REF = 'nested:tests/fixtures/cp061-traceability.json';
 
 type Status = 'implemented' | 'inherited-reverified' | 'split-live-gate' | 'deferred-pre-sync';
 type OwnerLane = 'N' | 'V' | 'AUD' | 'closeout';
@@ -527,11 +529,13 @@ interface Fixture {
 
 const normalize = (value: string): string => value.replace(/\r\n/gu, '\n');
 const read = (path: string): string => normalize(readFileSync(path, 'utf8'));
-const fixture = JSON.parse(read(FIXTURE_PATH)) as Fixture;
+const fixture = (noParent ? { rows: [] } : JSON.parse(read(FIXTURE_PATH))) as Fixture;
 
 // CP-061's fixture records the historical change, not the current shipping tree.
-// Account explicitly for later, reviewed E1-B cuts without rewriting that record.
+// Account explicitly for later, reviewed E1-B cuts without rewriting that record. Release F moved the record itself
+// to the private parent; FIXTURE_REF still names its historical place in the record.
 const releaseE1RemovedFromProduct = new Set([
+  'tests/fixtures/cp061-traceability.json',
   'tests/migration/exact-snapshot.test.ts', // the history-port suite moved to private tooling
   'src/migration/bootstrap.ts',
   'src/migration/agent-identity.ts',
@@ -581,6 +585,7 @@ function parseQualifiedRef(ref: string): { repo: string; path: string } {
 }
 
 function localQualifiedPath(ref: string): string {
+  if (ref === FIXTURE_REF) return FIXTURE_PATH;
   const parsed = parseQualifiedRef(ref);
   const root = parsed.repo === 'nested' ? ROOT : parsed.repo === 'parent' ? PARENT_ROOT : null;
   if (!root) throw new Error(`Cannot locally dereference traceability ref: ${ref}`);
@@ -1135,7 +1140,7 @@ function validateFinalizationEvidence(records: FinalizationEvidenceRecord[], row
   return errors;
 }
 
-describe('CP-061 hermetic machine-readable traceability contract', () => {
+describe.skipIf(noParent)('CP-061 hermetic machine-readable traceability contract', () => {
   test('holds the exact 86-row and 34-hard-failure universes without reading parent authority files', () => {
     expect(fixture.schemaVersion).toBe(5);
     expect(fixture.rows).toHaveLength(86);

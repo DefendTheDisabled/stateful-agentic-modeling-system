@@ -34,7 +34,7 @@ export type HostRepliesResult =
 
 /**
  * SAMS-owned read of one session's assistant replies (CP §4.5). Not a CP-ocp-102 historical-identity API, not an
- * agent-facing query surface (state-model:1195), and it indexes nothing (state-model:1193).
+ * agent-facing query surface, and it indexes nothing.
  */
 export interface HostSessionReader {
   /** Replies created no later than `upToMs`; an adapter may return later ones, which the core drops. */

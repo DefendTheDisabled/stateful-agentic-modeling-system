@@ -1,7 +1,7 @@
 /**
  * CP-stm-132 minimum Part A: the scope-space record (state payload 6, file payload 3). Diagnostics only: every regime,
  * request space and page is decided exactly as before; these tests pin the record and its confusable negatives.
- * Author: Partner-Opus (ses_e1c8cbb72ffe61oLYOCOvMhinV) 2026-11-16T02:32-06:00
+ * Author: Partner-Opus 2026-11-16T02:32-06:00
  *
  *   bun run test -- tests/read/cp132-scope-space.test.ts
  */

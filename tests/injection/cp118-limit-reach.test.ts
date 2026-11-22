@@ -2,7 +2,7 @@
  * CP-stm-118 §2.2–2.3, §5: standing limits full when they apply to all work, pointer lines when they apply to particular
  * work; promotion by a named ID; held versus represented; the footer line; change notices; the curation report.
  * Trigger promotion has its own file (cp118-trigger-promotion.test.ts).
- * Author: Partner-Opus 2026-10-31T19:20-05:00 (ses_e6bb62b75ffebjL8IyYoQMySAr)
+ * Author: Partner-Opus 2026-10-31T19:20-05:00
  */
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
@@ -43,7 +43,7 @@ function seedMixed(): void {
   seedEntry(db, 1, { type: 'project_state', section: 'project-identity', title: 'Project identity: p', content: 'Identity.' });
   seedEntry(db, 2, { type: 'project_state', section: 'project-status', title: 'Project status: p', content: 'Status.' });
   seedLimit(db, 3, { created: '2026-09-01 00:00:00', tags: ['origin-user', LIMIT_REACH_ALL_TAG], content: 'Never delete user files. '.repeat(10) });
-  seedLimit(db, 4, { created: '2026-09-02 00:00:00', tags: SCOPED, title: 'Run each production cleanup only at Sean\'s chosen time',
+  seedLimit(db, 4, { created: '2026-09-02 00:00:00', tags: SCOPED, title: 'Run each production cleanup only at the user\'s chosen time',
     triggers: ['production cleanup run', 'Clean opencode.db.bat', 'v2 cutover acquisition'], content: 'Cleanup rule body. '.repeat(30) });
   seedLimit(db, 5, { created: '2026-09-03 00:00:00', tags: ['origin-agent-derived', LIMIT_REACH_SCOPED_TAG], confidence: 0.95,
     title: 'Keep the fork release path', triggers: ['ACF fork releases', 'publish ACF plugins'], content: 'Fork rule body. '.repeat(30) });
@@ -94,7 +94,7 @@ describe('CP-stm-118 session-start display', () => {
     expect(section).toContain(LIMIT_FRAMING_GROUPED);
     expect(section).not.toContain(`${LIMIT_FRAMING}`);
     expect(section).toContain(`\n\n${LIMIT_POINTER_FRAMING}\n` +
-      "- p:4 · Run each production cleanup only at Sean's chosen time · user decision — engages: production cleanup run, Clean opencode.db.bat, v2 cutover acquisition\n" +
+      "- p:4 · Run each production cleanup only at the user's chosen time · user decision — engages: production cleanup run, Clean opencode.db.bat, v2 cutover acquisition\n" +
       '- p:5 · Keep the fork release path · agent-derived · confidence 0.95 — engages: ACF fork releases, publish ACF plugins\n' +
       '- p:6 · Hold provider cache across idle time · disputed — engages: provider cache hold\n\n**Open questions on authority**\n');
     // Full limits keep the base heading form; pointer bodies are not shown.
@@ -153,8 +153,8 @@ describe('CP-stm-118 session-start display', () => {
     expect(state.metadata.held_entry_ids).toContain('p:4');
     expect(logged()).toContain('p:4');
     const block = formatStateBlock(state);
-    expect(block).toContain("### p:4 · Run each production cleanup only at Sean's chosen time · user decision\n<entry id=\"p:4\">");
-    expect(block).toContain("- p:4 · current · Run each production cleanup only at Sean's chosen time — in full below");
+    expect(block).toContain("### p:4 · Run each production cleanup only at the user's chosen time · user decision\n<entry id=\"p:4\">");
+    expect(block).toContain("- p:4 · current · Run each production cleanup only at the user's chosen time — in full below");
     expect(block).toContain(`\n${limitFormsLine(2, 1)}\n`);
     expect(limitFormsLine(2, 1)).toBe('Limits on particular work: 2 as pointer lines, 1 in full because the opening message names it.');
     expect(state.metadata.limit_promoted_count).toBe(1);

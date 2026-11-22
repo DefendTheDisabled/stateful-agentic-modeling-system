@@ -5,7 +5,7 @@
  *
  * Boundaries are the cited lane's (CP-stm-085 B4): no letter, digit, `_`, `.` or `-` before the name, and no letter,
  * digit or `_` after the number; the number starts at 1. The name (and UUID) match case-insensitively, so a
- * sentence-initial `State-model:42` is the same citation as `state-model:42` (state-model:1517); the boundary
+ * sentence-initial `Notes:42` is the same citation as `notes:42`; the boundary
  * classes already hold both cases and digits have none, so the flag changes only the name. Group 1 is the number.
  * Callers build the address from the configured name, never from the matched text.
  */

@@ -1,6 +1,6 @@
 /**
  * CP-stm-087 A2: single home of the search/fetch observation DDL (migration 14; production design §3, BD7).
- * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T17:55-05:00
+ * Author: Partner-Opus 2026-10-16T17:55-05:00
  *
  * Observations are UNIQUE historical facts (what a search produced; what a fetch requested and returned), retained
  * indefinitely with a review point at 1 GB of logical payload. They record production and inspection, never use or

@@ -3,8 +3,8 @@
  * project cannot be opened at the lookup, the C4 contract at the default K_FTS, and C4's merged output and
  * credit through the real native wrapper.
  *
- * Author: Assistant-Sonnet 2026-10-12T17:44-05:00 — coauthored for Partner-GPT (ses_ed1ff25e2ffegFPSB7Vpu38kI3), who directs
- * the implementation for Principal-Opus (ses_ed2300fb8ffemtPE4o05VTgpCs). Written against CP-stm-081 v0.4.2
+ * Author: Assistant-Sonnet 2026-10-12T17:44-05:00 — coauthored for Partner-GPT, who directs
+ * the implementation for Principal-Opus. Written against CP-stm-081 v0.4.2
  * (§3 C2 "Routing", C4, C6). Independent audit of these tests belongs to Principal.
  *
  * What this file adds, and what it deliberately does not repeat. Every other C2 and C5 case in C6 already has

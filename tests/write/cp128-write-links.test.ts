@@ -1,7 +1,7 @@
 /**
  * CP-stm-128 A2 (both hosts: unknown nested keys are refused, never stripped) and A9's write-path parts: a links change
  * through sams_update is journaled and shown by include_history; a links-only update is invisible at session start
- * (no history row start reads, no change-notice revision). Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * (no history row start reads, no change-notice revision). Author: Partner-Opus 2026-11-16.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

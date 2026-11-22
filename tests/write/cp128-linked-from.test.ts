@@ -1,7 +1,7 @@
 /**
  * CP-stm-128 A4's `linked_from` rows (§3.3, v1.2 rulings §3): which writes list the linking entries, what a row is,
  * their order and count, `more.linked_from`, the scope sentence, absence when none is found, and a query that fails
- * without failing the stored write. Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * without failing the stored write. Author: Partner-Opus 2026-11-16.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

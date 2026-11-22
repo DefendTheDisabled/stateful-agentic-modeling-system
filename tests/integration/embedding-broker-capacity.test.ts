@@ -15,7 +15,7 @@
  * `timeout` (evidence §B4 deviation 2, carried into the B4-follow-on as deviation 8).
  *
  * It is not a gate, so it carries no verdict, no threshold, and no PASS/FAIL on the numbers
- * themselves. The lesson recorded in `state-model:800` applies directly: an instrument built
+ * themselves. An earlier lesson of this project applies directly: an instrument built
  * to arbitrate rather than to measure becomes the defect generator. What this asserts is only
  * that **the measurement measured what it claims to** — real vectors from a real model, and a
  * cost that varies with the input in the direction it must.

@@ -8,7 +8,7 @@
  *
  * This file imports only APIs that also exist at SAMS 14a59be, so it can be run there as calibration: the
  * summary, retirement, REINFORCE, validation and stale-read cases must fail on that build.
- * Author: Partner-Opus 2026-10-19T15:05-05:00 (ses_eae5758c2ffe5Tn7J1JtWB2Wh9)
+ * Author: Partner-Opus 2026-10-19T15:05-05:00
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

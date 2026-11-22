@@ -1,6 +1,6 @@
 /**
  * CP-stm-132 Part D: the realm's registry of live activation OWL corpus caches and sams_status's all_activations total.
- * Author: Partner-Opus (ses_e1c8cbb72ffe61oLYOCOvMhinV) 2026-11-16T02:32-06:00
+ * Author: Partner-Opus 2026-11-16T02:32-06:00
  *
  *   bun run test -- tests/host/v2/cp132-corpus-registry.test.ts
  */

@@ -1,6 +1,6 @@
 /**
  * CP-stm-081 Stage 2: the CC score-combination hook (§4.3).
- * Author: Assistant-Sonnet (ses_ed0ce571effekaCt7I8H6rUfpH) 2026-10-13T08:57-05:00
+ * Author: Assistant-Sonnet 2026-10-13T08:57-05:00
  *
  * CC replaces rank fusion by S (meaning points), L (keyword points) and a preference product raised to lambda:
  *   S = clip((cos - 0.40) / (0.80 - 0.40), 0, 1) for a meaning-list member, else 0

@@ -93,7 +93,7 @@ describe('CP-stm-115 S: the directors\' skill asks; state-manager\'s homes hold 
     expect(SSU).toContain('`/state-migration` holds its method');
   });
 
-  test('the binding rating statements stay in /sams-state-update (state-model:1337, :1197; final3 F-19)', () => {
+  test('the binding rating statements stay in /sams-state-update (final3 F-19)', () => {
     expect(SSU).toContain('A score below 0.1 is for an entry you used that misled or was wrong; it carries no penalty');
     expect(SSU).toContain('| below 0.1 | You used it and it misled, or was wrong, in this use — not merely unhelpful |');
     expect(SSU).toContain('Reserve\n`useful_score < 0.1` for entries you used that were wrong or misleading');

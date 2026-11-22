@@ -260,7 +260,7 @@ describe('CP-stm-094 E3 - X moved P -> Q and Y claimed P: every ingress applies 
 
 // ─── E4/:1377: own history follows a move ──────────────────────
 
-describe('CP-stm-094 E4 - own history follows the project folder (state-model:1377 with :1381)', () => {
+describe('CP-stm-094 E4 - own history follows the project folder', () => {
   test('after a move: own sessions stay listed, searchable and continue indexing; new sessions at the old path never enter', async () => {
     const OLD = PROJECT_DIRS.MAIN;
     const NEW = D('moved-main');

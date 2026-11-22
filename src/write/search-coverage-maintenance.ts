@@ -1,7 +1,7 @@
 /**
  * CP-stm-087: word-coverage posting maintenance — current-write deltas (in the source write transaction)
  * and the bounded external drain's batch body. Never invoked by search, status, startup or any timer.
- * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T17:25-05:00
+ * Author: Partner-Opus 2026-10-16T17:25-05:00
  *
  * Invariant kept: for a row id NOT in search_cov_dirty, its postings equal documentTokens(current row).
  * A row is cleaned only by re-reading its persisted text in the same transaction, replacing its postings

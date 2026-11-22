@@ -1,6 +1,6 @@
 /**
  * CP-stm-099 Part A records (§4.5, §4.7, §13.4; gates G-A6 and G-A7): search_ref, A2 v2 display facts, rating provenance.
- * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24T00:27-05:00
+ * Author: Partner-Opus 2026-10-24T00:27-05:00
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

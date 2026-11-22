@@ -3,7 +3,7 @@
  * counter, transitions are not recorded, the legacy-counter note travels with the counters, maintenance
  * no longer runs the spacing or passive-decay tasks, and co-activation still feeds include_related.
  * Each case has a confusable negative that requires the opposite result.
- * Author: Partner-Opus 2026-10-18 (ses_eae5758c2ffe5Tn7J1JtWB2Wh9)
+ * Author: Partner-Opus 2026-10-18
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

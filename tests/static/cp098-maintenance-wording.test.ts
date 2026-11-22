@@ -1,7 +1,7 @@
 /**
  * CP-stm-098 — maintenance mode by default runs without a per-operation approval prompt.
  *
- * Sean retired the prompt on 2026-10-21 (state-model:1447). SAMS now sets no permission rule for
+ * The user retired the prompt on 2026-10-21. SAMS now sets no permission rule for
  * `sams_sql:maintenance`; OpenCode v1's default allows it, and a user's own `ask` or `deny` rule
  * still prompts or refuses. The pre-CP-098 surfaces told agents otherwise: that a human approves
  * each maintenance edit, that the user must be present, and that headless runs reject maintenance.

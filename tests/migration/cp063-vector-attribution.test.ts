@@ -16,7 +16,7 @@
  *
  * Every arm that asserts an ABSENCE carries a confusable positive on the same instrument. An
  * assertion that could never have failed is not evidence, and a green suite cannot tell the
- * two apart (see `state-model:704`).
+ * two apart.
  *
  * Content-free: synthetic deterministic vectors only. No production path is opened.
  */
@@ -149,7 +149,7 @@ function stampThrough(db: Database, version: number): void {
   db.exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
       version INTEGER PRIMARY KEY, name TEXT NOT NULL,
       applied_at TEXT NOT NULL DEFAULT (datetime('now')), checksum TEXT) STRICT;`);
-  // Real stamps 1..version: CP-stm-106 refuses a lower stamp under a foreign name (state-model:1460).
+  // Real stamps 1..version: CP-stm-106 refuses a lower stamp under a foreign name.
   for (const m of getMigrationManifest()) {
     if (m.version <= version) db.query('INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (?, ?)').run(m.version, m.name);
   }
@@ -353,7 +353,7 @@ describe('CP-063 pass 3 — B: migration mechanics', () => {
    * attribution). Reported to the CP as a Rev-49 finding.
    */
   //
-  // CP-stm-106 (§2.4.2 step 1; state-model:1460) supersedes the "skipped" half of the note above:
+  // CP-stm-106 (§2.4.2 step 1) supersedes the "skipped" half of the note above:
   // the runner now binds every required lower stamp, migration 12 included, to its number AND name
   // before the first migration transaction, so a foreign slot-12 stamp is REFUSED with a named
   // reason and nothing at all is applied — later migrations included. The load-bearing claim (no

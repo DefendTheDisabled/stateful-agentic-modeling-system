@@ -1,9 +1,12 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
+import { privateParent, privateParentPath, skipWithout } from '../fixtures/external-material.js';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const read = (path: string) => readFileSync(resolve(ROOT, path), 'utf8').replace(/\r\n/gu, '\n');
+// The CP-061 traceability record lists the SAMS authors' own projects, so it lives in the private parent.
+const noTraceability = skipWithout(privateParent(), import.meta.path, 'CP-061 traceability-record checks');
 
 const paths = {
   base: 'src/prompts/system-instructions/base.md',
@@ -17,7 +20,6 @@ const paths = {
   migration: 'src/templates/skills/state-migration/SKILL.md',
   compaction: 'src/host/v2/compaction-prompts.ts',
   pluginSystemInstructions: 'src/plugin/system-instructions.ts',
-  traceability: 'tests/fixtures/cp061-traceability.json',
   replacementContract: 'tests/fixtures/cp061-state-manager-replacement-contract.json',
   replacementWitness: 'tests/fixtures/state-manager-replacement-witness.ts',
 } as const;
@@ -182,10 +184,6 @@ describe('CP-061 canonical state-management transition contract', () => {
       durableHashing: { algorithm: string; parentAuditRecomputes: boolean };
       verifiedAuditFindings: Array<{ id: string }>;
     };
-    const traceability = JSON.parse(read(paths.traceability)) as {
-      currentExpectedPreSyncGapIds: string[];
-      rows: Array<{ id: string; status: string }>;
-    };
 
     // Source defects are corrected without changing the model-in-loop behavioral gate.
     expect(manager).toContain('before any markdown preflight, access, or persistence, you MUST load `/fallback-state-update`');
@@ -292,6 +290,13 @@ describe('CP-061 canonical state-management transition contract', () => {
     expect(contract.verifiedAuditFindings.map(finding => finding.id)).toEqual([
       'MF-01', 'MF-02', 'MF-03', 'MF-04',
     ]);
+  });
+
+  test.skipIf(noTraceability)('the CP-061 traceability record keeps C-12 and T-18 implemented', () => {
+    const traceability = JSON.parse(readFileSync(privateParentPath('Artifacts_Agents', 'tooling', 'sams-tests', 'fixtures', 'cp061-traceability.json'), 'utf8')) as {
+      currentExpectedPreSyncGapIds: string[];
+      rows: Array<{ id: string; status: string }>;
+    };
     const currentRows = new Map(traceability.rows.map(row => [row.id, row]));
     expect(currentRows.get('C-12')?.status).toBe('implemented');
     expect(currentRows.get('T-18')?.status).toBe('implemented');

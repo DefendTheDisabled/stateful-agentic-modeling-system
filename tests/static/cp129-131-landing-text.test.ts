@@ -2,7 +2,7 @@
  * CP-stm-129, CP-stm-130 and CP-stm-131 (first landing, with session 5's overlay): static pins each proposal's §4 names.
  * Pinned against the landed text, which the overlay reworded in places, not against the proposals' own strings.
  * CP-stm-129's A4 pin and its negative pin, and CP-stm-131's reference test, live in tests/lifecycle/cp119-maintenance-notice.test.ts.
- * Author: Partner-Opus 2026-11-14T19:24-06:00 (ses_e2339ac33ffe2aYyW4xoVAd26c)
+ * Author: Partner-Opus 2026-11-14T19:24-06:00
  */
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';

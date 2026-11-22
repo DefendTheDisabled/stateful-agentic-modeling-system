@@ -2,7 +2,7 @@
  * Module 4 — Retrieval Feedback (§5.1, §7.4)
  * sams_rate_retrieval — state-manager only, holistic 0-1.0 useful_score
  *
- * CP-stm-090 B-N1/B-L1: a rating is usefulness data (state-model:1337). Recording one writes a
+ * CP-stm-090 B-N1/B-L1: a rating is usefulness data. Recording one writes a
  * retrieval_feedback row and, for ≥ MARGINAL_THRESHOLD (0.4), co-activation pairs; it updates no
  * state_entries column. The legacy storage-strength tiers, access/utility counters, TWU/TWEM,
  * retrieval-strength anchors and negative_feedback_count are no longer written (older builds may

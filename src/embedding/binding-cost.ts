@@ -47,7 +47,7 @@ export const BINDING_COSTS: readonly BindingCost[] = Object.freeze([
     provenance: 'perItemMs 325: measured-sufficient, kept as the deadline basis (G-F3B Arm C, evidence/cp108/impl/g-f3b): '
       + 'measured ~200 ms per longest item would expire all 16 Arm C 64-item parents (budget 2,000 + 96 x perItemMs) and give a '
       + '500 ms question deadline against a 462 ms worst question; 325 leaves 1.36x the worst parent and 1.49x the worst question; unitItems 1: G-F3B selected and confirmed U=1 (evidence/cp108/impl/g-f3b); establishmentPatienceMs '
-      + '8000: G-COLD p95 + 1 s exceeds the 8 s cap (evidence/cp108/impl/g-cold); 30-minute retirement is Sean D4',
+      + '8000: G-COLD p95 + 1 s exceeds the 8 s cap (evidence/cp108/impl/g-cold); 30-minute retirement is CP-108 decision D4',
     fillRate: Object.freeze({ msPerText: 149, textsPerSecond: 6.70,
       provenance: 'measured on this machine (RTX 5060 Ti 16 GB) only: CP-108 stream F state fill of a state-model copy, '
         + '8,607 texts, U=1, 32-text calls, p50 153 / p95 175 ms per text per call; '

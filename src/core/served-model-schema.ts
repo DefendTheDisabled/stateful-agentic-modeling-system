@@ -1,7 +1,7 @@
 /**
  * CP-stm-126 C1, migration 22: the served model of each assessment row. Four nullable columns and one partial index on
  * session_agents, added only here, never in applySchema or SESSION_AGENTS_TABLE_DDL: migration 1 calls applySchema and
- * migration 11's CP-068 classifier requires the exact nine-column table (state-model:2143). Fresh and existing
+ * migration 11's CP-068 classifier requires the exact nine-column table. Fresh and existing
  * databases reach the columns through this one migration. No existing row or value is changed.
  */
 import type { Database } from 'bun:sqlite';
@@ -69,7 +69,7 @@ export function servedModelPredecessorConflict(db: Database): string | null {
     : `CP126_PREDECESSOR_MISSING_OR_FOREIGN: requires ${VECTOR_SWITCH_MIGRATION_VERSION} '${VECTOR_SWITCH_MIGRATION_NAME}' before ${SERVED_MODEL_MIGRATION_VERSION} '${SERVED_MODEL_MIGRATION_NAME}'; use the composed owning build or a compatible backup; do not edit migration stamps`;
 }
 
-/** Slot 22 is bound to its name before any migration runs and again under the migration lock (state-model:1460). */
+/** Slot 22 is bound to its name before any migration runs and again under the migration lock. */
 export function servedModelSlotConflict(db: Database): string | null {
   if (!one(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'")) return null;
   const own = one(db, 'SELECT name FROM schema_migrations WHERE version=?', SERVED_MODEL_MIGRATION_VERSION);

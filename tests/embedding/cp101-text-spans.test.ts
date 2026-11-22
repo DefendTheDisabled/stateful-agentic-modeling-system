@@ -1,7 +1,7 @@
 /**
  * CP-stm-101 T-S1: the span oracle and chunker (CP 3.2). Exact tiling on boundary cases; tampered spans fail the
  * strict oracle; the v1 defect (a dropped whitespace position) is caught.
- * Author: Partner-Opus (ses_eae5758c2ffe5Tn7J1JtWB2Wh9) 2026-10-24
+ * Author: Partner-Opus 2026-10-24
  */
 import { describe, expect, test } from 'bun:test';
 import { splitTextSpans, checkSpans, type TextSpan } from '../../src/embedding/text-spans.js';

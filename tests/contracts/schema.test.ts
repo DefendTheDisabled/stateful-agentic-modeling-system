@@ -18,7 +18,7 @@ import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
 
 /**
  * A pre-vN fixture carries the real stamps 1..N. CP-stm-106 binds every lower stamp to its number
- * AND name before any migration runs (state-model:1460; `vectorProvenanceSlotConflict`), so the old
+ * AND name before any migration runs (`vectorProvenanceSlotConflict`), so the old
  * placeholder names ('test-stamp', 'pre-v9', ...) are now foreign stamps and correctly refused.
  */
 function stampMigrations(db: Database, throughVersion: number): void {

@@ -448,7 +448,7 @@ export function sessionList(
   },
 ): SessionListResult[] {
   const limit = params.limit ?? 50;
-  // Date bounds are converted to the stored SQLite UTC form the query compares (state-model:890).
+  // Date bounds are converted to the stored SQLite UTC form the query compares.
   // They are computed before the try below, whose catch returns [], so an unparseable value
   // reaches the caller as an error instead of an empty list.
   const fromBound = params.from_date ? toSqliteUtcBound(params.from_date, 'lower', 'from_date') : undefined;

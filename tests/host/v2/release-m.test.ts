@@ -406,7 +406,7 @@ test('M K-03 (c): a project cannot turn indexing back on with code extensions wh
 
 /**
  * The DTD daily-config checks read a real service config, so they run only when SAMS_TEST_DTD_SERVICE_CONFIG names it
- * (DTD: C:/ai-work/DTD/home/service-config/a/service.jsonc). There is no default path: a public clone never reads a
+ * (the SAMS authors' daily service.jsonc). There is no default path: a public clone never reads a
  * production home. Unset, the two checks skip and say so; set to a missing file, they fail.
  */
 const DTD_CONFIG = process.env.SAMS_TEST_DTD_SERVICE_CONFIG;

@@ -2,7 +2,7 @@
  * CP-stm-128 A4, first bullet: a write that gives no links, on a database holding none, returns exactly the shape the
  * base returned (sams-3.x c4dd84d1, before any CP-128 change): same keys, same order, supersedes and text-changing
  * updates included. So `links` (and `linked_from` inside it) is absent when there is nothing to report.
- * Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * Author: Partner-Opus 2026-11-16.
  */
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';

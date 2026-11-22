@@ -1,7 +1,7 @@
 /**
  * CP-stm-128 A3 and A3b: the revision table of §3.3 for every tool, row and column, read from the stored set and
  * the derived carried mark, and the merge union, remove-then-add, remove matching and the race case (ruling A).
- * Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * Author: Partner-Opus 2026-11-16.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

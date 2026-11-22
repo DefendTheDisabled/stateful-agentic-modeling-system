@@ -314,7 +314,7 @@ test('S2: a row that takes the worker down each time backs off to one dispatch a
   expect(perDay).toEqual([12, 1, 1, 1, 1, 1]); // 30 s x 2^(attempts - 1), capped at 24 h
 });
 
-// ─── Session source rows (state-model:1193) ────────────────────────────────
+// ─── Session source rows ────────────────────────────────
 
 test('the session fill changes no session source row: ids, metadata, text and admission are byte-identical before and after', async () => {
   const db = fresh();

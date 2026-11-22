@@ -531,7 +531,7 @@ describe('CP-063 B5 (b) — the foreground bound under a background flood, CPU/q
         // Sampled at BOTH ends of every triple, and the loop breaks only on the opening
         // sample. That asymmetry is deliberate: a `break` on the closing sample would make
         // "the queue was occupied at every recorded probe" true by construction — the
-        // `state-model:700` shape, an assertion that could never have failed. The closing
+        // vacuous-assertion shape, an assertion that could never have failed. The closing
         // sample is therefore recorded and asserted, so a flood that drains under the loop
         // fails the arm instead of being quietly excluded from it.
         const before = rig.supervisor.outstandingParentCount();
@@ -796,7 +796,7 @@ describe('CP-063 B5 (b) — the foreground bound under a background flood, CPU/q
    *
    * `rssOf` returns `null` for an absent process. An instrument that silently returned `null`
    * or `0` for every pid would make "the worker did not grow" true by construction — the
-   * `state-model:700` failure class exactly. So it is passed a live pid (this process, whose
+   * vacuous-assertion failure class exactly. So it is passed a live pid (this process, whose
    * answer must be plausible) and a pid that cannot exist, and required to answer differently.
    */
   test.skipIf(!RUNNABLE)('B5 (d) — 1 vs 4 clients add no model-sized allocation', async () => {

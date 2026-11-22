@@ -5,8 +5,8 @@
  * src/plugin/mcp-bridge.ts in E1-B. The no-carrier plain record itself stays pinned where it is written:
  * tests/read/cross-project-read.test.ts, "without a carrier ... a local retrieval keeps today's row".)
  *
- * Author: Assistant-Sonnet 2026-10-11T22:19-05:00 — coauthored for Partner-GPT (ses_ed1ff25e2ffegFPSB7Vpu38kI3),
- * who directs the implementation for Principal-Opus (ses_ed2300fb8ffemtPE4o05VTgpCs). Written against the
+ * Author: Assistant-Sonnet 2026-10-11T22:19-05:00 — coauthored for Partner-GPT,
+ * who directs the implementation for Principal-Opus. Written against the
  * CP-stm-081 v0.3.6 contract (§3 C2, C5, C6; §7 rows "MCP bridge retrieval records" and "CP-078 delivery map;
  * Mode 3 credit"; DD9) and review reason V32 (Associate-GPT), test-first. Independent final audit belongs to Principal.
  *

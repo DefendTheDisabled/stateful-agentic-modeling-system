@@ -1,6 +1,6 @@
 /**
  * CP-stm-132 minimum Part A: why a multi-project scope did not share one qualified vector space. Diagnostics only.
- * Author: Partner-Opus (ses_e1c8cbb72ffe61oLYOCOvMhinV) 2026-11-16T02:32-06:00
+ * Author: Partner-Opus 2026-11-16T02:32-06:00
  *
  * A pure reading of what the request-space readers already read. It decides nothing: state search's ladder
  * (classifyStateSearch) and file search's request space (requestSpaceFor) choose exactly as before; this record names the

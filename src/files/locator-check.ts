@@ -2,7 +2,7 @@
  * CP-stm-128 C6, file side (§3.2 File targets, §3.7 Limits): what SAMS sees at a link's file target, through an injected
  * filesystem facade and clock, so every step is testable without a real filesystem. An observation reports what was
  * seen at the time of the call; it never says that a link was reviewed or that words support an entry.
- * Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * Author: Partner-Opus 2026-11-16.
  *
  * The steps, for one file link (a link without `quote` stops after step 3 and is never read):
  *  1. name refusal with no filesystem call: a secret-style name, a database name, a `.sams-export` segment;

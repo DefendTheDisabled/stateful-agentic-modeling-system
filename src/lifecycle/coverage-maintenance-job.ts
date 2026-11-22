@@ -2,7 +2,7 @@
  * CP-stm-087 BD5: explicit, external word-match-index maintenance actions. CLI-only (scripts/apply-migrations.ts):
  * never imported by the plugin, a tool, startup, maintenance or any timer, so no full build can run on an OpenCode
  * server thread (director ruling 3).
- * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T18:40-05:00
+ * Author: Partner-Opus 2026-10-16T18:40-05:00
  *
  * The caller has already established identity, a coherent stamp prefix and NO pending migration on this same
  * connection, and has applied no connection pragma. Every write action takes the lock with ONE short attempt per

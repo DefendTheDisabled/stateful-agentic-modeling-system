@@ -5,7 +5,7 @@
  * against the real surfaces: the native write tools declare the link arguments, the native sams_merge passes the registry
  * handle, and a supersede or merge that is given no link argument keeps every stored link (an update with none is
  * pinned by cp128-revision.test.ts, A3).
- * Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72)
+ * Author: Partner-Opus 2026-11-16
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

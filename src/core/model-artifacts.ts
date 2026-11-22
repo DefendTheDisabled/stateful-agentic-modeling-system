@@ -80,7 +80,7 @@ async function checkModelArtifacts(root: string, options: ArtifactVerificationOp
   return { ok: true, receipt, rehashed, receiptPersisted: true };
 }
 
-/** Release item B (state-model:1456 #3): ggml loads the backend libraries it finds beside the running executable
+/** Release item B: ggml loads the backend libraries it finds beside the running executable
  * (located through /proc/self/exe), and the bundle's RUNPATH $ORIGIN resolves NEEDED libraries there before system
  * ones. So the executable's directory must hold exactly the pinned names of that directory; any other entry, of
  * any type, refuses. The executable must be a regular file there (a link would move /proc/self/exe elsewhere), and

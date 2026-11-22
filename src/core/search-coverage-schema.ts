@@ -1,6 +1,6 @@
 /**
  * CP-stm-087: single home of the word-coverage store's DDL, identity and installation.
- * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T17:05-05:00
+ * Author: Partner-Opus 2026-10-16T17:05-05:00
  *
  * Freshness model (production design + Build decisions BD1): independent SQL marker triggers are the ONLY
  * staleness record. A row whose id is absent from search_cov_dirty has postings equal to the frozen

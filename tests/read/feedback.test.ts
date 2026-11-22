@@ -3,7 +3,7 @@
  *
  * Tests: rateRetrieval records a feedback row, reports its rating zone and pairs co-activation;
  *        CP-stm-090 B-N1/B-L1: no state_entries column changes for any score, and no negative
- *        category (state-model:1337).
+ *        category.
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';

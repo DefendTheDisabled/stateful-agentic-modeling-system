@@ -1,6 +1,6 @@
 /**
  * CP-stm-107 P3c, P3-T8 (L-C22; v0.5.2 change 2 / V5-3). Fork inheritance of SAMS delivery records.
- * Author: Associate-Opus 2026-10-26 (P3c fork subtask under Partner-GPT ses_e884744faffeyATR83iIAHQ1K0).
+ * Author: Associate-Opus 2026-10-26 (P3c fork subtask under Partner-GPT).
  *
  * `forkSession` mirrors Core ede71dcb74 session/projector.ts:110-244 and session.ts:336-411: settled parent rows
  * at or before the boundary are copied verbatim (stored_notice metadata included) with ID `${fromEvent}_${seq}`

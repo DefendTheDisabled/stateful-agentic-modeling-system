@@ -1,7 +1,7 @@
 /**
  * CP-stm-120 M2: search timing and OWL corpus telemetry (A2 payload v4, sams_status), through the real native tool,
  * the real OWL production path over a migrated database with 8B vectors, and the real A2 recorder.
- * Author: Partner-Opus (ses_e5fe16f8affeDudFhH2t2B66Za) 2026-11-03T02:30-06:00
+ * Author: Partner-Opus 2026-11-03T02:30-06:00
  *  - queryVector reports the provider's settle time once per call (success or miss), never on a throw;
  *  - a served OWL call records timing { query_vector_ms, rank_ms, present_ms } and its target's corpus use:
  *    cold on a new handle's first call, trusted on an unchanged second, rebuilt after an over-budget eviction (evicted: true);

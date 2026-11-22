@@ -1,7 +1,7 @@
 /**
  * CP-stm-128 stage 2 test fixture: a fully migrated writer database (project `cp106`, entry numbers from 101), a
  * registry of projects, a fixed link clock and helpers that read the stored set and refuse-with-nothing-changed.
- * Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * Author: Partner-Opus 2026-11-16.
  */
 import { expect } from 'bun:test';
 import { Database } from 'bun:sqlite';

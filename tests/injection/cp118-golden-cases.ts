@@ -1,7 +1,7 @@
 /**
  * CP-stm-118 §5: the untagged golden's cases. Each renders the unchanged-variants fixture and records the block and the
  * delivery facts that must not move. Uses only base-build APIs (see cp118-fixture.ts).
- * Author: Partner-Opus 2026-10-31T19:05-05:00 (ses_e6bb62b75ffebjL8IyYoQMySAr)
+ * Author: Partner-Opus 2026-10-31T19:05-05:00
  */
 import { setSystemTime } from 'bun:test';
 import { createTestDb, seedProjectMeta, cleanupDb } from '../fixtures/test-helpers.js';

@@ -1,8 +1,8 @@
 /**
  * CP-stm-081 D — the text a `sams_search` call returns: the counts first, then one result per line.
  *
- * Author: Assistant-Sonnet (ses_ed0ce571effekaCt7I8H6rUfpH) 2026-10-13T04:24-05:00 — coauthored for Partner-GPT
- * (ses_ed1ff25e2ffegFPSB7Vpu38kI3), who directs the implementation for Principal-Opus (ses_ed2300fb8ffemtPE4o05VTgpCs).
+ * Author: Assistant-Sonnet 2026-10-13T04:24-05:00 — coauthored for Partner-GPT,
+ * who directs the implementation for Principal-Opus.
  * Independent audit of these tests belongs to Principal.
  * Edited by: Partner-Opus 2026-10-24T00:33-05:00 — CP-stm-099: the native and MCP sams_search answers are the presented page (every row, within the output budget); the layout oracle and parse-equality contract are unchanged; sams_get_state now has the lined layout.
  *

@@ -1,7 +1,7 @@
 /**
  * CP-stm-104 regression tests for the code audit's findings (relay 2026-10-24T15-24_review_cp-stm-104-implementation.md):
  * each test reproduces the auditor's probe and asserts the corrected behaviour.
- * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24
+ * Author: Partner-Opus 2026-10-24
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

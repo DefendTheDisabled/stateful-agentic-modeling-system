@@ -1,7 +1,7 @@
 /**
  * CP-stm-099 test world: a local and a remote project in one federation, written by the ordinary writers, with the
  * real native tools over them (the MCP scaffold's `bridge()` adaptor was retired with src/plugin/mcp-bridge.ts, E1-B).
- * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24T00:19-05:00
+ * Author: Partner-Opus 2026-10-24T00:19-05:00
  */
 import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';

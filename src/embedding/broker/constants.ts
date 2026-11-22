@@ -872,7 +872,7 @@ export const BACKGROUND_CLIENT_WAIT_MS = SUPERVISOR_CUSTODY_DEADLINE_MS;
  * that; the `max` is what keeps the relation correct if either moves.
  *
  * **Defined here, not inline in `supervisor.ts`.** A test that restated this rule would pass
- * on any implementation of it — the `state-model:700` failure class. One definition, called by
+ * on any implementation of it — the vacuous-assertion failure class. One definition, called by
  * the supervisor and pinned by an arm, is what makes the assertion able to fail.
  */
 export function admissionDeadlineMs(

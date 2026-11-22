@@ -1,6 +1,6 @@
 /**
  * CP-stm-128 A1 (a)-(e) and stage 1's backup, restore and journal-image cases: migration 23 (cp128_state_entry_links).
- * (f) and (g) are withdrawn with the v1 fallback (v1.2.3). Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * (f) and (g) are withdrawn with the v1 fallback (v1.2.3). Author: Partner-Opus 2026-11-16.
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

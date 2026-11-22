@@ -1,6 +1,6 @@
 /**
  * CP-stm-100 C-P2 and audit finding 3: no fixed status-size aim in the state-manager template, its staging mirror or
- * the SPEC (Sean, October 24: a project's status size is its own agents' call; state-model:1491 v3).
+ * the SPEC (a user decision of October 24: a project's status size is its own agents' call).
  */
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';

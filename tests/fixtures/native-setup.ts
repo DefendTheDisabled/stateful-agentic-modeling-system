@@ -22,7 +22,7 @@
  * - An activation that is never disposed keeps the policy installed, as it did before this fixture: nothing here can
  *   know such an activation is gone.
  *
- * Author: Assistant-Sonnet 2026-11-22T01:37-06:00 (ses_dfde35c9bffeg48Hit2qu0H5oq), for Partner-GPT's E1-C lane.
+ * Author: Assistant-Sonnet 2026-11-22T01:37-06:00, for Partner-GPT's E1-C lane.
  */
 import { setRemoteDatabaseAdmission, type RemoteDatabaseAdmission } from '../../src/core/remote-admission.js';
 import { setup as nativeSetup } from '../../src/host/v2/server.js';

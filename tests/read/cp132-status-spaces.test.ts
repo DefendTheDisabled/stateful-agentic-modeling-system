@@ -1,6 +1,6 @@
 /**
  * CP-stm-132 minimum Part A: sams_status's report-only inventory of the federation's search spaces (federation.search_spaces).
- * Author: Partner-Opus (ses_e1c8cbb72ffe61oLYOCOvMhinV) 2026-11-16T02:32-06:00
+ * Author: Partner-Opus 2026-11-16T02:32-06:00
  *
  *   bun run test -- tests/read/cp132-status-spaces.test.ts
  */

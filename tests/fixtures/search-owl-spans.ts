@@ -4,7 +4,7 @@
  * separator table they use). This branch does not carry CP-101's module; CP-108's JC-2 delivery used the same function
  * (devvec_units.ts: text-spans.ts blob 1b71c370 = splitBalancedSpans unchanged since 0b6eff9). Only the bound's
  * constant is local (0b6eff9 imports CHUNK_MAX_UNITS = 2048 from constants.ts, absent here). Pure.
- * Author: Associate-Opus (CP-114 build stream A, ses_e7a4f5caeffenVWT5xlssrDCTD) 2026-10-28
+ * Author: Associate-Opus (CP-114 build stream A) 2026-10-28
  */
 
 /** CP-101 3.2: one embedding's bound, in UTF-16 units. */

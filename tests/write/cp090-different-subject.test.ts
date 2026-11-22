@@ -6,7 +6,7 @@
  * retired with src/plugin/mcp-bridge.ts, E1-B; both ran the same core check); a misspelled key is refused by the native
  * wrapper. A later sams_update keeps the flag; a later successor does not inherit it, so the cut
  * stays on the edge where it was declared, also when older builds update, supersede or merge (audit S4).
- * Author: Partner-Opus 2026-10-19 (ses_eae5758c2ffe5Tn7J1JtWB2Wh9)
+ * Author: Partner-Opus 2026-10-19
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

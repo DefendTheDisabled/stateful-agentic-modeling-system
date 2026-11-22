@@ -17,7 +17,7 @@ import type { Database } from 'bun:sqlite';
 import { FILE_SEARCH_OBSERVATION_MIGRATION_NAME, FILE_SEARCH_OBSERVATION_MIGRATION_VERSION } from './file-search-observation-schema.js';
 import { referenceTableDefinition, storedTableDefinition } from './table-definition.js';
 
-/** Registry (ISC 12818; state-model:1735, 1460): 21 after genuine CP-113 20. Never derived from a local MAX. */
+/** Registry (ISC 12818): 21 after genuine CP-113 20. Never derived from a local MAX. */
 export const VECTOR_SWITCH_MIGRATION_VERSION = 21;
 export const VECTOR_SWITCH_MIGRATION_NAME = 'cp108_vector_space_switch';
 

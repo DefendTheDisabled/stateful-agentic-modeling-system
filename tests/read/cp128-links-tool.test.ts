@@ -1,7 +1,7 @@
 /**
  * CP-stm-128 stage 5, A10 and A12: `sams_links` through its tool handler (and `followLinks` where a limit is injected).
  * Planted corpora on the migrated writer fixture (project cp106, numbers from 101) and, for other projects, the cp084
- * federation fixture. Author: Partner-Opus 2026-11-16 (ses_e1aaa707affeSrtDJFmmDyyO72).
+ * federation fixture. Author: Partner-Opus 2026-11-16.
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

@@ -1085,7 +1085,7 @@ describe('CP-070: search excludes inactive rows from results, counts, and rankin
 // ─── since bound against production-form timestamps ─────────
 // GOLDEN_ENTRIES store ISO 'T' timestamps, but production stores SQLite UTC text
 // ('YYYY-MM-DD HH:MM:SS'). Raw ISO bounds compared correctly only against the 'T'
-// fixture, which is how the text-comparison defect went unseen (state-model:890).
+// fixture, which is how the text-comparison defect went unseen.
 
 describe('since bound against SQLite UTC timestamps', () => {
   let sDb: Database;

@@ -15,7 +15,7 @@ export function withServedModelColumns(storedTableSql: string): string {
 
 /**
  * Takes a migrated database back to before migration 22 - index, columns and stamp - for tests that re-run an earlier
- * migration (CP-068's classifier at 11 requires the exact nine-column table, state-model:2143).
+ * migration (CP-068's classifier at 11 requires the exact nine-column table).
  */
 export function revertServedModelSchema(db: Database): void {
   db.exec('DROP INDEX IF EXISTS idx_session_agents_model');

@@ -2,7 +2,7 @@
  * CP-stm-087 director ruling 3 / gate (f) "full work zero on startup/tool/target/read paths": the word-match index's full
  * build and maintenance job are reachable ONLY from the external CLI. None of the served plugin entry points or the
  * search Worker reaches that job; the drain and installer remain at their controlled call sites.
- * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T19:20-05:00
+ * Author: Partner-Opus 2026-10-16T19:20-05:00
  */
 import { describe, expect, test } from 'bun:test';
 import { readFileSync, readdirSync, statSync } from 'node:fs';

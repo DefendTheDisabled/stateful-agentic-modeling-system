@@ -1,6 +1,6 @@
 /**
  * CP-stm-087 A1: advisory result labels, appended after every other result key.
- * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T16:40-05:00
+ * Author: Partner-Opus 2026-10-16T16:40-05:00
  *
  * Rule (production design Appendix A): non-NULL invalid_at → retired; else eliminated → ruled_out;
  * else ARCHIVE priority → record; else current. overlays is always an array, ordered disputed,

@@ -4,7 +4,7 @@
  * with src/plugin/mcp-bridge.ts (E1-B); the bridge handlers called core directly, so their thrown-error checks are kept
  * below against core, and the schema parity the bridge was held to is stated against the native schema.
  * [CHANGE] tests fail on d75a812; [PRESERVE] tests pass on both.
- * Author: Partner-Opus (ses_ea4f2702bffeA9mLKPz6r5Gh3r) 2026-10-20T16:35-05:00
+ * Author: Partner-Opus 2026-10-20T16:35-05:00
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

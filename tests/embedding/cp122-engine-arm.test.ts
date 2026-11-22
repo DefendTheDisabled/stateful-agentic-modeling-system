@@ -9,7 +9,7 @@ import { createDeliveryEnvironment } from '../fixtures/cp122-delivery-driver.js'
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 test('engine arm refuses a live-root environment before importing any candidate native code', async () => {
   const root = createIsolatedTestDir('cp122-engine-guard-'), env = createDeliveryEnvironment(root);
-  await expect(runEngineArm({ tree: root, environment: { ...env, XDG_STATE_HOME: 'C:/ai-work/DTD/test-home/state' },
+  await expect(runEngineArm({ tree: root, environment: { ...env, XDG_STATE_HOME: 'C:/live-opencode-home/state' },
     modelsRoot: root, textsJson: join(root, 'never-read'), spaceLabel: 'unknown', output: join(root, 'out'), selection: {} as any })).rejects.toThrow('ENVIRONMENT');
 });
 test('harness patience cannot arrive through worker CLI or its explicit production-native constructor', () => {

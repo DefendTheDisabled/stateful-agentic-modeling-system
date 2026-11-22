@@ -26,7 +26,7 @@ export const BINDING_ADMISSIONS = [
     qualification: 'Linux x86-64 NVIDIA only. Not measured: 8B full offload (CUDA kernels, memory, cold start, release) and native Linux '
       + 'hardware (WSL2 only). 9,836 MiB need and Linux cost row provisional; pins measured on the partial-offload start. '
       + 'Under WSL, each launch first needs the full requirement free on the whole GPU, read with the Windows driver\'s nvidia-smi '
-      + '(release item B, state-model:1456 #9); a point-in-time read, not a reservation; one NVIDIA GPU tested' },
+      + '(release item B); a point-in-time read, not a reservation; one NVIDIA GPU tested' },
   { binding: 'llamacpp-cuda/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-4B/q8_0/tq1',
     basis: 'CP-stm-122: Gate 1 CUDA Q8_0 vs fp32 mean .999496/min .999271 (report 81)',
     qualification: 'Windows x64 b11811 only; memory derived-provisional (P2); CPU-made sentinels (P3); P4 constants; '
@@ -34,7 +34,7 @@ export const BINDING_ADMISSIONS = [
   { binding: 'llamacpp-cuda/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-0.6B/q8_0/tq1',
     basis: 'CP-stm-108 B2 G-PAR Q8_0 vs fp32 mean .99919/min .99822',
     qualification: 'Windows x64 b11811 only; sentinels made on Windows CUDA (P3); D1/D2 delivery checks on the candidate' },
-  // Release item B (state-model:1456 #10; CP-stm-122 D4 at QA level, per Sean's Nov 3 run-once direction).
+  // Release item B (CP-stm-122 D4 at QA level: one qualifying run per tier).
   // The Linux 4B row is held until its own QA run passes; until then a Linux card between the 0.6B and 8B
   // needs (2,330 to 9,835 MiB total) is served by the 0.6B.
   { binding: 'llamacpp-cuda-linux/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-0.6B/q8_0/tq1',

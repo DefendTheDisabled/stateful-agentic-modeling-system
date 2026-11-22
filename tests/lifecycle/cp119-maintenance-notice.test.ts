@@ -3,7 +3,7 @@
  * session rotation over the whole eligible list; zero-count omission; state-manager-only, exact-adopted wiring frozen with
  * the session snapshot, non-fatal and logged; the switch; `sams_status` `curation.maintenance` local, foreign and failing;
  * the config key's project-over-global merge.
- * Author: Partner-Opus 2026-11-01T20:30-06:00 (ses_e6606cc3bffe4R24XdBP5nMGjR)
+ * Author: Partner-Opus 2026-11-01T20:30-06:00
  */
 import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
@@ -159,7 +159,7 @@ describe('CP-stm-119 C1 - the notice text, cap and rotation', () => {
 
   test('identical inputs list identically; a candidate beyond the cap is listed for some session ID', () => {
     const ids = Array.from({ length: 15 }, (_, i) => `p:${i + 1}`);
-    expect(rotateIds(ids, 'ses_e6606cc3bffe4R24XdBP5nMGjR')).toEqual(rotateIds([...ids], 'ses_e6606cc3bffe4R24XdBP5nMGjR'));
+    expect(rotateIds(ids, 'ses_000000000000FixtureRot0001')).toEqual(rotateIds([...ids], 'ses_000000000000FixtureRot0001'));
     const beyond = new Set(ids.slice(MAINT_LIST_MAX));
     const sessions = Array.from({ length: 50 }, (_, i) => `ses_probe_${i}`);
     expect(sessions.some(session => rotateIds(ids, session).some(id => beyond.has(id)))).toBe(true);

@@ -1,4 +1,4 @@
-/** Release item B (state-model:1456 #3, #9): the exact Linux bundle set and the WSL shared-GPU free-memory reader.
+/** Release item B: the exact Linux bundle set and the WSL shared-GPU free-memory reader.
  * Pure helpers run everywhere; the detection arms run on Linux only. The guarded-launch arms (nvidia-smi through the
  * shim, refusal before any model server) are the native-wsl-* modes in tests/integration/cp121-startup.test.ts. */
 import { expect, test } from 'bun:test';

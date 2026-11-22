@@ -279,7 +279,7 @@ export async function checkLlamaSystemConfig(path = '/etc/llama.cpp/config.ini')
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; }
   throw new LlamaFailure('model_setup_refused', 'system_config');
 }
-/** Release item B (state-model:1456 #9). Under WSL2 the GPU is shared with Windows through /dev/dxg, and
+/** Release item B. Under WSL2 the GPU is shared with Windows through /dev/dxg, and
  * llama-server's CUDA free figure is the Linux VM's view: it omits Windows-side use. The Windows NVIDIA driver's
  * WSL nvidia-smi reads the whole GPU through NVML. Native Linux (no /dev/dxg) keeps the incumbent llama-server
  * figure, believed device-wide but untested. Windows never reaches this code.

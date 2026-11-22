@@ -49,7 +49,7 @@ const PRE_CP068_VERSION = CP068_MIGRATION_VERSION - 1;
  */
 const MANIFEST_HEAD = getMigrationManifest().at(-1)?.version ?? CP068_MIGRATION_VERSION;
 
-/** Real stamps 1..version: CP-stm-106 refuses a lower stamp under a foreign name (state-model:1460). */
+/** Real stamps 1..version: CP-stm-106 refuses a lower stamp under a foreign name. */
 function stampThrough(db: Database, version: number): void {
   for (const m of getMigrationManifest()) {
     if (m.version <= version) db.query('INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (?, ?)').run(m.version, m.name);
@@ -199,7 +199,7 @@ describe('CP-068 T-02 / T-19 — fresh database', () => {
     const sql = db.query<{ sql: string }, []>(
       "SELECT sql FROM sqlite_master WHERE type='table' AND name='session_agents'"
     ).get()!.sql;
-    // CP-stm-126: migration 22 adds its four columns after CP-068; the base definition is unchanged (state-model:2143).
+    // CP-stm-126: migration 22 adds its four columns after CP-068; the base definition is unchanged.
     expect(sql).toBe(withServedModelColumns(toStoredDdl(SESSION_AGENTS_TABLE_DDL)));
     expect(sql).toContain(`CONSTRAINT ${SESSION_AGENTS_ROLE_CONSTRAINT_NAME}`);
     db.close();
@@ -349,7 +349,7 @@ describe('CP-068 T-03 — idempotence and re-entry', () => {
     const snapshot = allRows(db);
 
     // Delete the CP-068 stamp and every later stamp so getCurrentVersion's MAX regresses. CP-stm-126: migration 22's
-    // columns go with its stamp, so CP-068 re-enters against its own nine-column table (state-model:2143).
+    // columns go with its stamp, so CP-068 re-enters against its own nine-column table.
     revertServedModelSchema(db);
     db.exec(`DELETE FROM schema_migrations WHERE version >= ${CP068_MIGRATION_VERSION}`);
     const again = runMigrations(db);

@@ -22,7 +22,7 @@
  *   matches; title/subject/summary matches first, then body; within each by W, then entry ID ascending; no lane.
  *
  * Pure (no database, clock or randomness). The offline harness imports this module, so built and offline share it.
- * Author: Associate-Opus (CP-114 build stream A, ses_e7a4f5caeffenVWT5xlssrDCTD) 2026-10-28
+ * Author: Associate-Opus (CP-114 build stream A) 2026-10-28
  */
 import { idfOf, queryTerms, textTokens, type Idf } from './search-coverage.js';
 import { callNulls, cmZ, zFromLogCdf, Z_CLAMP, type CallNulls, type NullRow } from './search-meaning.js';
@@ -231,7 +231,7 @@ export function owlIdf(terms: readonly string[], population: readonly OwlEntryMo
 export type OwlWindowKind = 'head' | 'single' | 'pair' | 'whole';
 export interface OwlCoverage { cov: number; kind: OwlWindowKind; /** starting piece (single/pair); -1 for head/whole */ piece: number }
 
-// R2b computation-only revision (Partner-Opus ses_e7a594437ffeiC1kFZoLCdRpBF 2026-10-29): owlCoverage visits only the query
+// R2b computation-only revision (Partner-Opus 2026-10-29): owlCoverage visits only the query
 // terms present in the entry's whole set. Header, head and every piece are subsets of `whole`, so an absent term adds nothing
 // to any window; the present terms are summed in the same ascending index order, so every sum, comparison and result is the
 // one the full loop gives. Reused scratch (JX: present-term indices; PM: piece masks) replaces per-row allocation.

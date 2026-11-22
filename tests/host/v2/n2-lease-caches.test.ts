@@ -1,6 +1,6 @@
 /**
  * CP-stm-107 N2 F1: remote search leases inherit the activation's OWL-corpus and page-memo caches (source-wiring regression).
- * Author: Assistant-Sonnet (ses_e55bc6f48ffejfqL3MYY8Y29vR) 2026-11-05T01:32-06:00
+ * Author: Assistant-Sonnet 2026-11-05T01:32-06:00
  *
  * hybridSearch opens a per-call SearchLeaseDatabase for each other project it searches. The v2 activation owns the caches; a
  * lease reaches them only through a bind. The ordinary cross-project routes bind in search.ts's openSearchProject wrapper

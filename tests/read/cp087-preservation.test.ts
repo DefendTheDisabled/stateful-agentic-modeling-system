@@ -4,7 +4,7 @@
  *  - a remote project still on the pre-CP-087 schema is read through a read-only lease: never migrated or written,
  *    searched with exact uncached coverage, observed only at the caller's home;
  *  - embedding census: one effective query embedding per logical request across targets; none for exact-ID or metadata.
- * Author: Partner-Opus (ses_eb96d0365ffeB1Df8I8sDZ3aQx) 2026-10-16T18:20-05:00
+ * Author: Partner-Opus 2026-10-16T18:20-05:00
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';

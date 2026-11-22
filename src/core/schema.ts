@@ -565,7 +565,7 @@ export function sessionScopeSlotConflictMessage(stamp: { name: string; applied_a
   return migrationSlotConflictMessage(SESSION_INDEX_DIRECTORIES_MIGRATION_VERSION, SESSION_INDEX_DIRECTORIES_MIGRATION_NAME, stamp);
 }
 
-/** The refusal for a numbered slot stamped by another migration (state-model:1460); version 16's text, any slot. */
+/** The refusal for a numbered slot stamped by another migration; version 16's text, any slot. */
 export function migrationSlotConflictMessage(version: number, definedName: string, stamp: { name: string; applied_at: string | null }): string {
   return `MIGRATION_SLOT_CONFLICT: schema version ${version} of this project database is `
     + `stamped '${stamp.name}' (applied ${stamp.applied_at ?? 'at an unrecorded time'} UTC), but this build defines that version `
@@ -1354,7 +1354,7 @@ export function ensureIndexTables(db: Database, options: EnsureIndexTablesOption
     if (fileObservationConflict) return { ...empty(), outcome: 'refused', error: fileObservationConflict };
     const vectorSwitchConflict = vectorSwitchSlotConflict(db);
     if (vectorSwitchConflict) return { ...empty(), outcome: 'refused', error: vectorSwitchConflict };
-    // CP-stm-126: slot 22 likewise (state-model:1460), so a database another build stamped at 22 is left as it was.
+    // CP-stm-126: slot 22 likewise, so a database another build stamped at 22 is left as it was.
     const servedModelConflict = servedModelSlotConflict(db);
     if (servedModelConflict) return { ...empty(), outcome: 'refused', error: servedModelConflict };
     // CP-stm-128: slot 23 likewise, so a database another build stamped at 23 is left as it was.

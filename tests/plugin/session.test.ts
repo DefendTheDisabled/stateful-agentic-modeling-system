@@ -575,7 +575,7 @@ describe('SessionManager', () => {
       expect(closed).toBe(2);
     });
 
-    test('compares ISO-T and space-form activity as times, not text (state-model:1968)', () => {
+    test('compares ISO-T and space-form activity as times, not text', () => {
       // updateLastActivity/flushActivity store 'YYYY-MM-DDTHH:MM:SS'; datetime('now') stores a space.
       // Raw text comparison never treated a same-UTC-date 'T' value as older than the space-form
       // threshold. Discriminates whenever now - 5 h falls on today's UTC date (from 05:00 UTC).

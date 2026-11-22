@@ -2,7 +2,7 @@
  * CP-stm-104 §3.4–§3.5 unit tests: the offer builder — cue admission from the latest sample's pairs, re-validation,
  * per-unit suppression (closures lapsing on head change, routed predecessors suppressing successors), report priority,
  * the harm stop, the absent-field state, the off switch and the snapshot placement.
- * Author: Partner-Opus (ses_e963deafdffeJCGKIf9zgX30Gw) 2026-10-24
+ * Author: Partner-Opus 2026-10-24
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
@@ -146,7 +146,7 @@ describe('CP-stm-104 offer builder', () => {
   });
 
   // G-ORACLE fixtures (CP §10).
-  test('a cited ID followed by the verb "own" is an ownership cue (the opencode-pr:1348 summary form)', async () => {
+  test('a cited ID followed by the verb "own" is an ownership cue (the summary form)', async () => {
     const db = project();
     const owner = await create(db, 'The port acceptance record, first version.', 'decision');
     const sentence = `${NAME}:${num(owner)} and ${NAME}:9999 own scoped live evidence and implementation.`;

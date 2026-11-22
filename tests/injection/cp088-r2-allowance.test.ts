@@ -364,7 +364,7 @@ describe('CP-stm-088 r2 graded shortening - least important entries first, one a
 });
 
 /**
- * Sean's invariant on the final representation, with whole entries: a section left below its share-based minimum,
+ * The design invariant on the final representation, with whole entries: a section left below its share-based minimum,
  * whose next shortened entry would fit within that minimum, could not have had it restored even with all the room
  * left unused plus all the room other sections hold above their own minimums.
  */

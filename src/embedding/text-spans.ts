@@ -21,7 +21,7 @@
  * CP-stm-111 port. Source: sams 0b6eff948bedc9c4814d9c85429dc560a284e8d8, src/embedding/text-spans.ts,
  * blob 5dc71dcbb4518cbf555c44501ce83c4712ffd930. Apart from this "Pure:" line, this note and the import
  * below, the file is that blob verbatim: every function body is byte-identical, except splitBalancedSpans'
- * termination bound (state-model:1781), which leaves every input that terminated before unchanged.
+ * termination bound, which leaves every input that terminated before unchanged.
  */
 
 // The span bound IS the embedding input bound: the broker wire limit (protocol.ts MAX_TEXT_CHARS, 2,048
@@ -151,7 +151,7 @@ export function boundaryClasses(text: string): Uint8Array {
  * pieces are kept. Same tiling contract and oracle as splitTextSpans. Reference:
  * Artifacts_Agents/evidence/cp101/census/harness/chunker-balanced.ts.
  *
- * Termination (state-model:1781): no tiling has more pieces than units, so k stops at L. Every input
+ * Termination: no tiling has more pieces than units, so k stops at L. Every input
  * that terminated before is placed at some k <= L and its spans are unchanged. At tiny bounds a surrogate
  * pair can defeat every window (e.g. 'a' + an emoji at limit 2), and the loop used to grow k forever;
  * such input now takes the greedy hard cuts, which tile within any integer bound of at least 2 units (bounds

@@ -6,7 +6,7 @@
  * interval, released after it, dropped alone over its budget; a population refresh drops rows no longer current; a cross-project
  * phase 1 defers budget eviction to its phase 2 (no rebuild between the phases of one call), and the dispatcher settles at call
  * end whatever phase 2 did not reach.
- * Author: Partner-Opus (CP-stm-120 M3 owner, ses_e57e701b6ffeN5qkjxFHI0a6rJ) 2026-11-04T14:10-06:00
+ * Author: Partner-Opus (CP-stm-120 M3 owner) 2026-11-04T14:10-06:00
  * Edited by: Partner-Opus 2026-11-04T17:43-06:00 — the dispatcher-settle test (mutation H survived the unit-level settle test)
  */
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from 'bun:test';
