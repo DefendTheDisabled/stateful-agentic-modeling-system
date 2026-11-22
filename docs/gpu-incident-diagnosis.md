@@ -1,14 +1,14 @@
 # GPU embedding incident diagnosis (read-only)
 
 Author: Associate-GPT 2026-10-24T23:13-05:00
-Edited by: Partner-GPT 2026-11-22T01:24-06:00 — use the installation's own incident records and project state.
+Edited by: Partner-GPT 2026-11-22T02:10-06:00 — use the installation's own logs and project state, keeping the incident discriminators.
 
 SAMS keeps retrying GPU embedding while eligible work waits. Text remains saved and pending; search works by words meanwhile. Four failed service generations in one incident mean **needs attention**, not that SAMS has stopped retrying. This procedure investigates a cause; it authorizes no broker termination, configuration change, driver operation, reboot or re-embedding.
 
 ## Lead agent: report once per incident
 
 1. Read `sams_status.embedding_service`. Note the incident's start time, failure times and causes, mode, realm log path and the interval covered by retained logs. Look for a prior observation naming that incident start in the scope the status message indicates. If already reported, report only a changed cause or material new evidence. Other agents continue their work and disclose words-only search in their reports.
-2. Read `gpu-incidents.jsonl` and `.1` from the relevant runtime realms you can access on this computer, including separately configured instances when relevant. Use the paths reported by those instances. Missing or rotated history means **not retained**, never zero failures. Each line describes a worker failure, so several lines may belong to one failed service generation. `servedStable` requires 15 minutes since READY **and at least one successful request**; idle time alone is not service evidence.
+2. Read `gpu-incidents.jsonl` and `.1` in **each** runtime realm on this computer whose logs you are authorized to inspect, including separately configured instances when present. Use the paths reported by those instances, not a guessed runtime root. Missing or rotated history means **not retained**, never zero failures. Each line describes a worker failure, so several lines may belong to one failed service generation. `servedStable` requires 15 minutes since READY **and at least one successful request**; idle time alone is not service evidence.
 3. On Windows, inspect events within **two minutes before and after** each recorded `at`. Use absolute times with their actual offset; do not assume the machine's seasonal offset. A bounded read-only example, replacing the sample times with the recorded values:
 
    ```powershell
@@ -18,7 +18,7 @@ SAMS keeps retrying GPU embedding while eligible work waits. Text remains saved 
    ```
 
    Look for Display event **4101** (display driver stopped responding/recovered), the GPU vendor's driver provider, Kernel-Power **42/107** (sleep/resume), and Application/Windows Error Reporting **LiveKernelEvent 141/117**. Event payload can contain user paths or other sensitive data: do not paste raw events into persistent SAMS entries or embedding logs. Summarize the relevant event class, time and relationship only.
-4. Compare the classes and phases: out-of-memory while loading or serving suggests GPU pressure; driver timeout or a worker deadline with large work suggests a long dispatch; a failure after resume suggests a sleep transition; a crash while **retiring** can be the known orderly-exit fp16 panic rather than a failure of serving. These are hypotheses to test, not causes established by the label alone. A log with cause `none` means the classifier found no known pattern, not that the GPU was healthy. Cause `port_unavailable` means no free loopback port in five tries: not a GPU fault; look for software holding or blocking local ports. The classifier does not retain the native error text.
+4. Compare the classes and phases: out-of-memory while loading or serving suggests GPU pressure; driver timeout or a `custody_deadline` exit with large work suggests a long dispatch; a failure after resume suggests a sleep transition; a crash while **retiring** can be the known orderly-exit fp16 panic rather than a failure of serving. These are hypotheses to test, not causes established by the label alone. A log with cause `none` means the classifier found no known pattern, not that the GPU was healthy. Cause `port_unavailable` occurs in realms other than nomic and means no free loopback port in five tries: not a GPU fault; look for software holding or blocking local ports. The classifier does not retain the native error text.
 5. Tell the user the likely cause, the evidence and uncertainty, and which action (if any) needs their decision. Have state-manager record the observation in the current project. The observation is a local record, not a public report.
 
 ## Boundaries

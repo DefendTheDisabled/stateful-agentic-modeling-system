@@ -199,16 +199,27 @@ describe('NomicEmbeddingProvider', () => {
   // `pipeline(...)`: no model is resolved, loaded or downloaded, and the real provider, realm guard and breaker
   // accounting run unchanged. Rejection, threshold, open duration and network silence are each asserted.
   test('returns null when model unavailable (circuit breaker)', async () => {
-    // Network tripwire for the whole test: the model-download path reaches the network through fetch. Any call is
-    // recorded and refused locally; the zero is asserted in `finally`, after fetch has been put back.
-    const diagnostics = captureSamsDebug();
-    const fetched: string[] = [];
+    // Import before substituting: Transformers captures fetch on first import and has its own env.fetch afterward.
+    const { env: modelEnv } = await import('@huggingface/transformers');
     const realFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: unknown): Promise<Response> => {
-      fetched.push(String((input as { url?: unknown } | null | undefined)?.url ?? input));
+    const realModelFetch = modelEnv.fetch;
+    const diagnostics = captureSamsDebug();
+    let fetchAttempts = 0;
+    const denyNetwork = (): never => {
+      fetchAttempts++;
       throw new Error('network access is not allowed in this test');
-    }) as unknown as typeof fetch;
+    };
+    const denyFetch = Object.assign(async () => denyNetwork(), { preconnect: denyNetwork });
     try {
+      globalThis.fetch = denyFetch;
+      modelEnv.fetch = denyFetch;
+      // Calibrate both routes with a data URL (no network even if the tripwire is disconnected).
+      const probe = 'data:,network-tripwire-control';
+      await expect(globalThis.fetch(probe)).rejects.toThrow('network access is not allowed in this test');
+      await expect(modelEnv.fetch(probe)).rejects.toThrow('network access is not allowed in this test');
+      expect(fetchAttempts).toBe(2);
+      fetchAttempts = 0;
+
       const provider = new NomicEmbeddingProvider();
       const internals = provider as any;
       let acquisitions = 0;
@@ -248,9 +259,10 @@ describe('NomicEmbeddingProvider', () => {
       expect([acquisitions, internals.consecutiveFailures, internals.disabledUntil]).toEqual([4, 1, 0]);
     } finally {
       globalThis.fetch = realFetch;
+      modelEnv.fetch = realModelFetch;
       diagnostics.restore();
-      expect(fetched).toEqual([]); // network silence: nothing reached fetch
     }
+    expect(fetchAttempts).toBe(0);
   }, 30000); // 30s: the first call loads the transformers and onnxruntime modules (no model, no network)
 
   // Test that a working model produces valid embeddings. It runs only with the marked public model copy
