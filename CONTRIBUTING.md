@@ -35,9 +35,9 @@ SAMS is designed for one user on one machine. It aims to add no exposure beyond 
 
 ## Setting up and checking your work
 
-Supported platforms are listed in [Requirements and platform status](docs/requirements-and-setup.md#requirements-and-platform-status). Use Bun 1.4.4, the version `package.json` declares and acf-opencode v2.2.5-acf.1 requires; the test suite is also qualified on Bun 1.4.2, and Bun 1.3.14 is not supported. You need Git and a clone with its full history (not `--depth`), because a few tests read an earlier version of SAMS's source from Git.
+Supported platforms are listed in [Requirements and platform status](docs/requirements-and-setup.md#requirements-and-platform-status). Use Bun 1.4.4, the version `package.json` declares for this release and acf-opencode v2.2.5-acf.1 requires. The test suite has also been qualified on Windows with Bun 1.4.2; Bun 1.3.14 is outside this release's support. You need Git and a clone with its full history (not `--depth`), because a few tests read an earlier version of SAMS's source from Git.
 
-The whole suite runs from a clone of this repository. Tests that need something that does not ship with it skip and print one `[SAMS internal-only]` line per file saying what is missing; a skip is never a pass. [tests/README.md](tests/README.md) lists what each needs, given as absolute paths in these variables:
+The whole suite runs from a clone of this repository. Tests that need something that does not ship with it skip and print an `[SAMS internal-only]` line for each missing requirement in that file; a skip is never a pass. A variable that is set but names the wrong kind of folder is an error, not a skip, and tests for another operating system, or that a maintainer must start, skip without such a line. [tests/README.md](tests/README.md) lists what each needs, given as absolute paths in these variables:
 
 - `SAMS_TEST_OPENCODE_CORE`: an acf-opencode checkout with its dependencies installed, for the real-Core tests in `tests/host/v2/` (some name the commit they need and say so when it differs);
 - `SAMS_TEST_SAMS_CONTROL`: an earlier SAMS build from this repository's history, used as an oracle in three `tests/host/v2/` files;
@@ -56,9 +56,9 @@ bun run typecheck               # tsc --noEmit, on Bun 1.4.4
 bun run test -- tests/<area>    # the areas your change touches
 ```
 
-- **Run tests only through `bun run test`.** It gives each run a disposable home and project, clears SAMS and OpenCode environment settings, and never reads `.env`. A bare `bun test` refuses to run. Never point a test at a real OpenCode home, a real project or a real `sams.db`.
+- **Run tests only through `bun run test`,** with the Bun you mean to test on your PATH. It runs the isolation supervisor, which gives the test process disposable home, configuration and project folders, passes through only its documented settings, and turns off Bun's `.env` loading. A bare `bun test` refuses to run. Never point a test at a real OpenCode home, a real project or a real `sams.db`.
 - **Say what you ran:** which test areas, on which Bun, OS and acf-opencode release or commit, and which platforms or hardware you could not cover.
-- **You don't need to run the full suite.** It is heavy work. On a clean clone it has no known failures; [tests/KNOWN-FAILURES.md](tests/KNOWN-FAILURES.md) lists the few timing-bound tests that can fail when the machine is heavily loaded, and how to check one alone. Maintainers decide which wider checks a change needs, and each release compares the full suite against a named baseline.
+- **You don't need to run the full suite.** It is heavy work. [tests/KNOWN-FAILURES.md](tests/KNOWN-FAILURES.md) lists the known failures on a clean clone (none in its current Windows record) and the few timing-bound tests that can fail when the machine is heavily loaded, with how to check one alone. Maintainers decide which wider checks a change needs, and each release compares the full suite against a named baseline.
 - **SAMS's specification is not published.** If your change alters documented behaviour, describe the behaviour you change, and point to where the README or docs describe it. Maintainers keep their internal specification in step.
 - **Some tests pin the exact text of prompts and templates** (`src/prompts/`, `src/templates/`). If you change that text, update those tests and say why. Some of these checks in `tests/static/`, and a few in `tests/integration/`, also compare the text with the maintainers' private staging copy and specification; without `SAMS_TEST_PRIVATE_PARENT` that part skips with its `[SAMS internal-only]` line, and maintainers run it when they apply the change.
 - **Commits:** `area: concrete action`, where the area is the source folder or concern, for example `read`, `write`, `embedding`, `host`, `migration`, `templates` or `test`. Don't copy the internal change-proposal numbers some existing subjects carry (shared policy §7).
@@ -106,12 +106,12 @@ In these areas a change starts as an issue whatever its size, and its pull reque
 3. **Follow the schema rules:**
    - Schema versions are literal numbers, each bound to a name, and fixed once released. Never edit a recorded version to get past a refusal.
    - A new migration takes the next free number. Say in the issue which number you intend to use, because work in parallel lands in order.
-   - Migrations run automatically when a release first opens a project for writing.
+   - When SAMS starts in a project whose database has an older supported schema, it backs the database up and then migrates it before serving the project. A cross-project write never migrates its target.
    - SAMS refuses to open a project whose recorded schema versions it does not recognise by number and name.
    - There are no down-migrations. Once a project is migrated, only releases that know its schema can open it. Going back further means restoring a backup taken before the migration, which loses every change made since.
 4. **Test it:**
    - migrate a fresh database and a populated database from the previous version, and show that unique rows and fields are unchanged except where you intended;
-   - include a case where the migration fails or is refused, and show that the data and its recorded version are untouched.
+   - include a case where the upgrade is refused before migrating, and show that nothing was migrated; if you test a failure during migration, show what was rolled back, what was already committed, and which backup can be restored.
 
 A migration applies a mapping that has already been decided. It must not rewrite what entries say, change their confidence or merge them: those are decisions about meaning, made through SAMS's governed write tools, not by code.
 
@@ -165,7 +165,7 @@ A pull request that does any of these will be declined, however good the rest of
 - Share only the relevant excerpt, counts or error text, with project names, paths, entry content and queries removed or replaced.
 - If you cannot show the problem without private material, say what you left out rather than posting it.
 
-**Always include** the SAMS release, the acf-opencode release, and your OS and version. The SAMS release is the tag you checked out (`git describe --tags` in the clone) or the `version` in its `package.json`.
+**Always include** the SAMS release, the acf-opencode release, and your OS and version. The SAMS release is what `git describe --tags --always --dirty` prints in the clone, or the `version` in its `package.json`.
 
 SAMS's own logs are in `opencode/logs/sams/` under the configuration folder (`XDG_CONFIG_HOME`, otherwise `~/.config`); under acf-opencode's launcher that is `<launcher home>/config/opencode/logs/sams/`. The embedding service's log is `embedding-operational.log`, and the log of database statements that took longer than a second is `sams-slow-statements.log` (an older one is kept as `.1`). GPU incidents are recorded in `gpu-incidents.jsonl` in the embedding service's runtime folder; `sams_status` shows its path. The slow-statement log records the start of each slow statement, which can include stored text or file paths, so share only the relevant lines, with those removed.
 

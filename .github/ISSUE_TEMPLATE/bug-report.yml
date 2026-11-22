@@ -18,7 +18,7 @@ body:
     id: versions
     attributes:
       label: Versions and setup
-      description: "SAMS from `git describe --tags --always --dirty` in the clone (or package.json `version`); the acf-opencode release; OS and version, and `bun --version` (SAMS uses Bun 1.4.4); the model and variant state-manager ran on, if it was involved; for search, embedding or performance problems, the GPU and driver and the embedding models `sams_status` shows; any plugin options or `sams.json` settings that differ from the defaults (paths removed)."
+      description: "SAMS from `git describe --tags --always --dirty` in the clone (or package.json `version`); the acf-opencode release; OS and version, and `bun --version` (this release declares Bun 1.4.4); the model and variant state-manager ran on, if it was involved; for search, embedding or performance problems, the GPU and driver and the embedding models `sams_status` shows; any plugin options or `sams.json` settings that differ from the defaults (paths removed)."
     validations:
       required: true
 
@@ -34,7 +34,7 @@ body:
     id: evidence
     attributes:
       label: Evidence
-      description: "The error as it appeared, and the relevant lines, screened, of SAMS's logs in `opencode/logs/sams/` under the configuration folder (`<launcher home>/config/opencode/logs/sams/` under acf-opencode's launcher): `embedding-operational.log`, and `sams-slow-statements.log`, which can hold fragments of stored text or paths. For a folder where SAMS stayed off, the `SAMS is off in ...` line from OpenCode's service log. For database errors, which SAMS releases have opened the project and, if you can, `PRAGMA quick_check` on a copy."
+      description: "The error as it appeared, and the relevant lines, screened, of SAMS's logs in `opencode/logs/sams/` under the configuration folder (`XDG_CONFIG_HOME`, otherwise `~/.config`; under acf-opencode's launcher `<launcher home>/config/opencode/logs/sams/`): `embedding-operational.log`, and `sams-slow-statements.log`, which can hold stored text or paths. For a folder where SAMS stayed off, the `SAMS is off in ...` line from OpenCode's own service log (`<launcher home>/data/opencode/log/` under the launcher). For database errors, which SAMS releases have opened the project and, if you can, `PRAGMA quick_check` on a copy."
       render: text
     validations:
       required: false

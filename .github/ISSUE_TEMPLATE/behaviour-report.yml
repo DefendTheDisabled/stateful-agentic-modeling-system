@@ -13,7 +13,7 @@ body:
     id: did
     attributes:
       label: What it did, and what the text says or implies it should have done
-      description: Quote the SAMS text involved (it is in `src/prompts/`, `src/templates/` or the tool descriptions in `src/plugin/tools.ts`).
+      description: Identify the SAMS text involved, and its source file if you know it - instructions and skills are in `src/prompts/` and `src/templates/`, tool descriptions in `src/plugin/tools.ts`; notices, the session start and tool results are composed by code, and some point to a guide in `docs/`. Quote only the relevant, screened wording; paraphrase private material instead of pasting it.
     validations:
       required: true
 

@@ -4,7 +4,7 @@
 
 ## Purpose
 
-Developer-facing contract for the WebGPU embedding containment and visibility path (CP-062). This is a **research/design source for developers working on SAMS**, not a runtime template and not an installed prompt or skill asset. Identifiers such as CP-062, CP-stm-106, DD-22 or Rev 33 name SAMS's internal design records and revisions, which are not published. For operator procedures, see [GPU embedding incident diagnosis](gpu-incident-diagnosis.md).
+Developer-facing contract for the WebGPU embedding containment and visibility path (CP-062). This is a **research/design source for developers working on SAMS**, not a runtime template and not an installed prompt or skill asset. Identifiers such as CP-062, CP-stm-106, DD-22 or Rev 33 name SAMS's internal design records and revisions, which are not published. Parts of this contract describe the in-process WebGPU path of earlier builds; they are a historical record, not setup or recovery instructions for SAMS 3.0.0, whose embeddings run only in the separate broker on OpenCode v2. For current setup see [Requirements and setup](requirements-and-setup.md) and [Model setup](model-setup.md). For operator procedures, see [GPU embedding incident diagnosis](gpu-incident-diagnosis.md).
 
 Read this before changing anything under `src/write/embedding*.ts`, `src/core/embedding-health.ts`, or `src/core/embedding-operational-log.ts`.
 

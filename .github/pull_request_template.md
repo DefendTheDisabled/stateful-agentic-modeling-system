@@ -1,17 +1,17 @@
 <!--
 Lead with what the change does and why. Each heading is an element of the ACF policy (CONTRIBUTING.md in the hub) or of SAMS's CONTRIBUTING.md; leave out one that doesn't apply and say why where it isn't obvious.
-Only a typo, a docs fix, or a localized bug fix that comes with a test failing without it, corrects a defect (a crash, a hang, an error where none should occur, or a result the documentation or tests contradict), and changes no interface, default, permission, dependency, stored data, way existing stored data is read, or model-visible text, may come without an issue labelled `wanted` (or `design agreed`). In SAMS, a bug fix that changes search results or what the session start contains, and any change in a design-first area that CONTRIBUTING.md lists, starts as an issue.
+Straight to a PR: a typo or documentation fix, or a localized bug fix that comes with a test failing without it, corrects a defect (a crash, a hang, an error where none should occur, or a result the documentation or tests contradict), and changes no interface, default, permission, dependency, stored data, way existing stored data is read, or model-visible text. In SAMS, a fix that changes search results or what the session start contains always starts with an issue, as does any change to what a design-first area listed in CONTRIBUTING.md is meant to do. For issue-first work, open the PR once the issue is labelled `wanted`, or `design agreed` where a design was asked for.
 -->
 
 ### What and why
 
-Closes #
+Related issue: #
 
 ### Changes
 
 ### Verification
 
-<!-- Each command and its result: `bun run typecheck`, and `bun run test -- <files>` for the areas you touched. Where it ran: OS and version, `bun --version` (SAMS uses Bun 1.4.4), and the acf-opencode release or commit if you ran SAMS in it. Tests that skipped with an [SAMS internal-only] line, failures, and anything you couldn't run (platforms, hardware). -->
+<!-- Each command and its result: `bun run typecheck`, and `bun run test -- <files>` for the areas you touched. Where it ran: OS and version, `bun --version` (this release declares Bun 1.4.4), and the acf-opencode release or commit if you ran SAMS in it. Tests that skipped with an [SAMS internal-only] line, failures, and anything you couldn't run (platforms, hardware). -->
 
 ### The fix's test
 
