@@ -2094,6 +2094,7 @@ describe('CP-061 hermetic machine-readable traceability contract', () => {
 
 describe.skipIf(noParent)('CP-061 canonical-to-staging synchronization contract', () => {
   const profiles = [
+    { alias: 'gpt-6.2-sol', model: 'openai/gpt-6.2-sol', variant: 'xhigh' },
     { alias: 'gpt-6.1-sol', model: 'openai/gpt-6.1-sol', variant: 'xhigh' },
     { alias: 'opus-5-5', model: 'anthropic/opus-5-5', variant: 'high' },
   ];

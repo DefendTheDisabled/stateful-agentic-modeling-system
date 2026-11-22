@@ -101,6 +101,7 @@ describe.skipIf(noParent)('CP-060 post-success active-skill cleanup', () => {
     const [canonical, staging] = STATE_MANAGER_PATHS.map(path => readFileSync(path, 'utf8'));
     expect(staging).toBe(canonical);
     const profiles = [
+      { alias: 'gpt-6.2-sol', model: 'openai/gpt-6.2-sol', variant: 'xhigh' },
       { alias: 'gpt-6.1-sol', model: 'openai/gpt-6.1-sol', variant: 'xhigh' },
       { alias: 'opus-5-5', model: 'anthropic/opus-5-5', variant: 'high' },
     ];

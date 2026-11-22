@@ -114,6 +114,7 @@ describe('CP-stm-112 pure definition resolution', () => {
     // The bundle's frontmatter is CRLF; its unchanged body has historical mixed newlines.
     expect(shipped.slice(0, shipped.indexOf('\r\n---', 3)).replace(/\r\n/g, '')).not.toContain('\n');
     const expected = [
+      { alias: 'gpt-6.2-sol', model: 'openai/gpt-6.2-sol', variant: 'xhigh' },
       { alias: 'gpt-6.1-sol', model: 'openai/gpt-6.1-sol', variant: 'xhigh' },
       { alias: 'opus-5-5', model: 'anthropic/opus-5-5', variant: 'high' },
     ];
