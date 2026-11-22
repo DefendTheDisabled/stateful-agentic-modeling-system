@@ -170,8 +170,9 @@ Examples:
   bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --list
   bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --verify federation-backup-20260418.db.br
 
-Federation restore replaces an EXISTING federation database only; close every OpenCode
-window that uses that workspace first.
+Federation restore replaces the workspace's federation database, or creates it if it is
+missing (no safety copy is needed then; the workspace's .sams folder must already exist).
+Close every OpenCode window that uses that workspace first.
 `);
 }
 

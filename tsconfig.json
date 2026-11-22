@@ -3,6 +3,8 @@
     "target": "ESNext",
     "module": "ESNext",
     "moduleResolution": "bundler",
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
@@ -19,6 +21,6 @@
     },
     "types": ["bun-types"]
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts"],
+  "include": ["*.ts", "scripts/**/*.ts", "src/**/*.ts", "tests/**/*.ts"],
   "exclude": ["node_modules", "dist", "src/templates"]
 }

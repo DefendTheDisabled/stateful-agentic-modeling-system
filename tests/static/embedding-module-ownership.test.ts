@@ -731,9 +731,10 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Mode 2 is on, and getRecentTurns scans from the end for its last turns. Both remove work; no hook,
     // message part, push or payload is added. Added lines are CRLF; the seven LF-only lines are unchanged.
     // tests/host/v2/release-m.test.ts K-10 covers both. Previous pin f34a30f8.
+    // E1-B2 re-pin: 23664109/f836eb66 bound existing stimulus work, 03589ba3 binds backup source, and a4fcd6f7 moves a type import; checked each diff for no new message part or Group-B mechanism.
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
-      .toBe('a535d9c0b92c6c5dab10bf33307ba7dd958be2dbd52eeebebb89dfa0b0a971c3');
+      .toBe('19dd84ee42466b7f03f64253efcbadc762b7823158f03ab78fb74dae852b8523');
   });
 
   test('the retired v1 entry and hook adapter stay absent', () => {
