@@ -6,7 +6,8 @@
  * Kept outside the agent tool surface — cognitive load for a rare operation.
  *
  * Usage:
- *   bun run sams/scripts/restore-backup.ts [options]
+ *   bun run <sams>/scripts/restore-backup.ts [options]
+ *   (run from the project's folder, the default --project; <sams> is the SAMS folder)
  *
  * Options:
  *   --project <path>     Project root directory (default: cwd)
@@ -122,7 +123,8 @@ function printHelp(): void {
   console.log(`
 SAMS Database Restore Script (CP-027)
 
-Usage: bun run sams/scripts/restore-backup.ts [options]
+Usage: bun run <sams>/scripts/restore-backup.ts [options]
+Run it from the project's folder (the default --project); <sams> is the folder SAMS is in.
 
 Options:
   --project <path>     Project root directory (default: cwd)
@@ -139,14 +141,15 @@ Options:
   --list               List available backups with metadata
   --verify <filename>  Verify backup integrity without restoring
   --no-safety-copy     Skip creating pre-restore safety copy (not recommended)
-  --confirm-closed     I have closed every OpenCode window that uses this database.
+  --confirm-closed     I have stopped everything that can have this database open.
                        Needed only for a database not in WAL mode (SAMS always uses
                        WAL), where the script cannot see a window left open but idle.
   --help               Show this help
 
-Before restoring, close every OpenCode window that uses the database, and start none
-until the restore finishes. For --federation that is every window in every project
-of the workspace.
+Before restoring, stop everything that can have the database open, and start none of it
+until the restore finishes. On OpenCode v2, closing windows is not enough: the shared
+service keeps the database open after its windows close, so stop the service. For
+--federation that is every OpenCode using any project of the workspace.
 
 A backup SAMS took before an upgrade (sams-premigration-...) is listed, verified and
 restored only with the .approval.json SAMS wrote beside it, only for the project it was
@@ -163,16 +166,16 @@ import, checked for integrity and schema only. A pre-migration backup named that
 still needs its approval.
 
 Examples:
-  bun run sams/scripts/restore-backup.ts --list
-  bun run sams/scripts/restore-backup.ts --backup sams-backup-20260418T153012345Z-s142-k3x9qa.db.br
-  bun run sams/scripts/restore-backup.ts --verify sams-backup-20260418T153012345Z-s142-k3x9qa.db.br
-  bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --backup federation-backup-20260418.db.br
-  bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --list
-  bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --verify federation-backup-20260418.db.br
+  bun run <sams>/scripts/restore-backup.ts --list
+  bun run <sams>/scripts/restore-backup.ts --backup sams-backup-20260418T153012345Z-s142-k3x9qa.db.br
+  bun run <sams>/scripts/restore-backup.ts --verify sams-backup-20260418T153012345Z-s142-k3x9qa.db.br
+  bun run <sams>/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --backup federation-backup-20260418.db.br
+  bun run <sams>/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --list
+  bun run <sams>/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --verify federation-backup-20260418.db.br
 
 Federation restore replaces the workspace's federation database, or creates it if it is
 missing (no safety copy is needed then; the workspace's .sams folder must already exist).
-Close every OpenCode window that uses that workspace first.
+Stop every OpenCode that uses that workspace first.
 `);
 }
 

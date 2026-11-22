@@ -163,34 +163,36 @@ Every backup must also pass integrity and the schema check, which refuses the wr
 
 ### Restore Script
 
+Run it from the project's folder, the default `--project`; `<sams>` is the folder SAMS is in.
+
 ```bash
 # List available backups (shows both .db.br and legacy .db)
-bun run sams/scripts/restore-backup.ts --list
+bun run <sams>/scripts/restore-backup.ts --list
 
 # Verify a specific backup (decompresses .db.br automatically)
-bun run sams/scripts/restore-backup.ts --verify sams-backup-20260418T153012345Z-s142-k3x9qa.db.br
+bun run <sams>/scripts/restore-backup.ts --verify sams-backup-20260418T153012345Z-s142-k3x9qa.db.br
 
 # Restore from backup
-bun run sams/scripts/restore-backup.ts --backup sams-backup-20260418T153012345Z-s142-k3x9qa.db.br
+bun run <sams>/scripts/restore-backup.ts --backup sams-backup-20260418T153012345Z-s142-k3x9qa.db.br
 
 # Restore with custom project path
-bun run sams/scripts/restore-backup.ts --project /path/to/project --backup sams-backup-20260418T153012345Z-s142-k3x9qa.db.br
+bun run <sams>/scripts/restore-backup.ts --project /path/to/project --backup sams-backup-20260418T153012345Z-s142-k3x9qa.db.br
 
 # Explicit import from a folder you name (see Which backups a restore accepts)
-bun run sams/scripts/restore-backup.ts --backup-dir /path/to/backup/folder --backup sams-backup-000086-20260422.db
+bun run <sams>/scripts/restore-backup.ts --backup-dir /path/to/backup/folder --backup sams-backup-000086-20260422.db
 
 # Federation: name the one workspace explicitly (required for list, verify and restore)
-bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --list
-bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --verify federation-backup-20260418.db.br
+bun run <sams>/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --list
+bun run <sams>/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --verify federation-backup-20260418.db.br
 
 # Restore federation.db (see Prerequisites: every process using that workspace stopped)
-bun run sams/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --backup federation-backup-20260418.db.br
+bun run <sams>/scripts/restore-backup.ts --federation --federation-root /path/to/workspace --backup federation-backup-20260418.db.br
 
 # Restore legacy uncompressed backup (still supported)
-bun run sams/scripts/restore-backup.ts --backup sams-backup-000086-20260422.db
+bun run <sams>/scripts/restore-backup.ts --backup sams-backup-000086-20260422.db
 
 # Skip safety copy (not recommended)
-bun run sams/scripts/restore-backup.ts --backup sams-backup-20260418T153012345Z-s142-k3x9qa.db.br --no-safety-copy
+bun run <sams>/scripts/restore-backup.ts --backup sams-backup-20260418T153012345Z-s142-k3x9qa.db.br --no-safety-copy
 ```
 
 ### What the script does
@@ -250,7 +252,7 @@ When an update changes the schema and the pre-migration backup cannot be made, o
 ### Want to inspect a backup without restoring
 ```bash
 # Verify integrity (handles .db.br decompression automatically)
-bun run sams/scripts/restore-backup.ts --verify sams-backup-20260418T153012345Z-s142-k3x9qa.db.br
+bun run <sams>/scripts/restore-backup.ts --verify sams-backup-20260418T153012345Z-s142-k3x9qa.db.br
 
 # For manual decompression without the restore script:
 #   - 7-Zip (v21+): supports .br on all platforms
