@@ -7,7 +7,7 @@ import { attachOutageRoute, outageRouter, OUTAGE_ROUTER, registerOutage } from '
 import { rpc, TOASTS, outageToast, type Outage, type Availability, type Toast } from '../../../src/host/v2/rpc.js';
 import { setupTui, type TuiContext } from '../../../src/host/v2/tui.js';
 import { Activation } from '../../../src/host/v2/activation.js';
-import { setup } from '../../../src/host/v2/server.js';
+import { setup } from '../../fixtures/native-setup.js';
 import { fakeHost } from './fake-host.js';
 import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
 import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';

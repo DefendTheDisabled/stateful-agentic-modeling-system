@@ -195,44 +195,93 @@ describe('NomicEmbeddingProvider', () => {
     expect(provider.modelId).toBe('nomic-ai/nomic-embed-text-v1.5');
   });
 
-  // Note: actual embedding tests require the model to be downloaded.
-  // Circuit breaker test uses a non-existent model to force failure.
+  // Circuit breaker (§6.5 step 3), offline. A local stub that rejects replaces pipeline acquisition, the only path to
+  // `pipeline(...)`: no model is resolved, loaded or downloaded, and the real provider, realm guard and breaker
+  // accounting run unchanged. Rejection, threshold, open duration and network silence are each asserted.
   test('returns null when model unavailable (circuit breaker)', async () => {
-    // Use a non-existent model to guarantee pipeline failure,
-    // regardless of whether the real model is cached on disk.
-    const provider = new NomicEmbeddingProvider();
-    // Override modelId to force pipeline failure
-    (provider as any).modelId = 'nonexistent/model-does-not-exist';
-    (provider as any).pipeline = null;
-    (provider as any).pipelinePromise = null;
-    // After 3 consecutive failures, circuit breaker opens
-    const r1 = await provider.embedDocument('test1');
-    const r2 = await provider.embedDocument('test2');
-    const r3 = await provider.embedDocument('test3');
-    // Circuit breaker should now be open — this one returns immediately
-    const r4 = await provider.embedDocument('test4');
-    // All should be null since model not available
-    // (r4 should be null from circuit breaker without even trying)
-    expect([r1, r2, r3, r4].every(r => r === null)).toBe(true);
-  }, 30000); // 30s timeout — first 3 calls may each take time trying to load model
+    // Import before substituting: Transformers captures fetch on first import and has its own env.fetch afterward.
+    const { env: modelEnv } = await import('@huggingface/transformers');
+    const realFetch = globalThis.fetch;
+    const realModelFetch = modelEnv.fetch;
+    const diagnostics = captureSamsDebug();
+    let fetchAttempts = 0;
+    const denyNetwork = (): never => {
+      fetchAttempts++;
+      throw new Error('network access is not allowed in this test');
+    };
+    const denyFetch = Object.assign(async () => denyNetwork(), { preconnect: denyNetwork });
+    try {
+      globalThis.fetch = denyFetch;
+      modelEnv.fetch = denyFetch;
+      // Calibrate both routes with a data URL (no network even if the tripwire is disconnected).
+      const probe = 'data:,network-tripwire-control';
+      await expect(globalThis.fetch(probe)).rejects.toThrow('network access is not allowed in this test');
+      await expect(modelEnv.fetch(probe)).rejects.toThrow('network access is not allowed in this test');
+      expect(fetchAttempts).toBe(2);
+      fetchAttempts = 0;
+
+      const provider = new NomicEmbeddingProvider();
+      const internals = provider as any;
+      let acquisitions = 0;
+      internals.acquirePipeline = async () => {
+        acquisitions++;
+        throw new Error('local stub: pipeline acquisition rejected');
+      };
+
+      // Rejection and threshold: two failures leave the breaker closed; the third opens it for the 60 s cooldown.
+      const r1 = await provider.embedDocument('test1');
+      const r2 = await provider.embedDocument('test2');
+      expect([acquisitions, internals.consecutiveFailures, internals.disabledUntil]).toEqual([2, 2, 0]);
+      const beforeThird = Date.now();
+      const r3 = await provider.embedDocument('test3');
+      const afterThird = Date.now();
+      expect([acquisitions, internals.consecutiveFailures]).toEqual([3, 3]);
+      // Open duration: exactly the cooldown, counted from the failure that reached the threshold.
+      expect(internals.disabledUntil).toBeGreaterThanOrEqual(beforeThird + 60_000);
+      expect(internals.disabledUntil).toBeLessThanOrEqual(afterThird + 60_000);
+
+      // Open: no acquisition is attempted for any call inside the cooldown, whichever method asks.
+      const r4 = await provider.embedDocument('test4');
+      const r5 = await provider.embedQuery('test5');
+      expect(acquisitions).toBe(3);
+      expect([r1, r2, r3, r4, r5].every(r => r === null)).toBe(true);
+      const scalar = diagnostics.calls.filter(call => call.event.startsWith('embedding_scalar_'));
+      expect(scalar.map(call => call.event)).toEqual([
+        'embedding_scalar_synchronous_error', 'embedding_scalar_synchronous_error', 'embedding_scalar_synchronous_error',
+        'embedding_scalar_breaker_open', 'embedding_scalar_breaker_open']);
+      expect(scalar.map(call => call.payload.consecutiveFailures)).toEqual([1, 2, 3, 3, 3]);
+
+      // Open duration, the other end: once the cooldown has elapsed (moved into the past, not waited for) one retry
+      // is admitted and the failure count restarts, so the breaker is not permanently open.
+      internals.disabledUntil = Date.now() - 1;
+      const r6 = await provider.embedDocument('test6');
+      expect(r6).toBeNull();
+      expect([acquisitions, internals.consecutiveFailures, internals.disabledUntil]).toEqual([4, 1, 0]);
+    } finally {
+      globalThis.fetch = realFetch;
+      modelEnv.fetch = realModelFetch;
+      diagnostics.restore();
+    }
+    expect(fetchAttempts).toBe(0);
+  }, 30000); // 30s: the first call loads the transformers and onnxruntime modules (no model, no network)
 
   // Test that a working model produces valid embeddings. It runs only with the marked public model copy
   // (SAMS_TEST_PUBLIC_MODELS_ROOT), staged into this run's cache: the in-process provider would otherwise download
   // the model from the network into the run's shared cache, where later files then find it (release item C).
+  // Opting in names a machine that is meant to embed with that copy, so a null result is a failure here, not a skip.
   test.skipIf(!MODEL_CACHE_AVAILABLE)('produces embeddings when model is available', async () => {
     stageModelCache();
     const provider = new NomicEmbeddingProvider('cpu', undefined, 'cpu_only');
     const result = await provider.embedDocument('test embedding text');
-    // On machines with AVX2+ and model cached, this should produce a vector.
-    // On machines without (Sandy Bridge), this returns null — skip assertion.
-    if (result !== null) {
-      expect(result).toBeInstanceOf(Float32Array);
-      expect(result.length).toBe(EMBEDDING_DIMENSIONS);
-      // Verify L2 normalized (magnitude ≈ 1.0)
-      let norm = 0;
-      for (let i = 0; i < result.length; i++) norm += result[i] * result[i];
-      expect(Math.abs(Math.sqrt(norm) - 1.0)).toBeLessThan(0.01);
-    }
+    expect(result).not.toBeNull();
+    expect(result).toBeInstanceOf(Float32Array);
+    const vector = result as Float32Array;
+    expect(vector.length).toBe(EMBEDDING_DIMENSIONS);
+    expect(vector.every(Number.isFinite)).toBe(true);
+    // Verify L2 normalized (magnitude ≈ 1.0)
+    let norm = 0;
+    for (let i = 0; i < vector.length; i++) norm += vector[i] * vector[i];
+    expect(Math.abs(Math.sqrt(norm) - 1.0)).toBeLessThan(0.01);
   }, 60000);
 
   test('splits long WebGPU batches into safe sub-batches', async () => {

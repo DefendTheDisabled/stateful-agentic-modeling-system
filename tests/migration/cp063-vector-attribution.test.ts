@@ -12,7 +12,7 @@
  *   C — corpus preservation, with a comparator that is shown capable of failing
  *   D — the three-way vocabulary pin: EXECUTION_BINDINGS = PROFILE_BINDINGS = the DDL CHECKs
  *   E — the row helpers, including their non-throwing contract
- *   F — backup and exact-snapshot round trips
+ *   F — backup round trip; the exact-snapshot case is in the private history-port suite
  *
  * Every arm that asserts an ABSENCE carries a confusable positive on the same instrument. An
  * assertion that could never have failed is not evidence, and a green suite cannot tell the
@@ -48,7 +48,6 @@ import { loadExtensions } from '../../src/core/database.js';
 import { EXECUTION_BINDINGS, EMBEDDING_PATHS, isExecutionBinding } from '../../src/types.js';
 import { PROFILE_BINDINGS } from '../../src/embedding/broker/execution-profile.js';
 import { performBackup, getDefaultBackupConfig } from '../../src/lifecycle/backup.js';
-import { inspectExistingDatabaseForExactSnapshot } from '../../src/migration/exact-snapshot.js';
 
 const DIM = 768;
 const SEEDED_ROWS = 6;
@@ -607,22 +606,7 @@ describe('CP-063 pass 3 — E: the row helpers', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-describe('CP-063 pass 3 — F: backup and exact-snapshot round trips', () => {
-  test('the exact-snapshot inventory carries the new table with NO source change', () => {
-    const path = join(root, 'snapshot.db');
-    const { db } = makeLegacyDb(path);
-    runMigrations(db);
-    recordVectorAttribution(db, 'vec_state_entries', 1, 'cpu/q8', 'scalar');
-    db.exec("INSERT OR REPLACE INTO project_meta (key, value) VALUES ('project_uuid', 'test-uuid-cp063')");
-    db.close();
-
-    const inspection = inspectExistingDatabaseForExactSnapshot({ path, kind: 'project' });
-    const names = inspection.schemaInventory.map((e) => e.name);
-    expect(names).toContain('vector_attribution');
-    expect(inspection.rowCounts.vector_attribution).toBe(1);
-    expect(inspection.integrityCheck).toEqual(['ok']);
-  });
-
+describe('CP-063 pass 3 — F: backup round trip', () => {
   test('the backup copy carries NO attribution — a restore re-embeds and would inherit lies', async () => {
     const path = join(root, 'backup-src.db');
     const { db, vecLoaded } = makeLegacyDb(path);

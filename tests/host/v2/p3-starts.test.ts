@@ -3,7 +3,7 @@ import { startWorld, text, deferred } from './p3-start-fixtures.js';
 import { setPending, setStartFit } from './p2-instructions-fixtures.js';
 import { noticeWriter } from '../../../src/host/v2/notices.js';
 import { fixture as diskFixture } from './p1-fixtures.js';
-import { setup } from '../../../src/host/v2/server.js';
+import { setup } from '../../fixtures/native-setup.js';
 import { fakeHost } from './fake-host.js';
 import type { SAMSPluginState } from '../../../src/plugin/index.js';
 import type { SessionPrompt, SessionContext, SessionInfo } from '@sams/opencode-v2';

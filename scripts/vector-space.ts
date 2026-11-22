@@ -7,8 +7,8 @@
  *   follow                      clear the pin; this computer's selection applies again (followSelection)
  *   rollback                    swap active and retained and pin the restored space (rollbackSpace)
  *
- * pin, follow and rollback need --reason and are the lead agent's, on the user's decision or one recorded in
- * state-model by SAMS's maintainers. They record intent only: this script passes canServe = () => false, so it never
+ * pin, follow and rollback need --reason and are the lead agent's, on the user's decision or one delegated by the
+ * user to the installation's maintainers. They record intent only: this script passes canServe = () => false, so it never
  * creates or fills a target; the running plugin's next drain pass (at every open and every drain nudge) reconciles with
  * real servability. The computer's selection is read from computer configuration exactly as the plugin reads it.
  */
@@ -33,7 +33,7 @@ const usage = [
 ];
 /** Shown with every mutating command (§2.14). */
 export const NOT_AN_OUTAGE_REMEDY = 'Not an outage remedy: an outage recovers by itself, and a pin or rollback holds the project on that model until someone runs `space follow`.';
-export const COMMAND_AUTHORITY = 'pin, follow and rollback are for the lead agent only, acting on the user\'s decision or on one recorded in state-model by SAMS\'s maintainers (the agents of the state-model project, which develops SAMS).';
+export const COMMAND_AUTHORITY = 'pin, follow and rollback are for the lead agent only, acting on the user\'s decision or a decision made by maintainers the user has authorized for this installation.';
 const INTENT_ONLY = 'This command records intent only; the plugin creates or fills any family when a window on this project next runs its drain pass (at each open and drain nudge).';
 
 type Command = 'status' | 'pin' | 'follow' | 'rollback';

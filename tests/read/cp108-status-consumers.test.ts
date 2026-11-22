@@ -208,7 +208,7 @@ test('target: fill progress in texts (leads plus each long row\'s pieces), timed
   lines = entries(report);
   const failed = lines.find(line => line.startsWith('The switch of this project'))!;
   expect(failed).toContain('its pre-switch check failed (a stored vector re-embedded for the check differed from the original (cosine 0.912345; the check needs 0.999))');
-  expect(failed).toContain('Searches continue on the nomic model. Lead agent: have state-manager record it as an observation in state-model (`target_project: state-model`)');
+  expect(failed).toContain('Searches continue on the nomic model. Lead agent: have state-manager record it as an observation in the current project');
   expect(failed).not.toContain(WRAPPER); // a project condition is reported where it occurs, not wrapped
   expect(report.anomalies).toContainEqual(expect.stringContaining('entries: the switch to Qwen3-8B is waiting on a failed pre-switch check'));
   // Control: a deferral is not a failure.
@@ -285,9 +285,9 @@ test('unembeddable rows are listed with their entry IDs and limit; rows failing 
   expect(joined(entries(await status(db)))).not.toContain('three or more times'); // control: two attempts are not listed
   db.query('UPDATE vector_family_work SET attempts=3 WHERE vec_rowid=?').run(other.id);
   report = await status(db);
-  expect(joined(entries(report))).toContain(`1 entry failed to embed in the Qwen3-8B model three or more times while its service was serving; it is retried alone with growing delays (up to a day), and it is found by words meanwhile: ${other.entry_id}. Lead agent: have state-manager record it as an observation`);
+  expect(joined(entries(report))).toContain(`1 entry failed to embed in the Qwen3-8B model three or more times while its service was serving; it is retried alone with growing delays (up to a day), and it is found by words meanwhile: ${other.entry_id}. Lead agent: have state-manager record it as an observation in the current project; it needs no other action.`);
   // Plural agreement: the renderer's two-row form.
-  expect(retryingRowsText('entries', 'Qwen3-8B', 2, ['a:1', 'a:2'], 'active')).toContain('each is retried alone with growing delays (up to a day), and they are found by words meanwhile: a:1, a:2. Lead agent: have state-manager record them as an observation');
+  expect(retryingRowsText('entries', 'Qwen3-8B', 2, ['a:1', 'a:2'], 'active')).toContain('each is retried alone with growing delays (up to a day), and they are found by words meanwhile: a:1, a:2. Lead agent: have state-manager record them as an observation in the current project; they need no other action.');
 });
 
 test('rollback: the retained 8B copy, its finalisation on this computer, and a selection naming the retained space', async () => {
@@ -313,7 +313,7 @@ test.skipIf(process.platform !== 'win32')('8B refused or too big: computer-wide 
   expect(line).toStartWith("Qwen3-8B (active for entries): refused. This computer's GPU (8,192 MiB) cannot hold the Qwen3-8B model (it needs about 10,996 MiB with nomic loaded beside it), so no project starts moving to it here.");
   expect(line).toContain('Projects already moved to the Qwen3-8B model search with their nomic vectors while those are kept');
   expect(line).toContain(`Lead agent: ${WRAPPER} (\`sams_search\` with \`cross_project: true\`)`);
-  expect(line).toEndWith('Otherwise tell the user, and have state-manager record the observation in state-model (`target_project: state-model`).');
+  expect(line).toEndWith('Otherwise tell the user, and have state-manager record the observation in the current project.');
   expect(report.anomalies).toContain('Qwen3-8B embedding service cannot fit on this GPU (lead agent: see embedding_service.models)');
   resetSpaceHealthForTests(); setSpaceUnservable(Q.spaceId, 'model_setup_refused', { cause: 'artifact', totalMiB: null, needMiB: null });
   report = await status(db, { provider: nomic() });
@@ -378,9 +378,9 @@ test.skipIf(process.platform !== 'win32')('8B needs attention: its own setup act
   expect(line).toContain("Other agents: continue: this project's searches use its nomic vectors meanwhile, or words only where it keeps none; say which in your reports.");
   expect(line).toContain('Do not stop broker processes, change SAMS configuration, switch to CPU-only, set `embedding_gpu_space`, disable the broker or roll a project back to work around an outage');
   expect(line).toContain(join('docs', 'gpu-incident-diagnosis.md'));
-  // A GPU incident is computer-wide (P5): wrapped, and recorded in state-model.
+  // A GPU incident is computer-wide (P5); its observation is recorded in the current project.
   expect(line).toContain(`${WRAPPER} (\`sams_search\` with \`cross_project: true\`) for an observation of this incident on this computer (start time`);
-  expect(line).toContain('and have state-manager record the observation in state-model (`target_project: state-model`).');
+  expect(line).toContain('and have state-manager record the observation in the current project.');
   expect(report.embedding_service.models[1]).toMatch(/^nomic \(kept for rollback for entries; active for files; active for sessions\): not running/);
   expect(entries(report)[0]).toContain('(the Qwen3-8B service needs attention; see embedding_service.models)');
   expect(report.anomalies).toContain('Qwen3-8B embedding service needs attention (lead agent: see embedding_service.models)');

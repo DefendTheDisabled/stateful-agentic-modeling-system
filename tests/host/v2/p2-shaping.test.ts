@@ -7,7 +7,7 @@ import { SystemInstructionHandler } from '../../../src/plugin/system-instruction
 import type { SAMSPluginState } from '../../../src/plugin/index.js';
 import { capabilities } from '../../../src/host/v2/capabilities.js';
 import { registerShaping } from '../../../src/host/v2/shaping.js';
-import { setup } from '../../../src/host/v2/server.js';
+import { setup } from '../../fixtures/native-setup.js';
 import * as readiness from '../../../src/plugin/runtime-readiness.js';
 import { CONFIG_DEFAULTS } from '../../../src/plugin/config.js';
 import { MockEmbeddingProvider } from '../../../src/write/embedding.js';

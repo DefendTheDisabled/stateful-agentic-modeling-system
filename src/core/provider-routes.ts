@@ -10,7 +10,7 @@
  * The table is explicit and frozen. Each pair is one that BOTH configurations confirm: the model ID appears under
  * provider `google` in the v1 configuration history (test-home config, master) and in the v2 home configuration's
  * `google-gateway` model catalogue (config branch v2). The port's timeline builder re-checks every pair against both
- * configurations and the port refuses to plan if a pair is not confirmed (src/migration/served-model-port.ts).
+ * configurations, and the historical port refused to plan if a pair was not confirmed.
  * A key not in the table is left exactly as served and reported by the port. Nothing is parsed from model names.
  */
 
