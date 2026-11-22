@@ -1,7 +1,7 @@
 import { afterEach, expect, test, spyOn } from 'bun:test';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { setup } from '../../../src/host/v2/server.js';
+import { setup } from '../../fixtures/native-setup.js';
 import { Activation } from '../../../src/host/v2/activation.js';
 import { capabilities } from '../../../src/host/v2/capabilities.js';
 import { initializePlugin, shutdownPlugin, type SAMSPluginState } from '../../../src/plugin/index.js';

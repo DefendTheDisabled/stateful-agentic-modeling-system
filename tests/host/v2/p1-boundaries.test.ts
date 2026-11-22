@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { constants } from 'node:os';
-import { setup } from '../../../src/host/v2/server.js';
+import { setup } from '../../fixtures/native-setup.js';
 import { Activation } from '../../../src/host/v2/activation.js';
 import * as caps from '../../../src/host/v2/capabilities.js';
 import * as connections from '../../../src/core/database.js';

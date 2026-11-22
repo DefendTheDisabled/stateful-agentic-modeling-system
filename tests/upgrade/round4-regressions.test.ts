@@ -72,7 +72,7 @@ import { BoundDir, BoundFile, BoundFsError, samePath } from '../../src/core/boun
 import { FinalizingDatabase } from '../../src/core/database.js';
 import { openTargetDb } from '../../src/core/federation.js';
 import { admitDatabase } from '../../src/host/v2/admission.js';
-import { setup } from '../../src/host/v2/server.js';
+import { setup } from '../fixtures/native-setup.js';
 import { admittedBackupDestination, backupNamespace, performBackup, readBackupLocation, resolveBackupDir, sourceLocation,
   type SourceLocation } from '../../src/lifecycle/backup.js';
 import { runBackupJob } from '../../src/lifecycle/backup-job.js';

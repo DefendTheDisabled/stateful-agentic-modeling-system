@@ -7,8 +7,8 @@ import { join, resolve } from 'node:path';
 import { acquireTargetDb } from '../../../src/core/federation.js';
 import { bindDatabaseAdmission, setRemoteDatabaseAdmission } from '../../../src/core/remote-admission.js';
 import { writeEntry, updateEntry, supersedeEntry } from '../../../src/write/tools.js';
-import { setup } from '../../../src/host/v2/server.js';
-import type { Activation } from '../../../src/host/v2/activation.js';
+import { setup } from '../../fixtures/native-setup.js';
+import type { Activation, Cleanup } from '../../../src/host/v2/activation.js';
 import { fixture as runtimeFixture, deferred } from './p1-fixtures.js';
 import { fakeHost } from './fake-host.js';
 import { world, call } from './p2-fixtures.js';
@@ -62,17 +62,19 @@ test('n21: disposing one native Location cannot close a peer call target; its la
   const fed = federationFixture(), remote = fed.project('n21-peer-target', OTHER);
   let peer!: Activation;
   let ownDb!: Database;
-  const closeA = await setup(fakeHost(a.directory), { environment: a.environment, embeddingProvider: null,
-    observe: (_activation, state) => { ownDb = state.db!; } });
-  const closeB = await setup(fakeHost(b.directory), { environment: b.environment, embeddingProvider: null, observe: activation => { peer = activation; } });
+  let closeA: Cleanup | undefined, closeB: Cleanup | undefined;
   const entered = deferred(), gate = deferred();
   let target!: Database;
-  const running = peer.run('n21-peer-target', async () => {
-    const lease = acquireTargetDb(remote.dbPath); target = lease.db;
-    try { entered.resolve(); await gate.promise; expect(target.query('SELECT 1 AS n').get()).toEqual({ n: 1 }); }
-    finally { lease.release(); }
-  });
+  let running: Promise<unknown> | undefined;
   try {
+    closeA = await setup(fakeHost(a.directory), { environment: a.environment, embeddingProvider: null,
+      observe: (_activation, state) => { ownDb = state.db!; } });
+    closeB = await setup(fakeHost(b.directory), { environment: b.environment, embeddingProvider: null, observe: activation => { peer = activation; } });
+    running = peer.run('n21-peer-target', async () => {
+      const lease = acquireTargetDb(remote.dbPath); target = lease.db;
+      try { entered.resolve(); await gate.promise; expect(target.query('SELECT 1 AS n').get()).toEqual({ n: 1 }); }
+      finally { lease.release(); }
+    });
     expect(ownDb.query('SELECT 1 AS n').get()).toEqual({ n: 1 }); // A really acquired its runtime, not a disabled no-op.
     await entered.promise;
     await closeA();
@@ -82,7 +84,11 @@ test('n21: disposing one native Location cannot close a peer call target; its la
     expect(() => target.query('SELECT 1').get()).toThrow();
     await closeB();
   } finally {
-    gate.resolve(); await running.catch(() => {}); await closeA(); await closeB(); remote.db.close(); fed.close();
+    gate.resolve(); await running?.catch(() => {});
+    // A successful first setup must also be disposed when the second setup throws.
+    try { await closeA?.(); } finally {
+      try { await closeB?.(); } finally { remote.db.close(); fed.close(); }
+    }
   }
 });
 

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { registerProject } from '../../../src/core/federation.js';
 import * as scope from '../../../src/core/search-scope.js';
 import { LOOP_YIELD } from '../../../src/core/loop-yield.js';
-import { setup } from '../../../src/host/v2/server.js';
+import { setup } from '../../fixtures/native-setup.js';
 import { adaptTools, registerTools } from '../../../src/host/v2/tools.js';
 import { SearchReader, bindSearchReader } from '../../../src/host/v2/search-reader.js';
 import { SEARCH_READER_CLOSURE } from '../../../src/host/v2/search-reader-identity.js';

@@ -12,7 +12,7 @@ import { fakeHost } from './fake-host.js';
 import { registerShaping } from '../../../src/host/v2/shaping.js';
 import { startWorld } from './p3-start-fixtures.js';
 import { SAMS_WRITE_TOOLS } from '../../../src/constants.js';
-import { setup } from '../../../src/host/v2/server.js';
+import { setup } from '../../fixtures/native-setup.js';
 import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';
 
 const cleanups: Array<() => void | Promise<void>> = [];

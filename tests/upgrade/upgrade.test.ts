@@ -11,7 +11,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFi
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { brotliDecompressSync } from 'node:zlib';
-import { setup } from '../../src/host/v2/server.js';
+import { setup } from '../fixtures/native-setup.js';
 import { initializePlugin, shutdownPlugin, type SAMSPluginState } from '../../src/plugin/index.js';
 import { getMigrationManifest } from '../../src/core/migrations.js';
 import { loadExtensions } from '../../src/core/database.js';

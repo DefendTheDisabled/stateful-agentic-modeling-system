@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import matter from 'gray-matter';
 import { Activation } from '../../../src/host/v2/activation.js';
 import { applyAgentTemplate, migrateAgentTemplate, registerTemplates } from '../../../src/host/v2/templates.js';
-import { setup } from '../../../src/host/v2/server.js';
+import { setup } from '../../fixtures/native-setup.js';
 import { getTemplatesDir, resolveOpenCodeConfigDir } from '../../../src/plugin/installer.js';
 import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
 import { buildCurrentIsolatedChildEnvironment } from '../../isolation/harness.js';

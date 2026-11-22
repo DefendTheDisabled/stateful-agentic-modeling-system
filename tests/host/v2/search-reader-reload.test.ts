@@ -3,7 +3,7 @@
  * it is not a native long statement or an actual file_search. The drain is shortened to 25 ms. */
 import { expect, spyOn, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
-import { setup } from '../../../src/host/v2/server.js';
+import { setup } from '../../fixtures/native-setup.js';
 import { SEARCH_READER_SLOT, type SearchReader } from '../../../src/host/v2/search-reader.js';
 import type { Activation } from '../../../src/host/v2/activation.js';
 import type { SAMSPluginState } from '../../../src/plugin/index.js';
