@@ -1,0 +1,37 @@
+# Search
+
+*Part of the documentation for [SAMS, the Stateful Agentic Modeling System](../README.md). The code is not yet public; this page describes SAMS 3.x as it will be published.*
+
+**SAMS searches three kinds of material, each with its own tool:** curated state entries (`sams_search`), project files (`file_search`) and OpenCode conversation history (`session_search`). All three combine keyword search (SQLite FTS5) with semantic search over embeddings computed on your machine (sqlite-vec).
+
+**A ranked page is not exhaustive recall.** Each search returns a short ranked page; an entry missing from it may still exist. Searches across projects report which projects were searched and which could not be. SAMS's instructions tell agents to read an entry's current version, and follow it to its successor, before relying on it.
+
+## Ranking state entries
+
+Which ranking applies depends on the embedding model the project's state uses. With the Qwen3 models used on NVIDIA GPUs, SAMS ranks each entry by two measures:
+
+- **Words:** how much of the query's distinctive vocabulary (weighted by rarity) appears together in one passage of the entry, including its title, summary, subject, section and tags.
+- **Semantic:** the embedding similarity between the query and the entry's opening passage, measured against how similar the query typically is to the entries being searched.
+
+An entry is admitted when its semantic similarity passes a threshold set from measurements, it matches the query's keywords, one of its declared trigger phrases matches, or a query word appears in its summary or subject. A long entry whose best match lies further into its text can appear after the ranked rows as a separate, unranked row. Entry type, confidence and status are shown on each result but do not affect this ranking. With the CPU model, an earlier ranking applies that also weighs entry type, confidence and status.
+
+Either way, a query that is exactly one double-quoted phrase returns the entries containing that phrase (or an ordinary ranked page if none does), and a query that is exactly an entry ID returns that entry. Results can be filtered by type, section, tags, epistemic status, confidence, date and archived status. When semantic search is unavailable, search continues on words alone and says so in the result.
+
+## Semantic search
+
+Embeddings are made on your machine by a separate local embedding service shared by your OpenCode windows. SAMS chooses the model from the machine's GPU: one of three Qwen3-Embedding sizes on an NVIDIA GPU, chosen by the card's memory and measured speed, or nomic-embed-text v1.5 on the CPU; see [Requirements and platform status](requirements-and-setup.md#requirements-and-platform-status).
+
+Embeddings from different models cannot be compared, so SAMS never changes a project's embedding model on its own when something fails, and never moves GPU work to the CPU. If the large model cannot serve a search, the search uses the project's earlier model where the project still keeps vectors from it; otherwise semantic search pauses with a stated reason and keyword search continues. New text is embedded when the service returns.
+
+## Project files and conversation history
+
+- **Files.** SAMS indexes files in the project folder that match configured patterns — Markdown and plain text by default; code files only if configured — in chunks that follow the document's sections. A file watcher and a check at startup keep the index current. Results give the path, section heading and line range. Files matching patterns you configure as user-authored are labelled, so agents route changes to them through you.
+- **Conversations.** SAMS indexes the text of OpenCode conversations — not tool calls or tool results — for `session_search`. Semantic search covers the current project's conversations; other projects' conversations are searched by words only. `session_read` reads a conversation directly from OpenCode's own history.
+
+## Across projects: federation
+
+Projects in one workspace can register in a shared index, `.sams/federation.db` at the workspace root. It is for coordination only: it holds the project registry and cross-project notifications, never a project's state entries, and its registry can be rebuilt from the project databases. A cross-project search opens each selected project's own database read-only, runs that project's own search and merges the pages by score; naming projects or a group searches exactly those. The cost grows with the number of projects searched; there is no combined cross-project index.
+
+This keeps each project's state specialized — written by agents who work on it — while any agent can draw on a related project's knowledge when the work calls for it. State-manager can also write an entry into another project, with its origin recorded; the receiving project's next session start shows a notification.
+
+You choose whether projects join a workspace (on OpenCode v2, with the plugin's `federationRoot` option); a project can also stay isolated.
