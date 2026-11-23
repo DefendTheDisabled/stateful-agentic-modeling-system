@@ -18,7 +18,7 @@ import { attachOutageRoute } from '../../src/host/v2/outage.js';
 import type { Outage } from '../../src/host/v2/rpc.js';
 import { admittedBackupDestination, enforceRotation, performBackup, readBackupLocation, setFreeSpaceProbeForTests } from '../../src/lifecycle/backup.js';
 import type { BackupWorkerLike } from '../../src/lifecycle/backup-launcher.js';
-import { backupAndUpgrade, premigrationBackupConfig, upgradeSettled }
+import { backupAndUpgrade, premigrationBackupConfig, upgradeMovedRefusal, upgradeSettled }
   from '../../src/lifecycle/premigration-backup.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { admittedSourceForTests } from '../fixtures/migration-receipt.js';
@@ -293,6 +293,38 @@ describe('backupAndUpgrade (the queue in front of the backup-and-upgrade sequenc
     await job;
     await waiting;
     expect(settled).toBe(true);
+  });
+
+  test('a sequence that saw its database or WAL replaced maps to kind moved, and its refusal says what to do (item D Linux follow-up, review R3-S2)', async () => {
+    const root = createIsolatedTestDir('pmb-moved');
+    const dbPath = join(root, 'a', '.state', 'sams.db');
+    const step = { fromVersion: 22, toVersion: tip };
+    const backup = { path: `${dbPath}.backup`, sizeBytes: 1, sha256: 'ab', contentSha256: 'cd' };
+    // The Worker's result as backup-job.ts posts it for a sequence that ended `moved` with the migrations applied.
+    const factory = (): BackupWorkerLike => {
+      const listeners: Record<string, Array<(event: any) => void>> = {};
+      return {
+        addEventListener(type, listener) { (listeners[type] ??= []).push(listener); },
+        postMessage(input: any) {
+          queueMicrotask(() => {
+            for (const listener of listeners.message ?? []) listener({ data: { jobId: input.jobId, ok: false,
+              project: { status: 'failed', error: 'moved' },
+              upgrade: { status: 'moved', step, reason: 'the test\'s reason', applied: [tip], version: tip, backup } } });
+            for (const listener of listeners.close ?? []) listener({});
+          });
+        },
+        terminate() {}, unref() {},
+      };
+    };
+    const outcome = await backupAndUpgrade(request(dbPath, factory));
+    expect(outcome).toEqual({ ok: false, kind: 'moved', code: 'SOURCE_MOVED', reason: 'the test\'s reason', step,
+      applied: [tip], version: tip, backupPath: backup.path });
+    // The refusal the host shows for it (src/host/v2/server.ts), with its round-3 sentence.
+    const refusal = upgradeMovedRefusal(dbPath, step, 'the test\'s reason');
+    expect(refusal.code).toBe('SOURCE_MOVED');
+    expect(refusal.message).toBe(`SOURCE_MOVED: SAMS stopped its upgrade of ${dbPath} (schema 22 to ${tip}): the test's reason. `
+      + 'SAMS stays off in this project until OpenCode restarts. If the database now in .state is not the project\'s own, '
+      + 'put the project\'s own back there first (with its -wal and -shm files, if any).');
   });
 
   test('a Worker that cannot start says why', async () => {

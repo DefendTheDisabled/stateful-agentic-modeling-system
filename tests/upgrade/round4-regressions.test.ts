@@ -2232,3 +2232,26 @@ test('Linux follow-up round 3, R2-S3 pin: a WAL overwritten after the migrations
       .toEqual({ status: 'moved', reached: true, says: true });
   } finally { hook.restore(); }
 }, 60_000);
+
+// ─── Item D Linux follow-up, round 3 confirmation: test gaps (review R3-S2) ──────────────────────────────────────────
+
+test('Linux follow-up, R3-S2 pin: after the database is swapped away during its backup, the sequence\'s own empty WAL is removed by identity, nothing else', async () => {
+  const p = project('dl3-own-wal'), other = project('dl3-own-wal-b', 'b');
+  const newcomer = digest(other.path);
+  const aside = join(p.root, 'held-aside.db');
+  let swapped: boolean | undefined;
+  const outcome = await pm(p, s => {
+    if (s !== 'after_vacuum_into' || swapped !== undefined) return;
+    try { renameSync(p.path, aside); copyFileSync(other.path, p.path); swapped = true; } catch { swapped = false; }
+  });
+  if (!posixHost) {
+    // Windows refuses to rename a database SQLite holds open.
+    expect({ swapped, status: outcome.status }).toEqual({ swapped: false, status: 'upgraded' });
+    return;
+  }
+  expect(swapped).toBe(true);
+  // Before anything opens the newcomer: the empty WAL this sequence held, still at the name beside the newcomer, was
+  // removed (the file control kept SQLite's close from removing it by name, since the path led elsewhere).
+  expect({ status: outcome.status, wal: existsSync(walOf(p.path)), newcomer: digest(p.path) === newcomer })
+    .toEqual({ status: 'moved', wal: false, newcomer: true });
+}, 60_000);
