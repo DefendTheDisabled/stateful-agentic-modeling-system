@@ -21,6 +21,10 @@ Backups are on by default.
 
 With the default backup folder, each project's state and its backups live in its project folder, so backing up the folder with your usual backup tool backs up its state too.
 
+## Moving or copying a project's database
+
+By default the database and its automatic backups move with the project folder; moving a link does not move a database or backup folder it points to outside the project. To copy the database files, stop the OpenCode service and every other program using the database and keep them stopped until the copy is complete. Copy the database file itself, following any link, and its matching `-wal` file if one remains into a clean folder without renaming either file; the WAL can contain committed changes not yet in the main file. Do not mix files from different copies. To recover a saved point, [verify and restore a SAMS backup](#restore).
+
 ## Backups before an upgrade
 
 When an update changes the database schema, SAMS backs up each project's database before upgrading it, the first time it opens that project after the update. This runs even with `backup_enabled: false`. The backup and the upgrade run on one connection that holds the database's exclusive lock, and upgrades run one at a time in each OpenCode service. In one test with a warm disk cache, making and checking the backup of a database of about 3.3 GB took 18.5 seconds; a project's wait also includes any upgrades queued ahead of it and the migration itself. Meanwhile that project's window can report "Location plugins did not finish activating" for its model, provider and agent lists, and a prompt sent then waits until SAMS is ready. Projects that are not waiting for their own upgrade continue.

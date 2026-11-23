@@ -4,7 +4,7 @@
 
 **SAMS searches three kinds of material, each with its own tool:** curated state entries (`sams_search`), project files (`file_search`) and OpenCode conversation history (`session_search`). Each combines words with embeddings computed on your machine, where both are available: files and conversations use SQLite keyword (FTS5) and vector (sqlite-vec) indexes, and state search also has a passage-aware ranking for Qwen3-Embedding models. Search of another project's conversations uses keywords only.
 
-**A ranked page is not exhaustive recall.** Each search returns a short ranked page; an entry missing from it may still exist. Searches across projects report which projects were searched and which could not be. SAMS's instructions tell agents to read an entry's current version, and follow it to its successor, before relying on it.
+**A ranked page is not exhaustive recall.** Each search returns a short ranked page (by default 10 results for entries, 8 for files and 20 for conversations, set in `sams.json` with `sams_search_max_results`, `file_search_max_results` and `session_search_max_results`, each up to 100); an entry missing from it may still exist. Searches across projects report which projects were searched and which could not be. SAMS's instructions tell agents to read an entry's current version, and follow it to its successor, before relying on it.
 
 ## Ranking state entries
 
