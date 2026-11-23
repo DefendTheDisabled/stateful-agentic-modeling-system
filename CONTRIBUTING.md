@@ -24,7 +24,7 @@ The README sections [State, not memory](README.md#state-not-memory), [How SAMS w
 
 SAMS is designed for one user on one machine. It aims to add no exposure beyond what that user's account can already reach, and it does not protect data from programs running as that user ([Privacy and security](README.md#privacy-and-security)).
 
-**Report these privately** (shared policy §2):
+**Report these privately**, through GitHub's private vulnerability reporting (this repository's **Security** tab, **Report a vulnerability**) or by email to defendthedisabled@gmail.com (shared policy §2):
 - anything that sends project content or queries off the machine;
 - a way for another user or a remote party to read or change a project's state, or to read text sent for embedding;
 - files or conversation content crafted by someone else that can corrupt state or run code when SAMS reads or indexes them.
