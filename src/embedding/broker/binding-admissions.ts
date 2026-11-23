@@ -34,9 +34,16 @@ export const BINDING_ADMISSIONS = [
   { binding: 'llamacpp-cuda/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-0.6B/q8_0/tq1',
     basis: 'CP-stm-108 B2 G-PAR Q8_0 vs fp32 mean .99919/min .99822',
     qualification: 'Windows x64 b11811 only; sentinels made on Windows CUDA (P3); D1/D2 delivery checks on the candidate' },
-  // Release item B (CP-stm-122 D4 at QA level: one qualifying run per tier).
-  // The Linux 4B row is held until its own QA run passes; until then a Linux card between the 0.6B and 8B
-  // needs (2,330 to 9,835 MiB total) is served by the 0.6B.
+  // Release item B (CP-stm-122 D4 at QA level: one qualifying run per tier). The 4B ran at partial offload beside the
+  // live Windows 8B, as the Linux 8B's F2-gpu did; a full-offload run is an opportunistic later upgrade.
+  { binding: 'llamacpp-cuda-linux/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-4B/q8_0/tq1',
+    basis: 'CP-stm-122 D4 at QA level (release item B): WSL2 run on the production engine path (guarded launch, per-start check), '
+      + 'b11811 Linux CUDA bundle, PARTIAL offload 3 of 36 layers beside the live Windows 8B: READY with the 8 Windows-CPU-made '
+      + 'sentinels (min .9996440, shifted control max .586), 8 documents and 4 queries at unit norm, a second start byte-identical',
+    qualification: 'Linux x86-64 NVIDIA only; WSL2 only, one host, native Linux untested; a QA run, not a G1 parity grid. Not measured on '
+      + 'Linux: full offload (most layers ran on CPU kernels; CUDA kernels at full load, memory, cold start); the 6,274 MiB need and the '
+      + 'Linux cost row are the provisional Windows-derived figures; references are the CPU-made sentinels (P3), with no Windows CUDA '
+      + '4B vectors retained to compare' },
   { binding: 'llamacpp-cuda-linux/q8_0', mode: 'gpu', label: 'Qwen3-Embedding-0.6B/q8_0/tq1',
     basis: 'CP-stm-122 D4 at QA level (release item B): WSL2 runs through the production Linux broker and guarded worker, b11811 Linux '
       + 'CUDA bundle, full offload: READY with the 8 Windows-CUDA-made sentinels, 8 documents and 4 queries returned at unit norm, '
