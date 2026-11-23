@@ -28,7 +28,7 @@ import { initializePlugin, shutdownPlugin } from '../../src/plugin/index.js';
 import { AttributedMockEmbeddingProvider } from '../fixtures/cp106-vectors.js';
 import { loadExtensions } from '../../src/core/database.js';
 import { seedUpgradeFixture } from './seed.js';
-import { privacyFindings, scrubPath, stampsOf, tableCounts } from './fixture-tools.js';
+import { hasEmptySqliteFreelist, privacyFindings, rawPrivacyFindings, scrubPath, stampsOf, tableCounts } from './fixture-tools.js';
 
 const argv = process.argv.slice(2);
 const option = (flag: string) => { const i = argv.indexOf(flag); return i >= 0 ? argv[i + 1] : undefined; };
@@ -67,6 +67,7 @@ try {
   const state = initializePlugin({ projectPath: project, environment, embeddingProvider: provider, host });
   activation.own(`runtime:${state.dbPath}`, () => shutdownPlugin(state));
   activation.register(() => state.fileWatcher?.stop());
+  state.db!.exec('PRAGMA secure_delete=ON');
   const projectId = (state.db!.query("SELECT value FROM project_meta WHERE key = 'project_id'").get() as { value: string } | null)?.value ?? 'project';
   const seed = await seedUpgradeFixture(state.db!, projectId, project, provider);
   await activation.cleanup();
@@ -78,24 +79,35 @@ try {
   const target = join(out, `${base}.db.br`);
   if (existsSync(target)) throw new Error(`${target} exists; saved fixtures are never replaced`);
 
-  // One self-contained file (no write-ahead log) in the temporary folder; the generation folder replaced by a
-  // placeholder wherever SAMS stored it; a privacy screen that must come back empty. Only then is anything written
-  // to the fixtures folder: the copy, Brotli-compressed (vector tables reserve space that compresses to little).
+  // Copy the closed project, scrub its rows, then rebuild into a new file. A shorter replacement in a SQL cell can
+  // leave old path bytes in unallocated page space even when every live row passes the text screen.
   const copy = join(root, 'fixture.db');
+  const publishable = join(root, 'publishable.db');
+  function vacuumInto(db: Database, path: string): void {
+    const statement = db.prepare('VACUUM INTO ?');
+    try { statement.run(path); } finally { statement.finalize(); }
+  }
   const source = new Database(state.dbPath);
-  try { loadExtensions(source); source.exec(`VACUUM INTO '${copy.replace(/'/g, "''")}'`); } finally { source.close(); }
-  let counts: Record<string, number>;
+  try { loadExtensions(source); vacuumInto(source, copy); } finally { source.close(true); }
   const fixture = new Database(copy);
   try {
     loadExtensions(fixture);
+    fixture.exec('PRAGMA secure_delete=ON');
     const scrubbed = scrubPath(fixture, root);
     const findings = privacyFindings(fixture);
-    if (findings.length) throw new Error(`privacy screen failed:\n${JSON.stringify(findings, null, 2)}`);
+    if (findings.length) throw new Error(`row privacy screen failed: ${JSON.stringify(findings.map(({ table, column, pattern }) => ({ table, column, pattern })))}`);
     fixture.exec('PRAGMA journal_mode = DELETE');
-    counts = tableCounts(fixture);
+    vacuumInto(fixture, publishable);
     console.log(`scrubbed ${scrubbed} cells`);
-  } finally { fixture.close(); }
-  const raw = readFileSync(copy);
+  } finally { fixture.close(true); }
+  const raw = readFileSync(publishable);
+  const pathKeys = ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR'] as const;
+  const generationPaths = [root, repo, tmpdir(), ...pathKeys.flatMap(key => [process.env[key] ?? '', environment[key] ?? ''])];
+  const accountNames = [process.env.USERNAME ?? '', process.env.USER ?? ''];
+  const rawFindings = rawPrivacyFindings(raw, generationPaths, accountNames);
+  if (!hasEmptySqliteFreelist(raw) || rawFindings.length) throw new Error(`raw fixture privacy screen failed: ${JSON.stringify(rawFindings)}`);
+  const compact = new Database(publishable, { readonly: true });
+  const counts = (() => { try { loadExtensions(compact); return tableCounts(compact); } finally { compact.close(true); } })();
   const compressed = brotliCompressSync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 9 } });
   writeFileSync(target, compressed);
   const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');

@@ -57,6 +57,49 @@ export const PRIVATE_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
 
 export interface PrivacyFinding { table: string; column: string; pattern: string; sample: string }
 
+function pathForms(root: string): string[] {
+  const forms = new Set<string>();
+  for (const form of [root, root.replace(/\\/g, '/')]) {
+    forms.add(form); forms.add(form.toLowerCase()); forms.add(JSON.stringify(form).slice(1, -1));
+  }
+  return [...forms];
+}
+
+export interface RawPrivacyFinding { encoding: 'utf8' | 'utf16le' | 'utf16le-odd'; pattern: string }
+
+/** Screen the whole decompressed file, not just SQL values. UTF-16LE strings may start at either byte alignment. */
+export function rawPrivacyFindings(
+  bytes: Uint8Array,
+  generationPaths: readonly string[] = [],
+  generationAccountNames: readonly string[] = [],
+): RawPrivacyFinding[] {
+  const raw = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const paths = [...new Set(generationPaths.filter(Boolean).flatMap(pathForms))].map(path => path.toLowerCase());
+  const accounts = generationAccountNames.filter(Boolean).map(name =>
+    new RegExp(`(?:^|[^\\p{L}\\p{N}_-])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^\\p{L}\\p{N}_-])`, 'iu'));
+  const decodes = [
+    ['utf8', raw.toString('utf8')], ['utf16le', raw.toString('utf16le')],
+    ['utf16le-odd', raw.subarray(1).toString('utf16le')],
+  ] as const;
+  const findings: RawPrivacyFinding[] = [];
+  for (const [encoding, text] of decodes) {
+    for (const [pattern, regex] of PRIVATE_PATTERNS) {
+      if (regex.test(text)) findings.push({ encoding, pattern });
+    }
+    const folded = paths.length ? text.toLowerCase() : '';
+    if (paths.some(path => folded.includes(path))) findings.push({ encoding, pattern: 'generation path' });
+    if (accounts.some(regex => regex.test(text))) findings.push({ encoding, pattern: 'generation account name' });
+  }
+  return findings;
+}
+
+/** SQLite's file header holds the first freelist trunk page and total number of freelist pages. */
+export function hasEmptySqliteFreelist(bytes: Uint8Array): boolean {
+  const header = Buffer.from(bytes.buffer, bytes.byteOffset, Math.min(bytes.byteLength, 40));
+  return header.length === 40 && header.subarray(0, 16).toString('ascii') === 'SQLite format 3\0'
+    && header.readUInt32BE(32) === 0 && header.readUInt32BE(36) === 0;
+}
+
 /** Every text cell that matches a private pattern. Empty for a clean fixture. */
 export function privacyFindings(db: Database): PrivacyFinding[] {
   const findings: PrivacyFinding[] = [];
@@ -82,10 +125,7 @@ export function privacyFindings(db: Database): PrivacyFinding[] {
  * written, with forward slashes, lower-cased, JSON-escaped). Returns the cells changed. Only for a fixture copy.
  */
 export function scrubPath(db: Database, root: string, placeholder = '<fixture-root>'): number {
-  const forms = new Set<string>();
-  for (const form of [root, root.replace(/\\/g, '/')]) {
-    forms.add(form); forms.add(form.toLowerCase()); forms.add(JSON.stringify(form).slice(1, -1));
-  }
+  const forms = pathForms(root);
   let changed = 0;
   for (const table of tablesOf(db, false)) {
     for (const column of textColumns(db, table)) {

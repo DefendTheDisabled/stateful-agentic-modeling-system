@@ -44,15 +44,15 @@ records where it came from:
 
 Every fixture is synthetic. A fresh project in a temporary folder is created by SAMS's own startup and filled with
 made-up content (`seed.ts`, a garden irrigation planner) through SAMS's own write paths. The generation folder is
-replaced by `<fixture-root>` wherever SAMS stored it. A privacy screen (`fixture-tools.ts`) must find no path,
-address or private name before anything is written. The tests repeat that screen and check each file against its
-recorded SHA-256, so a saved fixture can't change unnoticed.
+replaced by `<fixture-root>` wherever SAMS stored it, then SQLite rebuilds the scrubbed database into a fresh file.
+A privacy screen (`fixture-tools.ts`) checks the live rows and all decompressed bytes, including unallocated space,
+for paths, addresses and private names. The tests repeat the screen and check each file against its recorded SHA-256.
 
 **Never copy anything from a real `sams.db` into a fixture.**
 
 | Fixture | Schema | Made at | Why it exists |
 |---|---|---|---|
-| `pre-3.0.0-s22` | 22 | `c5cb9206` | The last sealed production build before schema 23 (CP-stm-128). Exercises a real migration step before any post-3.0.0 migration exists. |
+| `pre-3.0.0-s22` | 22 | `c5cb9206` | The last sealed production build before schema 23 (CP-stm-128). A `VACUUM INTO` derivative made on 2026-11-23 removes unallocated bytes without changing the fixture's logical contents. Exercises a real migration before any post-3.0.0 migration exists. |
 
 ## Adding a fixture for a release
 
@@ -64,7 +64,8 @@ At each release whose schema differs from the last saved fixture's (3.0.0 adds t
 3. Commit the two new files in `tests/upgrade/fixtures/`, unchanged, and add a row to the table above.
 
 The script refuses to overwrite a saved fixture. Never edit or regenerate one: an older fixture stands for databases
-that already exist.
+that already exist. The only exception is a byte-level privacy scrub that leaves its logical contents equal and
+records the original identity, method and comparison in the fixture's JSON record.
 
 To make a fixture for an earlier build after the fact:
 

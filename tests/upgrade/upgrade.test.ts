@@ -21,7 +21,7 @@ import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { AttributedMockEmbeddingProvider } from '../fixtures/cp106-vectors.js';
 import { seedUpgradeFixture } from './seed.js';
-import { preservationProblems, preservedState, privacyFindings, schemaOf, stampsOf, type PreservedState } from './fixture-tools.js';
+import { hasEmptySqliteFreelist, preservationProblems, preservedState, privacyFindings, rawPrivacyFindings, schemaOf, stampsOf, type PreservedState } from './fixture-tools.js';
 
 const FIXTURES = join(import.meta.dir, 'fixtures');
 const manifest = getMigrationManifest().map(m => ({ version: m.version, name: m.name }));
@@ -88,8 +88,51 @@ function placeFixture(w: World, meta: FixtureMeta): void {
   // A saved fixture never changes (README.md): both digests recorded when it was made must still hold.
   expect(createHash('sha256').update(compressed).digest('hex')).toBe(meta.sha256);
   expect(createHash('sha256').update(database).digest('hex')).toBe(meta.database_sha256);
+  expect(hasEmptySqliteFreelist(database)).toBe(true);
+  expect(rawPrivacyFindings(database)).toEqual([]);
   writeFileSync(w.dbPath, database);
 }
+
+test('fixture raw screen sees private paths hidden in unallocated table-leaf bytes', () => {
+  const w = world('upgrade-privacy-pages');
+  const db = new Database(w.dbPath);
+  let rootpage: number;
+  try {
+    db.exec("CREATE TABLE sample (id INTEGER PRIMARY KEY, description TEXT); INSERT INTO sample VALUES (1, '<fixture-root>/watering')");
+    rootpage = db.query<{ rootpage: number }, []>("SELECT rootpage FROM sqlite_schema WHERE name='sample'").get()!.rootpage;
+    expect(privacyFindings(db)).toEqual([]);
+  } finally { db.close(true); }
+  const clean = readFileSync(w.dbPath);
+  expect(rootpage).toBeGreaterThan(1);
+  const pageSize = clean.readUInt16BE(16) || 65_536;
+  const page = (rootpage - 1) * pageSize;
+  expect(clean[page]).toBe(0x0d); // Table b-tree leaf; the cell pointer array precedes the unallocated region.
+  const gapStart = page + 8 + 2 * clean.readUInt16BE(page + 3);
+  const gapEnd = page + (clean.readUInt16BE(page + 5) || 65_536);
+  const syntheticPath = 'Q:\\fixture-privacy-control\\private-location';
+  for (const [encoding, odd, expectedEncoding] of [['utf8', false, 'utf8'], ['utf16le', false, 'utf16le'],
+    ['utf16le', true, 'utf16le-odd']] as const) {
+    expect(rawPrivacyFindings(clean, [syntheticPath])).toEqual([]);
+    const discarded = Buffer.from(syntheticPath, encoding);
+    const base = gapStart + gapStart % 2;
+    const at = base + Number(odd);
+    expect(at + discarded.length).toBeLessThanOrEqual(gapEnd);
+    expect(clean.subarray(at, at + discarded.length).every(byte => byte === 0)).toBe(true);
+    const mutated = Buffer.from(clean);
+    discarded.copy(mutated, at);
+    const path = join(w.root, `discarded-${expectedEncoding}.db`);
+    writeFileSync(path, mutated, { flag: 'wx' });
+    const copy = new Database(path, { readonly: true });
+    try {
+      expect(copy.query('PRAGMA quick_check').get()).toEqual({ quick_check: 'ok' });
+      expect(copy.query('SELECT description FROM sample').get()).toEqual({ description: '<fixture-root>/watering' });
+      expect(privacyFindings(copy)).toEqual([]);
+    } finally { copy.close(true); }
+    expect(rawPrivacyFindings(readFileSync(path), [syntheticPath])).toEqual([
+      { encoding: expectedEncoding, pattern: 'windows path' }, { encoding: expectedEncoding, pattern: 'generation path' },
+    ]);
+  }
+});
 
 // The backups themselves (round 6 puts an approval beside each confirmed one; see premigrationBackupProblems).
 const premigrationFiles = (w: World) => existsSync(w.backups)

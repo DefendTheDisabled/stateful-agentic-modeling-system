@@ -95,8 +95,8 @@
   "bun": "1.4.2",
   "generated_at": "2026-11-20T22:30:02.950Z",
   "file": "pre-3.0.0-s22.db.br",
-  "sha256": "7e8eda4938f87f44328170455bdb96566bac2e03606c3538a35e861822b6bbbc",
-  "database_sha256": "efa10a6cf37bef6459164d9b85c220bcdd9415f372ed8321a036019cd9bbb52b",
+  "sha256": "d3ec3c463c930ed49018329ac39ae384231c015c56c94178e0d5659a34b64b55",
+  "database_sha256": "0ab6a5792d14a5ee9ff50a71154be7123a3fa83b90aaa88552b39941f0efeff7",
   "database_bytes": 3883008,
   "seed": {
     "entries": [
@@ -197,5 +197,24 @@
     "vector_spaces": 4,
     "vector_table_spaces": 3,
     "write_audit_log": 14
+  },
+  "derived_from": {
+    "compressed_sha256": "7e8eda4938f87f44328170455bdb96566bac2e03606c3538a35e861822b6bbbc",
+    "database_sha256": "efa10a6cf37bef6459164d9b85c220bcdd9415f372ed8321a036019cd9bbb52b",
+    "git_blob": "4a887b19309fed6c818c37690b635e12c2f06999",
+    "method": "SQLite VACUUM INTO from the original synthetic file; no row edits or regeneration",
+    "derived_at": "2026-11-23T16:04:21.120Z",
+    "logical_equality": {
+      "schema": true,
+      "stamps": true,
+      "counts": true,
+      "every_row": true,
+      "tables_compared": 78,
+      "rows_compared": 766,
+      "rowid_and_typed_values": true,
+      "integrity_check": "ok",
+      "foreign_key_findings": 0,
+      "row_and_raw_privacy_findings": 0
+    }
   }
 }
