@@ -77,6 +77,7 @@ import { admittedBackupDestination, backupNamespace, performBackup, readBackupLo
   type SourceLocation } from '../../src/lifecycle/backup.js';
 import { runBackupJob } from '../../src/lifecycle/backup-job.js';
 import { premigrationBackupConfig } from '../../src/lifecycle/premigration-backup.js';
+import * as premigrationBackupModule from '../../src/lifecycle/premigration-backup.js';
 import { upgradeWithBackup } from '../../src/lifecycle/premigration-upgrade.js';
 import { initializePlugin, shutdownPlugin } from '../../src/plugin/index.js';
 import { checkBeforePublication } from '../../scripts/restore-steps.js';
@@ -1692,12 +1693,15 @@ test('R12-04 regression: the CLI\'s upgrade writes no backup into the archive a 
     const outcome = await cliUpgrade(p, () => { point(q.stateDir); moved = true; });
     expect(moved).toBe(true);
     point(physical);
-    // Item D Linux follow-up: the failed backup is now said to be the database's path leading elsewhere (`moved`,
-    // nothing migrated); it was `backup_failed` before. The archive and stamp properties are unchanged.
-    expect({ status: outcome.status, applied: 'applied' in outcome ? outcome.applied : null,
-      addedInOther: readdirSync(q.backups).filter(name => !qFiles.includes(name)),
+    // Item D Linux follow-up: the database's path leading elsewhere is now said as such, with nothing migrated: `moved`
+    // with nothing applied (round 1), or, since round 2 checks the path again before it folds the WAL, `refused` with
+    // SOURCE_MOVED before anything is written. It was `backup_failed` at the parent. Asserted by those properties: the
+    // archive and stamp properties are unchanged.
+    const safe = (outcome.status === 'refused' && outcome.code === 'SOURCE_MOVED')
+      || (outcome.status === 'moved' && outcome.applied.length === 0);
+    expect({ safe, addedInOther: readdirSync(q.backups).filter(name => !qFiles.includes(name)),
       other: digest(q.path) === qBytes, stamp: version(join(physical, 'sams.db')) })
-      .toEqual({ status: 'moved', applied: [], addedInOther: [], other: true, stamp: 22 });
+      .toEqual({ safe: true, addedInOther: [], other: true, stamp: 22 });
   } finally { point(physical); removeLinkOrDir(p.stateDir); }
 }, 30_000);
 
@@ -1887,3 +1891,219 @@ test('Linux follow-up control: the same upgrade with .state left in place is rep
     expect({ status: outcome.status, held: version(join(physical, 'sams.db')) }).toEqual({ status: 'upgraded', held: tip });
   } finally { removeLinkOrDir(p.stateDir); }
 }, 30_000);
+
+// ─── Item D Linux follow-up, round 2: the review of 1e7f8a05 (M1 to M3, S1, S3) ─────────────────────────────────────
+// Each scenario is the reviewer's (`2026-11-23T04-45_review_sams-release-d-linux.md`; probes in its scratch
+// zz-review-probe.test.ts). Replacing a database or its WAL while SQLite holds them is SQLite's own corruption hazard;
+// inside it the sequence owes: never `upgraded` when it sees the path no longer leads to the held file; no outcome
+// worse than the parent (39fa5d3f) gives; no file it does not hold removed, emptied or written by name; the approved
+// backup kept restorable. The POSIX scenarios rename the held file while it is open, which Windows refuses (EBUSY): there
+// they assert the Windows outcome instead.
+
+const posixHost = process.platform !== 'win32';
+const walOf = (path: string) => path + '-wal';
+const sizeOf = (path: string) => existsSync(path) ? statSync(path).size : 0;
+const digestIfAny = (path: string) => existsSync(path) ? digest(path) : null;
+const bulkRows = (path: string) => row<{ n: number }>(path, "SELECT COUNT(*) AS n FROM state_entries WHERE entry_id LIKE 'bulk:%'").n;
+const uuidAt = (path: string) => row<{ value: string }>(path, "SELECT value FROM project_meta WHERE key='project_uuid'").value;
+const checked = (path: string) => row<{ quick_check: string }>(path, 'PRAGMA quick_check').quick_check;
+
+/**
+ * Leave `path` as a process that stopped uncleanly leaves it (the reviewer's makeHot): the main file as last
+ * checkpointed, and a WAL beside it holding committed changes (the entry's new value and `bulk` more rows), with no
+ * process holding either.
+ */
+function makeHot(path: string, value: string, bulk = 0): void {
+  const w = new Database(path);
+  w.exec('PRAGMA wal_autocheckpoint = 0');
+  w.exec(`UPDATE state_entries SET content = '${value}' WHERE entry_id = 'audit:1'`);
+  for (let i = 0; i < bulk; i++) w.exec(insert(`bulk:${i}`, 'x'.repeat(900)));
+  copyFileSync(path, path + '.img');
+  copyFileSync(walOf(path), path + '.img-wal');
+  w.close();
+  copyFileSync(path + '.img', path);
+  copyFileSync(path + '.img-wal', walOf(path));
+  unlinkSync(path + '.img'); unlinkSync(path + '.img-wal');
+  if (existsSync(path + '-shm')) unlinkSync(path + '-shm');
+}
+
+/** The held file renamed aside and the other project's database copied to its path, with its WAL if `wal` says how. */
+function swapIn(p: Project, other: Project, aside: string, wal: 'none' | 'copy-over' | 'cp' | 'rename-in'): boolean {
+  try {
+    if (wal === 'rename-in') {
+      const db = join(p.stateDir, 'incoming.db');
+      copyFileSync(other.path, db); copyFileSync(walOf(other.path), walOf(db));
+      renameSync(p.path, aside); renameSync(db, p.path); renameSync(walOf(db), walOf(p.path));
+      return true;
+    }
+    renameSync(p.path, aside);
+    if (wal === 'cp') {
+      const cp = Bun.spawnSync(['cp', other.path, walOf(other.path), p.stateDir + '/']);
+      if (cp.exitCode !== 0) throw new Error(cp.stderr.toString());
+      return true;
+    }
+    copyFileSync(other.path, p.path);
+    if (wal === 'copy-over') copyFileSync(walOf(other.path), walOf(p.path)); // in place over the sequence's open WAL
+    return true;
+  } catch { return false; }
+}
+
+for (const [variant, bulk, wal] of [['a larger WAL', 60, 'copy-over'], ['a smaller WAL', 0, 'copy-over'], ['a WAL by the system cp', 60, 'cp']] as const) {
+  test(`Linux follow-up round 2, M1 regression (${variant}): another project's WAL copied over the held database's during the migrations is never folded into it or emptied`, async () => {
+    const p = project(`dl2-m1-${bulk}-${wal}`), other = project(`dl2-m1-${bulk}-${wal}-b`, 'b');
+    makeHot(other.path, 'value-b2', bulk);
+    const theirWal = digest(walOf(other.path));
+    const aside = join(p.root, 'held-aside.db');
+    let swapped: boolean | undefined;
+    const outcome = await pm(p, s => { if (s === 'after_migrations' && swapped === undefined) swapped = posixHost && swapIn(p, other, aside, wal); });
+    if (!posixHost) {
+      expect({ swapped, status: outcome.status }).toEqual({ swapped: false, status: 'upgraded' });
+      return;
+    }
+    expect(swapped).toBe(true);
+    // First the data. The other project's WAL is left as it was copied (before anything opens it) ...
+    expect(digestIfAny(walOf(p.path))).toBe(theirWal);
+    // ... so its database reads its own last changes; and the held file is a sound database at 22 with its own data.
+    expect({ entry: entry(p.path), rows: bulkRows(p.path), uuid: uuidAt(p.path) }).toEqual({ entry: 'value-b2', rows: bulk, uuid: uuid('b') });
+    expect({ check: checked(aside), version: version(aside), entry: entry(aside) }).toEqual({ check: 'ok', version: 22, entry: 'value-a' });
+    // Then the report, said as it is: the migrations' changes were in that WAL, so they did not reach the held file;
+    // its approved backup stays, and no file is to be removed.
+    expect({ status: outcome.status, applied: 'applied' in outcome ? outcome.applied : null,
+      kept: 'backup' in outcome && outcome.backup !== null && existsSync(sidecar(outcome.backup.path)),
+      advisesRemoval: 'reason' in outcome && outcome.reason.includes('remove that file') })
+      .toEqual({ status: 'moved', applied: [], kept: true, advisesRemoval: false });
+  }, 60_000);
+}
+
+test('Linux follow-up round 2, M1 control: another project\'s WAL renamed into place (a new file) is left alone, and the held file gets its changes', async () => {
+  const p = project('dl2-m1-renamed'), other = project('dl2-m1-renamed-b', 'b');
+  makeHot(other.path, 'value-b2');
+  const theirWal = digest(walOf(other.path));
+  const aside = join(p.root, 'held-aside.db');
+  let swapped: boolean | undefined;
+  const outcome = await pm(p, s => { if (s === 'after_migrations' && swapped === undefined) swapped = posixHost && swapIn(p, other, aside, 'rename-in'); });
+  if (!posixHost) { expect({ swapped, status: outcome.status }).toEqual({ swapped: false, status: 'upgraded' }); return; }
+  expect({ status: outcome.status, applied: 'applied' in outcome ? outcome.applied.length > 0 : null }).toEqual({ status: 'moved', applied: true });
+  expect(digestIfAny(walOf(p.path))).toBe(theirWal);
+  expect({ entry: entry(p.path), uuid: uuidAt(p.path) }).toEqual({ entry: 'value-b2', uuid: uuid('b') });
+  expect({ version: version(aside), entry: entry(aside) }).toEqual({ version: tip, entry: 'value-a' });
+}, 60_000);
+
+for (const at of ['after_vacuum_into', 'after_backup_verified'] as const) {
+  test(`Linux follow-up round 2, M2 regression (${at}): changes already in the held database's WAL are folded into it before its backup, and none is left at the path`, async () => {
+    const p = project(`dl2-m2-${at}`), other = project(`dl2-m2-${at}-b`, 'b');
+    makeHot(p.path, 'value-a2');
+    const newcomer = digest(other.path);
+    const aside = join(p.root, 'held-aside.db');
+    let swapped: boolean | undefined;
+    const outcome = await pm(p, s => { if (s === at && swapped === undefined) swapped = posixHost && swapIn(p, other, aside, 'none'); });
+    if (!posixHost) {
+      expect({ swapped, status: outcome.status, entry: entry(p.path) }).toEqual({ swapped: false, status: 'upgraded', entry: 'value-a2' });
+      return;
+    }
+    // First the data: nothing of the held file's WAL at the path, so the newcomer is itself; the held file holds its
+    // own last change.
+    expect({ wal: sizeOf(walOf(p.path)), newcomer: digest(p.path) === newcomer }).toEqual({ wal: 0, newcomer: true });
+    expect({ entry: entry(p.path), uuid: uuidAt(p.path), version: version(p.path) }).toEqual({ entry: 'value-b', uuid: uuid('b'), version: 22 });
+    expect({ entry: entry(aside), version: version(aside) }).toEqual({ entry: 'value-a2', version: 22 });
+    expect({ status: outcome.status, applied: 'applied' in outcome ? outcome.applied : null }).toEqual({ status: 'moved', applied: [] });
+  }, 60_000);
+}
+
+test('Linux follow-up round 2, M2 control: a held database with changes in its WAL, left alone, is backed up and upgraded with them on both builds', async () => {
+  const p = project('dl2-m2-control');
+  makeHot(p.path, 'value-a2');
+  const outcome = await pm(p);
+  expect(outcome.status).toBe('upgraded');
+  if (outcome.status !== 'upgraded') return;
+  const image = join(p.root, 'image.db');
+  writeFileSync(image, readFileSync(outcome.backup.path));
+  expect({ entry: entry(p.path), version: version(p.path), image: entry(image), imageVersion: version(image) })
+    .toEqual({ entry: 'value-a2', version: tip, image: 'value-a2', imageVersion: 22 });
+}, 60_000);
+
+for (const at of ['after_vacuum_into', 'after_migrations'] as const) {
+  test(`Linux follow-up round 2, M3 regression (${at}): a .state link re-pointed during the upgrade never removes the other project's WAL`, async () => {
+    const { p, q, physical, point } = aliasedState(`dl2-m3-${at}`);
+    makeHot(q.path, 'value-b2');
+    const theirWal = digest(walOf(q.path)), theirDb = digest(q.path);
+    let repointed = false;
+    try {
+      const outcome = await pm(p, s => { if (s === at && !repointed) { point(q.stateDir); repointed = true; } });
+      // First, before anything opens the other project's database: its WAL and main file are as they were.
+      expect({ repointed, wal: digestIfAny(walOf(q.path)), db: digest(q.path) }).toEqual({ repointed: true, wal: theirWal, db: theirDb });
+      expect(entry(q.path)).toBe('value-b2');
+      expect({ status: outcome.status, reached: 'applied' in outcome && outcome.applied.length > 0 })
+        .toEqual({ status: 'moved', reached: at === 'after_migrations' });
+      expect(version(join(physical, 'sams.db'))).toBe(at === 'after_migrations' ? tip : 22);
+    } finally { point(physical); removeLinkOrDir(p.stateDir); }
+  }, 60_000);
+}
+
+test('Linux follow-up round 2, S1 regression: a path changed after the backup\'s own final checks is reported moved, not upgraded', async () => {
+  const { p, q, physical, point } = aliasedState('dl2-s1');
+  const aside = join(p.root, 'held-aside.db');
+  const original = FinalizingDatabase.prototype.prepare;
+  let after = false, swapped = false;
+  const spy = spyOn(FinalizingDatabase.prototype, 'prepare').mockImplementation(function (this: FinalizingDatabase, text: string, ...rest: unknown[]) {
+    if (after && !swapped && text === 'PRAGMA foreign_keys') {
+      // POSIX: the held file renamed and another copied in; Windows: the .state link re-pointed.
+      if (posixHost) { renameSync(join(physical, 'sams.db'), aside); copyFileSync(q.path, join(physical, 'sams.db')); } else point(q.stateDir);
+      swapped = true;
+    }
+    return Reflect.apply(original, this, [text, ...rest]);
+  } as never);
+  try {
+    const outcome = await pm(p, s => { if (s === 'after_migrations') after = true; });
+    expect({ swapped, status: outcome.status, reached: 'applied' in outcome && outcome.applied.length > 0 })
+      .toEqual({ swapped: true, status: 'moved', reached: true });
+    expect(version(posixHost ? aside : join(physical, 'sams.db'))).toBe(tip);
+  } finally { spy.mockRestore(); point(physical); removeLinkOrDir(p.stateDir); }
+}, 60_000);
+
+test('Linux follow-up round 2, S3: the host shows a moved upgrade as its own refusal, and SAMS stays off', async () => {
+  const p = project('dl2-s3-host');
+  const reason = `${p.path} was moved or replaced during its upgrade (the test's reason)`;
+  const spy = spyOn(premigrationBackupModule, 'backupAndUpgrade').mockImplementation(async () => (
+    { ok: false, kind: 'moved', code: 'SOURCE_MOVED', reason, step, applied: [], version: 22 }) as never);
+  try {
+    const host = fakeHost(p.directory);
+    let opened = false;
+    const cleanup = await setup(host, { environment: p.environment, embeddingProvider: null, observe() { opened = true; } });
+    await cleanup();
+    const refusal = host.rpcEvents.find(event => event.selector === 'disabled:backup_failed')?.setupAction ?? '';
+    expect({ called: spy.mock.calls.length, opened, stopped: refusal.includes('SAMS stopped its upgrade of'), reason: refusal.includes(reason),
+      space: refusal.includes('free in') }).toEqual({ called: 1, opened: false, stopped: true, reason: true, space: false });
+  } finally { spy.mockRestore(); }
+}, 60_000);
+
+test('Linux follow-up round 2, S3: the operator script reports a database moved during its upgrade and exits 1', () => {
+  const { p, q, physical, point } = aliasedState('dl2-s3-cli');
+  const aside = join(p.root, 'held-aside.db');
+  const projectId = row<{ value: string }>(p.path, "SELECT value FROM project_meta WHERE key='project_id'").value;
+  // POSIX: the held file renamed and another copied in; Windows: the .state link re-pointed. Just before the backup's
+  // record is written, after the approval.
+  const swap = posixHost
+    ? `fs.renameSync(${JSON.stringify(join(physical, 'sams.db'))}, ${JSON.stringify(aside)}); fs.copyFileSync(${JSON.stringify(q.path)}, ${JSON.stringify(join(physical, 'sams.db'))});`
+    : `fs.rmdirSync(${JSON.stringify(p.stateDir)}); fs.symlinkSync(${JSON.stringify(q.stateDir)}, ${JSON.stringify(p.stateDir)}, 'junction');`;
+  const inject = join(p.root, 'inject.ts');
+  writeFileSync(inject, `
+    import { FinalizingDatabase } from ${JSON.stringify(pathToFileURL(join(checkout, 'src', 'core', 'database.ts')).href)};
+    import * as fs from 'node:fs';
+    const original = FinalizingDatabase.prototype.prepare;
+    let done = false;
+    FinalizingDatabase.prototype.prepare = function (text, ...rest) {
+      if (!done && typeof text === 'string' && text.includes(${JSON.stringify("VALUES (?, ?, datetime('now'))")})) { done = true; ${swap} }
+      return original.call(this, text, ...rest);
+    };
+  `);
+  try {
+    const run = Bun.spawnSync([process.execPath, '--no-env-file', '--preload', inject, applyScript, '--database', p.path,
+      '--expected-project-id', projectId, '--expected-before-version', '22', '--expected-project-uuid', uuid('a')],
+      { env: p.environment, cwd: checkout, stdout: 'pipe', stderr: 'pipe', timeout: 60_000 });
+    const out = run.stdout.toString() + run.stderr.toString();
+    expect({ exit: run.exitCode, fail: out.includes('result: fail'), none: out.includes('committed this invocation, to the file it had opened: []'),
+      moved: out.includes('was moved or replaced') }).toEqual({ exit: 1, fail: true, none: true, moved: true });
+    expect(version(posixHost ? aside : join(physical, 'sams.db'))).toBe(22);
+  } finally { point(physical); removeLinkOrDir(p.stateDir); }
+}, 60_000);

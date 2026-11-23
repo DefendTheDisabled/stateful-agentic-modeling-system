@@ -203,11 +203,15 @@ describe('P2: the backup-and-upgrade sequence backs up and migrates the same fil
       try { renameSync(wrong!.path, published); renamed = true; } catch { renamed = false; }
     });
     if (renamed) {
-      // POSIX: refused before any approval or migration. Since round 13 the name check (core/bound-fs.ts, "was moved,
-      // removed or replaced before the upgrade began") usually sees the rename before the digest check would ("was
-      // replaced after it was checked"); either says the backup was replaced (item D Linux follow-up).
+      // POSIX: refused before any approval or migration. The held backup's checks (premigration-upgrade.ts HeldBackup)
+      // say either that its name no longer leads to the held file ("was moved, removed or replaced before the upgrade
+      // began", the name check, which runs first) or that its bytes are not the checked ones ("does not hold the bytes
+      // that were checked before the upgrade began", the digest check). Item D Linux follow-up, round 2 (review S4):
+      // only those two messages, both of which the source says.
       expect(outcome.status).toBe('backup_failed');
-      if (outcome.status === 'backup_failed') expect(outcome.reason).toMatch(/was (moved, removed or )?replaced/);
+      if (outcome.status === 'backup_failed') {
+        expect(outcome.reason).toMatch(/(was moved, removed or replaced|does not hold the bytes that were checked) before the upgrade began/);
+      }
       expect(highest(p.dbPath)).toBe(22);
       expect(entryOf(p.dbPath)).toBe('value-a');
       expect(premigrationFiles(p).filter(name => name.endsWith('.approval.json'))).toEqual([]);
