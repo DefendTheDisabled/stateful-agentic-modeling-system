@@ -3,9 +3,9 @@
  * The repair is test-authorized under the real lease, not a new M-3 policy test.
  */
 import { expect, test } from 'bun:test';
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { connect, type Socket } from 'node:net';
+import { connect, createServer, type Socket } from 'node:net';
 import { cc, dlopen, FFIType, ptr } from 'bun:ffi';
 import connectProbeSource from '../fixtures/embedding-broker/linux-connect-errno.c' with { type: 'file' };
 import { BrokerClient, type BrokerClientConfig, type BrokerClientDependencies } from '../../src/embedding/broker/client.js';
@@ -689,6 +689,20 @@ test.skipIf(!ordinary)('real Unix backlog is non-observation and a dead listener
     if (server.exitCode === null) { server.kill('SIGKILL'); await server.exited; }
   }
 }, 20000);
+
+test.skipIf(!ordinary)('a failure the runtime reports as itself passes through production unwitnessed: EACCES on a live listener', async () => {
+  // Pass-through control for the witnessed set: the same live listener, made unconnectable by mode 000, is reported
+  // as EACCES by Bun 1.4.2 and 1.4.4 alike. Production must keep EACCES, not turn it into EAGAIN or ENOSYS.
+  const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'connect-eacces-'))).runtimeDirectory;
+  const endpoint = join(dir, 'denied.sock'), server = createServer(socket => socket.destroy());
+  await new Promise<void>(resolve => server.listen(endpoint, resolve));
+  try {
+    await (await productionConnect(endpoint)).destroy(); // positive: the same listener accepts while its mode permits
+    chmodSync(endpoint, 0o000);
+    expect(LINUX_WITNESSED_CONNECT_CODES).not.toContain('EACCES');
+    await expect(productionConnect(endpoint)).rejects.toMatchObject({ code: 'EACCES' });
+  } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
+});
 
 for (const scenario of ['live-owner', 'unknown-owner', 'corrupt-generations', 'malformed-token'] as const) {
   test.skipIf(!modelsRoot || !ordinary)(`partial-pair ingress preserves ${scenario} without rotation or counter writes`, async () => {
