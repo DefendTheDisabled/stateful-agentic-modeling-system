@@ -77,7 +77,7 @@ Windows driver's `/usr/lib/wsl/lib/nvidia-smi`.
 6. A coordinated OpenCode service restart applies the new files. A non-default option also needs the configuration
    change `check` names, written only with the user's consent.
 
-Each phase needs the bytes still to be written plus 1 GiB free on M's disk. Interrupted or cancelled downloads are
+Each phase needs the bytes still to be written plus 1 GiB free on M's disk. Under WSL, M's disk is WSL's virtual disk: `check` reports its free space, which can be more than the Windows drive that holds it has, so make sure that drive has room too. Interrupted or cancelled downloads are
 kept under `M/.sams-setup/staging/` and resume when the same install runs again; a restart never resumes a job by
 itself.
 
