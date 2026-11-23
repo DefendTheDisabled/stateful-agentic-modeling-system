@@ -193,6 +193,11 @@ export function defaultEmbeddingSelection(platform: string = process.platform, f
       ? selected('gpu', DEFAULT_ENGINE_GPU_SPACE, { kind: 'record_unreadable', path: facts.recordPath, needMiB })
       : cpu({ kind: 'gpu_unadmitted', needMiB });
   }
+  // Integrated GPUs are never a Qwen candidate, because of two failures seen on the integrated GPU tested (CP-stm-122):
+  // Vulkan reports its shared system memory as its total (2 GB in Windows, listed as 33,474 MiB), so the memory rule
+  // below would pick the largest model; and the speed check can only lower the model, never move a machine to the
+  // processor, while that GPU was too slow for every model (0.6B 779 ms per text, against nomic on the processor at
+  // 40 ms per document). A machine with only integrated graphics therefore gets the processor default.
   const candidate = cuda0 ?? (platform === 'win32' ? [...vulkanDevices]
     .filter(d => d.deviceType !== 'integrated' && !/nvidia/i.test(`${d.vendor ?? ''} ${d.name ?? ''}`))
     .sort((a, b) => b.totalMiB - a.totalMiB || a.index - b.index)[0] : undefined);
