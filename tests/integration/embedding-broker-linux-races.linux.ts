@@ -10,7 +10,7 @@ import { cc, dlopen, FFIType, ptr } from 'bun:ffi';
 import connectProbeSource from '../fixtures/embedding-broker/linux-connect-errno.c' with { type: 'file' };
 import { BrokerClient, type BrokerClientConfig, type BrokerClientDependencies } from '../../src/embedding/broker/client.js';
 import { AvailabilitySeam } from '../../src/embedding/broker/availability.js';
-import { composeProductionBroker, productionConnect } from '../../src/embedding/broker/production.js';
+import { composeProductionBroker, LINUX_WITNESSED_CONNECT_CODES, productionConnect } from '../../src/embedding/broker/production.js';
 import { createBrokerProviders } from '../../src/embedding/broker/provider.js';
 import { LinuxCustody, LinuxChannel } from '../../src/embedding/broker/adapter-linux.js';
 import { acquireLinuxLock, LinuxProcessReference, qualifyLinuxRuntime, readLinuxOwnership,
@@ -612,7 +612,7 @@ test.skipIf(!ordinary)('transient host witness compile failure is typed and retr
   expect(receipt.witnessCompiles).toBe(2); console.log('CP093 transient witness', JSON.stringify(receipt));
 }, 15000);
 
-test.skipIf(!ordinary)('real Bun Unix backlog error shape differs from proved dead-listener refusal', async () => {
+test.skipIf(!ordinary)('real Unix backlog is non-observation and a dead listener stays repair-eligible, whatever code the runtime reports', async () => {
   const dir = qualifyLinuxRuntime(mkdtempSync(join(getCurrentIsolationLayout().temp, 'unix-backlog-'))).runtimeDirectory;
   const endpoint = new LinuxChannel(new LinuxCustody(dir)).freshEndpointName();
   const nativeProbe = cc({ source: connectProbeSource, flags: ['-nostdlib'],
@@ -672,13 +672,16 @@ test.skipIf(!ordinary)('real Bun Unix backlog error shape differs from proved de
       probeDescriptorChecks: 128, descriptorsBefore: before, descriptorsAfter: fdCount() }));
     expect(attempts.some(x => x.status === 'connected')).toBe(true);
     expect(kernelSaturated).toBe(-11);
-    expect(saturated).toMatchObject({ status: 'error', code: 'ENOENT' }); // pinned Bun's actual alias
+    // The runtime's code for a full backlog is an alias (ENOENT on Bun 1.3.14, ECONNREFUSED on 1.4.4); whichever
+    // it is, production must witness it, and the kernel's EAGAIN makes it non-observation, never repair.
+    expect(saturated?.status).toBe('error');
+    expect(LINUX_WITNESSED_CONNECT_CODES).toContain(saturated?.code ?? 'none');
     expect(classifiedBacklog).toBe('EAGAIN'); // existing client classifies non-observation, no M3
     expect(state(ready.self)).toBe('dead');
     expect(dead.status).toBe('error');
     expect(nativeDead).toBe(-111);
-    expect(dead).toMatchObject({ status: 'error', code: 'ENOENT' });
-    expect(classifiedDead).toBe('ENOENT'); // distinct kernel refusal remains repair-eligible
+    expect(LINUX_WITNESSED_CONNECT_CODES).toContain(dead.code ?? 'none');
+    expect(classifiedDead).toBe(dead.code); // distinct kernel refusal remains repair-eligible, with the runtime's code
     expect(nativeAbsent).toBe(-2); expect(classifiedAbsent).toBe('ENOENT');
     console.log('CP093 actual Unix backlog shape', JSON.stringify({ connected: attempts.filter(x => x.status === 'connected').length, saturated: attempts.at(-1), dead }));
   } finally {

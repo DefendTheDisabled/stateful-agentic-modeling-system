@@ -340,10 +340,46 @@ function reconstructExpectedProfile(
 type BrokerSocket = Awaited<ReturnType<BrokerClientDependencies['connect']>>;
 
 /**
+ * Linux connect failure codes that a runtime may report for a full Unix backlog (a live,
+ * busy listener) as well as for a dead or absent one. Bun 1.3.14 aliased a full backlog to
+ * ENOENT; Bun 1.4.4 reports it as ECONNREFUSED, the dead-listener code (release item B
+ * gate 3: kernel EAGAIN, Bun ECONNREFUSED/-111). Each needs the kernel witness before it
+ * may become repair-eligible. Any other code passes through unchanged.
+ */
+export const LINUX_WITNESSED_CONNECT_CODES: readonly string[] = Object.freeze(['ENOENT', 'ECONNREFUSED']);
+
+/** True when a failed Linux connect carries a code that cannot by itself separate a busy listener from a dead one. */
+export function linuxConnectNeedsWitness(error: unknown): boolean {
+  return LINUX_WITNESSED_CONNECT_CODES.includes((error as NodeJS.ErrnoException | null)?.code ?? '');
+}
+
+type LinuxConnectWitness = { readonly linuxConnectIsUnreachable: (endpoint: string) => boolean };
+
+/**
+ * The error a witnessed Linux connect failure settles as: the original error when the kernel
+ * witness independently observes absence or refusal (repair-eligible); `EAGAIN` when it does
+ * not (a busy or recovering listener: non-observation, never repair); `ENOSYS` when the
+ * witness cannot load or compile (capability detail, never trust the runtime's code).
+ */
+export async function witnessLinuxConnectFailure(error: Error, endpoint: string,
+  load: () => Promise<LinuxConnectWitness> = () => import('./ffi-linux-connect.js')): Promise<Error> {
+  let unreachable = false;
+  try {
+    unreachable = (await load()).linuxConnectIsUnreachable(endpoint);
+  } catch {
+    // Existing capability detail, no new health class; never trust the
+    // alias when the witness could not load/compile. Later calls retry CC.
+    return Object.assign(new Error('Linux connect witness unavailable'), { code: 'ENOSYS' });
+  }
+  return unreachable ? error : Object.assign(new Error('Linux connect non-observation'), { code: 'EAGAIN' });
+}
+
+/**
  * The production transport is net.connect. Linux additionally witnesses an
- * ambiguous ENOENT before making it repair-eligible: Bun 1.3.14 aliases a full
- * Unix backlog and a dead listener to that same code. A host-only nonblocking
- * kernel probe distinguishes them without sending content or loading a model.
+ * ambiguous failure code before making it repair-eligible: a runtime can report a
+ * full Unix backlog with the same code as a dead listener (ENOENT on Bun 1.3.14,
+ * ECONNREFUSED on Bun 1.4.4; see {@link LINUX_WITNESSED_CONNECT_CODES}). A host-only
+ * nonblocking kernel probe distinguishes them without sending content or loading a model.
  *
  * **Deliberately unbounded here.** The connect timeout is the client's own
  * (`BrokerClient.connectWithin`, bounded at `handshakeTimeoutMs ?? HANDSHAKE_DEADLINE_MS`,
@@ -366,22 +402,11 @@ export function productionConnect(endpoint: string): Promise<BrokerSocket> {
     let connected = false;
     socket.once('connect', () => { connected = true; resolve(socket as unknown as BrokerSocket); });
     socket.once('error', error => {
-      if (connected || process.platform !== 'linux' || (error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      if (connected || process.platform !== 'linux' || !linuxConnectNeedsWitness(error)) {
         reject(error); return; // Windows and already-distinct runtime failures are unchanged.
       }
       socket.destroy();
-      void (async () => {
-        let unreachable = false;
-        try {
-          const { linuxConnectIsUnreachable } = await import('./ffi-linux-connect.js');
-          unreachable = linuxConnectIsUnreachable(endpoint);
-        } catch {
-          // Existing capability detail, no new health class; never trust the
-          // alias when the witness could not load/compile. Later calls retry CC.
-          reject(Object.assign(new Error('Linux connect witness unavailable'), { code: 'ENOSYS' })); return;
-        }
-        reject(unreachable ? error : Object.assign(new Error('Linux connect non-observation'), { code: 'EAGAIN' }));
-      })();
+      void witnessLinuxConnectFailure(error, endpoint).then(reject);
     });
     if (process.platform === 'linux') socket.connect(endpoint);
   });
