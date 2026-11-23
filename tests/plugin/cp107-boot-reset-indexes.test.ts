@@ -225,9 +225,11 @@ test('all three rollback packets admit the extra indexes, with their unchanged r
   expect(asPacket('src/host/v2/admission.ts', smuggled)).toBeNull();
   const PACKET_GUARDS: Record<string, string> = {
     'src/host/v2/admission.ts': '2467d98a81970601b939f87139e0a70bbd2be19690e3a330e943edfe2ca21566',
-    'src/core/migrations.ts': '28e4697efd4617ae77b2bd59105aa1ca0c3db1aed282983b2084e2592fa05e1f',
-    'src/core/schema.ts': '722603f0797a836c786dc8d8182092a64ef541e99836895da5832768347113e4',
-    'src/core/entry-links-schema.ts': '0dbfd8424cb6eb2dec04feb2848e500a7b508d921f38db6437210abacca9474b',
+    // migrations.ts, schema.ts and entry-links-schema.ts re-pinned after release F (7dccfad4), whose only changes to
+    // them are comment lines (one, two and one); their executable text is unchanged.
+    'src/core/migrations.ts': '53f15c9d208c305601db61fd7b053c89126cdcb0f08aa1c1a3dbd04d462ebbd7',
+    'src/core/schema.ts': '83071b09f95cf94eb3b81587b1c901ede7d5003da5085db40ce933a7cb25fe11',
+    'src/core/entry-links-schema.ts': '2c14111cba8d1db10734886c5f0b9265c6b8c8cc372088a7b22b1bd2360367ac',
     'src/core/table-definition.ts': 'd829b5fb37608a3db21ffc431c8b4fcb59a56d9bfc0ba1d6711f804a447b9968',
   };
   for (const [path, sha256] of Object.entries(PACKET_GUARDS)) {
