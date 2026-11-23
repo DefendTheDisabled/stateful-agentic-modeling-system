@@ -16,6 +16,10 @@
  * - `SAMS_TEST_SAMS_CONTROL`: a clean checkout of an earlier SAMS build, with
  *   its dependencies installed, used as an oracle; each test checks its commit.
  * - PowerShell 7: `pwsh` on PATH.
+ * - `SAMS_TEST_LLAMA_LINUX_CPU_BUNDLE` (Linux): a folder holding a CPU-only llama.cpp b11811 Linux build
+ *   (`llama-server` and its libraries); some CP-121 tests also use the file-capability fixtures in the
+ *   `a2-fixtures` folder beside it.
+ * - `SAMS_TEST_COMPILED_OPENCODE` (Linux): a compiled OpenCode host executable.
  *
  * The test supervisor forwards these variables (tests/isolation/harness.ts). A
  * variable that is set but names the wrong folder is an error, not a skip.
@@ -92,6 +96,29 @@ export function samsControl(environment: NodeJS.ProcessEnv = process.env): Mater
   }
   if (!isDirectory(join(explicit, 'src')) || !existsSync(join(explicit, 'package.json'))) {
     throw new Error(`${SAMS_CONTROL_ENV} does not name a SAMS checkout (no src/ and package.json): ${explicit}`);
+  }
+  return { root: explicit, reason: '' };
+}
+
+export const LINUX_CPU_BUNDLE_ENV = 'SAMS_TEST_LLAMA_LINUX_CPU_BUNDLE';
+export const COMPILED_OPENCODE_ENV = 'SAMS_TEST_COMPILED_OPENCODE';
+
+/** A CPU-only llama.cpp b11811 Linux build (the folder holding `llama-server`), for the CP-121 real-bundle tests. */
+export function linuxCpuBundle(environment: NodeJS.ProcessEnv = process.env): Material {
+  const explicit = supplied(LINUX_CPU_BUNDLE_ENV, environment);
+  if (!explicit) return { root: null, reason: `needs a CPU-only llama.cpp b11811 Linux build (set ${LINUX_CPU_BUNDLE_ENV})` };
+  if (!existsSync(join(explicit, 'llama-server'))) {
+    throw new Error(`${LINUX_CPU_BUNDLE_ENV} does not name a llama.cpp build (no llama-server): ${explicit}`);
+  }
+  return { root: explicit, reason: '' };
+}
+
+/** A compiled OpenCode host executable, for the CP-121 test of the shim under the host's Bun mode. */
+export function compiledOpencode(environment: NodeJS.ProcessEnv = process.env): Material {
+  const explicit = supplied(COMPILED_OPENCODE_ENV, environment);
+  if (!explicit) return { root: null, reason: `needs a compiled OpenCode host executable (set ${COMPILED_OPENCODE_ENV})` };
+  if (!existsSync(explicit) || statSync(explicit).isDirectory()) {
+    throw new Error(`${COMPILED_OPENCODE_ENV} does not name an executable file: ${explicit}`);
   }
   return { root: explicit, reason: '' };
 }

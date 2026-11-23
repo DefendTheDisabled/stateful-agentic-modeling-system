@@ -126,11 +126,14 @@ try {
     const linuxText = modelSetupRefusedText('Qwen3-8B', refused.cause);
     assert(!linuxText.includes('Windows System log'), 'FIXTURE Linux composed wording');
     if (mode === 'unadmitted') assert(linuxText.includes('set embedding mode to processor'), 'FIXTURE explicit mode has a processor exit');
+    // CP-stm-097 B 8.2: an artifact refusal is this computer's setup, worded on every platform as missing or different
+    // files or another entry in the engine folder, with model setup as the action.
+    else if (refused.cause === 'artifact') assert(linuxText.includes('its engine folder holds another entry')
+      && linuxText.includes('sams_model_setup'), 'FIXTURE actionable closed Linux text');
     else {
       assert(linuxText.includes('no nomic GPU fallback'), 'FIXTURE no outage downgrade');
       assert(linuxText.includes(refused.cause === 'system_config' ? '/etc/llama.cpp/config.ini'
-        : refused.cause === 'device' ? '/dev/dxg' : refused.cause === 'artifact' ? 'a model or runtime artifact cannot be verified'
-        : 'GLIBCXX_3.4.32'), 'FIXTURE actionable closed Linux text');
+        : refused.cause === 'device' ? '/dev/dxg' : 'GLIBCXX_3.4.32'), 'FIXTURE actionable closed Linux text');
     }
     console.log(JSON.stringify({ fixture: true, mode, refusal: refused.cause, linuxText, schema: custody.readOwnership().status, runtimeDirectory }));
   } else {

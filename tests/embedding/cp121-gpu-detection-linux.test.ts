@@ -9,8 +9,12 @@ import { defaultEmbeddingSelection, encodeGpuDetectionRecord, GPU_DETECTION_CHEC
 import type { ModelArtifact } from '../../src/core/model-artifacts.js';
 import { BOOT, MACHINE, OLD_BOOT, facts, record } from '../fixtures/cp121-selection.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+import { linuxCpuBundle, rootOf, skipWithout } from '../fixtures/external-material.js';
 
 const linux = test.skipIf(process.platform !== 'linux');
+// The real-bundle case needs a CPU-only llama.cpp Linux build supplied by the maintainer; without it, it skips and says why.
+const CPU_BUNDLE = linuxCpuBundle();
+const linuxWithBundle = test.skipIf(process.platform !== 'linux' || skipWithout(CPU_BUNDLE, import.meta.path, 'the real CPU-only bundle test'));
 const output = (text = 'CUDA0: public fixture GPU (16384 MiB, 10000 MiB free)\n', more = {}) =>
   ({ exitCode: 0, text, overflow: false, timedOut: false, aborted: false, ...more });
 function rig(previous?: ReturnType<typeof record>) {
@@ -146,9 +150,8 @@ linux('CP121 real owned-child fixtures: clean CUDA0, nonzero, hang, flood, shutd
   expect((await pending)?.outcome).toBe('aborted'); expect(r.folders()).toEqual([]);
   expect((await measureLinuxGpu(r.options))?.outcome).toBe('measured');
 });
-linux('CP121 real CPU-only b11811 bundle: no CUDA0, no record replacement', async () => {
-  // The isolation supervisor intentionally filters ambient variables; this is the director's fixed CPU-only fixture.
-  const bundle = process.env.SAMS_TEST_LLAMA_LINUX_CPU_BUNDLE ?? '/srv/sams-lx/n2-linux/cp121/cpu-bundle';
+linuxWithBundle('CP121 real CPU-only b11811 bundle: no CUDA0, no record replacement', async () => {
+  const bundle = rootOf(CPU_BUNDLE);
   const paths = readdirSync(bundle!).filter(name => statSync(join(bundle!, name)).isFile());
   expect(paths).toContain('llama-server');
   const artifacts: ModelArtifact[] = paths.map(path => {

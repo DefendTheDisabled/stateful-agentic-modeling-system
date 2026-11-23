@@ -1,11 +1,15 @@
 import { expect, test } from 'bun:test';
 import { join } from 'node:path';
+import { linuxCpuBundle, skipWithout } from '../fixtures/external-material.js';
+// The device and libgomp cases copy a CPU-only llama.cpp Linux build supplied by the maintainer; without it they skip and say why.
+const NEEDS_CPU_BUNDLE = new Set(['device', 'libgomp']);
+const noCpuBundle = process.platform === 'linux' && skipWithout(linuxCpuBundle(), import.meta.path, 'the device and libgomp cases');
 const run = async (args: string[], env: Record<string, string | undefined> = {}) => {
   const child = Bun.spawn([process.execPath, '--no-env-file', ...args], { env: { ...process.env, ...env, BUN_BE_BUN: '1' }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
   const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]); return { out, err, code };
 };
 for (const mode of ['unadmitted', 'serve', 'system_config', 'config_output', 'runtime_library', 'device', 'libgomp', 'nomic']) {
-  test.skipIf(process.platform !== 'linux')(`CP121 composed case discriminates prior host gate / nomic admission mutant: ${mode}`, async () => {
+  test.skipIf(process.platform !== 'linux' || (NEEDS_CPU_BUNDLE.has(mode) && noCpuBundle))(`CP121 composed case discriminates prior host gate / nomic admission mutant: ${mode}`, async () => {
     const args = ['--conditions=browser', join(import.meta.dir, '../fixtures/cp121-composed-actor.ts'), mode];
     const control = await run(args); expect(control.code, control.err).toBe(0);
     const seeded = await run([...args, mode === 'nomic' ? 'nomic-provider' : 'pre121-hostgate']);

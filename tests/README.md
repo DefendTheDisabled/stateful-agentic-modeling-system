@@ -42,6 +42,8 @@ A skip is never a pass. The variables below are passed through the supervisor; e
 | `SAMS_TEST_DTD_SERVICE_CONFIG` | The SAMS authors' own OpenCode service configuration file (`service.jsonc`), read only. Not public. Set to a missing file, the checks fail. | Two daily-configuration checks in `tests/host/v2/release-m.test.ts` |
 | `pwsh` (PowerShell 7) on PATH | Windows PowerShell 5.1 is not a substitute. | Windows-specific process or filesystem tests that call `pwsh` |
 | `SAMS_TEST_PUBLIC_MODELS_ROOT` | A marked copy of the public embedding model. Without it model tests are reported as not run. | Embedding model tests |
+| `SAMS_TEST_LLAMA_LINUX_CPU_BUNDLE` | Linux only: a folder holding a CPU-only llama.cpp b11811 Linux build (`llama-server` and its libraries). Some tests also use file-capability fixtures in an `a2-fixtures` folder beside it. | Real-bundle cases in four `cp121-*` test files |
+| `SAMS_TEST_COMPILED_OPENCODE` | Linux only: a compiled OpenCode host executable. | Compiled-host cases in `tests/integration/cp121-shim.linux.ts` and the Linux broker race tests |
 
 GPU tests are opt-in (`CP063_GPU=1`) and are not part of an ordinary run.
 

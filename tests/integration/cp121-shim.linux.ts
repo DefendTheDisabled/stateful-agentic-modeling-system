@@ -10,6 +10,12 @@ import { LinuxCustody } from '../../src/embedding/broker/adapter-linux.js';
 import { FrameReader, encodeRequestFrame } from '../../src/embedding/broker/framing.js';
 import assert from 'node:assert/strict';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
+import { compiledOpencode, linuxCpuBundle, rootOf, skipWithout } from '../fixtures/external-material.js';
+
+// Real-bundle, capability-fixture and compiled-host cases need maintainer-supplied material; without it they skip and say why.
+const CPU_BUNDLE = linuxCpuBundle(), COMPILED_HOST = compiledOpencode();
+const withBundle = test.skipIf(skipWithout(CPU_BUNDLE, import.meta.path, 'real-bundle and capability-fixture tests'));
+const withHost = test.skipIf(skipWithout(COMPILED_HOST, import.meta.path, 'the compiled-host Bun-mode test'));
 
 const root = mkdtempSync(join(tmpdir(), 'cp121-shim-'));
 writeFileSync(join(root, 'OWNER.txt'), 'CP121 A model-free generated shim tests; retained by run121 owner\n');
@@ -101,9 +107,8 @@ test('exec target metadata: ordinary CPU executable passes; set-ID target cannot
   const r = await start(); r.child.stdin.write(encodeLinuxServerCommit(r.release, encodeLinuxExecBlock(copied, [], {}))); await r.child.stdin.end();
   expect(await r.child.exited).toBe(83); expect(await r.done).toBe('');
 });
-test('real b11811 CPU-only executable runs through the stacked shim (no CUDA backend supplied)', async () => {
-  const bundle = process.env.SAMS_TEST_LLAMA_LINUX_CPU_BUNDLE;
-  expect(bundle).toBeDefined();
+withBundle('real b11811 CPU-only executable runs through the stacked shim (no CUDA backend supplied)', async () => {
+  const bundle = rootOf(CPU_BUNDLE);
   const r = await start(); r.child.stdin.write(encodeLinuxServerCommit(r.release,
     encodeLinuxExecBlock(join(bundle!, 'llama-server'), ['--list-devices'], { HOME: root, XDG_CONFIG_HOME: root, LLAMA_API_KEY: 'fixture' })));
   await r.child.stdin.end(); expect(await r.child.exited, await new Response(r.child.stderr).text()).toBe(0);
@@ -133,7 +138,7 @@ test('unarmed opposite control: worker death leaves the same public target alive
   try { c.kill('SIGKILL'); await c.exited; await Bun.sleep(100); if (capture.status === 'live') expect(capture.reference.liveness()).toBe('alive'); }
   finally { if (capture.status === 'live') { await capture.reference.terminate(); capture.reference.close(); } await reader.cancel(); }
 });
-for (const mode of ['service', 'wrong-go', 'wrong-ack', 'probe']) test(`product worker launch boundary / fake supervisor: ${mode}`, async () => {
+for (const mode of ['service', 'wrong-go', 'wrong-ack', 'probe']) (mode === 'probe' ? withBundle : test)(`product worker launch boundary / fake supervisor: ${mode}`, async () => {
   const directory = ensurePrivateLinuxDirectory(join(root, `native-${mode}`));
   const c = Bun.spawn([process.execPath, '--no-env-file', '--conditions=browser',
     join(import.meta.dir, '../fixtures/embedding-broker/cp121-native-parent.ts'), directory, mode, process.env.SAMS_TEST_LLAMA_LINUX_CPU_BUNDLE!],
@@ -205,15 +210,15 @@ test('unreadable post-death /2 record returns unverified and retains the generat
   expect(custody.admitServer(worker.c.pid, 'f'.repeat(32), {}, () => { checkedCurrent++; return true; })).toBeNull();
   expect(checkedCurrent).toBe(0); // fence rejects even before caller/current or ACK checks
 });
-test('capability-bearing target is refused; ordinary executable is the confusable positive', async () => {
-  const capTarget = join(dirname(process.env.SAMS_TEST_LLAMA_LINUX_CPU_BUNDLE!), 'a2-fixtures', 'cap-true');
+withBundle('capability-bearing target is refused; ordinary executable is the confusable positive', async () => {
+  const capTarget = join(dirname(rootOf(CPU_BUNDLE)), 'a2-fixtures', 'cap-true');
   const r = await start(); r.child.stdin.write(encodeLinuxServerCommit(r.release, encodeLinuxExecBlock(capTarget, [], {})));
   await r.child.stdin.end(); expect(await r.child.exited).toBe(83);
   const positive = await start(); positive.child.stdin.write(encodeLinuxServerCommit(positive.release, encodeLinuxExecBlock('/usr/bin/true', [], {})));
   await positive.child.stdin.end(); expect(await positive.child.exited).toBe(0);
 });
-test('compiled host Bun mode executes the actual shim; missing Bun mode cannot mint its script proof', async () => {
-  const host = process.env.SAMS_TEST_COMPILED_OPENCODE; expect(host).toBeDefined();
+withHost('compiled host Bun mode executes the actual shim; missing Bun mode cannot mint its script proof', async () => {
+  const host = rootOf(COMPILED_HOST);
   const r = await start('normal', host!); r.child.stdin.write(encodeLinuxServerCommit(r.release, block()));
   await r.child.stdin.end(); expect(await r.child.exited).toBe(0); expect(await r.done).toContain('"pdeath": 9');
   // The ordinary Bun runtime still executes the script without this variable,
@@ -223,8 +228,8 @@ test('compiled host Bun mode executes the actual shim; missing Bun mode cannot m
   expect(await c.exited).not.toBe(0);
   expect(await new Response(c.stderr).text()).toContain('executing Bun script proof unavailable');
 });
-test('real copied CPU bundle with libgomp removed classifies runtime_library, not a GPU incident', async () => {
-  const copy = join(root, 'missing-lib-bundle'); cpSync(process.env.SAMS_TEST_LLAMA_LINUX_CPU_BUNDLE!, copy, { recursive: true, dereference: true });
+withBundle('real copied CPU bundle with libgomp removed classifies runtime_library, not a GPU incident', async () => {
+  const copy = join(root, 'missing-lib-bundle'); cpSync(rootOf(CPU_BUNDLE), copy, { recursive: true, dereference: true });
   const library = join(copy, 'libggml-base.so.0'), bytes = readFileSync(library);
   // This host also has system libgomp. Model a distro WITHOUT it in this COPY:
   // replace optional DT_RELACOUNT optimisation with DT_FLAGS_1 NODEFLIB. Keep
@@ -249,10 +254,10 @@ test('real copied CPU bundle with libgomp removed classifies runtime_library, no
   unlinkSync(join(copy, 'libgomp.so.1'));
   expect(await run('lib-absent')).toMatchObject({ kind: 'model_setup_refused', cause: 'runtime_library', calls: 0 });
 }, 15000);
-for (const mode of ['generation', 'metadata', 'eof']) test(`actual shim source mutant is discriminated: ${mode}`, async () => {
+for (const mode of ['generation', 'metadata', 'eof']) withBundle(`actual shim source mutant is discriminated: ${mode}`, async () => {
   const r = await start(`shim-mutant-${mode}`);
   const release = mode === 'generation' ? { ...r.release, workerGeneration: 'b'.repeat(32) } : r.release;
-  const cap = join(dirname(process.env.SAMS_TEST_LLAMA_LINUX_CPU_BUNDLE!), 'a2-fixtures', 'cap-empty-true');
+  const cap = join(dirname(rootOf(CPU_BUNDLE)), 'a2-fixtures', 'cap-empty-true');
   const exec = mode === 'metadata' ? encodeLinuxExecBlock(cap, [], {}) : block();
   r.child.stdin.write(encodeLinuxServerCommit(release, exec)); await r.child.stdin.flush();
   if (mode === 'eof') { await Bun.sleep(200); const observed = r.getOutput();
