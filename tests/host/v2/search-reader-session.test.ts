@@ -13,7 +13,7 @@ import { CONFIG_DEFAULTS } from '../../../src/plugin/config.js';
 import type { SAMSPluginState } from '../../../src/plugin/index.js';
 import { SessionManager } from '../../../src/plugin/session.js';
 import { createOpenCodeTools } from '../../../src/plugin/tools.js';
-import { bindSessionSource, certifySession, directoryKey } from '../../../src/session/session-directory.js';
+import { bindSessionSource, certifySession, directoryKey, SessionOwnership } from '../../../src/session/session-directory.js';
 import { indexNormalizedSessionMessage } from '../../../src/session/session-embeddings.js';
 import { P7_KEY } from '../../../src/session/session-index-progress.js';
 import type { SessionSearchParams } from '../../../src/types.js';
@@ -23,7 +23,7 @@ import { migratedDb } from '../../fixtures/cp108-families.js';
 import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
 import { ensureSessionFTS } from '../../session/session-test-helpers.js';
 import { fakeHost } from './fake-host.js';
-import { v2Database } from './fixtures/v2-db.js';
+import { seedSession, v2Database } from './fixtures/v2-db.js';
 import { call, text } from './p2-fixtures.js';
 
 const QUERY = 'quillon';
@@ -89,7 +89,7 @@ async function world(hooks?: {
     embeddingProvider: provider, federationDb: fed, sessionOperations: sessionOperations(baseline, state, get) }));
   const invoke = async (params: SessionSearchParams, host = native, ctrl?: AbortController) =>
     text(await host.invoke('session_search', params, call('ses_a', 'state-manager', ctrl)));
-  return { home, root, source, service, reader, activation, states, save, fed, bulk, native, baseline, state, invoke, bulkGets: () => bulkGets };
+  return { home, root, source, service, reader, activation, states, save, fed, bulk, native, baseline, state, provider, invoke, bulkGets: () => bulkGets };
 }
 
 function observeMainRank() {
@@ -146,6 +146,53 @@ test('M2b T1: a ranked peer failure keeps the exact SQLite error and other homes
   expect(out.words_only_projects).toEqual(['zeta']);
   expect(out.results.some((row: { project_name?: string }) => row.project_name === 'zeta')).toBe(true);
   expect(await w.invoke(params)).toBe(baseline); // Removing the Worker error name changes these bytes.
+});
+
+test('own project selectors keep native meaning search; a peer still searches by words only', async () => {
+  const w = await world();
+  registerProject(w.fed, 'home-uuid', w.home.project, 'home');
+  const query = 'tungsten'; // Not a word in any indexed fixture text. This hit must use its vector.
+  w.provider.registerQueryEmbedding(query, unit());
+  const params = { query, session_id: 'home' };
+  const omitted = await w.invoke(params);
+  const local = JSON.parse(omitted);
+  expect(local.results).toContainEqual(expect.objectContaining({ session_id: 'home', match_type: 'semantic' }));
+  expect(local).not.toHaveProperty('words_only_projects');
+  for (const project of ['home', w.home.project, 'home-uuid']) {
+    expect(await w.invoke({ ...params, project })).toBe(omitted);
+  }
+  expect(w.states.map(job => job.kind === 'session-home' && [job.db.route, job.input.vecLoaded])).toEqual(
+    Array.from({ length: 4 }, () => ['session-own', true]));
+
+  const peer = JSON.parse(await w.invoke({ query: QUERY, project: 'alpha' }));
+  expect(peer.words_only_projects).toEqual(['alpha']);
+  expect(peer.results).toContainEqual(expect.objectContaining({ session_id: 'alpha', match_type: 'keyword' }));
+  const last = w.states.at(-1);
+  expect(last?.kind === 'session-home' && [last.db.route, last.input.vecLoaded]).toEqual(['session-peer', false]);
+  const noPeerWord = JSON.parse(await w.invoke({ query, project: 'alpha' }));
+  expect(noPeerWord).toMatchObject({ results: [], words_only_projects: ['alpha'] });
+
+  w.state.federationDb = null;
+  w.state.federationReadDb = null;
+  for (const project of ['home', w.home.project, 'home-uuid']) {
+    expect(await w.invoke({ ...params, project })).toBe(omitted);
+  }
+  expect(JSON.parse(await w.invoke({ query, project: 'alpha' }))).toMatchObject({
+    reason: expect.stringContaining('Federation database not available'),
+  });
+});
+
+test('native session_list preserves the locally certified ownership set for all own selectors', async () => {
+  const w = await world();
+  // The stale registry path must not be opened even when a name lookup finds the current UUID.
+  registerProject(w.fed, 'home-uuid', join(w.root, 'registered-old-home'), 'home');
+  w.state.sessionOwnership = new SessionOwnership({ projectPath: w.home.project, sourceKey: w.source, tenureExpected: () => false });
+  seedSession(w.bulk, 'home', { directory: join(w.root, 'former-home') });
+  seedSession(w.bulk, 'foreign', { directory: join(w.root, 'unowned') });
+  const ops = sessionOperations(w.native, w.state, () => w.bulk);
+  const omitted = await ops.list({});
+  expect(omitted).toEqual([expect.objectContaining({ session_id: 'home', project_name: 'home' })]);
+  for (const project of ['home', w.home.project, 'home-uuid']) expect(await ops.list({ project })).toEqual(omitted);
 });
 
 test('M2b T13/T5: tool limits and missing binding refuse before the bulk store, embedding or ranking', async () => {

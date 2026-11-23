@@ -145,6 +145,22 @@ describe('resolveProjectFilter', () => {
     expect(result).toEqual({ scope: 'all' });
   });
 
+  test('own name, path and UUID resolve exactly like omission, with or without federation', () => {
+    const swapped = currentProject.projectPath.replace(/[\\/]/g, ch => ch === '/' ? '\\' : '/');
+    const caseVariant = swapped.toUpperCase();
+    expect(caseVariant).not.toBe(swapped);
+    for (const fed of [federationDb, null]) {
+      const omitted = resolveProjectFilter(undefined, currentProject, fed, sessionDb);
+      expect(omitted).toMatchObject({ scope: 'current', opencodeProjectId: PROJECT_IDS.MAIN });
+      for (const selector of [TEST_PROJECT_NAME, currentProject.projectPath, TEST_PROJECT_UUID, `  ${swapped}  `]) {
+        expect(resolveProjectFilter(selector, currentProject, fed, sessionDb)).toEqual(omitted);
+      }
+      const changedCase = resolveProjectFilter(caseVariant, currentProject, fed, sessionDb);
+      if (process.platform === 'win32') expect(changedCase).toEqual(omitted);
+      else expect(changedCase).toHaveProperty('error');
+    }
+  });
+
   test('resolves by project name', () => {
     const result = resolveProjectFilter('other-project', currentProject, federationDb, sessionDb);
     expect('scope' in result && result.scope === 'single').toBe(true);

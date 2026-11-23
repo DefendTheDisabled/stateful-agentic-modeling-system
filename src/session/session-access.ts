@@ -158,8 +158,8 @@ export function getLatestUserAgent(
 
 /**
  * Resolve a project filter parameter to actionable project metadata.
- * Resolution chain: undefined → current project, 'all' → fan-out,
- * name → path → UUID → error.
+ * Resolution chain: undefined → current project, 'all' → fan-out, current path or UUID,
+ * then name → path → UUID → error for federation lookups.
  *
  * Name resolution uses .all() (not unique) and returns ambiguity error if >1 match.
  *
@@ -178,8 +178,7 @@ export function resolveProjectFilter(
   federationDb: Database | null,
   sessionDb: Database | null,
 ): ResolvedProject {
-  // undefined or empty → current project
-  if (!project || project.trim() === '') {
+  const current = (): ResolvedProject => {
     const opencodeProjectId = sessionDb
       ? resolveOpenCodeProjectId(sessionDb, currentProject.projectPath)
       : null;
@@ -191,23 +190,30 @@ export function resolveProjectFilter(
       opencodeProjectId,
       projectName: currentProject.projectName,
     };
-  }
+  };
 
-  // Normalize once — trim whitespace, prepare path normalization
-  const input = project.trim();
+  const input = project?.trim();
+  if (!input) return current();
 
   // 'all' → fan-out (case-insensitive)
   if (input.toLowerCase() === 'all') {
     return { scope: 'all' };
   }
 
-  // Named resolution — needs federationDb
+  const normalizedInput = input.replace(/\\/g, '/');
+  const currentPath = currentProject.projectPath.trim().replace(/\\/g, '/');
+  const ownPath = process.platform === 'win32'
+    ? normalizedInput.toLowerCase() === currentPath.toLowerCase() : normalizedInput === currentPath;
+  if (input === currentProject.samsProjectUuid || ownPath) return current();
+
   if (!federationDb) {
+    if (input === currentProject.projectName) return current();
     return { error: 'Federation database not available for cross-project resolution' };
   }
 
   // Helper to build ResolvedProject from a federation row
   const fromFedRow = (row: { id: string; name: string; path: string; db_relative: string }): ResolvedProject => {
+    if (row.id === currentProject.samsProjectUuid) return current();
     const samsDbPath = join(row.path, row.db_relative);
     const opencodeProjectId = sessionDb ? resolveOpenCodeProjectId(sessionDb, row.path) : null;
     return {
@@ -239,7 +245,6 @@ export function resolveProjectFilter(
     }
 
     // Try path match (normalize separators for cross-platform)
-    const normalizedInput = input.replace(/\\/g, '/');
     const pathMatch = federationDb.query<
       { id: string; name: string; path: string; db_relative: string },
       [string, string]
