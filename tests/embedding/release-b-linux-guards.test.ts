@@ -55,12 +55,12 @@ test('WSL free reader: least free among rows naming the device; any unknown matc
   expect(WSL_NVIDIA_SMI_ARGUMENTS).toEqual(['--query-gpu=name,memory.total,memory.free', '--format=csv,noheader,nounits']);
 });
 
-test('Linux 0.6B provenance is recognised on every platform; the held 4B and unknown manifests are not', () => {
+test('Linux 4B and 0.6B provenance is recognised on every platform; unknown manifests are not', () => {
   // The admission rows are platform-independent recognition of Linux-made vectors (as the 8B's row already is):
   // a Windows reader of a shared project accepts Linux 0.6B rows in the same space. No Windows launch path changes.
   expect(bindingDescription('llamacpp-cuda-linux/q8_0', QWEN3_06B_GGUF.sha256)).not.toBeNull();
   expect(bindingDescription('llamacpp-cuda-linux/q8_0', QWEN3_8B_GGUF.sha256)).not.toBeNull();
-  expect(bindingDescription('llamacpp-cuda-linux/q8_0', QWEN3_4B_GGUF.sha256)).toBeNull();
+  expect(bindingDescription('llamacpp-cuda-linux/q8_0', QWEN3_4B_GGUF.sha256)).not.toBeNull();
   expect(bindingDescription('llamacpp-cuda-linux/q8_0', 'f'.repeat(64))).toBeNull();
 });
 
