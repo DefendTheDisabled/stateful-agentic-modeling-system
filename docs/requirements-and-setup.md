@@ -4,7 +4,7 @@
 
 ## Requirements and platform status
 
-**SAMS runs only as a plugin for acf-opencode, the fork of OpenCode v2 that ACF (the Agentic Collaboration Framework; see the [README](../README.md)) runs on, release v2.2.5-acf.1 at minimum.** The notes of each [SAMS release](https://github.com/DefendTheDisabled/stateful-agentic-modeling-system/releases) give the acf-opencode release it was tested on; install that release with it, since SAMS's compatibility with a later acf-opencode release is established only when a SAMS release is tested on it. SAMS runs inside the OpenCode service's process, on the Bun that acf-opencode uses; install SAMS's dependencies with Bun 1.4.4, the version SAMS's `package.json` declares. The host and how to install SAMS on it are in [Running SAMS on OpenCode v2](#running-sams-on-opencode-v2).
+**SAMS runs only as a plugin for acf-opencode, the fork of OpenCode v2 that ACF (the Agentic Collaboration Framework; see the [README](../README.md)) runs on, release v2.2.5-acf.1 at minimum.** The notes of each [SAMS release](https://github.com/DefendTheDisabled/stateful-agentic-modeling-system/releases) give the acf-opencode release it was tested on; install that release with it, since SAMS's compatibility with a later acf-opencode release is established only when a SAMS release is tested on it. SAMS runs inside the OpenCode service's process, on the Bun that acf-opencode uses; install SAMS's dependencies with Bun 1.4.4 or a later Bun 1 release. SAMS checks no Bun version: this release is tested with Bun 1.4.4, the version its `package.json` declares, and a later Bun 1 release is not refused but is untested. The host and how to install SAMS on it are in [Running SAMS on OpenCode v2](#running-sams-on-opencode-v2).
 
 | Platform | Status |
 |---|---|
@@ -61,7 +61,7 @@ These steps add SAMS to an acf-opencode installation that runs through acf-openc
 
 SAMS adds what the guide does not describe: naming the folders where SAMS runs (`projectRoots`), and choosing an embedding model with SAMS's model setup.
 
-1. **Get SAMS.** Clone SAMS at the tag of its [latest release](https://github.com/DefendTheDisabled/stateful-agentic-modeling-system/releases/latest), putting that tag (for example `v3.0.0`) in place of `<tag>`, outside the projects where SAMS will run (inside one, the project's file index could pick up SAMS's documentation, or its code if you index code files, and the clone would be a repository nested inside the project's own), and install its dependencies with Bun 1.4.4, the version SAMS's `package.json` declares:
+1. **Get SAMS.** Clone SAMS at the tag of its [latest release](https://github.com/DefendTheDisabled/stateful-agentic-modeling-system/releases/latest), putting that tag (for example `v3.0.0`) in place of `<tag>`, outside the projects where SAMS will run (inside one, the project's file index could pick up SAMS's documentation, or its code if you index code files, and the clone would be a repository nested inside the project's own), and install its dependencies with Bun 1.4.4 or a later Bun 1 release (see [Requirements and platform status](#requirements-and-platform-status)):
 
    ```bash
    git clone --branch <tag> https://github.com/DefendTheDisabled/stateful-agentic-modeling-system.git
