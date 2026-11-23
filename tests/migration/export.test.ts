@@ -369,13 +369,14 @@ describe('exportToFile', () => {
     expect(existsSync(filePath)).toBe(true);
   });
 
-  test('file contains valid markdown export', () => {
+  test('file contains valid markdown export', async () => {
     const filePath = exportToFile(db, 'file-export-test', TEST_EXPORT_DIR);
 
-    const content = Bun.file(filePath).text();
-
-    // It returns a promise in Bun, but we can at least verify the file exists
     expect(existsSync(filePath)).toBe(true);
+    // Awaited, so the read finishes before afterEach removes the folder. Left unawaited, it could settle after
+    // the cleanup and surface as an unhandled ENOENT between later tests (seen in a Linux Full, Nov 23).
+    const content = await Bun.file(filePath).text();
+    expect(content).toContain('Generated from SAMS database');
   });
 
   test('updates last_export_at in project_meta', () => {

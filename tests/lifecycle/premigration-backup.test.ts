@@ -32,7 +32,9 @@ const cleanups: Array<() => unknown> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) { try { cleanup(); } catch { /* keep the test's own failure */ } } });
 
 const stamps = (db: Database) => db.query<{ version: number; name: string }, []>('SELECT version, name FROM schema_migrations ORDER BY version').all();
-const premigrationFiles = (dir: string) => existsSync(dir) ? readdirSync(dir).filter(name => name.startsWith('sams-premigration-')) : [];
+// Sorted: readdir order is the file system's (sorted on NTFS, hash order on ext4), and a backup's approval file
+// sorts after the backup, so the first entry is the backup on every platform.
+const premigrationFiles = (dir: string) => existsSync(dir) ? readdirSync(dir).filter(name => name.startsWith('sams-premigration-')).sort() : [];
 
 /** The real schema-22 database the upgrade tests use (tests/upgrade/fixtures; made by SAMS at c5cb9206). */
 const S22_FIXTURE = resolve(import.meta.dir, '../upgrade/fixtures/pre-3.0.0-s22.db.br');
