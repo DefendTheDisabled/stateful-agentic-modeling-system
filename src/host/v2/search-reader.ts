@@ -106,7 +106,13 @@ export class SearchReader {
       worker.addEventListener('error', event => this.#quarantine(event.message || 'search reader stopped with an error'));
       worker.addEventListener('messageerror', () => this.#quarantine('search reader sent an unreadable message'));
       worker.addEventListener('close', () => this.#quarantine('search reader closed'));
-      this.#timer = setTimeout(() => this.#quarantine('search reader did not acknowledge startup'), this.readyMs);
+      this.#timer = setTimeout(() => {
+        if (this.#state !== 'starting') return;
+        // Bound caller waiting, not startup: no job or database handle is in flight.
+        this.#refusal = new SearchReaderError('SEARCH_READER_STARTING',
+          `the search reader has not finished starting after ${this.readyMs / 1_000} s; retry shortly`);
+        this.#rejectQueue(this.#refusal);
+      }, this.readyMs);
     } catch (error) { this.#quarantine(`search reader could not start: ${String(error)}`); }
   }
 
@@ -158,7 +164,7 @@ export class SearchReader {
       this.#timer = setTimeout(() => {
         this.#state = 'stalled';
         this.#refusal = new SearchReaderError('SEARCH_READER_STALLED',
-          `a search on ${job.input.projectId} has run ${Math.floor((performance.now() - began) / 1000)} s`);
+          `a search on ${job.input.projectId} has run ${Math.floor((performance.now() - began) / 1000)} s; new searches resume when it finishes`);
         this.#rejectQueue(this.#refusal);
       }, this.stallMs);
     }
@@ -172,7 +178,7 @@ export class SearchReader {
         this.#quarantine('search reader startup identity mismatch'); return;
       }
       clearTimeout(this.#timer);
-      this.#state = 'ready';
+      this.#state = 'ready'; this.#refusal = undefined;
     } else {
       const running = this.running;
       if (!running || !validReply(value, running.id, running.pending.job.kind)) { this.#quarantine('invalid search reader reply'); return; }

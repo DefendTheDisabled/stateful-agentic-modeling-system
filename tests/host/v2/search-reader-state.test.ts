@@ -8,6 +8,8 @@ import type { SearchReaderJob, SearchReaderOutput, SearchReaderRequest } from '.
 const CLOSURE = 'a'.repeat(64);
 const RECOVERY = 'a coordinated service restart restores search';
 const BUSY = 'SEARCH_READER_BUSY: 16 searches are already waiting (limit 16); retry shortly';
+const READY_MS = 20;
+const STARTING = 'SEARCH_READER_STARTING: the search reader has not finished starting after 0.02 s; retry shortly';
 
 type Outcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
 function observe<T>(promise: Promise<T>) {
@@ -281,7 +283,7 @@ stateTest('T9 fake: a stalled job keeps waiting; queued and new work refuse unti
   if (outcome.ok) throw new Error('stalled waiting job unexpectedly succeeded');
   expect(outcome.error).toBeInstanceOf(SearchReaderError);
   const reason = (outcome.error as Error).message;
-  expect(reason).toMatch(/^SEARCH_READER_STALLED: a search on slow has run \d+ s$/);
+  expect(reason).toMatch(/^SEARCH_READER_STALLED: a search on slow has run \d+ s; new searches resume when it finishes$/);
   expect(binding.status()).toEqual({ state: 'stalled', reason });
   expect(tracked.listeners.size).toBe(0);
   expect(running.state).toBe('pending');
@@ -366,18 +368,50 @@ stateTest('T3/T6 fake: cleanup retains the tool and reader operations; a success
   expect(f.spawns).toBe(1);
 });
 
-stateTest('T5 fake: missing ready times out, removes listeners, quarantines, and never respawns', async fixture => {
-  const f = fixture({ readyMs: 20 }), binding = f.binding(f.activation('never-ready'));
+stateTest('T5 fake: never-ready refuses queued and later searches without dispatch or quarantine', async fixture => {
+  const f = fixture({ readyMs: READY_MS }), activation = f.activation('never-ready'), binding = f.binding(activation);
   const tracked = trackedSignal(new AbortController().signal);
   const call = read(binding, 'never-ready', tracked.signal);
-  const reason = `SEARCH_READER_UNAVAILABLE: search reader is quarantined (search reader did not acknowledge startup); ${RECOVERY}`;
-  await failure(call, reason);
+  const queued = read(binding, 'also-waiting');
+  expect(f.reader.queue).toHaveLength(2);
+  expect(tracked.listeners.size).toBe(1);
+  await failure(call, STARTING);
+  await failure(queued, STARTING);
   expect(tracked.listeners.size).toBe(0);
+  expect(() => binding.check()).toThrow(STARTING);
+  await failure(read(binding, 'later'), STARTING);
+  expect(binding.status()).toEqual({ state: 'starting', reason: STARTING });
+  expect(f.reader.queue).toHaveLength(0);
+  expect(activation.operations.size).toBe(0);
+  expect(f.worker.sent).toEqual([]);
+  expect(f.spawns).toBe(1);
+});
+
+stateTest('T5 fake: a late matching ready clears STARTING and the next search succeeds', async fixture => {
+  const f = fixture({ readyMs: READY_MS }), binding = f.binding(f.activation('late-ready'));
+  await failure(read(binding, 'before-ready'), STARTING); // observe the actual timeout before sending ready
+  expect(binding.status()).toEqual({ state: 'starting', reason: STARTING });
+  await failure(read(binding, 'still-starting'), STARTING);
+
+  f.worker.ready();
+  expect(binding.status()).toEqual({ state: 'ready' });
+  expect(f.worker.sent).toEqual([]); // refused jobs are not silently retried
+  const next = read(binding, 'after-ready');
+  expect(f.worker.sent.map(item => item.input.projectId)).toEqual(['after-ready']);
+  f.worker.reply(f.worker.sent[0]!.id, output(1));
+  expect(await success(next)).toEqual(output(1));
+  expect(binding.status()).toEqual({ state: 'ready' });
+  expect(f.spawns).toBe(1);
+});
+
+stateTest('T5 fake: a late wrong closure still quarantines without dispatch', async fixture => {
+  const f = fixture({ readyMs: READY_MS }), binding = f.binding(f.activation('late-mismatch'));
+  await failure(read(binding, 'before-ready'), STARTING);
+  f.worker.message({ ready: true, protocol: 1, closure: 'b'.repeat(64) });
+  const reason = `SEARCH_READER_UNAVAILABLE: search reader is quarantined (search reader startup identity mismatch); ${RECOVERY}`;
   expect(binding.status()).toEqual({ state: 'quarantined', reason });
-  expect(() => binding.check()).toThrow(reason);
+  f.worker.ready();
   await failure(read(binding, 'later'), reason);
-  f.worker.ready(); // a late ready is not a recovery
-  expect(binding.status()).toEqual({ state: 'quarantined', reason });
   expect(f.worker.sent).toEqual([]);
   expect(f.spawns).toBe(1);
 });
