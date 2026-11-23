@@ -212,7 +212,7 @@ function analyse(option: SetupOption, machine: PlanMachine, layers: EmbeddingCon
       if (card0 && !vulkan) return unavailable('this computer has an NVIDIA card, which uses the CUDA options');
       if (!vulkan) pending = 'run vulkan-measure first, or install this option and let its detection decide';
       else if (!vulkan.devices.some(d => d.backend === 'Vulkan' && d.deviceType !== 'integrated' && !isNvidia(d))) {
-        return unavailable('Vulkan detection found no discrete non-NVIDIA card (integrated graphics are not a Qwen candidate)');
+        return unavailable('Vulkan detection found no discrete non-NVIDIA card (integrated graphics are not a Qwen candidate: Vulkan reports shared system memory as their memory, and the integrated GPU tested was slower than nomic on the processor)');
       }
     }
     // Capacity and admission are the code's own rules (requiredLlamaTotalMiB; BINDING_ADMISSIONS).

@@ -228,7 +228,7 @@ export function defaultSelectionStatusText(snapshot: DefaultSelectionSnapshot, c
         + (basis.models?.length ? ` Fitting tiers: ${basis.models.map(row => `${modelName(row.model)} ${row.reason}`).join(', ')}.` : '');
       break;
     case 'gpu_below_need': line = `${os} default: processor mode with nomic; detected GPU capacity ${count(basis.totalMiB)} MiB is below the smallest enabled tier's need of ${count(basis.needMiB)} MiB${needQualification}, measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
-    case 'integrated_only': line = `${os} default: processor mode with nomic; only integrated graphics were detected, measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
+    case 'integrated_only': line = `${os} default: processor mode with nomic; only integrated graphics were detected (not a Qwen candidate: shared memory, slower than the processor), measured ${localOffsetTime(basis.measuredAtMs)}.`; break;
     case 'detected_gpu':
       line = `${os} default: GPU mode with ${model}; ${basis.backend ?? 'CUDA'}${basis.deviceIndex ?? 0}`
         + `${basis.deviceName ? ` (${basis.deviceName})` : ''} has ${count(basis.totalMiB)} MiB against a need of ${count(basis.needMiB)} MiB${needQualification}, measured ${localOffsetTime(basis.measuredAtMs)}.`;

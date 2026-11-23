@@ -40,7 +40,7 @@ test('T12 every basis is described without turning an unresolved capability into
     // Release item B (CP-122 D4): the Linux 0.6B pair is admitted, so 6,000 MiB gives it (the 4B needs 6,274 on Linux).
     // gpu_unadmitted's description stays covered by CP-121 F6's source-only unadmitted table (cp121-selection-admission-actor).
     [{ ...base, platform: 'linux' as const, record: ok([{ ...gpu, totalMiB: 6000 }]) }, 'detected_gpu', 'GPU mode with Qwen3-0.6B'],
-    [{ ...base, vulkanRecord: ok([{ ...gpu, backend: 'Vulkan', vendor: 'AMD', deviceType: 'integrated' }]) }, 'integrated_only', 'only integrated graphics'],
+    [{ ...base, vulkanRecord: ok([{ ...gpu, backend: 'Vulkan', vendor: 'AMD', deviceType: 'integrated' }]) }, 'integrated_only', 'only integrated graphics were detected (not a Qwen candidate: shared memory, slower than the processor)'],
     [{ ...base, record: ok([gpu]) }, 'detected_gpu', 'GPU mode with Qwen3-8B'],
   ] as const) {
     const selection = defaultEmbeddingSelection(input.platform, input); expect(selection.basis.kind).toBe(kind);

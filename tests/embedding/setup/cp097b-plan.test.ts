@@ -206,6 +206,8 @@ describe('T-PLAN-4 nvidia-smi absent', () => {
     expect(option(amd, 'qwen3-8b-cuda').unavailable).toMatch(/no NVIDIA card/);
     const igpu = buildPlan(machine({ facts: facts('win32', undefined, [vulkanDevice(8192, 'integrated', 'AMD Radeon(TM) Graphics')]) }), layers());
     expect(option(igpu, 'qwen3-8b-vulkan').unavailable).toMatch(/integrated/);
+    // The refusal names the failures it prevents, not only the rule.
+    expect(option(igpu, 'qwen3-8b-vulkan').unavailable).toContain('Vulkan reports shared system memory as their memory, and the integrated GPU tested was slower than nomic on the processor');
     expect(igpu.recommendation).toBe('nomic-cpu');
   });
 });
