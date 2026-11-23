@@ -31,7 +31,6 @@ The list was made from a clone with its full history in a newly imported WSL2 Ub
 | `tests/host/v2/bn-merge.test.ts` | 1 | Windows fixture paths |
 | `tests/session/cp086-busy-writes.test.ts` | 1 | Windows fixture paths ("the actual v2 indexer takes the write lock without blocking the thread") |
 | `tests/isolation/supervisor.test.ts` | 1 | AT-06a: `C:\outside.test.ts` is not a path outside the package on Linux |
-| `tests/upgrade/round4-regressions.test.ts` | 29 | Fixtures remove a directory link with `rmdir`, which works on a Windows junction and fails (ENOTDIR) on a Linux symbolic link |
 | `tests/host/v2/s04-roots.test.ts` | 3 | Fixtures use Windows's default model (nomic on WebGPU); Linux refuses it as an unsupported platform before the check the test makes |
 | `tests/integration/embedding-root-overrides.test.ts` | 2 | The same |
 | `tests/host/v2/packet-b.test.ts` | 2 | The same, in the test's premise about which model files are missing |
