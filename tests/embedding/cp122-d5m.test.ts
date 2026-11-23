@@ -1,4 +1,4 @@
-/** Windows incumbent D5m. Child is a recording test interpreter, never a SAMS worker or native runtime. */
+/** Windows incumbent D5m on public synthetic inputs. Child is a recording test interpreter, never a SAMS worker or native runtime. */
 import { expect, test } from 'bun:test';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +15,6 @@ async function check(mode = 'candidate') {
   expect(JSON.parse(out)).toMatchObject(mode === 'selection-name' ? { timing: 'FAILURE_GUARDED', cause: 'device', sentinelCalls: 0 }
     : { d5m: 'PASS', texts: 20, ...(mode === 'selection' ? { addedWarmRequests: 2 } : {}) });
 }
-test.skipIf(process.platform !== 'win32')('D5m frozen 06ad77ce worker/native HTTP, argv/profile and stored vector bytes', () => check(), 20_000);
-test.skipIf(process.platform !== 'win32')('S2 selection-bearing D5m retains frozen bytes plus only the asserted warm q256 pair and 325/262 timing', () => check('selection'), 20_000);
+test.skipIf(process.platform !== 'win32')('D5m worker/native HTTP, argv/profile and stored vector bytes match the recorded synthetic baseline', () => check(), 20_000);
+test.skipIf(process.platform !== 'win32')('S2 selection-bearing D5m retains the recorded bytes plus only the asserted warm q256 pair and 325/262 timing', () => check('selection'), 20_000);
 test.skipIf(process.platform !== 'win32')('S2 wrong/prefix device name refuses before READY', () => check('selection-name'), 20_000);

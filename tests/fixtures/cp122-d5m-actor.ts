@@ -1,6 +1,9 @@
 /** D5m: execute the real framed worker/native path against a recording fetch-boundary fake server.
  * No executable is launched. Only artifact verification, random aliases/ports and process handles are substituted.
- * The base observation is read-only here; its original one-time generator stays with the capture evidence.
+ * The fixture's inputs are public and synthetic: 20 neutral texts, and seeded unit vectors standing in for the native
+ * server's output (D5m checks SAMS's own requests, server arguments, profile and stored vector bytes, not embedding
+ * quality). Its recorded observation is read-only here; it was recorded once on Windows, and model paths in it are
+ * relative to the models folder (`<models>/…`), which lies inside the working directory the caller gives the actor.
  */
 import { plugin } from 'bun';
 import ts from 'typescript';
@@ -18,8 +21,28 @@ const failWarm = process.argv[2] === 'timing-warm-fail';
 const root = resolve(import.meta.dir, '../..');
 const sha = (bytes: string | Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const source = JSON.parse(readFileSync(fixturePath, 'utf8'));
-const raw = Buffer.from(source.rawNativeBase64, 'base64'); assert.equal(raw.length, 20 * 4096 * 4);
-const nativeRows = Array.from({ length: 20 }, (_, row) => Array.from({ length: 4096 }, (_, col) => raw.readFloatLE((row * 4096 + col) * 4)));
+/** The native server's stand-in output: `rows` unit vectors of `dimensions` float32 values, from one mulberry32
+ * stream seeded with `seed` (Box-Muller normals, scaled to unit length, then rounded to float32). */
+function syntheticNativeRows({ seed, rows, dimensions }: { seed: number; rows: number; dimensions: number }): number[][] {
+  let state = seed >>> 0;
+  const next = () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  return Array.from({ length: rows }, () => {
+    const normal = Array.from({ length: dimensions }, () => Math.sqrt(-2 * Math.log(1 - next())) * Math.cos(2 * Math.PI * next()));
+    const length = Math.sqrt(normal.reduce((sum, value) => sum + value * value, 0));
+    return normal.map(value => Math.fround(value / length));
+  });
+}
+const nativeRows = syntheticNativeRows(source.nativeVectors);
+const raw = Buffer.alloc(20 * 4096 * 4); nativeRows.flat().forEach((value, index) => raw.writeFloatLE(value, index * 4));
+assert.equal(nativeRows.length, 20); assert.equal(sha(raw), source.nativeVectors.sha256, 'synthetic native vectors');
+/** The worker's models folder lies inside the caller's working directory, so recorded paths are relative to it. */
+const modelsRoot = join(process.cwd(), 'models');
+const portable = (arg: string) => arg.startsWith(modelsRoot) ? `<models>${arg.slice(modelsRoot.length).replaceAll('\\', '/')}` : arg;
 const sourceHashes: Record<string, string> = {};
 function replaceBody(code: string, name: string, body: string): string {
   const parsed = ts.createSourceFile('capture.ts', code, ts.ScriptTarget.Latest, true);
@@ -116,7 +139,7 @@ const input = Object.assign(new EventEmitter(), { pause() {} }); Object.definePr
 const gpuTimingRoot = join(process.cwd(), 'gpu-facts');
 const llamaSelection = { provider: 'llamacpp-cuda' as const, modelManifest: profile.modelArtifactManifest,
   deviceIndex: 0, deviceName: wrongName ? 'NVIDIA GeForce RTX 5060' : deviceName };
-const running = runLlamaWorker({ modelsRoot: 'C:/ai-work/DTD/_agent-worktrees/state-model/state-model/cp122-n2/worktree/sams/tests/fixtures/cp122-d5m-models', unitItems: 1,
+const running = runLlamaWorker({ modelsRoot, unitItems: 1,
   ...(timingMode ? { gpuTimingRoot } : {}), ...(selectionMode ? { llamaSelection } : {}) });
 running.catch(() => {});
 input.emit('data', encodeRequestFrame(encodeWorkerRelease('a'.repeat(32))));
@@ -146,7 +169,9 @@ try {
      assert.deepEqual(extra, source.capture.requests.slice(7, 9));
      assert.equal(sentinelCalls, 9);
    } else assert.equal(sentinelCalls, 8);
-   const observed = { profile: ready.executionProfile, serverArgv: launches[2], requests: originalRequests, storedVectorsBase64: vectors };
+   const serverArgv = launches[2]!.map(portable);
+   assert(serverArgv.every(arg => !arg.includes(process.cwd())), 'no machine path in the recorded server arguments');
+   const observed = { profile: ready.executionProfile, serverArgv, requests: originalRequests, storedVectorsBase64: vectors };
    assert.equal(sha(JSON.stringify(source.capture)), source.captureSha256); assert.deepEqual(observed, source.capture);
    if (selectionMode) {
      const timing = JSON.parse(readFileSync(join(gpuTimingRoot, 'gpu-timing-CUDA-Qwen3-Embedding-8B.json'), 'utf8'));
