@@ -232,7 +232,7 @@ SAMS is added to an acf-opencode installation. Install acf-opencode first throug
    bun install --frozen-lockfile
    ```
 
-2. Close this home's ACF windows and run `acf-update stop`; keep it stopped while you edit. (A *home* is one acf-opencode installation's configuration and data folders, served by one OpenCode service.) Add SAMS to the `plugins` list in the configuration file that `acf-update status` shows (`opencode.json` or `opencode.jsonc`; if both exist, add SAMS to one of them only), keeping the entries already there. Name the clone's folder and the folders that hold your projects, as absolute paths:
+2. Close this home's ACF windows and run `acf-update stop`; keep it stopped while you edit. (A *home* is one acf-opencode installation's configuration and data folders, served by one OpenCode service.) Add SAMS to the `plugins` list in the configuration file that `acf-update status` shows (`opencode.json` or `opencode.jsonc`; if both exist, add SAMS to one of them only; if it shows neither, first save acf-opencode's `acf/config/opencode.example.jsonc` there as `opencode.jsonc`, as ACF's installation guide describes), keeping the entries already there. Name the clone's folder and the folders that hold your projects, as absolute paths:
 
    ```jsonc
    {

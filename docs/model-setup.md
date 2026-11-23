@@ -11,16 +11,18 @@ runs it with the user, or an operator runs the command line.
   `--runtime-root` to match the service's (`sams_status` reports them under `embedding_service.model_setup`). It uses
   the same claims and job records as the tool. Its outcomes and recommendation use the SAMS settings its own shell
   resolves (the home `sams.json`, read without creating or changing it); a service started with a different
-  environment reads its own, so inside OpenCode the tool's `check` is authoritative.
+  environment reads its own, so inside OpenCode the tool's `check` is authoritative. Set `XDG_CONFIG_HOME` to the
+  service's configuration folder for the command line to read the service's settings.
 
 **First run.** With no SAMS entry in the OpenCode config, or no `projectRoots`, SAMS is off and the tool does not
 exist. Follow [Installing](requirements-and-setup.md#installing) to add the entry and name the project roots; the command
 line's `check`, run from the clone after `bun install --frozen-lockfile`, prints that entry and writes no OpenCode
 configuration. Once SAMS is running in an admitted project (inside the roots, set up without a refusal), `sams_model_setup` can install a model there;
 apply any configuration change it names, and restart the service after the install finishes. To install before the
-first start instead, use the command line, passing whichever of `--models-root` and `--runtime-root` the shell resolves
-differently from the service (under the acf-opencode launcher's default layout, the launcher home's model and broker
-folders). The first start can use that install when the model files and any GPU measurement needed to choose a GPU model
+first start instead, use the command line in a terminal whose `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME`
+name the service's folders (under the acf-opencode launcher's default layout, the launcher home's `config`, `cache` and
+`state` folders), so that it uses the service's model and broker folders and reads, and names in any change it asks for,
+the service's `sams.json`; `--models-root` and `--runtime-root` select the two folders only. The first start can use that install when the model files and any GPU measurement needed to choose a GPU model
 are where the service looks and the service's settings select that option. Later changes go through the tool, whose `check` also shows the service's roots.
 
 Files go to the shared model folder **M** (`SAMS_MODELS_ROOT`, otherwise `<XDG_CACHE_HOME or %LOCALAPPDATA%>/sams/models`).
