@@ -40,7 +40,7 @@ would run after it, any configuration change it needs, and a recommendation. Col
 | `qwen3-0.6b-cuda` (Windows) | 0.6B GGUF + CUDA engine + nomic GPU set | 1.50 GB | 1.67 GB |
 | `qwen3-8b-cuda` (Linux x86-64) | 8B GGUF + Linux CUDA engine (36 names) | 8.65 GB | 8.86 GB |
 | `qwen3-0.6b-cuda` (Linux x86-64) | 0.6B GGUF + Linux CUDA engine | 1.24 GB | 1.45 GB |
-| `qwen3-4b-cuda` (Linux x86-64, once admitted) | 4B GGUF + Linux CUDA engine | 4.88 GB | 5.09 GB |
+| `qwen3-4b-cuda` (Linux x86-64) | 4B GGUF + Linux CUDA engine | 4.88 GB | 5.09 GB |
 | `qwen3-8b-vulkan`, `-4b-`, `-0.6b-` (Windows) | GGUF + Vulkan engine + nomic GPU set | 8.36 / 4.59 / 0.95 GB | 8.43 / 4.66 / 1.02 GB |
 | `vulkan-measure` (Windows) | Vulkan engine only, then Vulkan detection | 0.04 GB | 0.10 GB |
 | `nomic-gpu` (Windows) | nomic-embed-text-v1.5 fp16 ONNX set | 0.27 GB | 0.27 GB |
@@ -48,7 +48,7 @@ would run after it, any configuration change it needs, and a recommendation. Col
 
 Every Windows Qwen option includes the nomic GPU set: a Windows service in GPU mode runs no embedding work without it
 (`vulkan-measure` installs only the Vulkan engine, to measure; the processor option, `nomic-cpu`, uses its own files). On Linux,
-`check` offers the CUDA tiers this SAMS version admits there (the 8B and the 0.6B; the 4B once admitted) and has no
+`check` offers the CUDA tiers this SAMS version admits there (the 8B, 4B and 0.6B) and has no
 nomic GPU path; a card below every admitted tier's need defaults to processor mode, which is a separate vector space
 and the user's choice, never a remedy for a failing GPU. macOS and Linux arm64 have no
 options. Shared files reduce later installs: the tiers of one engine share it, the CUDA and Vulkan options of one tier
