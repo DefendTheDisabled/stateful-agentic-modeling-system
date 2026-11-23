@@ -59,6 +59,14 @@
  *   re-pointed `.state` link (M3);
  * - the last path and WAL checks follow the backup's own final checks (S1).
  *
+ * Round 3 (the re-check of 7eb86612: R2-M1, R2-S1, R2-S2), with session 1's refinement of the third duty: never remove,
+ * empty or write by name a file in a place that no longer leads to the held database. The `-wal` at the held
+ * database's own name in its own folder is that database's under SQLite's naming, so while the path still leads to the
+ * held file SQLite's close clears that name as it does without SAMS; the file control and the removal after close apply
+ * only when the path leads elsewhere. Once the sequence has seen its own WAL, no other file at that name is recorded as
+ * its own, so a WAL renamed in is seen as a replacement. A WAL that cannot be checked (its folder renamed) is reported
+ * as holding the migrations beside the held file, not as overwritten.
+ *
  * A recovery point is therefore a file this sequence published, whose approved digest is of the bytes it validated,
  * and which it found unchanged, with its approval in place, both before the first migration and after the last; the
  * restore script then installs it only if the bytes it stages have the approved digest (scripts/restore-backup.ts).
@@ -179,10 +187,11 @@ export type UpgradeOutcome =
    * the file this sequence holds is no longer the one at the path, or no longer paired with its own WAL. Nothing more is
    * written once that is seen; what was done is reported. With `applied` empty nothing reached the held file: before
    * the migrations the backup is not approved (`backup` null); after them (their WAL was replaced) its approved backup
-   * is kept. Otherwise the migrations reached the held file, wherever it now is, and `backup` is its approved rollback
-   * (null if that, too, changed). The file now at the path is never upgraded or written by the sequence, and none of
-   * its changes is left in a WAL at the path that it can see is its own (checkpointed into the held file before the
-   * connection closes).
+   * is kept. Otherwise the migrations reached the held file, wherever it now is, or (round 3: a WAL SAMS could not
+   * check, as after its folder was renamed) they are committed in the WAL it held, beside that file, as the reason says;
+   * `backup` is its approved rollback (null if that, too, changed). The file now at the path is never upgraded or
+   * written by the sequence, and none of its changes is left in a WAL at the path that it can see is its own
+   * (checkpointed into the held file before the connection closes).
    */
   | { status: 'moved'; step: MigrationStep; reason: string; applied: number[]; version: number;
     backup: VerifiedBackup | null; assignedProjectUuid?: string };
@@ -249,13 +258,14 @@ function walAt(walDir: BoundDir, name: string): WalSeen | null | string {
  * Whether the WAL this connection holds is still as this sequence last left it at its name (`seen`, taken right after
  * each of its own writes): `ours` (the same file, its header unchanged and nothing cut from it), `detached` (another file
  * or none at the name: the connection's handle is on a file that left the name, which no other database is reading
- * through it), or `changed` (the same file overwritten or cut by another program, or it cannot be checked). A checkpoint
- * is safe only for `ours` and `detached`.
+ * through it), `changed` (the same file overwritten or cut by another program) or `unchecked` (it cannot be looked at:
+ * the folder it was in moved, or a link or folder is at its name; round 3, review R2-S2). A checkpoint is safe only for
+ * `ours` and `detached`.
  */
-type WalState = { state: 'ours' } | { state: 'detached'; atName: boolean } | { state: 'changed'; why: string };
+type WalState = { state: 'ours' } | { state: 'detached'; atName: boolean } | { state: 'changed' | 'unchecked'; why: string };
 function walState(walDir: BoundDir, name: string, seen: WalSeen | null): WalState {
   const now = walAt(walDir, name);
-  if (typeof now === 'string') return { state: 'changed', why: `its WAL ${walDir.at(name)} could not be checked (${now})` };
+  if (typeof now === 'string') return { state: 'unchecked', why: `its WAL ${walDir.at(name)} could not be checked (${now})` };
   if (seen === null) {
     return now === null ? { state: 'ours' } : { state: 'changed', why: `a WAL ${walDir.at(name)} appeared that SAMS did not write` };
   }
@@ -399,12 +409,21 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
   const walDir = BoundDir.of({ ...source.folder, pinned: false });
   const walName = `${basename(request.dbPath)}-wal`;
   let walSeen: WalSeen | null = null;
-  // Set once the WAL is found changed by another program: from then nothing of it is folded into the held file.
+  // Set once the WAL is found changed by another program, or cannot be checked: from then nothing of it is folded into
+  // the held file. `walUnchecked` tells the second case (the WAL SAMS held, not looked at) from the first.
   let walChanged: string | null = null;
+  let walUnchecked = false;
+  // The record of the WAL as this sequence last left it, taken right after its own writes. Round 3 (review R2-M1): once
+  // it has seen its own WAL, another file at that name (one renamed in, as tools that write a temporary file and rename
+  // it do) or none is never taken as its own: the record keeps the file the connection holds, so the checks see the
+  // replacement (`detached`).
   const seeWal = (): void => {
     if (walChanged) return;
     const now = walAt(walDir, walName);
-    if (typeof now !== 'string') walSeen = now;
+    if (typeof now === 'string') return;
+    const own = walSeen as WalSeen | null;
+    if (own !== null && (now === null || now.identity.dev !== own.identity.dev || now.identity.ino !== own.identity.ino)) return;
+    walSeen = now;
   };
   try {
     // Round 10 (review R9-01): before anything else on this connection, it must be on the admitted file.
@@ -448,7 +467,7 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
     if (awayAtStart) return notAdmitted(awayAtStart);
     const atStart = walState(walDir, walName, walSeen);
     if (atStart.state !== 'ours') {
-      return { status: 'refused', stage: 'wal', reason: `${atStart.state === 'changed' ? atStart.why : `the WAL of ${request.dbPath} was replaced`} `
+      return { status: 'refused', stage: 'wal', reason: `${'why' in atStart ? atStart.why : `the WAL of ${request.dbPath} was replaced`} `
         + 'while SAMS held the database; nothing was written to it' };
     }
     const folded = checkpointHeld(db);
@@ -619,8 +638,10 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
     // Then nothing of it is folded, and the migrations' changes, which were in it, did not reach the held file.
     let unflushed: string | null = null;
     const afterMigrations = walState(walDir, walName, walSeen);
-    if (afterMigrations.state === 'changed') walChanged = afterMigrations.why;
-    else {
+    if (afterMigrations.state === 'changed' || afterMigrations.state === 'unchecked') {
+      walChanged = afterMigrations.why;
+      walUnchecked = afterMigrations.state === 'unchecked';
+    } else {
       unflushed = checkpointHeld(db);
       if (!unflushed) seeWal();
     }
@@ -652,26 +673,32 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
     // its name must still be its own (or none), or the upgrade is not reported as this database's.
     const away = sourceMoved(source);
     const walAtEnd = walChanged ? null : walState(walDir, walName, walSeen);
-    const walProblem = walChanged ?? (walAtEnd?.state === 'changed' ? walAtEnd.why
+    const walProblem = walChanged ?? (walAtEnd && 'why' in walAtEnd ? walAtEnd.why
       : walAtEnd?.state === 'detached' && walAtEnd.atName ? `its WAL ${walDir.at(walName)} was replaced by another file` : null);
     if (away || walProblem) {
-      // The migrations reached the held file only if their WAL was folded into it.
+      // The migrations reached the held file only if their WAL was folded into it; a WAL SAMS could not check (round 3,
+      // review R2-S2: after its folder was renamed) still holds them, beside the held file, as SQLite's own pair.
       const reached = walChanged === null && !unflushed;
+      const inHeldWal = !reached && walUnchecked;
       samsDebug.warn('backup', 'Database or its WAL moved or replaced during its upgrade', {
-        dbPath: request.dbPath, problem: away, wal: walProblem, applied, version, reached, unflushed });
+        dbPath: request.dbPath, problem: away, wal: walProblem, applied, version, reached, inHeldWal, unflushed });
       const kept = changed === null ? backup : null;
       const what = [away ? `${request.dbPath} was moved or replaced during its upgrade (${away})` : '', walProblem ?? '']
         .filter(Boolean).join('; ');
       const result = reached
         ? `the migrations reached the file SAMS held, now at version ${version}${away ? ', wherever it now is' : ''}`
-        : walChanged
-          ? `the migrations' changes were in that WAL, so SAMS did not move them into the file it held (at schema `
-            + `${step.fromVersion} without them)` + (away ? ''
-              : `; that file is still at ${request.dbPath}, and SQLite folds the replaced WAL into it when the connection `
-                + 'closes, as it would without SAMS, so it may be damaged')
-          : `the migrations' changes could not all be moved into the file SAMS held (${unflushed})`;
+        : inHeldWal
+          ? `the migrations committed (to version ${version}) in the WAL SAMS held, which it could not check and so did not `
+            + 'fold into the file it held itself; that file has them when it is opened with that WAL, so keep the two together'
+          : walChanged
+            ? `the migrations' changes were in that WAL, so SAMS did not move them into the file it held (at schema `
+              + `${step.fromVersion} without them)` + (away ? ''
+                : `; that file is still at ${request.dbPath}, and SQLite folds the replaced WAL into it when the connection `
+                  + 'closes, as it would without SAMS, so it may be damaged')
+            : `the migrations' changes could not all be moved into the file SAMS held (${unflushed})`;
+      const committed = reached || inHeldWal;
       return {
-        status: 'moved', step, applied: reached ? applied : [], version: reached ? version : step.fromVersion, backup: kept,
+        status: 'moved', step, applied: committed ? applied : [], version: committed ? version : step.fromVersion, backup: kept,
         ...assigned,
         reason: `${what}: ${result}` + (away ? `; SAMS did not upgrade or write the file now at ${request.dbPath}` : '')
           + (failure !== null ? `; the upgrade also failed: ${message(failure)}` : '')
@@ -700,21 +727,27 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
     // but only from a WAL that is still its own (round 2, review M1).
     if (wrote && !walChanged) {
       const now = walState(walDir, walName, walSeen);
-      const left = now.state === 'changed' ? now.why : checkpointHeld(db);
+      const left = 'why' in now ? now.why : checkpointHeld(db);
       if (left) samsDebug.warn('backup', 'Changes not checkpointed before the upgrade connection closed', { dbPath: request.dbPath, error: left });
     }
     // Round 2 (review M3): SQLite's close deletes `<database>-wal` by name once it has checkpointed. On Windows that name
     // goes through a `.state` link as it is now, so after a re-point it would delete another project's WAL. With
-    // SQLITE_FCNTL_PERSIST_WAL it never deletes by name; it empties this connection's own WAL through its handle instead.
-    try { db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 1); } catch (err) {
-      samsDebug.warn('backup', 'Could not keep the upgrade connection from deleting its WAL by name', { dbPath: request.dbPath, error: message(err) });
+    // SQLITE_FCNTL_PERSIST_WAL it never deletes by name. Round 3 (review R2-M1, R2-S1; session 1's duty 3): only when the
+    // path no longer leads to the held file. While it does, the `-wal` at the held database's own name in its own folder
+    // is that database's under SQLite's naming, so SQLite's close clears that name as it does without SAMS: which also
+    // removes another file renamed over it (R2-M1), and a WAL left by an early exit before the pragmas (R2-S1).
+    const awayAtClose = sourceMoved(source);
+    if (awayAtClose) {
+      try { db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 1); } catch (err) {
+        samsDebug.warn('backup', 'Could not keep the upgrade connection from deleting its WAL by name', { dbPath: request.dbPath, error: message(err) });
+      }
     }
     try { db.close(); } catch { /* the outcome stands */ }
-    // The empty WAL that close kept is then removed, as SQLite's own close would have done: only the file this
-    // connection held (by identity, in the held file's folder as admitted) and only while it is empty. Anything else
-    // at that name, or a WAL with frames, is left where it is.
+    // With the path led elsewhere, the empty WAL that close kept is then removed, as SQLite's own close would have done:
+    // only the file this connection held (by identity, in the held file's folder as admitted) and only while it is
+    // empty. Anything else at that name, or a WAL with frames, is left where it is.
     const last = walSeen as WalSeen | null;
-    if (last) {
+    if (last && awayAtClose) {
       try {
         const file = new BoundFile(walDir, walName, last.identity);
         walDir.unlink(file, () => { if (file.size() !== 0) throw new Error(`${file.path} is not empty`); });

@@ -2107,3 +2107,128 @@ test('Linux follow-up round 2, S3: the operator script reports a database moved 
     expect(version(posixHost ? aside : join(physical, 'sams.db'))).toBe(22);
   } finally { point(physical); removeLinkOrDir(p.stateDir); }
 }, 60_000);
+
+// ─── Item D Linux follow-up, round 3: the re-check of 7eb86612 (R2-M1, R2-S1, R2-S2, R2-S3) ──────────────────────────
+// Session 1's refinement of the third duty: never remove, empty or write by name a file in a place that no longer leads
+// to the held database. The `-wal` at the held database's own name in its own folder is that database's under SQLite's
+// naming, so while the path still leads to the held file SQLite's close clears it as it does without SAMS.
+
+/** The held database opened together with its WAL, from copies, so the pair itself is not opened. */
+function pairVersion(path: string, scratch: string): number {
+  const copy = join(scratch, `pair-${Math.random().toString(36).slice(2)}.db`);
+  copyFileSync(path, copy);
+  if (existsSync(walOf(path))) copyFileSync(walOf(path), walOf(copy));
+  return version(copy);
+}
+
+for (const at of ['after_vacuum_into', 'after_migrations'] as const) {
+  test(`Linux follow-up round 3, R2-M1 regression (${at}): another file renamed over only the WAL is never taken as the sequence's own; the database opens sound at the tip`, async () => {
+    const p = project(`dl3-m1-${at}`), other = project(`dl3-m1-${at}-b`, 'b');
+    makeHot(other.path, 'value-b2');
+    const theirWal = digest(walOf(other.path));
+    let swapped: boolean | undefined;
+    const outcome = await pm(p, s => {
+      if (s !== at || swapped !== undefined) return;
+      try {
+        // As a tool that writes a temporary file and renames it over the name.
+        const incoming = join(p.stateDir, 'incoming-wal');
+        copyFileSync(walOf(other.path), incoming);
+        renameSync(incoming, walOf(p.path));
+        swapped = true;
+      } catch { swapped = false; }
+    });
+    if (!posixHost) {
+      // Windows refuses a rename over a WAL SQLite holds open.
+      expect({ swapped, status: outcome.status, version: version(p.path) }).toEqual({ swapped: false, status: 'upgraded', version: tip });
+      return;
+    }
+    expect(swapped).toBe(true);
+    // First the data: nothing of the other file is left at the WAL name, and the database is sound at the tip, its own.
+    expect(digestIfAny(walOf(p.path)) === theirWal).toBe(false);
+    expect({ check: checked(p.path), version: version(p.path), entry: entry(p.path), uuid: uuidAt(p.path) })
+      .toEqual({ check: 'ok', version: tip, entry: 'value-a', uuid: uuid('a') });
+    // Then the report: the WAL was replaced, so not `upgraded`; the migrations reached the held file.
+    expect({ status: outcome.status, reached: 'applied' in outcome && outcome.applied.length > 0,
+      replaced: 'reason' in outcome && outcome.reason.includes('was replaced by another file') })
+      .toEqual({ status: 'moved', reached: true, replaced: true });
+    // And the next start opens it as current.
+    expect((await start(p)).opened).toBe(true);
+  }, 60_000);
+}
+
+test('Linux follow-up round 3, R2-S1 pin: a refusal before the WAL is folded leaves no WAL at the path, as the parent did', async () => {
+  const p = project('dl3-s1');
+  makeHot(p.path, 'value-a2');
+  const outcome = await pm(p, undefined, { preflight: () => { throw new Error('the test refuses at the preflight'); } });
+  expect({ status: outcome.status, stage: 'stage' in outcome ? outcome.stage : null }).toEqual({ status: 'refused', stage: 'preflight' });
+  // SQLite's own close folded the held file's changes into it and cleared the WAL name.
+  expect({ wal: sizeOf(walOf(p.path)), entry: entry(p.path), version: version(p.path) }).toEqual({ wal: 0, entry: 'value-a2', version: 22 });
+}, 60_000);
+
+test('Linux follow-up round 3, R2-S2 regression: after its folder is renamed, the report says the migrations are in the WAL beside the held file', async () => {
+  const p = project('dl3-s2');
+  const renamed = join(p.directory, 'state-renamed');
+  let swapped: boolean | undefined;
+  const outcome = await pm(p, s => {
+    if (s !== 'after_migrations' || swapped !== undefined) return;
+    try { renameSync(p.stateDir, renamed); swapped = true; } catch { swapped = false; }
+  });
+  if (!posixHost) {
+    // Windows refuses to rename a folder holding an open file.
+    expect({ swapped, status: outcome.status }).toEqual({ swapped: false, status: 'upgraded' });
+    return;
+  }
+  expect(swapped).toBe(true);
+  // The data, as on the parent: the held file and its WAL moved together; opened together they are at the tip.
+  expect(pairVersion(join(renamed, 'sams.db'), p.root)).toBe(tip);
+  // The report says so: committed, in the WAL SAMS held, not folded and not lost.
+  expect({ status: outcome.status, applied: 'applied' in outcome ? outcome.applied.length > 0 : null,
+    version: 'version' in outcome ? outcome.version : null,
+    says: 'reason' in outcome && outcome.reason.includes(`the migrations committed (to version ${tip}) in the WAL SAMS held`) })
+    .toEqual({ status: 'moved', applied: true, version: tip, says: true });
+}, 60_000);
+
+/** The sequence's connection, caught at its one statement after the migrations' own checks (`PRAGMA foreign_keys`). */
+function atForeignKeys(act: (db: FinalizingDatabase, original: typeof FinalizingDatabase.prototype.prepare) => void) {
+  const original = FinalizingDatabase.prototype.prepare;
+  let after = false, done = false;
+  const spy = spyOn(FinalizingDatabase.prototype, 'prepare').mockImplementation(function (this: FinalizingDatabase, text: string, ...rest: unknown[]) {
+    if (after && !done && text === 'PRAGMA foreign_keys') { done = true; act(this, original); }
+    return Reflect.apply(original, this, [text, ...rest]);
+  } as never);
+  return { onStep: (s: string) => { if (s === 'after_migrations') after = true; }, restore: () => spy.mockRestore(), done: () => done };
+}
+
+test('Linux follow-up round 3, R2-S3 pin: the sequence runs with no automatic checkpoint', async () => {
+  const p = project('dl3-autockpt');
+  let threshold = null as number | null;
+  const hook = atForeignKeys((db, original) => {
+    const q = Reflect.apply(original, db, ['PRAGMA wal_autocheckpoint']) as { get(): unknown; finalize(): void };
+    try { threshold = (q.get() as { wal_autocheckpoint: number }).wal_autocheckpoint; } finally { q.finalize(); }
+  });
+  try {
+    const outcome = await pm(p, hook.onStep);
+    expect({ status: outcome.status, read: hook.done(), threshold }).toEqual({ status: 'upgraded', read: true, threshold: 0 });
+  } finally { hook.restore(); }
+}, 60_000);
+
+test('Linux follow-up round 3, R2-S3 pin: a WAL overwritten after the migrations\' own checks is seen by the final check, not reported upgraded', async () => {
+  const p = project('dl3-final'), other = project('dl3-final-b', 'b');
+  makeHot(other.path, 'value-b2');
+  const theirs = readFileSync(walOf(other.path));
+  let written = false;
+  const hook = atForeignKeys(() => {
+    // In place, through the same file (Windows allows this while SQLite holds it open).
+    writeFileSync(walOf(p.path), theirs, { flag: 'r+' });
+    written = true;
+  });
+  try {
+    const outcome = await pm(p, hook.onStep);
+    expect(written).toBe(true);
+    // The migrations were folded before; the database is sound at the tip and its own.
+    expect({ check: checked(p.path), version: version(p.path), uuid: uuidAt(p.path) }).toEqual({ check: 'ok', version: tip, uuid: uuid('a') });
+    expect({ status: outcome.status, reached: 'applied' in outcome && outcome.applied.length > 0,
+      says: 'reason' in outcome && outcome.reason.includes('was overwritten by another program') })
+      .toEqual({ status: 'moved', reached: true, says: true });
+  } finally { hook.restore(); }
+}, 60_000);

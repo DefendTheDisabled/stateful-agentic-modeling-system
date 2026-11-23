@@ -281,8 +281,8 @@ export function upgradeFailedRefusal(dbPath: string, step: PremigrationStep, bac
  */
 export function upgradeMovedRefusal(dbPath: string, step: PremigrationStep, reason: string): SAMSError {
   return new SAMSError('SOURCE_MOVED', `SAMS stopped its upgrade of ${dbPath} (schema ${step.fromVersion} to `
-    + `${step.toVersion}): ${reason}. SAMS stays off in this project. Put the project's own database back in .state `
-    + '(with its -wal and -shm files, if any), then restart OpenCode.');
+    + `${step.toVersion}): ${reason}. SAMS stays off in this project until OpenCode restarts. If the database now in .state `
+    + 'is not the project\'s own, put the project\'s own back there first (with its -wal and -shm files, if any).');
 }
 
 /** The refusal for a database the sequence would not open, lock or upgrade; the database is unchanged. */
