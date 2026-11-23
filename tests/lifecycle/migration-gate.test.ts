@@ -85,7 +85,8 @@ function projectAt22(label: string, content = 'value-a', journal: 'WAL' | 'DELET
   return { root, project, dbPath, environment, backups: join(project, '.state', 'backups') };
 }
 type Project = ReturnType<typeof projectAt22>;
-const premigrationFiles = (p: Project) => existsSync(p.backups) ? readdirSync(p.backups).filter(name => name.startsWith('sams-premigration-')) : [];
+// Sorted: readdir's order is the filesystem's (alphabetical on NTFS, not on ext4; item D Linux follow-up).
+const premigrationFiles = (p: Project) => existsSync(p.backups) ? readdirSync(p.backups).filter(name => name.startsWith('sams-premigration-')).sort() : [];
 
 function sequence(p: Project, extra: Partial<UpgradeRequest> = {}, onStep?: (step: BackupStep) => void) {
   return upgradeWithBackup({ dbPath: p.dbPath, projectRoot: p.project, config: premigrationBackupConfig(null),
@@ -202,8 +203,14 @@ describe('P2: the backup-and-upgrade sequence backs up and migrates the same fil
       try { renameSync(wrong!.path, published); renamed = true; } catch { renamed = false; }
     });
     if (renamed) {
-      expect(outcome).toMatchObject({ status: 'backup_failed', reason: expect.stringContaining('was replaced after it was checked') });
+      // POSIX: refused before any approval or migration. Since round 13 the name check (core/bound-fs.ts, "was moved,
+      // removed or replaced before the upgrade began") usually sees the rename before the digest check would ("was
+      // replaced after it was checked"); either says the backup was replaced (item D Linux follow-up).
+      expect(outcome.status).toBe('backup_failed');
+      if (outcome.status === 'backup_failed') expect(outcome.reason).toMatch(/was (moved, removed or )?replaced/);
       expect(highest(p.dbPath)).toBe(22);
+      expect(entryOf(p.dbPath)).toBe('value-a');
+      expect(premigrationFiles(p).filter(name => name.endsWith('.approval.json'))).toEqual([]);
     } else {
       expect(process.platform).toBe('win32'); // the held descriptor blocks the replacement
       expect(outcome.status).toBe('upgraded');
@@ -211,27 +218,79 @@ describe('P2: the backup-and-upgrade sequence backs up and migrates the same fil
     }
   });
 
-  test('a file put at the database\'s path during the sequence is not the one upgraded, and is refused where it is opened', async () => {
+  // Item D Linux follow-up (session 2's public-clone Linux gate, at 000d7c4a): on POSIX the sequence's file can be
+  // renamed while it is held and another put at its path. SQLite opened the WAL by that path, so before the fix the
+  // sequence's writes went into a WAL left beside the newcomer and SQLite skipped its own checkpoint at close: the held
+  // file stayed at 22 while "upgraded" was reported, and the newcomer, once opened, read those frames as its own.
+  /** The bytes of the WAL and rollback journal at a database's path (0 when absent), read before anything opens it. */
+  const sidecarBytes = (path: string) => ['-wal', '-journal'].map(suffix => existsSync(path + suffix) ? statSync(path + suffix).size : 0);
+
+  test('a file put at the database\'s path during the backup is not upgraded or written, and nothing is approved', async () => {
     const p = projectAt22('seq-source-swap', 'value-a');
     const other = projectAt22('seq-source-swap-b', 'value-b');
     const aside = join(p.root, 'original-aside.db');
+    const newcomer = digest(other.dbPath);
     let swapped: boolean | undefined;
     const outcome = await sequence(p, {}, step => {
       if (step !== 'after_vacuum_into') return;
       try { renameSync(p.dbPath, aside); copyFileSync(other.dbPath, p.dbPath); swapped = true; } catch { swapped = false; }
     });
-    expect(outcome.status).toBe('upgraded');
-    if (outcome.status !== 'upgraded') return;
-    expect(entryOf(backupDatabase(p, outcome.backup.path))).toBe('value-a');
     if (!swapped) {
       expect(process.platform).toBe('win32'); // an open database file cannot be renamed there
+      expect(outcome.status).toBe('upgraded');
+      if (outcome.status === 'upgraded') expect(entryOf(backupDatabase(p, outcome.backup.path))).toBe('value-a');
       return;
     }
-    // POSIX: the sequence backed up and upgraded the file it had open (now at the aside path); the newcomer is untouched.
+    // POSIX: stopped before anything was approved or written; said as such, not "upgraded".
+    expect(outcome).toMatchObject({ status: 'moved', applied: [], version: 22, backup: null });
+    if (outcome.status === 'moved') expect(outcome.reason).toContain('was moved or replaced during its backup');
+    // Nothing of the sequence is left at the path for the newcomer to read, and its bytes are its own.
+    expect(sidecarBytes(p.dbPath)).toEqual([0, 0]);
+    expect(digest(p.dbPath)).toBe(newcomer);
+    expect(highest(p.dbPath)).toBe(22);
+    expect(entryOf(p.dbPath)).toBe('value-b');
+    // The file it held, now aside: still at 22 with its own data; the backup made of it is not approved.
+    expect(highest(aside)).toBe(22);
+    expect(entryOf(aside)).toBe('value-a');
+    expect(premigrationFiles(p).filter(name => name.endsWith('.approval.json'))).toEqual([]);
+    // The ordinary start refuses the newcomer (below this build's schema, no backed-up upgrade) and leaves it as it is.
+    const before = digest(p.dbPath);
+    expect(String((await initialize(p)).error)).toContain('MIGRATION_NOT_BACKED_UP');
+    expect(digest(p.dbPath)).toBe(before);
+  });
+
+  test('a file put at the database\'s path after the migrations: the held file is upgraded and reported as moved; the newcomer is untouched', async () => {
+    const p = projectAt22('seq-source-swap-late', 'value-a');
+    const other = projectAt22('seq-source-swap-late-b', 'value-b');
+    const aside = join(p.root, 'original-aside.db');
+    const newcomer = digest(other.dbPath);
+    let swapped: boolean | undefined;
+    const outcome = await sequence(p, {}, step => {
+      if (step !== 'after_migrations') return;
+      try { renameSync(p.dbPath, aside); copyFileSync(other.dbPath, p.dbPath); swapped = true; } catch { swapped = false; }
+    });
+    if (!swapped) {
+      expect(process.platform).toBe('win32');
+      expect(outcome.status).toBe('upgraded');
+      return;
+    }
+    expect(outcome.status).toBe('moved');
+    if (outcome.status !== 'moved') return;
+    expect(outcome.applied.length).toBeGreaterThan(0);
+    expect(outcome.version).toBe(tip);
+    expect(outcome.reason).toContain('was moved or replaced during its upgrade');
+    // Its rollback stays approved: a backup of the held file at 22.
+    expect(outcome.backup).not.toBeNull();
+    expect(existsSync(outcome.backup!.path + '.approval.json')).toBe(true);
+    expect(highest(backupDatabase(p, outcome.backup!.path))).toBe(22);
+    // The migrations' changes were moved into the held file, wherever it now is, not left at the path.
+    expect(sidecarBytes(p.dbPath)).toEqual([0, 0]);
+    expect(digest(p.dbPath)).toBe(newcomer);
+    expect(highest(p.dbPath)).toBe(22);
+    expect(entryOf(p.dbPath)).toBe('value-b');
     expect(highest(aside)).toBe(tip);
     expect(entryOf(aside)).toBe('value-a');
     const before = digest(p.dbPath);
-    expect(highest(p.dbPath)).toBe(22);
     expect(String((await initialize(p)).error)).toContain('MIGRATION_NOT_BACKED_UP');
     expect(digest(p.dbPath)).toBe(before);
   });

@@ -62,7 +62,7 @@
  */
 import { expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
@@ -110,6 +110,14 @@ const uuid = (id: string) => `3456abcd-33aa-44aa-55aa-66667777888${id}`;
  * passes one, as the host and the CLI do); older members ignore the field.
  */
 const bindSource = (path: string): SourceLocation => sourceLocation(path)!;
+/**
+ * Removes a directory link (a Windows junction, a POSIX symlink) or an empty folder. Item D Linux follow-up: on POSIX a
+ * directory symlink is removed with unlink; rmdir fails on it with ENOTDIR (session 2's public-clone Linux gate).
+ */
+function removeLinkOrDir(path: string): void {
+  if (process.platform !== 'win32' && lstatSync(path).isSymbolicLink()) unlinkSync(path);
+  else rmdirSync(path);
+}
 const insert = (id: string, value: string) => `INSERT INTO state_entries(entry_id, type, title, content, actor_type) VALUES('${id}', 'observation', 'audit', '${value}', 'agent');`;
 
 /** The round-4 witnesses' project: the saved schema-22 database in WAL mode, its own UUID and one entry. */
@@ -405,7 +413,7 @@ test('R4-04 regression: no pre-migration backup is written through a junction to
     expect(premigrationFiles(offRoot)).toEqual([]);
     expect(opened).toBe(false);
     expect(version(p.path)).toBe(22);
-  } finally { rmdirSync(link); }
+  } finally { removeLinkOrDir(link); }
 });
 
 test('R4-04 control: the same junction to a folder inside the project roots takes the backup and upgrades', async () => {
@@ -417,7 +425,7 @@ test('R4-04 control: the same junction to a folder inside the project roots take
     expect(opened).toBe(true);
     expect(premigrationFiles(inside)).toHaveLength(1);
     expect(version(p.path)).toBe(tip);
-  } finally { rmdirSync(link); }
+  } finally { removeLinkOrDir(link); }
 });
 
 // ─── Interruption (round 4's control, as an invariant) ──────
@@ -605,7 +613,7 @@ test('R5-02 regression: a folder redirected after the copy is refused, and nothi
     expect(readdirSync(outside)).toEqual([basename(outsideFile)]);
     expect(readdirSync(parked).some(n => n.endsWith('.tmp'))).toBe(true);
     expect(version(p.path)).toBe(22);
-  } finally { if (moved) rmdirSync(p.backups); }
+  } finally { if (moved) removeLinkOrDir(p.backups); }
 });
 
 test('R5-02 control: with the folder left where it was admitted, the upgrade completes and leaves no temp behind', async () => {
@@ -746,7 +754,7 @@ async function archiveAndAlias(label: string) {
   const p = project(label), q = project(`${label}-archive`, 'b');
   const inside = join(p.directory, 'bound-backups');
   mkdirSync(inside);
-  rmdirSync(p.backups);
+  removeLinkOrDir(p.backups);
   symlinkSync(inside, p.backups, 'junction');
   const fixture = readFileSync(q.path);
   const originals: string[] = [];
@@ -767,7 +775,7 @@ test('R6-03 regression: an alias redirected after the last backup check never le
   const original = FinalizingDatabase.prototype.prepare;
   const spy = spyOn(FinalizingDatabase.prototype, 'prepare').mockImplementation(function (this: FinalizingDatabase, text: string, ...rest: unknown[]) {
     if (this.filename === p.path && after && text === 'PRAGMA foreign_keys' && !redirected) {
-      rmdirSync(p.backups);
+      removeLinkOrDir(p.backups);
       symlinkSync(q.backups, p.backups, 'junction');
       redirected = true;
     }
@@ -779,7 +787,7 @@ test('R6-03 regression: an alias redirected after the last backup check never le
     expect(outcome.status).toBe('upgraded');
     for (const path of originals) { expect(existsSync(path)).toBe(true); expect(existsSync(sidecar(path))).toBe(true); }
     expect(premigrationFiles(inside)).toHaveLength(1);
-  } finally { spy.mockRestore(); rmdirSync(p.backups); }
+  } finally { spy.mockRestore(); removeLinkOrDir(p.backups); }
 }, 20_000);
 
 test('R6-03 control: the same call with the alias left in place upgrades and touches no other archive on both builds', async () => {
@@ -788,7 +796,7 @@ test('R6-03 control: the same call with the alias left in place upgrades and tou
     expect((await pm(p)).status).toBe('upgraded');
     for (const path of originals) expect(existsSync(path)).toBe(true);
     expect(premigrationFiles(inside)).toHaveLength(1);
-  } finally { rmdirSync(p.backups); }
+  } finally { removeLinkOrDir(p.backups); }
 }, 20_000);
 
 test('R6-S1 regression: an approval gone by the end of the upgrade is reported, and its record withdrawn', async () => {
@@ -837,7 +845,7 @@ async function aliasedBackups(label: string) {
   const p = project(label), q = project(`${label}-other`, 'b');
   const inside = join(p.directory, 'bound-backups');
   mkdirSync(inside);
-  rmdirSync(p.backups);
+  removeLinkOrDir(p.backups);
   symlinkSync(inside, p.backups, 'junction');
   const own = await upgraded(p), other = await upgraded(q);
   expect(list(p).offered).toContain(basename(own.path));
@@ -848,7 +856,7 @@ test('R7-01 regression: once the recorded backup folder\'s junction leads to ano
   const { p, q, own, other } = await aliasedBackups('r8-discovery');
   try {
     expect(cli(p, basename(own.path), '--verify').exit).toBe(0);
-    rmdirSync(p.backups);
+    removeLinkOrDir(p.backups);
     symlinkSync(q.backups, p.backups, 'junction'); // after the upgrade, nothing of SAMS running
     const before = digest(p.path);
     const listing = list(p);
@@ -860,19 +868,19 @@ test('R7-01 regression: once the recorded backup folder\'s junction leads to ano
     expect(digest(p.path)).toBe(before);
     expect(version(p.path)).toBe(tip);
     expect(entry(p.path)).toBe('value-a');
-  } finally { rmdirSync(p.backups); }
+  } finally { removeLinkOrDir(p.backups); }
 }, 30_000);
 
 test('R7-01 control: after the same re-point, naming the bound folder with --backup-dir verifies and restores this project\'s own backup on both builds', async () => {
   const { p, q, inside, own } = await aliasedBackups('r8-discovery-control');
   try {
-    rmdirSync(p.backups);
+    removeLinkOrDir(p.backups);
     symlinkSync(q.backups, p.backups, 'junction');
     expect(restoreCli(p, '--backup-dir', inside, '--verify', basename(own.path)).exit).toBe(0);
     expect(restoreCli(p, '--backup-dir', inside, '--backup', basename(own.path)).exit).toBe(0);
     expect(version(p.path)).toBe(22);
     expect(entry(p.path)).toBe('value-a');
-  } finally { rmdirSync(p.backups); }
+  } finally { removeLinkOrDir(p.backups); }
 }, 30_000);
 
 test('R7-01 regression (project binding): another project\'s approved pair put in this project\'s own folder is not offered, verified or installed', async () => {
@@ -923,16 +931,19 @@ test('R7-02 regression: a backup never rewrites another project\'s backup-folder
   try {
     const outcome = await pm(p, s => {
       if (s !== 'after_backup_verified') return;
-      rmdirSync(p.stateDir);
+      removeLinkOrDir(p.stateDir);
       symlinkSync(q.stateDir, p.stateDir, 'junction');
       redirected = true;
     }, { config, destination });
     expect(redirected).toBe(true);
-    expect(outcome.status).toBe('upgraded');
+    // Item D Linux follow-up: the path now leads to the other project's database, so the sequence stops before it
+    // approves or migrates anything (it reported "upgraded" for its held file before).
+    expect({ status: outcome.status, applied: 'applied' in outcome ? outcome.applied : null })
+      .toEqual({ status: 'moved', applied: [] });
     expect(digest(qLocator)).toBe(qBefore);
     expect(readdirSync(q.stateDir).filter(n => n.startsWith('backup-location.json.'))).toEqual([]);
     expect(cli(q, basename(qBackup.path), '--verify').exit).toBe(0);
-  } finally { rmdirSync(p.stateDir); }
+  } finally { removeLinkOrDir(p.stateDir); }
 }, 30_000);
 
 test('R7-02 control (round 8): with .state left where it was, the record is written in this project\'s own folder, the other project\'s untouched, on both builds', async () => {
@@ -946,7 +957,7 @@ test('R7-02 control (round 8): with .state left where it was, the record is writ
     expect(existsSync(join(physical, 'backup-location.json'))).toBe(true);
     expect(digest(qLocator)).toBe(qBefore);
     expect(cli(p, basename(own.path), '--verify').exit).toBe(0);
-  } finally { rmdirSync(p.stateDir); }
+  } finally { removeLinkOrDir(p.stateDir); }
 }, 30_000);
 
 // ─── Round 9: the round-8 review's witnesses ───────────────
@@ -1060,7 +1071,7 @@ async function periodicBackup(label: string, redirectTo: string | null) {
   const spy = spyOn(Database.prototype, 'exec').mockImplementation(function (this: Database, statement: string, ...rest: unknown[]) {
     const result = (original as (...args: unknown[]) => ReturnType<typeof original>).call(this, statement, ...rest);
     if (redirectTo && this.filename === p.path && statement.startsWith('PRAGMA busy_timeout') && !redirected) {
-      rmdirSync(p.stateDir); // between the Worker's open and the backup
+      removeLinkOrDir(p.stateDir); // between the Worker's open and the backup
       symlinkSync(redirectTo, p.stateDir, 'junction');
       redirected = true;
     }
@@ -1090,7 +1101,7 @@ test('R8-03 regression: the periodic Worker does not write another project\'s re
     expect(digest(qLocator)).toBe(qBefore);
     expect(readdirSync(q.stateDir).filter(n => n.startsWith('backup-location.json.'))).toEqual([]);
     expect(cli(q, basename(qBackup.path), '--verify').exit).toBe(0);
-  } finally { rmdirSync(p.stateDir); }
+  } finally { removeLinkOrDir(p.stateDir); }
 }, 30_000);
 
 test('R8-03 control: the same periodic backup with .state left in place records this project\'s folder, on both builds', async () => {
@@ -1103,7 +1114,7 @@ test('R8-03 control: the same periodic backup with .state left in place records 
     expect(readBackupLocation(p.directory)).toMatchObject({ folder: dirname(job.project!.path!), current: true });
     expect(existsSync(join(physical, 'backup-location.json'))).toBe(true);
     expect(digest(qLocator)).toBe(qBefore);
-  } finally { rmdirSync(p.stateDir); }
+  } finally { removeLinkOrDir(p.stateDir); }
 }, 30_000);
 // ─── Round 10: the round-9 review's witnesses ──────────────
 
@@ -1113,7 +1124,7 @@ function aliasedState(label: string, otherId = 'b') {
   const physical = join(p.directory, 'bound-state');
   renameSync(p.stateDir, physical);
   symlinkSync(physical, p.stateDir, 'junction');
-  const point = (to: string) => { rmdirSync(p.stateDir); symlinkSync(to, p.stateDir, 'junction'); };
+  const point = (to: string) => { removeLinkOrDir(p.stateDir); symlinkSync(to, p.stateDir, 'junction'); };
   return { p, q, physical, point };
 }
 
@@ -1143,7 +1154,7 @@ test('R9-01 regression: the v2 Worker does not identify, back up, migrate or rec
       marker: entry(q.path), records: recordsIn(q.stateDir), unchanged: digest(q.path) === qBytes };
     expect(other).toEqual({ stamp: 22, uuid: null, marker: 'value-b', records: [], unchanged: true });
     expect(started.opened).toBe(false);
-  } finally { spy.mockRestore(); point(physical); rmdirSync(p.stateDir); }
+  } finally { spy.mockRestore(); point(physical); removeLinkOrDir(p.stateDir); }
 }, 30_000);
 
 test('R9-01 control: the same start with .state left in place upgrades the project, gives it the UUID and records its folder', async () => {
@@ -1156,7 +1167,7 @@ test('R9-01 control: the same start with .state left in place upgrades the proje
     expect(version(join(physical, 'sams.db'))).toBe(tip);
     expect(row<{ value: string } | null>(join(physical, 'sams.db'), "SELECT value FROM project_meta WHERE key='project_uuid'")?.value).toBeTruthy();
     expect(recordsIn(physical)).toEqual(['backup-location.json']);
-  } finally { rmdirSync(p.stateDir); }
+  } finally { removeLinkOrDir(p.stateDir); }
 }, 30_000);
 
 test('R9-01 regression (main connections): SAMS does not open a database .state was re-pointed to after admission', async () => {
@@ -1169,7 +1180,7 @@ test('R9-01 regression (main connections): SAMS does not open a database .state 
     expect(moved).toBe(true);
     expect({ opened: started.opened, unchanged: digest(q.path) === qBytes, gitignore: existsSync(join(q.stateDir, '.gitignore')) })
       .toEqual({ opened: false, unchanged: true, gitignore: false });
-  } finally { point(physical); rmdirSync(p.stateDir); }
+  } finally { point(physical); removeLinkOrDir(p.stateDir); }
 }, 30_000);
 
 test('R9-01 regression (periodic Worker): the Worker copies and writes only the database its project opened', async () => {
@@ -1191,7 +1202,7 @@ test('R9-01 regression (periodic Worker): the Worker copies and writes only the 
     expect({ status: job.project?.status, copies, unchanged: digest(q.path) === qBytes, records: recordsIn(q.stateDir),
       record: digest(join(q.stateDir, 'backup-location.json')) === qRecord })
       .toEqual({ status: 'failed', copies: copiesBefore, unchanged: true, records: ['backup-location.json'], record: true });
-  } finally { point(physical); rmdirSync(p.stateDir); }
+  } finally { point(physical); removeLinkOrDir(p.stateDir); }
 }, 30_000);
 
 /** A restore of `name` for `p` that runs `during` (script text) when it prints `boundary` (its restore plan). */
@@ -1309,7 +1320,7 @@ test('R10-01 regression: no startup connection runs a write-capable pragma on a 
       marker: entry(q.path), unchanged: digest(q.path) === qBytes, gitignore: existsSync(join(q.stateDir, '.gitignore')) };
     expect({ opened: started.opened, refused: started.refusal.includes('with all its connections'), walAfterMove: started.walAfterMove, other })
       .toEqual({ opened: false, refused: true, walAfterMove: 0, other: { mode: 'delete', stamp: 22, marker: 'value-b', unchanged: true, gitignore: false } });
-  } finally { point(physical); rmdirSync(p.stateDir); }
+  } finally { point(physical); removeLinkOrDir(p.stateDir); }
 }, 30_000);
 
 test('R10-01 control: the same start with .state left in place opens all its connections; the other project is untouched on both builds', async () => {
@@ -1322,7 +1333,7 @@ test('R10-01 control: the same start with .state left in place opens all its con
     expect({ opened: started.opened, mode: row<{ journal_mode: string }>(q.path, 'PRAGMA journal_mode').journal_mode,
       unchanged: digest(q.path) === qBytes, own: existsSync(join(physical, '.gitignore')) })
       .toEqual({ opened: true, mode: 'delete', unchanged: true, own: true });
-  } finally { rmdirSync(p.stateDir); }
+  } finally { removeLinkOrDir(p.stateDir); }
 }, 30_000);
 
 /** An upgraded project whose `.state/backups` is a junction to its own `original-backups`, and a second project. */
@@ -1340,7 +1351,7 @@ test('R10-02 regression: a restore writes its undo copy in the backup folder it 
   const { p, q, physical, own, qFiles, qBytes } = await aliasedUndoFolder('r11-undo');
   try {
     const r = restoreDuring(p, basename(own.path), `
-      fs.rmdirSync(${JSON.stringify(p.backups)});
+      (process.platform !== 'win32' && fs.lstatSync(${JSON.stringify(p.backups)}).isSymbolicLink() ? fs.unlinkSync : fs.rmdirSync)(${JSON.stringify(p.backups)});
       fs.symlinkSync(${JSON.stringify(q.backups)}, ${JSON.stringify(p.backups)}, 'junction');
       original('backup folder re-pointed');`, 'Step 2:');
     expect(r.out).toContain('backup folder re-pointed');
@@ -1348,7 +1359,7 @@ test('R10-02 regression: a restore writes its undo copy in the backup folder it 
     expect({ exit: r.exit, installed: entry(p.path), stamp: version(p.path), addedInOther: readdirSync(q.backups).filter(name => !qFiles.includes(name)),
       other: digest(q.path) === qBytes, undo: undo.length, undoHolds: undo.length === 1 ? entry(join(physical, undo[0]!)) : null })
       .toEqual({ exit: 0, installed: 'value-a', stamp: 22, addedInOther: [], other: true, undo: 1, undoHolds: 'value-a' });
-  } finally { rmdirSync(p.backups); }
+  } finally { removeLinkOrDir(p.backups); }
 }, 60_000);
 
 test('R10-02 control: with the junction left in place, the restore writes its undo copy in the same folder on both builds', async () => {
@@ -1358,7 +1369,7 @@ test('R10-02 control: with the junction left in place, the restore writes its un
     expect({ exit: r.exit, installed: entry(p.path), undo: readdirSync(physical).filter(name => name.startsWith('sams-pre-restore-')).length,
       addedInOther: readdirSync(q.backups).filter(name => !qFiles.includes(name)) })
       .toEqual({ exit: 0, installed: 'value-a', undo: 1, addedInOther: [] });
-  } finally { rmdirSync(p.backups); }
+  } finally { removeLinkOrDir(p.backups); }
 }, 60_000);
 
 /** An upgraded project (backups in a configured folder) whose `.state` is a junction, and another with a leftover reservation. */
@@ -1375,14 +1386,14 @@ test('R10-03 regression: after .state is re-pointed, a restore stages nothing in
   const { p, q, physical, point, own, qStage, liveA, liveB } = await stagedNeighbour('r11-stage');
   try {
     const r = restoreDuring(p, basename(own.path), `
-      fs.rmdirSync(${JSON.stringify(p.stateDir)});
+      (process.platform !== 'win32' && fs.lstatSync(${JSON.stringify(p.stateDir)}).isSymbolicLink() ? fs.unlinkSync : fs.rmdirSync)(${JSON.stringify(p.stateDir)});
       fs.symlinkSync(${JSON.stringify(q.stateDir)}, ${JSON.stringify(p.stateDir)}, 'junction');
       original('state re-pointed');`);
     expect(r.out).toContain('state re-pointed');
     expect({ exit: r.exit, written: readdirSync(qStage).filter(name => name !== 'keep.txt'), a: digest(join(physical, 'sams.db')) === liveA,
       b: digest(q.path) === liveB, ownLeft: existsSync(join(physical, 'sams.db.restore')) })
       .toEqual({ exit: 1, written: [], a: true, b: true, ownLeft: false });
-  } finally { point(physical); rmdirSync(p.stateDir); }
+  } finally { point(physical); removeLinkOrDir(p.stateDir); }
 }, 60_000);
 
 test('R10-03 control: with .state left in place, the same restore installs its backup and leaves the other reservation alone on both builds', async () => {
@@ -1391,7 +1402,7 @@ test('R10-03 control: with .state left in place, the same restore installs its b
     const r = restoreCli(p, '--backup', basename(own.path));
     expect({ exit: r.exit, installed: entry(join(physical, 'sams.db')), stamp: version(join(physical, 'sams.db')), other: readdirSync(qStage) })
       .toEqual({ exit: 0, installed: 'value-a', stamp: 22, other: ['keep.txt'] });
-  } finally { rmdirSync(p.stateDir); }
+  } finally { removeLinkOrDir(p.stateDir); }
 }, 60_000);
 
 test('R10 SHOULD regression: an inactive journal is removed only after the reservation is confirmed just before', () => {
@@ -1427,7 +1438,7 @@ test('R11-01 regression: a default restore installs the backup it selected, from
   const { p, q, physical, qFiles, qBytes } = await aliasedSource('r12-source');
   try {
     const r = restoreDuring(p, legacyName, `
-      fs.rmdirSync(${JSON.stringify(p.backups)});
+      (process.platform !== 'win32' && fs.lstatSync(${JSON.stringify(p.backups)}).isSymbolicLink() ? fs.unlinkSync : fs.rmdirSync)(${JSON.stringify(p.backups)});
       fs.symlinkSync(${JSON.stringify(q.backups)}, ${JSON.stringify(p.backups)}, 'junction');
       original('archive re-pointed');`);
     expect(r.out).toContain('archive re-pointed');
@@ -1436,7 +1447,7 @@ test('R11-01 regression: a default restore installs the backup it selected, from
       addedInOther: readdirSync(q.backups).filter(name => !qFiles.includes(name)),
       undo: readdirSync(physical).filter(name => name.startsWith('sams-pre-restore-')).length })
       .toEqual({ exit: 0, marker: 'value-a', uuid: uuid('a'), stamp: 22, other: true, addedInOther: [], undo: 1 });
-  } finally { rmdirSync(p.backups); }
+  } finally { removeLinkOrDir(p.backups); }
 }, 60_000);
 
 test('R11-01 control: with the alias left in place, the same default restore installs the same image on both builds', async () => {
@@ -1446,7 +1457,7 @@ test('R11-01 control: with the alias left in place, the same default restore ins
     expect({ exit: r.exit, marker: entry(p.path), stamp: version(p.path),
       undo: readdirSync(physical).filter(name => name.startsWith('sams-pre-restore-')).length })
       .toEqual({ exit: 0, marker: 'value-a', stamp: 22, undo: 1 });
-  } finally { rmdirSync(p.backups); }
+  } finally { removeLinkOrDir(p.backups); }
 }, 60_000);
 
 test('R11 SHOULD regression: a restore prints the physical folder its undo copy went to', async () => {
@@ -1455,7 +1466,7 @@ test('R11 SHOULD regression: a restore prints the physical folder its undo copy 
     const r = restoreCli(p, '--backup', legacyName);
     expect(r.exit).toBe(0);
     expect(r.out.toLowerCase()).toContain(`in ${physical.toLowerCase()}`);
-  } finally { rmdirSync(p.backups); }
+  } finally { removeLinkOrDir(p.backups); }
 }, 60_000);
 
 /** A periodic backup job of `p` as the Worker runs it, bound and admitted as the host does. */
@@ -1681,10 +1692,13 @@ test('R12-04 regression: the CLI\'s upgrade writes no backup into the archive a 
     const outcome = await cliUpgrade(p, () => { point(q.stateDir); moved = true; });
     expect(moved).toBe(true);
     point(physical);
-    expect({ status: outcome.status, addedInOther: readdirSync(q.backups).filter(name => !qFiles.includes(name)),
+    // Item D Linux follow-up: the failed backup is now said to be the database's path leading elsewhere (`moved`,
+    // nothing migrated); it was `backup_failed` before. The archive and stamp properties are unchanged.
+    expect({ status: outcome.status, applied: 'applied' in outcome ? outcome.applied : null,
+      addedInOther: readdirSync(q.backups).filter(name => !qFiles.includes(name)),
       other: digest(q.path) === qBytes, stamp: version(join(physical, 'sams.db')) })
-      .toEqual({ status: 'backup_failed', addedInOther: [], other: true, stamp: 22 });
-  } finally { point(physical); rmdirSync(p.stateDir); }
+      .toEqual({ status: 'moved', applied: [], addedInOther: [], other: true, stamp: 22 });
+  } finally { point(physical); removeLinkOrDir(p.stateDir); }
 }, 30_000);
 
 test('R12-04 control: the same CLI upgrade with .state left in place backs up into the project\'s own archive on both builds', async () => {
@@ -1693,7 +1707,7 @@ test('R12-04 control: the same CLI upgrade with .state left in place backs up in
     const outcome = await cliUpgrade(p);
     expect({ status: outcome.status, backups: premigrationFiles(join(physical, 'backups')).length, stamp: version(join(physical, 'sams.db')) })
       .toEqual({ status: 'upgraded', backups: 1, stamp: tip });
-  } finally { rmdirSync(p.stateDir); }
+  } finally { removeLinkOrDir(p.stateDir); }
 }, 30_000);
 
 test('R12-S3 regression: a periodic backup whose folder moved after publication says so instead of a plain success', async () => {
@@ -1763,17 +1777,19 @@ test('R13-S1 regression: an upgrade whose .state alias is retired afterwards rep
   try {
     const outcome = await cliUpgradeWith(p, step => {
       if (step !== 'after_migrations' || retired) return;
-      rmdirSync(p.stateDir);
+      removeLinkOrDir(p.stateDir);
       retired = true;
     });
     expect(retired).toBe(true);
-    if (outcome.status !== 'upgraded') throw new Error(JSON.stringify(outcome));
+    // Item D Linux follow-up: with the alias gone the database's path leads nowhere, so the upgrade of the held file
+    // is reported as `moved`, with its backup at the same physical address (it was "upgraded" before).
+    if (outcome.status !== 'moved' || !outcome.backup || outcome.applied.length === 0) throw new Error(JSON.stringify(outcome));
     const record = lastRecord(join(physical, 'sams.db'));
     expect({ reported: existsSync(outcome.backup.path), recorded: existsSync(record.path), approval: existsSync(record.approval),
       same: samePath(record.path, outcome.backup.path),
       physical: samePath(dirname(outcome.backup.path), realpathSync.native(join(physical, 'backups'))) })
       .toEqual({ reported: true, recorded: true, approval: true, same: true, physical: true });
-  } finally { if (existsSync(p.stateDir)) rmdirSync(p.stateDir); }
+  } finally { if (existsSync(p.stateDir)) removeLinkOrDir(p.stateDir); }
 }, 30_000);
 
 test('R13-S1 control: with the alias kept, and in a project without links, the reported backup is where it always was on both builds', async () => {
@@ -1783,7 +1799,7 @@ test('R13-S1 control: with the alias kept, and in a project without links, the r
     if (outcome.status !== 'upgraded') throw new Error(JSON.stringify(outcome));
     expect({ reported: existsSync(outcome.backup.path), recorded: samePath(lastRecord(p.path).path, outcome.backup.path) })
       .toEqual({ reported: true, recorded: true });
-  } finally { if (existsSync(p.stateDir)) rmdirSync(p.stateDir); }
+  } finally { if (existsSync(p.stateDir)) removeLinkOrDir(p.stateDir); }
   const plain = project('r14-plain');
   const backup = await upgraded(plain);
   expect(samePath(backup.path, join(plain.backups, basename(backup.path)))).toBe(true);
@@ -1815,7 +1831,7 @@ test('R13-S2 regression: a periodic backup seen at its folder\'s real path after
   try {
     const job = await periodicJob(p, 52, 10, step => {
       if (step !== 'after_metadata' || retired) return;
-      rmdirSync(p.backups);
+      removeLinkOrDir(p.backups);
       retired = true;
     });
     expect(retired).toBe(true);
@@ -1823,7 +1839,7 @@ test('R13-S2 regression: a periodic backup seen at its folder\'s real path after
     expect({ status: job.project?.status, said: said.startsWith('the reported path no longer leads to the backup; it is at '),
       there: said.includes('original-backups') })
       .toEqual({ status: 'created', said: true, there: true });
-  } finally { if (existsSync(p.backups)) rmdirSync(p.backups); }
+  } finally { if (existsSync(p.backups)) removeLinkOrDir(p.backups); }
 }, 30_000);
 
 test('R13-S2 regression: the help text keeps a named pre-migration backup approval-bound, and an explicit --verify says "verifying"', async () => {
@@ -1840,3 +1856,34 @@ test('R13-S2 control: an explicit restore of the same image still says "restorin
   const r = restoreCli(p, '--backup-dir', p.backups, '--backup', legacyName);
   expect({ exit: r.exit, restoring: r.out.includes('restoring it as named') }).toEqual({ exit: 0, restoring: true });
 }, 60_000);
+
+// Item D Linux follow-up (session 2's public-clone Linux gate, at 000d7c4a): a database whose path stops leading to it
+// during the backup-and-upgrade sequence is reported as moved, never as upgraded, and no change of the sequence reaches
+// the file now at the path. The POSIX rename cases are in tests/lifecycle/migration-gate.test.ts; this one runs on
+// Windows too, through a re-pointed .state junction (a symlink on POSIX).
+
+test('Linux follow-up regression: a .state re-pointed after the migrations is reported as moved, not upgraded; the other project is untouched', async () => {
+  const { p, q, physical, point } = aliasedState('dl-moved');
+  const qBefore = digest(q.path);
+  const qFiles = readdirSync(q.stateDir).sort();
+  let repointed = false;
+  try {
+    const outcome = await pm(p, s => { if (s === 'after_migrations' && !repointed) { point(q.stateDir); repointed = true; } });
+    const held = join(physical, 'sams.db');
+    expect({ status: outcome.status, applied: 'applied' in outcome && outcome.applied.length > 0,
+      backup: 'backup' in outcome && outcome.backup !== null,
+      said: 'reason' in outcome && outcome.reason.includes('was moved or replaced during its upgrade') })
+      .toEqual({ status: 'moved', applied: true, backup: true, said: true });
+    // The held file was upgraded where it is; the other project's folder and database are as they were.
+    expect({ qFiles: readdirSync(q.stateDir).sort(), q: digest(q.path), held: version(held), value: entry(held), qVersion: version(q.path) })
+      .toEqual({ qFiles, q: qBefore, held: tip, value: 'value-a', qVersion: 22 });
+  } finally { point(physical); removeLinkOrDir(p.stateDir); }
+}, 30_000);
+
+test('Linux follow-up control: the same upgrade with .state left in place is reported upgraded on both builds', async () => {
+  const { p, physical } = aliasedState('dl-moved-control');
+  try {
+    const outcome = await pm(p);
+    expect({ status: outcome.status, held: version(join(physical, 'sams.db')) }).toEqual({ status: 'upgraded', held: tip });
+  } finally { removeLinkOrDir(p.stateDir); }
+}, 30_000);

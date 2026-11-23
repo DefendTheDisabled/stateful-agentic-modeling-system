@@ -369,6 +369,16 @@ try {
       case 'backup_failed':
         fail(`pre-migration backup failed; nothing was migrated: ${outcome.reason}`);
         break;
+      case 'moved':
+        // Item D Linux follow-up: the database was moved or replaced at its path during the sequence.
+        if (outcome.backup) console.log(`pre-migration backup: ${outcome.backup.path}`);
+        console.error('result: fail');
+        console.error(`  committed this invocation, to the file it had opened: [${outcome.applied.join(', ')}]`);
+        console.error(`  version of that file: ${outcome.version}`);
+        console.error(`  error: ${outcome.reason}`);
+        closeDb();
+        process.exit(1);
+        break;
       case 'migration_failed':
         if (outcome.backup) console.log(`pre-migration backup: ${outcome.backup.path}`);
         else console.error(`WARNING: no pre-migration backup is offered for this upgrade: ${outcome.backupProblem}`);

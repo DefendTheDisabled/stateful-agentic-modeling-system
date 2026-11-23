@@ -32,7 +32,7 @@ import { sessionDatabase } from './session-db.js';
 import { createSessionIndexer, indexStatus } from './session-index.js';
 import type { SessionIndexRunner } from '../../session/session-index-contract.js';
 import { backupAndUpgrade, premigrationBackupConfig, premigrationBackupDir, premigrationRefusal,
-  upgradeFailedRefusal, upgradeRefusedRefusal, upgradeSettled } from '../../lifecycle/premigration-backup.js';
+  upgradeFailedRefusal, upgradeMovedRefusal, upgradeRefusedRefusal, upgradeSettled } from '../../lifecycle/premigration-backup.js';
 import { isSqliteBusy } from '../../core/short-busy.js';
 import { MIGRATION_GATE_REFUSALS, readStoredPlan, type MigrationPlan } from '../../core/migration-gate.js';
 import { BoundDir, BoundFsError } from '../../core/bound-fs.js';
@@ -220,7 +220,9 @@ export async function setup(context: Context, options: SetupOptions = {}) {
           return activation.cleanup;
         }
         let refusal: SAMSError;
-        if (outcome.kind === 'migration_failed') {
+        if (outcome.kind === 'moved') {
+          refusal = upgradeMovedRefusal(projectDb, outcome.step, outcome.reason);
+        } else if (outcome.kind === 'migration_failed') {
           refusal = upgradeFailedRefusal(projectDb, outcome.step ?? migration, outcome.backupPath ?? null, outcome.reason);
         } else if (outcome.kind === 'refused') {
           refusal = upgradeRefusedRefusal(projectDb, migration, outcome.reason);

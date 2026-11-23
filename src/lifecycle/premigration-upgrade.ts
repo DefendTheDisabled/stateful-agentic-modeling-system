@@ -37,6 +37,15 @@
  * Round 13 (review R12-04): with no destination from the caller (the CLI), a backup folder inside the database's own
  * folder is found through that folder's binding (backup.ts backupDestinationWithin), not by resolving its path again.
  *
+ * Item D Linux follow-up (session 2's public-clone Linux gate): on POSIX a database file renamed while this connection
+ * holds it keeps the connection, but SQLite opened its WAL by the database's path, so this sequence's changes went into
+ * a WAL left beside whatever was put at the path, and SQLite skips its own checkpoint at close once the file has moved.
+ * The held file was then reported upgraded while it stayed at its old schema, and the next opener of the file at the
+ * path would read the changes as its own. Now the path must still lead to the held file before the approval, before the
+ * first migration and after the last (sourceMoved); every change is checkpointed into the held file before the
+ * connection closes (checkpointHeld); and a database moved or replaced at its path is reported as `moved`, with what
+ * was done, never as `upgraded`.
+ *
  * A recovery point is therefore a file this sequence published, whose approved digest is of the bytes it validated,
  * and which it found unchanged, with its approval in place, both before the first migration and after the last; the
  * restore script then installs it only if the bytes it stages have the approved digest (scripts/restore-backup.ts).
@@ -48,7 +57,8 @@
  * approval beside each (INSTALL). The periodic backups' own rotation (backup.ts enforceRotation) is separate.
  *
  * What this makes true by construction: the backup is of the file that is then migrated (the same open connection, so
- * the same file whatever is put at its path meanwhile), at the stamps that are then migrated (nothing else can write
+ * the same file whatever is put at its path meanwhile; SQLite's WAL, opened by path, is the exception the checks and
+ * the checkpoint above cover), at the stamps that are then migrated (nothing else can write
  * it between the copy and the migration), and is the exact image the migration starts from (no other writer: the
  * earlier same-file point-in-time cutoff no longer applies; a database that had no project UUID is imaged with the one
  * step 4 gave it). Nothing has to be carried to another thread or checked
@@ -149,7 +159,17 @@ export type UpgradeOutcome =
    * null when it, too, was found changed afterwards and withdrawn (`backupProblem` says how).
    */
   | { status: 'migration_failed'; step: MigrationStep; backup: VerifiedBackup | null; backupProblem?: string;
-    reason: string; applied: number[]; version: number; assignedProjectUuid?: string };
+    reason: string; applied: number[]; version: number; assignedProjectUuid?: string }
+  /**
+   * The database was moved or replaced at its path after the lock (item D Linux follow-up): the file this sequence
+   * holds is no longer the one at the path. Nothing more is written once that is seen; what was done is reported. With
+   * `applied` empty nothing was migrated, and the backup, if one was made, is not approved (`backup` null). Otherwise
+   * the migrations reached the held file, wherever it now is, and `backup` is its approved rollback (null if that, too,
+   * changed). The file now at the path is never upgraded or written, and no change of this sequence is left at its
+   * path for it to read (every write is checkpointed into the held file before the connection closes).
+   */
+  | { status: 'moved'; step: MigrationStep; reason: string; applied: number[]; version: number;
+    backup: VerifiedBackup | null; assignedProjectUuid?: string };
 
 function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -169,6 +189,24 @@ function lockExclusively(db: Database, waitMs: number): void {
       Bun.sleepSync(delay);
     }
   }
+}
+
+/**
+ * Item D Linux follow-up: move every change this connection made into the file it holds, and empty its WAL. In WAL mode
+ * SQLite opened the `-wal` file by the database's path when the lock was taken; on POSIX a database file renamed while
+ * open keeps its descriptor, but the WAL stays at the old path, so a file put there would read this sequence's frames as
+ * its own when next opened. SQLite skips its own checkpoint at close once the database has moved (unix
+ * SQLITE_FCNTL_HAS_MOVED), which would leave them there. A checkpoint writes through the held descriptor, whatever is
+ * at the path now. Without WAL mode it does nothing.
+ */
+function checkpointHeld(db: Database): string | null {
+  try {
+    const q = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)');
+    try {
+      const row = q.get() as { busy?: number } | null;
+      return row?.busy ? 'the checkpoint was busy' : null;
+    } finally { q.finalize(); }
+  } catch (err) { return message(err); }
 }
 
 function loadVec(db: Database): boolean {
@@ -296,6 +334,8 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
   const notAdmitted = (problem: string) => ({ status: 'refused' as const, stage: 'source' as const, code: 'SOURCE_MOVED',
     reason: `the database opened is not the one SAMS admitted for this upgrade: ${problem}; nothing was written to it` });
   let held: HeldBackup | null = null;
+  // Set before this sequence's first write; the connection then checkpoints into the held file before it closes.
+  let wrote = false;
   try {
     // Round 10 (review R9-01): before anything else on this connection, it must be on the admitted file.
     const different = sourceProblem(source, opened);
@@ -311,8 +351,8 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
         : `${request.dbPath} could not be locked for its upgrade (${message(err)})` };
     }
     // And again under the lock, before the first change: the admitted file, still where it was admitted.
-    const moved = sourceMoved(source);
-    if (moved) return notAdmitted(moved);
+    const movedAtLock = sourceMoved(source);
+    if (movedAtLock) return notAdmitted(movedAtLock);
 
     // From here no other connection reads or writes the file. Classified on this connection, before any write.
     let plan;
@@ -336,6 +376,7 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
       projectUuid = projectIdentityOf(db);
       if (projectUuid === null) {
         const fresh = request.newProjectUuid ?? randomUUID();
+        wrote = true;
         const q = db.prepare(`INSERT INTO project_meta (key, value, modified_at) VALUES ('project_uuid', ?, datetime('now'))
           ON CONFLICT(key) DO UPDATE SET value = excluded.value, modified_at = excluded.modified_at`);
         try { q.run(fresh); } finally { q.finalize(); }
@@ -350,6 +391,20 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
         + `it (${message(err)}), so its backup could not be tied to it; nothing was migrated` };
     }
     const assigned = assignedProjectUuid ? { assignedProjectUuid } : {};
+    // Item D Linux follow-up: the file this connection holds must still be the one at the database's path at each
+    // stage that writes (sourceMoved: the path's folder and file identity, as admitted). On POSIX a database renamed
+    // while open keeps this connection, and another file can then be put at its path; on Windows a re-pointed .state
+    // does the same. Once that is seen nothing more is written, and what was done is reported, not "upgraded".
+    const moved = (problem: string, when: string, applied: number[], version: number, kept: VerifiedBackup | null,
+      made: string | null): UpgradeOutcome => ({
+      status: 'moved', step, applied, version, backup: kept, ...assigned,
+      reason: `${request.dbPath} was moved or replaced ${when} (${problem}): the file SAMS `
+        + (applied.length > 0 ? `backed up and upgraded to version ${version}` : made ? 'backed up' : 'locked')
+        + ' is no longer at that path, '
+        + 'and SAMS did not upgrade or write the file now there'
+        + (applied.length === 0 && made ? `; the backup made of it, ${made}, is not offered for restore` : '')
+        + (kept ? `; its approved pre-migration backup is ${kept.path}` : ''),
+    });
 
     const vecLoaded = request.vecAvailable ? loadVec(db) : false;
     let backup!: VerifiedBackup;
@@ -388,6 +443,10 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
       // checked ones. A file that fails here was never approved or recorded, so nothing offers it for a restore; it
       // is left where it is (it may no longer be this sequence's bytes to remove).
       held.confirm('before the upgrade began');
+      // Item D Linux follow-up: approved and written only while the locked file is still the one at its path.
+      const awayBefore = sourceMoved(source);
+      if (awayBefore) return moved(awayBefore, 'during its backup', [], step.fromVersion, null, backup.path);
+      wrote = true;
       const approvedAt = new Date().toISOString();
       approved = {
         identity: writePremigrationApproval(named, {
@@ -417,8 +476,23 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
       recordProjectBackupLocation(source, request.projectRoot, dirname(named), made.destination, projectUuid);
       // Round 13 (review R12-03): the handoff from approval to migration ends with the name checked once more.
       held.named('before the upgrade began');
+      // Item D Linux follow-up: and the database is still at its path before the first migration; if not, nothing is
+      // migrated, and the approval and record just written are taken back.
+      const awayApproved = sourceMoved(source);
+      if (awayApproved) {
+        const left = withdraw(db, backup, approved);
+        return moved(awayApproved + (left ? `; ${left}` : ''), 'before its upgrade began', [], step.fromVersion, null,
+          backup.path);
+      }
     } catch (err) {
       const left = approved ? withdraw(db, backup, approved) : null;
+      // Item D Linux follow-up: a failure because the database is no longer at its path (on POSIX SQLite itself refuses
+      // to open a rollback journal for a moved file) is said as such.
+      const away = sourceMoved(source);
+      if (away) {
+        return moved(`${away}; ${message(err)}${left ? `; ${left}` : ''}`, 'during its backup', [], step.fromVersion, null,
+          backup?.path ?? null);
+      }
       return { status: 'backup_failed', step, reason: message(err) + (left ? `; ${left}` : ''), ...assigned };
     }
 
@@ -437,6 +511,10 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
       version = result?.current_version ?? step.fromVersion;
     }
     hooks.onStep?.('after_migrations');
+    // Item D Linux follow-up: the migrations' changes go into the held file at once, not left in a WAL at the path,
+    // and then the path must still lead to that file for the upgrade to be reported as this database's.
+    const unflushed = checkpointHeld(db);
+    const awayUpgraded = sourceMoved(source);
     // Rounds 6 and 7 (reviews R5-01, S1): the backup is a valid rollback only if, now, after the last migration
     // committed (or failed), it still has its checked bytes and its approval is still the one this sequence wrote and
     // still makes it eligible. If not, its approval and record are withdrawn and it is not reported.
@@ -453,6 +531,16 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
       changed = `${changed}; it is not offered for restore${left ? ` (${left})` : ''}`;
       samsDebug.warn('backup', 'Pre-migration backup changed during the upgrade; approval withdrawn', {
         dbPath: request.dbPath, backup: backup.path, reason: changed });
+    }
+    if (awayUpgraded) {
+      samsDebug.warn('backup', 'Database moved or replaced during its upgrade', {
+        dbPath: request.dbPath, problem: awayUpgraded, applied, version, unflushed });
+      const also = [failure !== null ? `the upgrade also failed: ${message(failure)}` : '',
+        changed !== null ? `its backup was changed too: ${changed}` : '',
+        unflushed ? `its changes could not all be moved out of ${request.dbPath}-wal (${unflushed}); remove that file `
+          + 'before the file now at the path is opened' : ''].filter(Boolean).join('; ');
+      return moved(awayUpgraded + (also ? `; ${also}` : ''), 'during its upgrade', applied, version,
+        changed === null ? backup : null, null);
     }
     if (failure !== null) {
       return { status: 'migration_failed', step, backup: changed === null ? backup : null,
@@ -478,6 +566,11 @@ export async function upgradeWithBackup(request: UpgradeRequest, hooks: UpgradeH
     return { status: 'refused', stage: 'open', reason: message(err) };
   } finally {
     if (held) { try { held.held.close(); } catch { /* the outcome stands */ } }
+    // Item D Linux follow-up: every change this sequence made is in the held file before it closes (checkpointHeld).
+    if (wrote) {
+      const left = checkpointHeld(db);
+      if (left) samsDebug.warn('backup', 'Changes not checkpointed before the upgrade connection closed', { dbPath: request.dbPath, error: left });
+    }
     try { db.close(); } catch { /* the outcome stands */ }
   }
 }

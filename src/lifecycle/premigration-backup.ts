@@ -84,7 +84,13 @@ export type PremigrationBackupOutcome =
   /** Under the sequence's lock there was nothing to upgrade (another start upgraded it, or it is new). */
   | { ok: true; upgraded: false }
   | { ok: false; kind: 'refused' | 'backup_failed' | 'migration_failed' | 'not_started'; reason: string; code?: string;
-    backupPath?: string; step?: PremigrationStep };
+    backupPath?: string; step?: PremigrationStep }
+  /**
+   * The database was moved or replaced at its path during the sequence (item D Linux follow-up): `applied` says what
+   * reached the file the sequence held, wherever it now is; the file now at the path was not written.
+   */
+  | { ok: false; kind: 'moved'; code: 'SOURCE_MOVED'; reason: string; step: PremigrationStep; applied: number[];
+    version: number; backupPath?: string };
 
 /**
  * Shared by every SAMS module copy in this process (a duplicate packet graph included), as the v2 outage router is:
@@ -194,6 +200,9 @@ function fromUpgrade(outcome: UpgradeOutcome): PremigrationBackupOutcome {
       return { ok: false, kind: 'migration_failed', step: outcome.step,
         reason: outcome.reason + (outcome.backupProblem ? `; its backup was changed too: ${outcome.backupProblem}` : ''),
         ...(outcome.backup ? { backupPath: outcome.backup.path } : {}) };
+    case 'moved':
+      return { ok: false, kind: 'moved', code: 'SOURCE_MOVED', reason: outcome.reason, step: outcome.step,
+        applied: outcome.applied, version: outcome.version, ...(outcome.backup ? { backupPath: outcome.backup.path } : {}) };
   }
 }
 
@@ -264,6 +273,16 @@ export function upgradeFailedRefusal(dbPath: string, step: PremigrationStep, bac
     + 'migrations that finished stay; the next start backs the database up again and continues. '
     + (backupPath ? `To go back to the state before this upgrade, restore ${backupPath} with scripts/restore-backup.ts.`
       : 'That backup is not offered for restore; an earlier approved backup, if any, is listed by scripts/restore-backup.ts --list.'));
+}
+
+/**
+ * The refusal for a database moved or replaced at its path during the sequence (item D Linux follow-up). SAMS stays off
+ * in the project: the file now at the path is not the one it backed up and, if `applied` is not empty, upgraded.
+ */
+export function upgradeMovedRefusal(dbPath: string, step: PremigrationStep, reason: string): SAMSError {
+  return new SAMSError('SOURCE_MOVED', `SAMS stopped its upgrade of ${dbPath} (schema ${step.fromVersion} to `
+    + `${step.toVersion}): ${reason}. SAMS stays off in this project. Put the project's own database back in .state `
+    + '(with its -wal and -shm files, if any), then restart OpenCode.');
 }
 
 /** The refusal for a database the sequence would not open, lock or upgrade; the database is unchanged. */
