@@ -2,27 +2,27 @@
   "about": "Commits of this repository that its tests, test guide and Git configuration read from Git, with every file that names them and each form it uses. A history rewrite gives these commits new IDs; the maintainers' re-pin moves every listed form. Commit IDs not listed here (comments, fixture names, recorded provenance fields) are historical labels and stay as they are. tests/static/history-pins.test.ts checks this file.",
   "pins": [
     {
-      "commit": "ca56ea01b2ec6dbd8c6139db8ebeb071a9b4c840",
+      "commit": "193b90d44602e96f73e94c9891526307060924d0",
       "use": "CP-106 rollback base: tests read its source with git show",
       "sites": {
-        "tests/fixtures/cp106-ca56-source.ts": ["ca56ea01b2ec6dbd8c6139db8ebeb071a9b4c840"]
+        "tests/fixtures/cp106-ca56-source.ts": ["193b90d44602e96f73e94c9891526307060924d0"]
       }
     },
     {
-      "commit": "47085defa304d9b8f5637343e95e0b2be3f41728",
+      "commit": "5e4f4629e8f22a4efeab33f49d4b80a7bb1f8cf3",
       "use": "the earlier SAMS build whose clean checkout SAMS_TEST_SAMS_CONTROL names; tests require that checkout's HEAD",
       "sites": {
-        "tests/host/v2/operator-resources.test.ts": ["47085defa304d9b8f5637343e95e0b2be3f41728", "47085def"],
-        "tests/host/v2/p2-instructions.test.ts": ["47085defa304d9b8f5637343e95e0b2be3f41728"],
-        "tests/host/v2/packet-b.test.ts": ["47085defa304d9b8f5637343e95e0b2be3f41728", "47085def"],
-        "tests/README.md": ["47085def"]
+        "tests/host/v2/operator-resources.test.ts": ["5e4f4629e8f22a4efeab33f49d4b80a7bb1f8cf3", "5e4f4629"],
+        "tests/host/v2/p2-instructions.test.ts": ["5e4f4629e8f22a4efeab33f49d4b80a7bb1f8cf3"],
+        "tests/host/v2/packet-b.test.ts": ["5e4f4629e8f22a4efeab33f49d4b80a7bb1f8cf3", "5e4f4629"],
+        "tests/README.md": ["5e4f4629"]
       }
     },
     {
-      "commit": "5a9e4b4ac7566c80d7bf9a1c800424afb41f0c7b",
+      "commit": "fc10dc871343b81d03a7c5d43149c1a7f0633c7a",
       "use": "line-ending renormalization commit in git blame's ignore list",
       "sites": {
-        ".git-blame-ignore-revs": ["5a9e4b4ac7566c80d7bf9a1c800424afb41f0c7b"]
+        ".git-blame-ignore-revs": ["fc10dc871343b81d03a7c5d43149c1a7f0633c7a"]
       }
     }
   ]

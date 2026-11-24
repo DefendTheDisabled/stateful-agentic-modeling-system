@@ -7,14 +7,14 @@ import { createTestDb, seedProjectMeta } from '../../fixtures/test-helpers.js';
 import { samsControl, skipWithout } from '../../fixtures/external-material.js';
 import { gpuIncidentDiagnosisPath, gpuStatusSetupAction, vectorAuditCommands, vectorStatus } from '../../../src/read/embedding-status.js';
 
-// The oracle is the clean 47085def field build (SAMS_TEST_SAMS_CONTROL). Without
+// The oracle is the clean 5e4f4629 field build (SAMS_TEST_SAMS_CONTROL). Without
 // it the comparison with that build is skipped (and reported); the rest runs.
 const CONTROL = samsControl();
-const skip = skipWithout(CONTROL, import.meta.path, 'comparison with the 47085def field build');
+const skip = skipWithout(CONTROL, import.meta.path, 'comparison with the 5e4f4629 field build');
 const field = CONTROL.root?.replaceAll('\\', '/') ?? '';
-if (!skip && (Bun.spawnSync(['git', '-C', field, 'rev-parse', 'HEAD']).stdout.toString().trim() !== '47085defa304d9b8f5637343e95e0b2be3f41728'
+if (!skip && (Bun.spawnSync(['git', '-C', field, 'rev-parse', 'HEAD']).stdout.toString().trim() !== '5e4f4629e8f22a4efeab33f49d4b80a7bb1f8cf3'
   || Bun.spawnSync(['git', '-C', field, 'diff', '--quiet', 'HEAD', '--']).exitCode !== 0))
-  throw new Error('S2 preservation requires the independent clean 47085def field control');
+  throw new Error('S2 preservation requires the independent clean 5e4f4629 field control');
 const control = skip ? null : await import(pathToFileURL(join(field, 'src/read/embedding-status.ts')).href);
 
 test('packet-f2 S2: present resources retain output; absent resources emit no audit command or guide path', () => {

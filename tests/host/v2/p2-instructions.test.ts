@@ -21,7 +21,7 @@ const noOracle = skipWithout(CONTROL, import.meta.path, 'comparisons with the N+
 const buildN = CONTROL.root?.replaceAll('\\', '/') ?? '';
 if (!noOracle) {
   const pin = Bun.spawnSync(['git', '-C', buildN, 'rev-parse', 'HEAD'], { stdout: 'pipe', stderr: 'pipe' });
-  if (pin.exitCode !== 0 || pin.stdout.toString().trim() !== '47085defa304d9b8f5637343e95e0b2be3f41728'
+  if (pin.exitCode !== 0 || pin.stdout.toString().trim() !== '5e4f4629e8f22a4efeab33f49d4b80a7bb1f8cf3'
     || Bun.spawnSync(['git', '-C', buildN, 'diff', '--quiet', 'HEAD', '--'], { stdout: 'pipe', stderr: 'pipe' }).exitCode !== 0)
     throw new Error('N2 instruction oracle requires the exact clean N+2.1 control');
 }

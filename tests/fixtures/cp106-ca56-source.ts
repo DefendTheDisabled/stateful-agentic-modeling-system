@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { createIsolatedTestDir } from './isolation-paths.js';
 
-export const CP106_ROLLBACK_BASE = 'ca56ea01b2ec6dbd8c6139db8ebeb071a9b4c840';
+export const CP106_ROLLBACK_BASE = '193b90d44602e96f73e94c9891526307060924d0';
 const repository = join(import.meta.dir, '..', '..');
 const GIT_SHOW_TIMEOUT_MS = 5000;
 
