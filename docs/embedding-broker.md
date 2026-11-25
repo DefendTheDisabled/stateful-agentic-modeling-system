@@ -207,12 +207,13 @@ thread/session choices are unchanged; batch composition is not assumed scalar-eq
 
 ### Where operational records live
 
-Linux adds `linux/<boot-uuid>/<pid-namespace-device>-<pid-namespace-inode>` to the base
-runtime directory: `SAMS_BROKER_RUNTIME_DIR` when it is set, otherwise `acf/sams/broker` under
-`XDG_STATE_HOME`, or under `~/.local/state` without it.
-This **effective runtime directory** is separate from project-local `sams.db` and the model
-cache. Aliases through a symlinked ancestor canonicalize to the same realm; a symlink at
-the base directory itself refuses. A new boot or PID namespace gets a
+The base runtime directory is `SAMS_BROKER_RUNTIME_DIR` when it is set, otherwise
+`acf/sams/broker` under `XDG_STATE_HOME`, or under `~/.local/state` without it. nomic's broker
+qualifies that base itself; each Qwen model's broker qualifies its own `spaces/<key>` folder
+inside it. Linux adds `linux/<boot-uuid>/<pid-namespace-device>-<pid-namespace-inode>` to the
+qualified folder. This **effective runtime directory** is separate from project-local `sams.db`
+and the model cache. Aliases through a symlinked ancestor canonicalize to the same realm; a
+symlink at the qualified folder itself refuses. A new boot or PID namespace gets a
 new realm without opening/signalling old PID coordinates; prior small directories remain.
 
 Operational directories are owned by the current UID and private `0700`; files are `0600`.

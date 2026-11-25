@@ -737,7 +737,7 @@ export function linuxStartupDetail(cause: BrokerStartupDetail['cause'], retryabl
   const actions: Record<BrokerStartupDetail['cause'], string> = {
     linux_kernel_capability_unavailable: 'Use a qualified Linux x64/glibc runtime with working SAMS native bindings/assets, pidfd and seccomp support and readable process identity; permit those capabilities and retry. Repair an incomplete installation and reopen if a native asset is missing.',
     linux_worker_sandbox_unavailable: 'Use a launcher hard core limit of at least 1 and a readable file/pipe core policy, and permit the worker guards. Restart after changing that setup or global core policy.',
-    linux_runtime_directory_unavailable: 'Set XDG_STATE_HOME to a private owner-only directory on qualified local Linux storage, then retry. Do not delete or chmod another owner\'s directory.',
+    linux_runtime_directory_unavailable: 'Set SAMS_BROKER_RUNTIME_DIR in the service environment to a private owner-only (0700) directory on qualified local Linux storage, then restart the service. Do not delete or chmod another owner\'s directory.',
     linux_interpreter_unavailable: 'Select a qualified Bun script-capable interpreter and retry; a timed-out proof may be retried without resetting broker records.',
   };
   return { cause, retryable, source: 'this_provider', setup_action: actions[cause] };
