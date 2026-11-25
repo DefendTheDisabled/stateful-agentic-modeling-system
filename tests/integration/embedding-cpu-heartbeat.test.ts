@@ -47,6 +47,7 @@ import {
   buildCurrentIsolatedChildEnvironment,
   getCurrentIsolationLayout,
 } from '../isolation/harness.js';
+import { defaultModelsUnder } from '../fixtures/acf-default-folders.js';
 import { MODEL_ID, RESULT_PREFIX, type ChildResult } from '../fixtures/embedding-native-child.js';
 
 const PACKAGE_ROOT = join(import.meta.dir, '..', '..');
@@ -69,7 +70,7 @@ const HARDWARE_PROBE_ENABLED = OPTED_IN && SOURCE_MODEL_CACHE !== null;
 function stageModelCache(): void {
   if (!SOURCE_MODEL_CACHE) return;
   const layout = getCurrentIsolationLayout();
-  const target = join(layout.xdgCacheHome, 'sams', 'models', ...MODEL_ID.split('/'));
+  const target = join(defaultModelsUnder(layout.xdgCacheHome), ...MODEL_ID.split('/'));
   const source = join(SOURCE_MODEL_CACHE, ...MODEL_ID.split('/'));
   for (const relative of REQUIRED_MODEL_FILES) {
     const from = join(source, relative);

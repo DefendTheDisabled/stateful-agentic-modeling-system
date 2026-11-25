@@ -22,7 +22,7 @@ const { qualifyBrokerInterpreter } = await import('../../src/embedding/broker/la
 const { createSupervisorSpawn } = await import('../../src/embedding/broker/election.js');
 const { parseSupervisorArguments } = await import('../../src/embedding/broker/supervisor.js');
 const { cp122TestSpawnConfig } = await import('../../src/embedding/broker/client.js') as any;
-const root = process.cwd(), project = join(root, 'project'), configDir = join(root, 'config', 'opencode'), runtime = join(root, 'state', 'sams', 'broker');
+const root = process.cwd(), project = join(root, 'project'), configDir = join(root, 'config', 'opencode'), runtime = join(root, 'state', 'ACF', 'sams', 'broker');
 for (const path of [project, configDir, runtime]) mkdirSync(path, { recursive: true });
 writeFileSync(join(configDir, 'sams.json'), JSON.stringify({ embedding_broker_execution_provider: 'webgpu', embedding_gpu_space: NOMIC_GPU_SPACE_LABEL }));
 writeFileSync(join(runtime, 'gpu-detection.json'), JSON.stringify({ schema: GPU_DETECTION_SCHEMA, machineId: windowsMachineId(),

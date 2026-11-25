@@ -3,6 +3,7 @@ import { expect, test } from 'bun:test';
 import { join, resolve } from 'node:path';
 import { resolveRuntimeDirectoryWithBranch, embeddingRootOverride, EmbeddingRootInvalidError } from '../../src/embedding/broker/runtime-root.js';
 import { buildCurrentIsolatedChildEnvironment, buildIsolatedProcessEnvironment, getCurrentIsolationLayout, isProtectedEnvironmentKey } from '../isolation/harness.js';
+import { acfFolderFor, defaultModelsUnder } from '../fixtures/acf-default-folders.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
 const keys = ['SAMS_BROKER_RUNTIME_DIR', 'SAMS_MODELS_ROOT'] as const;
@@ -20,11 +21,11 @@ test('shared S04 roots: absent/empty preserve every v1 runtime branch and model-
     ['linux', {}, 'home_local_state', join(home, '.local', 'state')],
   ] as const) for (const absent of [undefined, '']) {
     const read = () => resolveRuntimeDirectoryWithBranch({ ...env, SAMS_BROKER_RUNTIME_DIR: absent }, platform, home);
-    expect(read).not.toThrow(); expect(read()).toEqual({ path: join(base, 'sams', 'broker'), branch });
+    expect(read).not.toThrow(); expect(read()).toEqual({ path: join(base, acfFolderFor(platform), 'sams', 'broker'), branch });
   }
   const absent = child(), empty = child({ SAMS_BROKER_RUNTIME_DIR: '', SAMS_MODELS_ROOT: '' });
   expect(absent.exit).toBe(0); expect(empty).toEqual(absent);
-  expect(absent.value.models).toBe(join(process.env.XDG_CACHE_HOME!, 'sams', 'models'));
+  expect(absent.value.models).toBe(defaultModelsUnder(process.env.XDG_CACHE_HOME!));
 });
 test('shared S04 roots: explicit scratch addresses normalize, take precedence and record supplied', () => {
   const root = createIsolatedTestDir('shared-root-explicit'), runtime = join(root, 'r') + '/../runtime', models = join(root, 'm') + '/../models';

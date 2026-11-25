@@ -16,7 +16,7 @@ const { resolveConfig } = await import('../../src/plugin/config.js');
 const { GPU_DETECTION_SCHEMA, DEFAULT_NOMIC_GPU_SPACE } = await import('../../src/embedding/default-selection.js');
 const { windowsMachineId } = await import('../../src/embedding/gpu-identity.js');
 const { defaultSelectionStatusText } = await import('../../src/embedding/visibility.js');
-const root = process.cwd(), project = join(root, 'project'), config = join(root, 'config', 'opencode', 'sams.json'), runtime = join(root, 'state', 'sams', 'broker');
+const root = process.cwd(), project = join(root, 'project'), config = join(root, 'config', 'opencode', 'sams.json'), runtime = join(root, 'state', 'ACF', 'sams', 'broker');
 for (const path of [project, dirname(config), runtime]) mkdirSync(path, { recursive: true });
 writeFileSync(config, JSON.stringify({ embedding_broker_execution_provider: 'webgpu' }));
 const record = (devices: any[]) => ({ schema: GPU_DETECTION_SCHEMA, machineId: windowsMachineId(), measuredAtMs: 1000,

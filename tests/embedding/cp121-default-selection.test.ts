@@ -94,9 +94,9 @@ test('CP121 config: one running snapshot, later records only affect later resolu
   const first = resolveConfig(project, env, 'linux');
   expect(first.embedding_mode).toBe('cpu_only');
   const r = first.embedding_default_selection!;
-  expect(r.facts.recordPath).toBe(join(env.XDG_STATE_HOME, 'sams', 'broker', GPU_DETECTION_RECORD_FILE));
+  expect(r.facts.recordPath).toBe(join(env.XDG_STATE_HOME, 'acf', 'sams', 'broker', GPU_DETECTION_RECORD_FILE));
   // An unreadable record keeps GPU/8B and never infers processor mode, on either test platform.
-  mkdirSync(join(env.XDG_STATE_HOME, 'sams', 'broker'), { recursive: true }); writeFileSync(r.facts.recordPath, '{');
+  mkdirSync(join(env.XDG_STATE_HOME, 'acf', 'sams', 'broker'), { recursive: true }); writeFileSync(r.facts.recordPath, '{');
   const next = resolveConfig(project, env, 'linux');
   expect(next.embedding_mode).toBe('gpu'); expect(next.embedding_gpu_space).toBe(DEFAULT_ENGINE_GPU_SPACE);
   expect(next.embedding_default_selection!.selection.basis.kind).toBe('record_unreadable');

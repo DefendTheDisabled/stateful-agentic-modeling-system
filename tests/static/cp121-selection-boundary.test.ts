@@ -83,9 +83,9 @@ test('CP121 Windows preservation: pins/profile byte identities, label/default tu
   expect(windows.basis).toEqual({ kind: 'no_measurement', needMiB: 11676 });
   expect(fromDiscovery).toBe(fromLeaf);
   for (const [env, platform, expected, branch] of [
-    [{ XDG_STATE_HOME: 'xdg' }, 'win32', join('xdg', 'sams', 'broker'), 'xdg_state_home'],
-    [{ XDG_STATE_HOME: '', LOCALAPPDATA: 'local' }, 'win32', join('local', 'sams', 'broker'), 'localappdata'],
-    [{}, 'win32', join('home', 'AppData', 'Local', 'sams', 'broker'), 'home_appdata_local'],
-    [{}, 'linux', join('home', '.local', 'state', 'sams', 'broker'), 'home_local_state'],
+    [{ XDG_STATE_HOME: 'xdg' }, 'win32', join('xdg', 'ACF', 'sams', 'broker'), 'xdg_state_home'],
+    [{ XDG_STATE_HOME: '', LOCALAPPDATA: 'local' }, 'win32', join('local', 'ACF', 'sams', 'broker'), 'localappdata'],
+    [{}, 'win32', join('home', 'AppData', 'Local', 'ACF', 'sams', 'broker'), 'home_appdata_local'],
+    [{}, 'linux', join('home', '.local', 'state', 'acf', 'sams', 'broker'), 'home_local_state'],
   ] as const) expect(fromLeaf(env, platform, 'home')).toEqual({ path: expected, branch });
 });

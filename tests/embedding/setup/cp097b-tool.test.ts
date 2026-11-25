@@ -319,8 +319,16 @@ describe('Release K-03: first-run entry and project roots, printed rather than w
     expect(text).toMatch(/Restart OpenCode once/);
     // Release G: the restart applies a CLI-installed model only where the service looks; the launcher route needs both roots.
     expect(text).not.toContain('applies the entry, the roots and a model installed with this command');
-    expect(text).toContain('--models-root <launcher home>/cache/sams/models');
-    expect(text).toContain('--runtime-root <launcher home>/state/sams/broker');
+    // ACF per-user layout: the launcher home's default folders carry the platform-cased ACF segment.
+    const acf = process.platform === 'win32' ? 'ACF' : 'acf';
+    expect(text).toContain(`--models-root <launcher home>/cache/${acf}/sams/models`);
+    expect(text).toContain(`--runtime-root <launcher home>/state/${acf}/sams/broker`);
+    const windows = firstRunText(undefined, 'win32'), linux = firstRunText(undefined, 'linux');
+    expect(windows).toContain('--models-root <launcher home>/cache/ACF/sams/models and --runtime-root <launcher home>/state/ACF/sams/broker ');
+    expect(linux).toContain('--models-root <launcher home>/cache/acf/sams/models and --runtime-root <launcher home>/state/acf/sams/broker ');
+    for (const old of ['<launcher home>/cache/sams/models', '<launcher home>/state/sams/broker']) {
+      expect(windows).not.toContain(old); expect(linux).not.toContain(old);
+    }
     expect(firstRunText('C:\\x\\sams')).toContain('{"package":"C:/x/sams",');
   });
   test('the tool\'s check reports this service\'s roots and how a folder is added; check <option> and the CLI omit it', async () => {

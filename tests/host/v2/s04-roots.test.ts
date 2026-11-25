@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 import { resolveRuntimeDirectoryWithBranch, embeddingRootOverride, EmbeddingRootInvalidError } from '../../../src/embedding/broker/runtime-root.js';
 import { buildCurrentIsolatedChildEnvironment, buildIsolatedProcessEnvironment, createIsolationLayout, getCurrentIsolationLayout, isProtectedEnvironmentKey } from '../../isolation/harness.js';
+import { acfFolderFor, defaultBrokerUnder, defaultModelsUnder } from '../../fixtures/acf-default-folders.js';
 import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
 
 const keys = ['SAMS_BROKER_RUNTIME_DIR', 'SAMS_MODELS_ROOT'] as const;
@@ -17,8 +18,8 @@ function child(mode: string, roots: NodeJS.ProcessEnv = {}) {
     ...roots, BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0' };
   if (privateLayout) {
     for (const key of keys) expect(env[key]).toBeUndefined();
-    expect(existsSync(join(privateLayout.xdgCacheHome, 'sams', 'models'))).toBe(false);
-    expect(existsSync(join(privateLayout.xdgStateHome, 'sams', 'broker'))).toBe(false);
+    expect(existsSync(defaultModelsUnder(privateLayout.xdgCacheHome))).toBe(false);
+    expect(existsSync(defaultBrokerUnder(privateLayout.xdgStateHome))).toBe(false);
   }
   const run = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', fixturePath, mode],
     { env, stdout: 'pipe', stderr: 'pipe', timeout: 30000 });
@@ -26,8 +27,8 @@ function child(mode: string, roots: NodeJS.ProcessEnv = {}) {
   if (privateLayout) {
     // No model is installed and no broker pair was launched by these predicates.
     // The existing isolation supervisor remains the owner of outer-root deletion.
-    expect(existsSync(join(privateLayout.xdgCacheHome, 'sams', 'models'))).toBe(false);
-    expect(existsSync(join(privateLayout.xdgStateHome, 'sams', 'broker'))).toBe(false);
+    expect(existsSync(defaultModelsUnder(privateLayout.xdgCacheHome))).toBe(false);
+    expect(existsSync(defaultBrokerUnder(privateLayout.xdgStateHome))).toBe(false);
   }
   const line = run.stdout.toString().split(/\r?\n/).find(line => line.startsWith('S04_RESULT '));
   expect(line, run.stdout.toString()).toBeDefined();
@@ -57,7 +58,7 @@ test('S04 roots: absent/empty preserve every legacy runtime branch; scratch over
   ] as const) {
     for (const absent of [undefined, '']) {
       const read = () => resolveRuntimeDirectoryWithBranch({ ...env, SAMS_BROKER_RUNTIME_DIR: absent }, platform, home);
-      expect(read).not.toThrow(); expect(read()).toEqual({ path: join(base, 'sams', 'broker'), branch });
+      expect(read).not.toThrow(); expect(read()).toEqual({ path: join(base, acfFolderFor(platform), 'sams', 'broker'), branch });
     }
   }
   const runtime = join(root, 'r') + '/../scratch R', models = join(root, 'm') + '/../scratch M';
@@ -66,7 +67,7 @@ test('S04 roots: absent/empty preserve every legacy runtime branch; scratch over
   expect(actual).toEqual({ runtime: { path: resolve(runtime), branch: 'supplied' }, models: resolve(models) });
   const absent = child('formula'), empty = child('formula', { SAMS_BROKER_RUNTIME_DIR: '', SAMS_MODELS_ROOT: '' });
   expect(empty).toEqual(absent);
-  expect(absent.models).toBe(join(process.env.XDG_CACHE_HOME!, 'sams', 'models'));
+  expect(absent.models).toBe(defaultModelsUnder(process.env.XDG_CACHE_HOME!));
 });
 
 test('S04 roots: invalid addresses are typed at the common boundary; explicit environment wins', () => {

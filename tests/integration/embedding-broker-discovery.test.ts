@@ -26,7 +26,6 @@ import { join } from 'node:path';
 
 import {
   MAX_RECONNECTS_PER_CALL,
-  RUNTIME_DIRECTORY_SEGMENTS,
   discover,
   readGenerationPair,
   resolveRuntimeDirectory,
@@ -51,6 +50,9 @@ afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
 const T = new Uint8Array(TOKEN_BYTES).fill(7);
 const HOME = join('C:', 'Users', 'someone');
+// ACF per-user layout: the default R segments, literal here so the formula is checked independently.
+const WINDOWS_R_SEGMENTS = ['ACF', 'sams', 'broker'] as const;
+const POSIX_R_SEGMENTS = ['acf', 'sams', 'broker'] as const;
 
 const READY: HealthObject = {
   protocolVersion: '1.0',
@@ -70,7 +72,7 @@ const STARTING: HealthObject = { ...READY, state: 'starting' } as unknown as Hea
 describe('CP-063 §4.3 — the `R` derivation formula', () => {
   test('XDG_STATE_HOME wins when set', () => {
     const r = resolveRuntimeDirectory({ XDG_STATE_HOME: join('X', 'state') }, 'win32', HOME);
-    expect(r).toBe(join('X', 'state', ...RUNTIME_DIRECTORY_SEGMENTS));
+    expect(r).toBe(join('X', 'state', ...WINDOWS_R_SEGMENTS));
   });
 
   test('DISCRIMINATING: an EMPTY XDG_STATE_HOME falls THROUGH — `||`, never `??`', () => {
@@ -79,7 +81,7 @@ describe('CP-063 §4.3 — the `R` derivation formula', () => {
     // instance and forks the singleton (§4.3: "Two instances deriving different `R` values
     // still fork the singleton and fail §2.2").
     const r = resolveRuntimeDirectory({ XDG_STATE_HOME: '', LOCALAPPDATA: join('C:', 'LocalApp') }, 'win32', HOME);
-    expect(r).toBe(join('C:', 'LocalApp', ...RUNTIME_DIRECTORY_SEGMENTS));
+    expect(r).toBe(join('C:', 'LocalApp', ...WINDOWS_R_SEGMENTS));
     // ...and the result is ABSOLUTE, which is the property the empty value would have
     // destroyed. Asserting only the equality above would still pass on an implementation
     // that produced a relative path from a different base.
@@ -92,12 +94,12 @@ describe('CP-063 §4.3 — the `R` derivation formula', () => {
 
   test('DISCRIMINATING: an EMPTY LOCALAPPDATA also falls through, to homedir', () => {
     const r = resolveRuntimeDirectory({ LOCALAPPDATA: '' }, 'win32', HOME);
-    expect(r).toBe(join(HOME, 'AppData', 'Local', ...RUNTIME_DIRECTORY_SEGMENTS));
+    expect(r).toBe(join(HOME, 'AppData', 'Local', ...WINDOWS_R_SEGMENTS));
   });
 
   test('the POSIX branch is XDG-conformant and does not use AppData', () => {
     const r = resolveRuntimeDirectory({}, 'linux', '/home/someone');
-    expect(r).toBe(join('/home/someone', '.local', 'state', ...RUNTIME_DIRECTORY_SEGMENTS));
+    expect(r).toBe(join('/home/someone', '.local', 'state', ...POSIX_R_SEGMENTS));
     expect(r).not.toContain('AppData');
   });
 
@@ -160,14 +162,14 @@ describe('CP-063 §4.3 — the `R` derivation formula', () => {
 
 describe('CP-063 §4.11.1a / §4.11.2 — the identity derived from `R` for object names', () => {
   test('is namespace-safe, bounded, and stable', () => {
-    const id = runtimeDirectoryIdentity(join('C:', 'LocalApp', 'sams', 'broker'));
+    const id = runtimeDirectoryIdentity(join('C:', 'LocalApp', 'ACF', 'sams', 'broker'));
     // Win32 object names forbid `\` — it is the namespace separator — so a raw path would be
     // rejected or silently truncated into a cross-user collision.
     expect(id).not.toContain('\\');
     expect(id).not.toContain('/');
     expect(id).not.toContain(':');
     expect(id).toMatch(/^[0-9a-f]{32}$/);
-    expect(id).toBe(runtimeDirectoryIdentity(join('C:', 'LocalApp', 'sams', 'broker')));
+    expect(id).toBe(runtimeDirectoryIdentity(join('C:', 'LocalApp', 'ACF', 'sams', 'broker')));
   });
 
   test('DISCRIMINATING: case-insensitive, because Windows paths are', () => {

@@ -48,6 +48,7 @@ import { join, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../isolation/harness.js';
+import { defaultModelsUnder } from '../fixtures/acf-default-folders.js';
 import { platformDefaultEmbeddingMode } from '../../src/embedding/mode.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
@@ -79,7 +80,7 @@ const DENY_NETWORK = [
 /** The run's shared model cache, as relative names and sizes; a missing folder is empty. A census child must leave it
  *  as it found it. (A child may still load model files staged there; it may not fetch or write any.) */
 function modelCache(): string[] {
-  const root = join(getCurrentIsolationLayout().xdgCacheHome, 'sams', 'models'), out: string[] = [];
+  const root = defaultModelsUnder(getCurrentIsolationLayout().xdgCacheHome), out: string[] = [];
   const walk = (dir: string): void => {
     let entries;
     try { entries = readdirSync(dir, { withFileTypes: true }); }

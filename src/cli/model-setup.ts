@@ -14,6 +14,7 @@ import type { EmbeddingConfigLayers } from '../embedding/setup/plan.js';
 import { checkText, installJob, jobResultText, setupRoots, type SetupContext } from '../embedding/setup/tool.js';
 import { inspectOption, setupOptions } from '../embedding/setup/catalog.js';
 import { currentJobView, type JobHandle } from '../embedding/setup/install.js';
+import { samsDefaultFolderSegments } from '../embedding/broker/runtime-root.js';
 
 /** The embedding-selection layers this shell's environment resolves: the home sams.json (and OPENCODE_CONFIG_DIR's),
  * read with persist:false, so nothing is created or backfilled. The first run's guidance needs real outcomes and a
@@ -46,8 +47,12 @@ function parse(argv: readonly string[]) {
 }
 /** The first-run steps (release K-03): with no SAMS entry or no projectRoots, SAMS is off, so this command, run from the
  * clone, is where a new user starts. It prints the entry; it writes no OpenCode configuration. */
-export function firstRunText(cloneRoot: string = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')): string {
+export function firstRunText(cloneRoot: string = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..'),
+  platform: string = process.platform): string {
   const entry = { package: cloneRoot.replace(/\\/g, '/'), options: { projectRoots: ['<absolute folder holding your projects>'], projectRootsExclude: [] } };
+  // The launcher home's default folders, named with the same segments the resolvers use.
+  const models = ['<launcher home>', 'cache', ...samsDefaultFolderSegments('models', platform)].join('/');
+  const runtime = ['<launcher home>', 'state', ...samsDefaultFolderSegments('broker', platform)].join('/');
   return ['', 'Turning SAMS on in OpenCode',
     'SAMS is off until you name your project folders: it runs only in folders inside the projectRoots you set, never in your home folder or at a drive root.',
     `1. Before OpenCode first loads SAMS, run \`bun install --frozen-lockfile\` in ${entry.package} with Bun 1.4.4 or a later Bun 1 release.`,
@@ -57,8 +62,8 @@ export function firstRunText(cloneRoot: string = resolve(dirname(fileURLToPath(i
     `   ${JSON.stringify(entry)}`,
     '3. Restart OpenCode once to apply the entry and the roots. A model installed with this command is used from that start only if '
       + 'it went to the folders the OpenCode service uses and the service\'s settings select it: under the acf-opencode launcher\'s '
-      + 'default layout, run check and install with --models-root <launcher home>/cache/sams/models and --runtime-root '
-      + '<launcher home>/state/sams/broker (absolute paths; or the service\'s SAMS_MODELS_ROOT and SAMS_BROKER_RUNTIME_DIR if it sets them), '
+      + `default layout, run check and install with --models-root ${models} and --runtime-root `
+      + `${runtime} (absolute paths; or the service's SAMS_MODELS_ROOT and SAMS_BROKER_RUNTIME_DIR if it sets them), `
       + 'and apply any configuration change check names. Or install inside OpenCode with sams_model_setup after this start and '
       + 'restart once more. docs/requirements-and-setup.md (Installing) describes both.',
     'Then, in OpenCode, sams_model_setup check names any configuration change the installed option needs. '

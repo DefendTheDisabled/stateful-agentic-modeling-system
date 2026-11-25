@@ -16,7 +16,7 @@ import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 test('T9 full Windows configuration: independent axes, explicit CPU suppression, integrated default and Linux explicit modes', () => {
   const root = createIsolatedTestDir('cp122-config-'), project = join(root, 'project'), conf = join(root, 'config', 'opencode', 'sams.json');
-  const runtime = join(root, 'state', 'sams', 'broker');
+  const runtime = join(root, 'state', 'ACF', 'sams', 'broker');
   for (const dir of [project, dirname(conf), runtime]) mkdirSync(dir, { recursive: true });
   const env = { XDG_CONFIG_HOME: join(root, 'config'), XDG_STATE_HOME: join(root, 'state') };
   const record = (devices: any[]) => ({ schema: GPU_DETECTION_SCHEMA, machineId: windowsMachineId(), measuredAtMs: 1000,

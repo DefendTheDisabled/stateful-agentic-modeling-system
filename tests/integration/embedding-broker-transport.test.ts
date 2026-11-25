@@ -44,6 +44,7 @@ import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../isolation/harness.js';
+import { defaultModelsUnder } from '../fixtures/acf-default-folders.js';
 import { FrameReader, LENGTH_PREFIX_BYTES } from '../../src/embedding/broker/framing.js';
 import { HOSTILE_FLOAT32_BITS, decodeFloat32Bits, encodeFloat32Bits } from '../../src/embedding/broker/worker-transport.js';
 import { locatePublicTestModelCache } from '../fixtures/public-model-cache.js';
@@ -67,7 +68,7 @@ const MODEL_CACHE_AVAILABLE = SOURCE_MODEL_CACHE !== null;
 
 function stageModelCache(): void {
   if (!SOURCE_MODEL_CACHE) return;
-  const target = join(getCurrentIsolationLayout().xdgCacheHome, 'sams', 'models', ...MODEL_ID.split('/'));
+  const target = join(defaultModelsUnder(getCurrentIsolationLayout().xdgCacheHome), ...MODEL_ID.split('/'));
   const source = join(SOURCE_MODEL_CACHE, ...MODEL_ID.split('/'));
   for (const rel of REQUIRED_MODEL_FILES) {
     const from = join(source, rel);

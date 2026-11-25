@@ -36,9 +36,8 @@
  */
 
 import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { BINDING_COSTS, bindingCostFor } from '../binding-cost.js';
-import { embeddingRootOverride } from './runtime-root.js';
+import { embeddingRootOverride, resolveDefaultModelsRoot } from './runtime-root.js';
 
 import {
   EMBEDDING_QUERY_TIMEOUT_MS,
@@ -58,12 +57,11 @@ import type { RequestKind, ServiceClass } from './protocol.js';
 /* ------------------------------------------------------------------------- */
 
 /**
- * Resolve the host's canonical model root, using the in-process provider's legacy formula.
- *
- * This is a deliberate mirror, including the `||` (not `??`), so an empty `XDG_CACHE_HOME`
- * falls through on both sides. CP-stm-097 A passes the resulting actual root explicitly to
- * the worker's loader AND digest reader. The worker must not call this derivation against
- * its child XDG_CACHE_HOME, which already contains sams/models.
+ * Resolve the host's canonical model root: SAMS_MODELS_ROOT as given, otherwise the default
+ * formula in `runtime-root.ts`, which the in-process provider also calls, so the two sides
+ * cannot diverge. CP-stm-097 A passes the resulting actual root explicitly to the worker's
+ * loader AND digest reader. The worker must not call this derivation against its child
+ * XDG_CACHE_HOME, which is set to the model root itself.
  *
  * ## Why it lives HERE rather than in `worker.ts`, where it was written
  *
@@ -82,17 +80,13 @@ import type { RequestKind, ServiceClass } from './protocol.js';
  * **no** edge to either population. `worker.ts` retains a compatibility re-export; the
  * client-process fixture now takes its root explicitly rather than deriving it again.
  *
- * `node:os`/`node:path` are the only new specifiers, and both are builtins that every purity
- * predicate in this codebase skips explicitly.
+ * `node:os` is the only builtin it adds, and `runtime-root.ts` (already imported here) is a leaf
+ * of builtins; every purity predicate in this codebase skips builtins explicitly.
  */
 export function resolveModelsRoot(): string {
   const supplied = embeddingRootOverride('SAMS_MODELS_ROOT');
   if (supplied) return supplied;
-  const cacheBase = process.env.XDG_CACHE_HOME
-    || (process.platform === 'win32'
-      ? (process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'))
-      : join(homedir(), '.cache'));
-  return join(cacheBase, 'sams', 'models');
+  return resolveDefaultModelsRoot(process.env, process.platform, homedir());
 }
 
 /** Private worker argv; cacheRoot is a model root, not an XDG cache base (CP-stm-097 A). */

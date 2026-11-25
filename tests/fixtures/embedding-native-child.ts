@@ -189,7 +189,7 @@ function emit(result: ChildResult): void {
 function isolatedModelCacheDir(): string {
   const base = process.env.XDG_CACHE_HOME;
   if (!base) throw new Error('XDG_CACHE_HOME was not established by the test isolation preload');
-  return join(base, 'sams', 'models');
+  return join(base, process.platform === 'win32' ? 'ACF' : 'acf', 'sams', 'models');
 }
 
 // ─── Mode 1: positive control ───────────────────────────────────────────────

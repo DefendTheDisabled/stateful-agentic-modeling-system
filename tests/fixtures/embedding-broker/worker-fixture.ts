@@ -37,6 +37,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSyn
 import { dirname, join, sep } from 'node:path';
 
 import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../../isolation/harness.js';
+import { defaultModelsUnder } from '../acf-default-folders.js';
 import { FrameReader, encodeRequestFrame, type DecodedFrame } from '../../../src/embedding/broker/framing.js';
 import {
   ConnectionRequestIds,
@@ -93,7 +94,7 @@ export function modelArtifactBaseIn(cacheRoot: string): string {
 
 /** The isolated closure root the worker will digest and the provider will load. */
 export function isolatedArtifactBase(): string {
-  return modelArtifactBaseIn(join(getCurrentIsolationLayout().xdgCacheHome, 'sams', 'models'));
+  return modelArtifactBaseIn(defaultModelsUnder(getCurrentIsolationLayout().xdgCacheHome));
 }
 
 /**
@@ -123,7 +124,7 @@ export function stageModelCacheInto(cacheRoot: string): void {
 }
 
 export function stageModelCache(): void {
-  stageModelCacheInto(join(getCurrentIsolationLayout().xdgCacheHome, 'sams', 'models'));
+  stageModelCacheInto(defaultModelsUnder(getCurrentIsolationLayout().xdgCacheHome));
 }
 
 /**
@@ -333,7 +334,7 @@ export async function startWorker(
   const t0 = Date.now();
 
   mark('staging model cache');
-  const modelsRoot = opts.modelsRoot ?? join(getCurrentIsolationLayout().xdgCacheHome, 'sams', 'models');
+  const modelsRoot = opts.modelsRoot ?? defaultModelsUnder(getCurrentIsolationLayout().xdgCacheHome);
   if (opts.modelsRoot === undefined) stageModelCache();
   mark(`staged; artifactBase=${modelArtifactBaseIn(modelsRoot)}`);
   mark(`entry exists=${existsSync(WORKER_ENTRY)}; spawning worker`);

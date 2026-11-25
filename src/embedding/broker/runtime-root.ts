@@ -1,4 +1,5 @@
-/** The single pure formula for persistent broker state root R. discovery.ts re-exports this contract.
+/** The single pure formulas for persistent broker state root R and the default model root M, and the
+ * one definition of the ACF/sams segments beneath their bases. discovery.ts re-exports the R contract.
  * Kept independent of discovery/protocol/verification so synchronous default selection remains a leaf.
  */
 import { homedir } from 'node:os';
@@ -23,11 +24,45 @@ export function brokerJoinOnly(env: RuntimeDirectoryEnvironment = process.env): 
   const value = env.SAMS_BROKER_JOIN_ONLY;
   return !value ? false : value === '1' ? true : 'invalid';
 }
-export const RUNTIME_DIRECTORY_SEGMENTS = ['sams', 'broker'] as const;
+/** The two default SAMS embedding folders: model files M and broker runtime R. */
+export type SamsDefaultFolder = 'models' | 'broker';
+/**
+ * The segments a default SAMS embedding folder takes beneath its base: ACF's per-user folder,
+ * `ACF` on Windows and `acf` elsewhere, then `sams` and the folder. This is the only place the
+ * segments are defined; every default branch of M and R, and any text naming them, reads them
+ * here so the two folders cannot drift apart. A supplied SAMS_MODELS_ROOT or
+ * SAMS_BROKER_RUNTIME_DIR is used as given and never receives them. No I/O.
+ */
+export function samsDefaultFolderSegments(folder: SamsDefaultFolder, platform: string = process.platform): readonly [string, 'sams', SamsDefaultFolder] {
+  return [platform === 'win32' ? 'ACF' : 'acf', 'sams', folder];
+}
+/** A default SAMS embedding folder beneath `base` (an XDG or platform base folder). No I/O. */
+export function samsDefaultFolder(base: string, folder: SamsDefaultFolder, platform: string = process.platform): string {
+  return join(base, ...samsDefaultFolderSegments(folder, platform));
+}
 export interface RuntimeDirectoryEnvironment {
   readonly XDG_STATE_HOME?: string | undefined;
   readonly LOCALAPPDATA?: string | undefined;
   readonly [key: string]: string | undefined;
+}
+export interface ModelsRootEnvironment {
+  readonly XDG_CACHE_HOME?: string | undefined;
+  readonly LOCALAPPDATA?: string | undefined;
+  readonly [key: string]: string | undefined;
+}
+/**
+ * The default model root M, used when SAMS_MODELS_ROOT is absent. `||` throughout, as for R: an
+ * empty XDG_CACHE_HOME or LOCALAPPDATA falls through rather than yielding a root relative to the
+ * caller's working directory. No I/O.
+ */
+export function resolveDefaultModelsRoot(
+  env: ModelsRootEnvironment = process.env,
+  platform: string = process.platform,
+  home: string = homedir(),
+): string {
+  const base = env.XDG_CACHE_HOME
+    || (platform === 'win32' ? (env.LOCALAPPDATA || join(home, 'AppData', 'Local')) : join(home, '.cache'));
+  return samsDefaultFolder(base, 'models', platform);
 }
 export type RuntimeDirectoryBranch = 'supplied' | 'xdg_state_home' | 'localappdata' | 'home_appdata_local' | 'home_local_state';
 export interface ResolvedRuntimeDirectory { readonly path: string; readonly branch: RuntimeDirectoryBranch }
@@ -56,7 +91,7 @@ export function resolveRuntimeDirectoryWithBranch(
     base = join(home, '.local', 'state');
     branch = 'home_local_state';
   }
-  return { path: join(base, ...RUNTIME_DIRECTORY_SEGMENTS), branch };
+  return { path: samsDefaultFolder(base, 'broker', platform), branch };
 }
 export function resolveRuntimeDirectory(
   env: RuntimeDirectoryEnvironment = process.env,

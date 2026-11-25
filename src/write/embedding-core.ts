@@ -56,6 +56,7 @@ import type { EmbeddingProvider, EmbeddingDevice, EmbeddingMode, EmbeddingAttrib
 import { isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 import { closureDigest, modelClosureFor, bindingForProvider } from '../embedding/broker/execution-profile.js';
+import { resolveDefaultModelsRoot } from '../embedding/broker/runtime-root.js';
 import { embeddingDeviceChain } from '../embedding/mode.js';
 import { vectorContractViolation } from '../embedding/broker/protocol.js';
 import { DOCUMENT_PREFIX as DOCUMENT_EMBED_PREFIX, QUERY_PREFIX, MAX_CHARS_PER_TEXT,
@@ -237,12 +238,9 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
         hfEnv.experimental_useCrossOriginStorage = false;
         if (!this.brokerLoaderReady(hfEnv)) throw new Error('broker loader setup failed');
       } else {
-        // Explicit in-process rollback retains its existing cache/download behavior.
-        const cacheBase = process.env.XDG_CACHE_HOME
-          || (process.platform === 'win32'
-            ? (process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'))
-            : join(homedir(), '.cache'));
-        hfEnv.cacheDir = join(cacheBase, 'sams', 'models');
+        // Explicit in-process rollback retains its existing cache/download behavior, at the
+        // same default model root the broker uses (one formula, runtime-root.ts).
+        hfEnv.cacheDir = resolveDefaultModelsRoot(process.env, process.platform, homedir());
       }
 
       // AUDIT N-03: bind ownership ONLY after every setup step has succeeded.
@@ -532,9 +530,8 @@ export class NomicEmbeddingProvider implements EmbeddingProvider {
       // vectors unattributed/pending, never a guessed manifest from a later call.
       try {
         const binding = bindingForProvider(device as 'cpu' | 'webgpu');
-        const root = this.brokerModelPath ?? join(process.env.XDG_CACHE_HOME
-          || (process.platform === 'win32' ? (process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'))
-            : join(homedir(), '.cache')), 'sams', 'models', ...this.modelId.split('/'));
+        const root = this.brokerModelPath
+          ?? join(resolveDefaultModelsRoot(process.env, process.platform, homedir()), ...this.modelId.split('/'));
         this.loadedAttribution = binding ? Object.freeze({ binding: `${binding.executionProvider}/${binding.dtype}`,
           modelArtifactManifest: closureDigest(root, modelClosureFor(binding)),
           tokenizerArtifactManifest: closureDigest(root, ['tokenizer.json', 'tokenizer_config.json']) }) : null;

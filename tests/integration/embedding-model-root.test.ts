@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { parseWorkerArguments } from '../../src/embedding/broker/worker.js';
 import { buildCurrentIsolatedChildEnvironment, buildIsolatedProcessEnvironment,
   createIsolationLayout, getCurrentIsolationLayout } from '../isolation/harness.js';
+import { defaultModelsUnder } from '../fixtures/acf-default-folders.js';
 import { MODEL_CACHE_AVAILABLE, SOURCE_MODEL_CACHE, startWorker, stageModelCache, stageModelCacheInto,
   stageModelClosureInto, spawnWorkerForRefusal } from '../fixtures/embedding-broker/worker-fixture.js';
 import { closureDigest, modelClosureFor } from '../../src/embedding/broker/execution-profile.js';
@@ -98,7 +99,7 @@ describe('CP-stm-097 A required model root', () => {
       options: { dtype: 'q8', device: 'cpu' } }]);
     expect(r.env.allowRemoteModels).toBe(true);
     expect(r.env.useFSCache).toBe(true);
-    expect(r.env.cacheDir).toBe(join(getCurrentIsolationLayout().xdgCacheHome, 'sams', 'models'));
+    expect(r.env.cacheDir).toBe(defaultModelsUnder(getCurrentIsolationLayout().xdgCacheHome));
   });
 });
 
@@ -151,14 +152,14 @@ describe('CP-stm-097 A-G1 actual CPU/WebGPU root and output preservation (opt-in
     const modelsRoot = join(getCurrentIsolationLayout().temp, 'A-G1 actual models with spaces');
     stageModelCacheInto(modelsRoot);
     stageModelClosureInto(modelsRoot, { executionProvider: 'webgpu', dtype: 'fp16' });
-    expect(existsSync(join(modelsRoot, 'sams', 'models'))).toBe(false);
+    expect(existsSync(defaultModelsUnder(modelsRoot))).toBe(false);
     // The legacy oracle gets its OWN populated default root. The actual worker's
     // child XDG root has no model, so ignoring --models-root cannot pass on equal bytes.
     const legacyLayout = createIsolationLayout(join(getCurrentIsolationLayout().temp, 'A-G1 legacy child'));
-    const legacyRoot = join(legacyLayout.xdgCacheHome, 'sams', 'models');
+    const legacyRoot = defaultModelsUnder(legacyLayout.xdgCacheHome);
     stageModelCacheInto(legacyRoot);
     stageModelClosureInto(legacyRoot, { executionProvider: 'webgpu', dtype: 'fp16' });
-    expect(existsSync(join(getCurrentIsolationLayout().xdgCacheHome, 'sams', 'models', model))).toBe(false);
+    expect(existsSync(join(defaultModelsUnder(getCurrentIsolationLayout().xdgCacheHome), model))).toBe(false);
     for (const device of ['cpu', 'webgpu'] as const) {
       const legacy = await realProbe('legacy', device, legacyRoot, legacyRoot,
         buildIsolatedProcessEnvironment(legacyLayout));
@@ -214,7 +215,7 @@ describe('CP-stm-097 A-G1 actual CPU/WebGPU root and output preservation (opt-in
   }, 600_000);
 
   test.skipIf(!actualGate)('wrong/missing root cannot substitute cache/default/nested or call mutable main', async () => {
-    const complete = join(getCurrentIsolationLayout().xdgCacheHome, 'sams', 'models');
+    const complete = defaultModelsUnder(getCurrentIsolationLayout().xdgCacheHome);
     stageModelCache();
     const absent = join(getCurrentIsolationLayout().temp, 'wrong root with spaces');
     const offline = await realProbe('poison', 'cpu', absent, complete);

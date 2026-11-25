@@ -25,7 +25,10 @@ name the service's folders (under the acf-opencode launcher's default layout, th
 the service's `sams.json`; `--models-root` and `--runtime-root` select the two folders only. The first start can use that install when the model files and any GPU measurement needed to choose a GPU model
 are where the service looks and the service's settings select that option. Later changes go through the tool, whose `check` also shows the service's roots.
 
-Files go to the shared model folder **M** (`SAMS_MODELS_ROOT`, otherwise `<XDG_CACHE_HOME or %LOCALAPPDATA%>/sams/models`).
+Files go to the shared model folder **M**: `SAMS_MODELS_ROOT` when it is set, used as given; otherwise
+`ACF\sams\models` under `XDG_CACHE_HOME`, or under `%LOCALAPPDATA%` without it, on Windows, and `acf/sams/models` under
+`XDG_CACHE_HOME`, or under `~/.cache` without it, on Linux. To move model files into M from another folder, first stop
+every embedding service that uses either folder (step 2 of [Removing models](#removing-models-a-manual-procedure)).
 Several OpenCode homes can share one M. Setup stages and verifies files under `M/.sams-setup/`, then places each at its
 pinned path without replacing anything; on Linux it also creates the engine's pinned relative library links. GPU
 detection records go in the broker runtime folder.

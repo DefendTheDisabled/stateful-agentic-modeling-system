@@ -2,7 +2,7 @@
  * Author: Partner-Opus 2026-11-20T22:20-06:00 — release item C: say why a "no models installed" premise fails.
  *
  * Two v2 setup tests assume this process sees no embedding model files. The model probe reads the
- * run's shared cache (`XDG_CACHE_HOME/sams/models`), which earlier files can fill: a supplied public
+ * run's shared cache (`XDG_CACHE_HOME/ACF/sams/models`; `acf` off Windows), which earlier files can fill: a supplied public
  * model copy stages its CPU files there, and before release item C two tests downloaded the model
  * into it. Both roots are protected keys, which tests may not change (CP-061 T-30). So before setup
  * the tests check the premise with the production decision itself (`configuredModelAbsence`) and,

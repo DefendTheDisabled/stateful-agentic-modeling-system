@@ -52,7 +52,7 @@ import type { HealthObject } from './protocol.js';
 /* §4.3 — the `R` derivation formula, pinned-provisional                      */
 /* ------------------------------------------------------------------------- */
 
-export { RUNTIME_DIRECTORY_SEGMENTS, resolveRuntimeDirectory, resolveRuntimeDirectoryWithBranch } from './runtime-root.js';
+export { resolveRuntimeDirectory, resolveRuntimeDirectoryWithBranch } from './runtime-root.js';
 export type { RuntimeDirectoryEnvironment, RuntimeDirectoryBranch, ResolvedRuntimeDirectory } from './runtime-root.js';
 
 /**
