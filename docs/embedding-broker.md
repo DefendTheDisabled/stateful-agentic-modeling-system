@@ -207,8 +207,9 @@ thread/session choices are unchanged; batch composition is not assumed scalar-eq
 
 ### Where operational records live
 
-Linux adds `linux/<boot-uuid>/<pid-namespace-device>-<pid-namespace-inode>` to the existing
-base runtime-directory resolver (`XDG_STATE_HOME`, otherwise the user's local state root).
+Linux adds `linux/<boot-uuid>/<pid-namespace-device>-<pid-namespace-inode>` to the base
+runtime directory: `SAMS_BROKER_RUNTIME_DIR` when it is set, otherwise `acf/sams/broker` under
+`XDG_STATE_HOME`, or under `~/.local/state` without it.
 This **effective runtime directory** is separate from project-local `sams.db` and the model
 cache. Aliases through a symlinked ancestor canonicalize to the same realm; a symlink at
 the base directory itself refuses. A new boot or PID namespace gets a
@@ -218,17 +219,16 @@ Operational directories are owned by the current UID and private `0700`; files a
 The qualified local filesystem classes are ext4, tmpfs, xfs and btrfs. xfs and btrfs, the
 defaults on RHEL-family servers and Fedora/openSUSE desktops, were added by the CP-stm-093 B
 publication follow-up after the Linux broker suites passed on each. NFS/SMB, drvfs/9p, FUSE,
-overlay and unknown backing refuse rather than pretending flock proves locality. No SAMS-only
-records-base override exists; one is deferred until there is evidence that users need SAMS
-records on such storage. A socket uses a
+overlay and unknown backing refuse rather than pretending flock proves locality. A socket uses a
 qualified private runtime directory, an eligible local fallback, or a short private temporary
 directory when pathname length requires it. Durable ownership/counters stay in the state
 directory even if the socket directory is logout-cleared. SAMS does not chmod or claim
-another owner's paths. Select a private local `XDG_STATE_HOME` before launching when needed;
-this changes broker operational records, not where project state lives, **but also relocates
-the OpenCode host's own state**. It is not a SAMS-only remedy; do not make that change without
-accounting for the host relocation. A user whose state directory is on refused storage has
-word search only until such a location is chosen; that limit is disclosed, not hidden.
+another owner's paths. When the default is on refused storage, set `SAMS_BROKER_RUNTIME_DIR`
+in the service's environment, before launching, to a private (`0700`, your own) folder on a
+qualified local filesystem; it moves only the broker's operational records, not where project
+state lives. Changing `XDG_STATE_HOME` instead also relocates the OpenCode host's own state.
+A user whose runtime directory is on refused storage has word search only until such a
+location is chosen; that limit is disclosed, not hidden.
 
 The lease inode, accounting and epoch records are retained across ordinary idle/restarts.
 No automatic epoch purge or operator-safe "clear the counters and retry" command is provided.

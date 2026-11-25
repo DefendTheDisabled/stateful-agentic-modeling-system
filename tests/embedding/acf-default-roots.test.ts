@@ -119,7 +119,9 @@ describe('explicit roots are used exactly as given, with no segment added', () =
 /* -------------------------------------------------------------------------------------------------------- */
 
 /** Each place a source spells a SAMS embedding folder itself: adjacent `'sams'`, `'models'|'broker'` literals in
- * a call's arguments or an array, or a string/template piece containing `sams/models`, `sams\broker` and so on. */
+ * a call's arguments or an array, or a string/template piece containing `sams/models`, `sams\broker` and so on.
+ * Scope, deliberately narrow: those literal forms, which are how every earlier site composed the folders. A
+ * split composition such as `join(join(base, 'sams'), 'models')` or one built from variables is not detected. */
 function selfComposedFolders(source: string): string[] {
   const file = ts.createSourceFile('scan.ts', source, ts.ScriptTarget.Latest, true);
   const hits: string[] = [];
@@ -133,7 +135,7 @@ function selfComposedFolders(source: string): string[] {
       }
     }
     if ((ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node))
-      && /sams[\\/]+(models|broker)\b/i.test(node.text)) hits.push(node.getText(file).slice(0, 120));
+      && /sams[\\/]+(models|broker)(?![\w-])/i.test(node.text)) hits.push(node.getText(file).slice(0, 120));
     ts.forEachChild(node, visit);
   };
   visit(file);
@@ -166,6 +168,7 @@ describe('the ACF/sams segments have one owner', () => {
       "join(base, 'logs', 'sams');", "join(root, '.state', 'sams.db');", "join(models, '.sams-setup', 'staging');",
       "samsDefaultFolder(base, 'models');", "join(base, 'sams', 'v2');", "// join(base, 'sams', 'models')",
       "const id = { producer: 'sams', key };", "[acf, 'sams', folder]", "const s = 'samsmodels';",
+      "const n = 'see sams/broker-notes';", "const k = 'sams/models_v2';",
     ]) expect(selfComposedFolders(negative), negative).toEqual([]);
   });
 
