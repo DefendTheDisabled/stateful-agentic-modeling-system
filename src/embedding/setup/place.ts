@@ -116,7 +116,7 @@ async function extractInChild(archive: string, out: string, members: readonly st
   signal?.throwIfAborted(); // a cancel during the folder's creation starts no child (final delta recheck)
   const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', script, archive, out,
     Buffer.from(JSON.stringify(members)).toString('base64url')],
-    { cwd: out, env: { PATH: process.env.PATH ?? '/usr/bin:/bin' }, stdin: 'pipe', stdout: 'ignore', stderr: 'ignore' });
+    { cwd: out, env: { PATH: process.env.PATH ?? '/usr/bin:/bin' }, stdin: 'pipe', stdout: 'ignore', stderr: 'ignore', windowsHide: true });
   const onAbort = () => child.kill();
   signal?.addEventListener('abort', onAbort, { once: true });
   try {

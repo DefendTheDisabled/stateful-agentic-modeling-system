@@ -1834,7 +1834,7 @@ export class BrokerClient {
       interpreterPath: config.interpreterPath, buildIdentity: config.buildIdentity,
       spawn: this.deps.interpreterProbeSpawn ?? ((probe) => {
         const child = Bun.spawn([...probe.commandLine], {
-          cwd: probe.cwd, env: { ...probe.env }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+          cwd: probe.cwd, env: { ...probe.env }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', windowsHide: true,
         });
         return { stdout: child.stdout, stderr: child.stderr, exited: child.exited, kill: () => { child.kill(); } };
       }),
