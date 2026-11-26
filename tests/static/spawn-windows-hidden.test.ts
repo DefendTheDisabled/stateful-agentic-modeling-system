@@ -6,10 +6,16 @@
  * no console, and SAMS runs inside it. An unhidden spawn therefore flashes a window that can take
  * the keyboard focus while the user types, so keystrokes land in it (Sean, 2026-11-26). The
  * broker's interpreter probe (`client.ts`, at every election and repair) and the model-setup
- * extractor (`place.ts`) were such spawns.
+ * extractor (`place.ts`) were such spawns. Bun maps `windowsHide` to libuv's
+ * UV_PROCESS_WINDOWS_HIDE, which for a child whose stdio is piped or ignored launches it with
+ * CREATE_NO_WINDOW, so no window is created at all.
  *
- * Static, because the property is the option passed to `Bun.spawn`; a behavioural check would need
- * a console-less parent on Windows and a window observer. A failure names the file and line.
+ * Scope: every `Bun.spawn` / `Bun.spawnSync` call and every `node:child_process` spawn, exec,
+ * execFile, fork, spawnSync, execSync or execFileSync call in `src`, found with the TypeScript
+ * parser; its effective top-level options object must carry `windowsHide: true`. `Bun.$` is
+ * refused outright, since it takes no such option. Out of scope, stated rather than assumed:
+ * native launches through FFI (`adapter-win32.ts` creates the broker supervisor with
+ * CREATE_NO_WINDOW), Worker threads, and the terminal-run CLI scripts under `scripts/`.
  *
  * Exempt, each with its reason:
  * - `embedding/broker/worker-host.ts`: runs inside the broker supervisor, which
@@ -20,6 +26,7 @@
 import { describe, test, expect } from 'bun:test';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
+import ts from 'typescript';
 
 const SRC = resolve(import.meta.dir, '..', '..', 'src');
 
@@ -28,21 +35,58 @@ const EXEMPT: ReadonlyMap<string, string> = new Map([
   ['embedding/broker/adapter-linux.ts', 'Linux only'],
 ]);
 
-/** Each `Bun.spawn(` call: its line and whether its argument text names `windowsHide: true`. */
-export function spawnSites(source: string): { line: number; hidden: boolean }[] {
-  const sites: { line: number; hidden: boolean }[] = [];
-  const pattern = /Bun\.spawn\(/g;
-  for (let match = pattern.exec(source); match !== null; match = pattern.exec(source)) {
-    let depth = 0;
-    let end = match.index + match[0].length - 1;
-    for (; end < source.length; end++) {
-      const ch = source[end];
-      if (ch === '(') depth++;
-      else if (ch === ')') { depth--; if (depth === 0) break; }
+const CHILD_PROCESS_CALLS = new Set(['spawn', 'exec', 'execFile', 'fork', 'spawnSync', 'execSync', 'execFileSync']);
+
+type Site = { line: number; call: string; hidden: boolean };
+
+/** True when the options object literal has a top-level `windowsHide: true` that no later spread can override. */
+function hidesWindow(options: ts.Expression | undefined): boolean {
+  if (!options || !ts.isObjectLiteralExpression(options)) return false;
+  let hidden = false;
+  for (const property of options.properties) {
+    if (ts.isSpreadAssignment(property)) { hidden = false; continue; }
+    if (ts.isPropertyAssignment(property) && property.name.getText() === 'windowsHide') {
+      hidden = property.initializer.kind === ts.SyntaxKind.TrueKeyword;
     }
-    const call = source.slice(match.index, end + 1);
-    sites.push({ line: source.slice(0, match.index).split('\n').length, hidden: /windowsHide:\s*true/.test(call) });
   }
+  return hidden;
+}
+
+/** Every process launch the scope names, with whether it is started hidden. */
+export function spawnSites(source: string): Site[] {
+  const file = ts.createSourceFile('scan.ts', source, ts.ScriptTarget.Latest, true);
+  const childProcessNames = new Map<string, string>();
+  for (const statement of file.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+    if (!['node:child_process', 'child_process'].includes(statement.moduleSpecifier.text)) continue;
+    const bindings = statement.importClause?.namedBindings;
+    if (bindings && ts.isNamedImports(bindings)) {
+      for (const element of bindings.elements) {
+        const imported = (element.propertyName ?? element.name).text;
+        if (CHILD_PROCESS_CALLS.has(imported)) childProcessNames.set(element.name.text, imported);
+      }
+    }
+  }
+  const sites: Site[] = [];
+  const line = (node: ts.Node) => file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1;
+  const visit = (node: ts.Node): void => {
+    if (ts.isTaggedTemplateExpression(node) && node.tag.getText(file) === 'Bun.$') {
+      sites.push({ line: line(node), call: 'Bun.$', hidden: false });
+    }
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression.getText(file);
+      if (callee === 'Bun.spawn' || callee === 'Bun.spawnSync') {
+        const [first, second] = node.arguments;
+        const options = first && ts.isObjectLiteralExpression(first) ? first : second;
+        sites.push({ line: line(node), call: callee, hidden: hidesWindow(options) });
+      } else if (ts.isIdentifier(node.expression) && childProcessNames.has(node.expression.text)) {
+        const options = node.arguments.find((arg, index) => index > 0 && ts.isObjectLiteralExpression(arg));
+        sites.push({ line: line(node), call: childProcessNames.get(node.expression.text)!, hidden: hidesWindow(options) });
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
   return sites;
 }
 
@@ -54,12 +98,22 @@ function sourceFiles(dir: string): string[] {
 }
 
 describe('child processes are started hidden on Windows', () => {
-  test('the scanner tells a hidden spawn from an unhidden one', () => {
-    expect(spawnSites("Bun.spawn(['x'], { cwd: c, windowsHide: true })")).toEqual([{ line: 1, hidden: true }]);
-    expect(spawnSites("Bun.spawn(['x'], {\n  cwd: f(a),\n  stdin: 'ignore' })")).toEqual([{ line: 1, hidden: false }]);
+  test('the scanner tells a hidden launch from an unhidden one', () => {
+    expect(spawnSites("Bun.spawn(['x'], { cwd: c, windowsHide: true })")).toEqual([{ line: 1, call: 'Bun.spawn', hidden: true }]);
+    expect(spawnSites("Bun.spawn(['x'], {\n  cwd: f(a),\n  stdin: 'ignore' })")).toEqual([{ line: 1, call: 'Bun.spawn', hidden: false }]);
+    // The reviewer's false pass, false failure and skipped call (ses_de8f82e7affe).
+    expect(spawnSites("Bun.spawn(['x'], { /* windowsHide: true */ })")[0]?.hidden).toBe(false);
+    expect(spawnSites("Bun.spawn([')', 'x'], { windowsHide: true })")[0]?.hidden).toBe(true);
+    expect(spawnSites("Bun.spawn (['x'], {})")[0]?.hidden).toBe(false);
+    expect(spawnSites("Bun.spawn(['x'], { windowsHide: true, ...rest })")[0]?.hidden).toBe(false);
+    expect(spawnSites("Bun.spawn({ cmd: ['x'], windowsHide: true })")[0]?.hidden).toBe(true);
+    expect(spawnSites("Bun.spawnSync(['x'], { windowsHide: false })")[0]?.hidden).toBe(false);
+    expect(spawnSites("import { spawn as s } from 'node:child_process';\ns('x', [], { windowsHide: true });")[0]?.hidden).toBe(true);
+    expect(spawnSites("import { execFile } from 'node:child_process';\nexecFile('x', []);")[0]?.hidden).toBe(false);
+    expect(spawnSites('await Bun.$`echo x`;')[0]?.call).toBe('Bun.$');
   });
 
-  test('every Bun.spawn in src passes windowsHide: true, apart from the named exemptions', () => {
+  test('every process launch in src is started hidden, apart from the named exemptions', () => {
     const unhidden: string[] = [];
     let seen = 0;
     for (const file of sourceFiles(SRC)) {
@@ -67,7 +121,7 @@ describe('child processes are started hidden on Windows', () => {
       if (EXEMPT.has(rel)) continue;
       for (const site of spawnSites(readFileSync(file, 'utf8'))) {
         seen++;
-        if (!site.hidden) unhidden.push(`${rel}:${site.line}`);
+        if (!site.hidden) unhidden.push(`${rel}:${site.line} ${site.call}`);
       }
     }
     expect(seen).toBeGreaterThan(0);
