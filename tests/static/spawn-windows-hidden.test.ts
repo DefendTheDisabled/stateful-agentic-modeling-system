@@ -15,7 +15,8 @@
  * parser; its effective top-level options object must carry `windowsHide: true`. `Bun.$` is
  * refused outright, since it takes no such option. Out of scope, stated rather than assumed:
  * native launches through FFI (`adapter-win32.ts` creates the broker supervisor with
- * CREATE_NO_WINDOW), Worker threads, and the terminal-run CLI scripts under `scripts/`.
+ * CREATE_NO_WINDOW), Worker threads, the terminal-run CLI scripts under `scripts/`, and calls
+ * through an alias or a wrapper (`const s = Bun.spawn`), which the scanner does not follow.
  *
  * Exempt, each with its reason:
  * - `embedding/broker/worker-host.ts`: runs inside the broker supervisor, which
@@ -39,27 +40,40 @@ const CHILD_PROCESS_CALLS = new Set(['spawn', 'exec', 'execFile', 'fork', 'spawn
 
 type Site = { line: number; call: string; hidden: boolean };
 
-/** True when the options object literal has a top-level `windowsHide: true` that no later spread can override. */
+/** True when the options object literal has a top-level `windowsHide: true` that nothing later can
+ *  override: a spread or a computed key after it voids it, since either may set windowsHide. */
 function hidesWindow(options: ts.Expression | undefined): boolean {
   if (!options || !ts.isObjectLiteralExpression(options)) return false;
   let hidden = false;
   for (const property of options.properties) {
-    if (ts.isSpreadAssignment(property)) { hidden = false; continue; }
-    if (ts.isPropertyAssignment(property) && property.name.getText() === 'windowsHide') {
-      hidden = property.initializer.kind === ts.SyntaxKind.TrueKeyword;
+    if (ts.isSpreadAssignment(property) || (property.name && ts.isComputedPropertyName(property.name))) { hidden = false; continue; }
+    if (property.name && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)) && property.name.text === 'windowsHide') {
+      hidden = ts.isPropertyAssignment(property) && property.initializer.kind === ts.SyntaxKind.TrueKeyword;
     }
   }
   return hidden;
+}
+
+/** `Bun.spawn` / `Bun.spawnSync`, matched structurally, so spacing or a line break cannot hide it. */
+function bunLaunch(expression: ts.Expression): string | undefined {
+  if (!ts.isPropertyAccessExpression(expression) || !ts.isIdentifier(expression.expression)) return undefined;
+  if (expression.expression.text !== 'Bun') return undefined;
+  const name = expression.name.text;
+  return name === 'spawn' || name === 'spawnSync' ? `Bun.${name}` : undefined;
 }
 
 /** Every process launch the scope names, with whether it is started hidden. */
 export function spawnSites(source: string): Site[] {
   const file = ts.createSourceFile('scan.ts', source, ts.ScriptTarget.Latest, true);
   const childProcessNames = new Map<string, string>();
+  const childProcessModules = new Set<string>();
   for (const statement of file.statements) {
     if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
     if (!['node:child_process', 'child_process'].includes(statement.moduleSpecifier.text)) continue;
-    const bindings = statement.importClause?.namedBindings;
+    const clause = statement.importClause;
+    if (clause?.name) childProcessModules.add(clause.name.text);
+    const bindings = clause?.namedBindings;
+    if (bindings && ts.isNamespaceImport(bindings)) childProcessModules.add(bindings.name.text);
     if (bindings && ts.isNamedImports(bindings)) {
       for (const element of bindings.elements) {
         const imported = (element.propertyName ?? element.name).text;
@@ -67,21 +81,32 @@ export function spawnSites(source: string): Site[] {
       }
     }
   }
+  /** A node:child_process launch: a named import called directly, or `<module>.<call>` on a namespace or default import. */
+  const childProcessLaunch = (expression: ts.Expression): string | undefined => {
+    if (ts.isIdentifier(expression)) return childProcessNames.get(expression.text);
+    if (ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.expression)
+      && childProcessModules.has(expression.expression.text) && CHILD_PROCESS_CALLS.has(expression.name.text)) {
+      return expression.name.text;
+    }
+    return undefined;
+  };
   const sites: Site[] = [];
   const line = (node: ts.Node) => file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1;
   const visit = (node: ts.Node): void => {
-    if (ts.isTaggedTemplateExpression(node) && node.tag.getText(file) === 'Bun.$') {
+    if (ts.isTaggedTemplateExpression(node) && ts.isPropertyAccessExpression(node.tag)
+      && ts.isIdentifier(node.tag.expression) && node.tag.expression.text === 'Bun' && node.tag.name.text === '$') {
       sites.push({ line: line(node), call: 'Bun.$', hidden: false });
     }
     if (ts.isCallExpression(node)) {
-      const callee = node.expression.getText(file);
-      if (callee === 'Bun.spawn' || callee === 'Bun.spawnSync') {
+      const bun = bunLaunch(node.expression);
+      const child = bun === undefined ? childProcessLaunch(node.expression) : undefined;
+      if (bun !== undefined) {
         const [first, second] = node.arguments;
         const options = first && ts.isObjectLiteralExpression(first) ? first : second;
-        sites.push({ line: line(node), call: callee, hidden: hidesWindow(options) });
-      } else if (ts.isIdentifier(node.expression) && childProcessNames.has(node.expression.text)) {
+        sites.push({ line: line(node), call: bun, hidden: hidesWindow(options) });
+      } else if (child !== undefined) {
         const options = node.arguments.find((arg, index) => index > 0 && ts.isObjectLiteralExpression(arg));
-        sites.push({ line: line(node), call: childProcessNames.get(node.expression.text)!, hidden: hidesWindow(options) });
+        sites.push({ line: line(node), call: child, hidden: hidesWindow(options) });
       }
     }
     ts.forEachChild(node, visit);
@@ -111,6 +136,11 @@ describe('child processes are started hidden on Windows', () => {
     expect(spawnSites("import { spawn as s } from 'node:child_process';\ns('x', [], { windowsHide: true });")[0]?.hidden).toBe(true);
     expect(spawnSites("import { execFile } from 'node:child_process';\nexecFile('x', []);")[0]?.hidden).toBe(false);
     expect(spawnSites('await Bun.$`echo x`;')[0]?.call).toBe('Bun.$');
+    // The reviewer's second round: a computed key after windowsHide, spacing, namespace and default imports.
+    expect(spawnSites("Bun.spawn(['x'], { windowsHide: true, [key]: false })")[0]?.hidden).toBe(false);
+    expect(spawnSites("Bun .spawn(['x'], {})")[0]?.call).toBe('Bun.spawn');
+    expect(spawnSites("import * as cp from 'node:child_process';\ncp.spawn('x', [], {});")[0]?.hidden).toBe(false);
+    expect(spawnSites("import cp from 'child_process';\ncp.execFile('x', [], { windowsHide: true });")[0]?.hidden).toBe(true);
   });
 
   test('every process launch in src is started hidden, apart from the named exemptions', () => {
