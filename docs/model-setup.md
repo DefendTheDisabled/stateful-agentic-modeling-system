@@ -5,7 +5,17 @@ the computer, lists the options it can use, and installs the one the user choose
 runs it with the user, or an operator runs the command line.
 
 - **Tool (OpenCode v2):** `sams_model_setup` with `action: "check"`, `"install"` (with `option`, optionally `from`) or
-  `"cancel"` (with `job`). An install runs in the background and returns at once.
+  `"cancel"` (with `job`). An install runs in the background and returns at once. An install first passes OpenCode's
+  permission check for `sams_model_install`. OpenCode's default allows it, so an agent can start a download without
+  asking you; to be asked first, add this rule to the `permissions` list of your OpenCode configuration (SAMS cannot
+  add it for you):
+
+  ```jsonc
+  { "action": "sams_model_install", "resource": "*", "effect": "ask" }
+  ```
+
+  Then OpenCode shows you the install plan, and nothing starts unless you approve it. A `deny` rule blocks installs
+  through the tool; the command line below is not affected.
 - **Command line, without the service:** `bun <SAMS package>/src/cli/model-setup.ts check [<option>] | install <option> [--from <folder>] | status`.
   It prints the model folder and broker runtime folder it resolved from its own environment; pass `--models-root` and
   `--runtime-root` to match the service's (`sams_status` reports them under `embedding_service.model_setup`). It uses
