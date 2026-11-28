@@ -5,8 +5,8 @@
  * removes them; a file quote check there reads nothing.
  */
 import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { setup } from '../../../src/host/v2/server.js';
 import { CONFIG_DEFAULTS } from '../../../src/plugin/config.js';
 import { projectRootsPolicy } from '../../../src/host/v2/project-roots.js';
@@ -192,10 +192,14 @@ test('SAMS-03: a file quote check in an excluded folder is outside the project a
   };
   const session = fileCheckSession(f.directory, fs, () => 0, undefined, { rootExclusions: ['scratch'] });
   expect(await session.check({ path: 'scratch/secret.md', quote: 'needle' })).toEqual({ file: 'outside_project' });
-  expect(await session.check({ path: 'Scratch/secret.md' })).toEqual(process.platform === 'win32'
+  // Another case: the excluded folder itself on a case-insensitive volume (Windows; macOS; WSL's /mnt/c), where it is
+  // refused (off Windows by folder identity, which looks at the folder but reads nothing in it); a missing folder elsewhere.
+  const caseInsensitive = process.platform === 'win32' || existsSync(join(f.directory, 'SCRATCH'));
+  expect(await session.check({ path: 'Scratch/secret.md' })).toEqual(caseInsensitive
     ? { file: 'outside_project' } : { file: 'file_not_found' });
-  // Nothing at or below the excluded folder was looked at (the other spelling is a different folder off Windows).
-  expect(touched.filter(path => /[\\/]scratch[\\/]/.test(path))).toEqual([]);
+  // Nothing inside the excluded folder was looked at, under either spelling (relative to the project: a temporary
+  // folder's own path may hold a `scratch` folder).
+  expect(touched.filter(path => relative(f.directory, path).replaceAll('\\', '/').toLowerCase().startsWith('scratch/'))).toEqual([]);
   expect(await session.check({ path: 'kept/notes.md', quote: 'needle' })).toEqual({ file: 'present_once' });
   const open = fileCheckSession(f.directory, real, () => 0);
   expect(await open.check({ path: 'scratch/secret.md', quote: 'needle' })).toEqual({ file: 'present_once' });
