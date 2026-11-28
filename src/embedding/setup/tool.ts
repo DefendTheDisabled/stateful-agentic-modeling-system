@@ -106,8 +106,9 @@ function roots(ctx: SetupContext): Roots {
   } else if (runtimeRoot !== null) {
     const m = physicalPath(modelsRoot, ctx.platform), r = physicalPath(runtimeRoot, ctx.platform);
     if (m === null || r === null) {
-      refusal = { cause: 'root_invalid', action: `The model folder ${modelsRoot} or the broker runtime folder ${runtimeRoot} passes through a link `
-        + 'or junction whose target cannot be followed. Give both as folders that can be reached directly.' };
+      refusal = { cause: 'root_invalid', action: `SAMS could not resolve the model folder ${modelsRoot} or the broker runtime folder ${runtimeRoot}: `
+        + 'a link or junction on the path has a target that cannot be followed, or a folder on it cannot be inspected. '
+        + 'Give both as folders that can be reached directly.' };
     } else if (within(r, m) || within(m, r)) {
       refusal = { cause: 'root_invalid', action: `The model folder ${modelsRoot} and the broker runtime folder ${runtimeRoot} overlap: one is the other or lies inside it. `
         + 'Give them separate locations (SAMS_MODELS_ROOT and SAMS_BROKER_RUNTIME_DIR, or --models-root and --runtime-root).' };
