@@ -14,8 +14,9 @@ runs it with the user, or an operator runs the command line.
   { "action": "sams_model_install", "resource": "*", "effect": "ask" }
   ```
 
-  Then OpenCode asks you before an install starts, unless an approval you gave earlier still applies; the terminal
-  interface shows the install plan, though not every client does. A `deny` rule blocks installs through the tool,
+  OpenCode applies the last rule that matches, so put it after any broader rule. Then OpenCode asks you before an
+  install starts, unless an approval you gave earlier still applies or the window is set to accept requests
+  automatically; the terminal interface shows the install plan, though not every client does. A `deny` rule blocks installs through the tool,
   including installs from a folder (`from`); the command line below is not affected.
 - **Command line, without the service:** `bun <SAMS package>/src/cli/model-setup.ts check [<option>] | install <option> [--from <folder>] | status`.
   It prints the model folder and broker runtime folder it resolved from its own environment; pass `--models-root` and

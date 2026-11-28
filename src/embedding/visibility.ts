@@ -168,12 +168,15 @@ export const MODEL_SETUP_CAUSES: Readonly<Record<string, string>> = Object.freez
   tokenizer: 'its tokenizer check failed', settings: 'its settings differ', offload: 'the model did not load wholly onto the GPU',
   device: "this computer's GPU could not be read", missing_flag: 'this build lacks a required option',
   platform: "this computer's platform cannot run it",
-  system_config: 'a system-wide llama.cpp configuration file exists or cannot be checked',
+  system_config: 'a system-wide llama.cpp configuration file exists at /etc/llama.cpp/config.ini, or its absence cannot be confirmed, or llama.cpp reported reading a configuration file',
   runtime_library: 'a required system library is missing or too old',
 });
-/** Closed setup guidance, shared by start refusals and the model-free detection check. No loader output escapes. */
-export function linuxGpuSetupAction(cause?: string): string {
-  if (cause === 'system_config') return 'A system-wide llama.cpp configuration file exists at /etc/llama.cpp/config.ini, or its absence cannot be confirmed, or llama.cpp reported reading a configuration file. Leave that file unchanged: it belongs to the system, other programs may rely on it, and SAMS never edits system files. Keyword search still works. To use meaning search on the processor instead, ask the user whether to choose processor mode, installing its model if needed, then reopen.';
+/** Closed setup guidance, shared by start refusals and the model-free detection check. No loader output escapes.
+ * `causeStated`: the surrounding text already gives the cause (modelSetupRefusedText), so the guidance does not repeat it. */
+export function linuxGpuSetupAction(cause?: string, causeStated = false): string {
+  if (cause === 'system_config') return `${causeStated ? '' : `${MODEL_SETUP_CAUSES.system_config!.replace(/^a/, 'A')}. `}`
+    + 'Leave llama.cpp configuration unchanged: it belongs to the system, other programs may rely on it, and SAMS never edits system files. '
+    + 'If the user wants processor embeddings instead, they can choose processor mode, install its model if needed, and reopen OpenCode.';
   if (cause === 'runtime_library') return "Ask the user to supply glibc 2.38 or newer, GCC 13's C++ runtime (GLIBCXX_3.4.32) or newer, libgomp1 (or equivalent), OpenSSL 3 and an NVIDIA R580 or newer driver for CUDA 13, then reopen.";
   if (cause === 'device') return 'Ask the user to check the NVIDIA driver and device files. If /dev/nvidia-uvm is missing, ask the user to run sudo nvidia-modprobe -u -c=0 or enable the NVIDIA persistence service, then reopen. WSL uses /dev/dxg instead, and SAMS reads the shared GPU\'s free memory with /usr/lib/wsl/lib/nvidia-smi from the Windows NVIDIA driver; if that fails, ask the user to update the Windows driver.';
   if (cause === 'artifact') return 'The pinned llama-server and runtime files are missing or differ, or the llama.cpp engine folder holds another entry (llama.cpp loads libraries from there; links there may only name the pinned files beside them). Run sams_model_setup with check and discuss with the user reinstalling the files or moving the other entry out; device detection does not need the GGUF or a receipt.';
@@ -191,7 +194,7 @@ export function modelSetupRefusedText(model: string, cause?: string): string {
     : cause ? MODEL_SETUP_CAUSES[cause] : undefined;
   return `The ${model} embedding service refused to start${why ? `: ${why}` : ''}. Retrying will not fix it; SAMS tries `
     + `again only after OpenCode restarts or a model file is replaced. ${movedProjects(model)} `
-    + (process.platform === 'linux' && ['system_config', 'runtime_library', 'device', 'artifact'].includes(cause ?? '') ? `${linuxGpuSetupAction(cause)} ` : '')
+    + (process.platform === 'linux' && ['system_config', 'runtime_library', 'device', 'artifact'].includes(cause ?? '') ? `${linuxGpuSetupAction(cause, !!why)} ` : '')
     + computerWideAction(`tell the user ${why ? 'this cause' : `that the ${model} service refused to start`} (do not edit model files or SAMS configuration)`);
 }
 /** insufficient_gpu_memory (§12.5 S6): total memory below the binding's need; no free-memory class. */
