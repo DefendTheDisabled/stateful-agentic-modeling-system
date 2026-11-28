@@ -1,6 +1,6 @@
 /** CP-stm-111: one model-free path policy for scanning, direct processing and watchers. */
 import { createHash } from 'node:crypto';
-import { lstatSync, realpathSync } from 'node:fs';
+import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { extname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import {
   DEFAULT_FILE_INCLUDE_PATTERNS, DEFAULT_FILE_EXCLUDE_PATTERNS,
@@ -81,12 +81,37 @@ const within = (root: string, target: string): boolean => {
   return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\');
 };
 
+/** SAMS-03 review round 1: how inspect() recognizes another spelling of an excluded folder. */
+export interface FileScopeOptions {
+  /**
+   * Compare each folder on the way with the excluded folders by identity (bigint device and inode). Default: off
+   * Windows, where realpath keeps a name as spelled (another case on a case-insensitive volume such as macOS's or WSL's
+   * /mnt/c). On Windows realpath returns the on-disk name, expanding an 8.3 short name and fixing the case (Bun 1.4.2
+   * and 1.4.4), so the real path's name settles both there.
+   */
+  identityCheck?: boolean;
+}
+
+/** The identities of the excluded folders that exist now. A missing or unreadable one has none to match. */
+function excludedFolderIdentities(projectRoot: string, exclusions: readonly string[]): Set<string> | null {
+  const found = new Set<string>();
+  for (const folder of exclusions) {
+    try {
+      const stat = statSync(join(projectRoot, ...folder.split('/')), { bigint: true });
+      if (stat.ino !== 0n) found.add(`${stat.dev}:${stat.ino}`);
+    } catch { /* nothing there to alias */ }
+  }
+  return found.size ? found : null;
+}
+
 export class FileScope {
   readonly config: Required<FileScopeConfig>;
   readonly fingerprint: string;
   private readonly compiled: Record<'include' | 'hard' | 'soft' | 'allow', Bun.Glob[]>;
+  private readonly options: Required<FileScopeOptions>;
 
-  constructor(config: Partial<FileScopeConfig> = {}) {
+  constructor(config: Partial<FileScopeConfig> = {}, options: FileScopeOptions = {}) {
+    this.options = { identityCheck: options.identityCheck ?? process.platform !== 'win32' };
     this.config = {
       file_include_patterns: [...(config.file_include_patterns ?? DEFAULT_FILE_INCLUDE_PATTERNS)],
       file_exclude_patterns: union(DEFAULT_FILE_EXCLUDE_PATTERNS, config.file_exclude_patterns ?? []),
@@ -172,17 +197,24 @@ export class FileScope {
     const { path } = decision;
     const no = (reason: FileExclusionReason): FilePathDecision => ({ selected: false, path, reason });
     const root = realpathSync.native(resolve(projectRoot));
+    const exclusions = this.config.file_root_exclusions;
+    // SAMS-03 review round 1: another spelling of an excluded folder (an 8.3 short name, another case on a
+    // case-insensitive volume) passes classify(). Where realpath does not settle the spelling, each folder on the way is
+    // compared with the excluded folders by identity; the real path's name is compared everywhere, below.
+    const identities = exclusions.length && this.options.identityCheck ? excludedFolderIdentities(projectRoot, exclusions) : null;
     let at = resolve(projectRoot);
     const parts = path.split('/');
     for (let i = 0; i < parts.length; i++) {
       at = join(at, parts[i]!);
-      const stat = lstatSync(at);
+      const stat = identities ? lstatSync(at, { bigint: true }) : lstatSync(at);
       if (stat.isSymbolicLink()) return no('link');
       if (i < parts.length - 1 && !stat.isDirectory()) return no('non_regular');
       if (i === parts.length - 1 && !(directory ? stat.isDirectory() : stat.isFile())) return no('non_regular');
+      if (identities?.has(`${stat.dev}:${stat.ino}`)) return no('hard_exclusion');
     }
     const real = realpathSync.native(at);
     if (!within(root, real)) return no('outside_root');
+    if (exclusions.length && underRootExclusion(relative(root, real).replaceAll('\\', '/'), exclusions)) return no('hard_exclusion');
     if (fileDatabaseName(real.replaceAll('\\', '/'))) return no('database_name');
     if (fileSecretName(relative(root, real).replaceAll('\\', '/'))) return no('secret_name');
     return decision;

@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import type { FileSearchParams, FileSearchOutput, FileSearchResult, FileCategory, WriteAuthority, MeaningSkipped } from '../types.js';
 import { FILE_SEARCH_MAX_RESULTS, FILE_SEARCH_RRF_K, FILE_SEARCH_VEC_K, FILE_FTS5_WEIGHTS, OVERFETCH_MULTIPLIER, VEC0_MAX_K } from '../constants.js';
-import type { FileScopeConfig } from './scope.js';
+import { normaliseFilePath, normaliseRootExclusions, underRootExclusion, type FileScopeConfig } from './scope.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { samsDebug } from '../core/debug.js';
 import { searchMeaningVerdict, type SearchListOutcomes } from '../core/search-scope.js';
@@ -46,10 +46,19 @@ export function manifestFilterSql(input: FileSearchParams): ManifestFilterSql | 
   if (input.file_path_pattern) { conditions.push('m.file_path GLOB ?'); params.push(input.file_path_pattern); }
   return conditions.length ? { sql: `SELECT m.id FROM project_file_manifest m WHERE ${conditions.join(' AND ')}`, params } : null;
 }
-export function hasMatchingManifest(db: Database, filter: ManifestFilterSql | null): boolean {
+/** `rootExclusions` (SAMS-03 review round 1): a row under one of the home's excluded folders is never served, so it is not
+ * a match either, and cannot start query inference or choose the request's model. */
+export function hasMatchingManifest(db: Database, filter: ManifestFilterSql | null, rootExclusions?: readonly string[]): boolean {
   if (!filter) return true;
-  const row = db.query(`SELECT EXISTS(${filter.sql}) AS found`).get(...filter.params) as { found: number };
-  return row.found === 1;
+  const folders = normaliseRootExclusions(rootExclusions);
+  if (!folders.length) {
+    const row = db.query(`SELECT EXISTS(${filter.sql}) AS found`).get(...filter.params) as { found: number };
+    return row.found === 1;
+  }
+  // Read whole, as fileSourceReadContext reads every manifest path: a statement left mid-step would hold its snapshot.
+  const rows = db.query(`SELECT m.file_path FROM project_file_manifest m WHERE m.id IN (${filter.sql})`)
+    .all(...filter.params) as { file_path: string }[];
+  return rows.some(row => { const path = normaliseFilePath(row.file_path); return path !== null && !underRootExclusion(path, folders); });
 }
 
 export interface FileProjectSearchOptions {
@@ -77,7 +86,7 @@ function searchFileProjectSnapshot(
   const sanitizedQuery = sanitizeFTS5Query(params.query);
   if (!sanitizedQuery) return { results: [], total_matches: 0, truncated: false };
   const manifestFilter = manifestFilterSql(params);
-  if (!options?.filterAlreadyChecked && !hasMatchingManifest(db, manifestFilter)) {
+  if (!options?.filterAlreadyChecked && !hasMatchingManifest(db, manifestFilter, config?.file_root_exclusions)) {
     // An absent matching manifest is searched-empty, even when coverage is qualified.
     options?.outcomes?.set('keyword', true);
     return filteredEmptyFileSearch(db);

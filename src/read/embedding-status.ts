@@ -381,6 +381,9 @@ export interface SpaceStatusContext {
   readonly provider?: EmbeddingProvider | null;
   /** The project open in this window (service facts apply), or another project or a script (data only). */
   readonly local: boolean;
+  /** Design audit SAMS-03: a file this home does not name (under its projectRootsExclude folders, or in a project whose
+   * folder it refuses) is listed by row number only. Absent: every file is named. */
+  readonly filePathWithheld?: (path: string) => boolean;
 }
 const NOMIC_LABELS: readonly string[] = [labelFor('webgpu/fp16')!, labelFor('cpu/q8')!];
 const isNomic = (space: string | null | undefined) => !space || NOMIC_LABELS.includes(space.split('@')[0] ?? '');
@@ -507,16 +510,19 @@ function nomicFallback(status: ConsumerSwitchStatus, ctx: SpaceStatusContext): b
   return !label || (label === NOMIC_LABELS[0]) === (modeOf(ctx) === 'gpu');
 }
 
-function rowLabels(db: Database, consumer: VectorConsumer, rowids: readonly number[]): Map<number, string> {
+function rowLabels(db: Database, consumer: VectorConsumer, rowids: readonly number[], ctx?: SpaceStatusContext): Map<number, string> {
   const ids = JSON.stringify([...new Set(rowids)]);
-  const rows = consumer === 'state' ? all<{ id: number; label: string }>(db,
+  const rows = consumer === 'state' ? all<{ id: number; label: string; file_path?: string }>(db,
     'SELECT id, entry_id AS label FROM state_entries WHERE id IN (SELECT value FROM json_each(?))', ids)
-    : consumer === 'files' ? all<{ id: number; label: string }>(db, `SELECT f.id, m.file_path || ':' || coalesce(f.line_start,'?') || '-'
+    : consumer === 'files' ? all<{ id: number; label: string; file_path?: string }>(db, `SELECT f.id, m.file_path, m.file_path || ':' || coalesce(f.line_start,'?') || '-'
       || coalesce(f.line_end,'?') AS label FROM project_files f JOIN project_file_manifest m ON m.id=f.file_id
       WHERE f.id IN (SELECT value FROM json_each(?))`, ids)
-      : all<{ id: number; label: string }>(db, `SELECT id, session_id || ' message ' || message_index AS label
+      : all<{ id: number; label: string; file_path?: string }>(db, `SELECT id, session_id || ' message ' || message_index AS label
       FROM session_message_embeddings WHERE id IN (SELECT value FROM json_each(?))`, ids);
-  const out = new Map(rows.map(row => [row.id, row.label]));
+  // SAMS-03: a withheld file keeps the fallback label below, `row <id>`.
+  const withheld = ctx?.filePathWithheld;
+  const out = new Map(rows.filter(row => !(withheld && row.file_path !== undefined && withheld(row.file_path)))
+    .map(row => [row.id, row.label]));
   for (const id of rowids) if (!out.has(id)) out.set(id, `row ${id}`);
   return out;
 }
@@ -638,7 +644,7 @@ function renderConsumers(db: Database, ctx: SpaceStatusContext, statuses: readon
     // 3. Rows the active family cannot embed (counted or not, from the work table), and rows that keep failing (S2).
     const refused = active.legacy ? 0 : unembeddableOf(db, s.consumer, active);
     if (refused > 0) {
-      const listed = unembeddableRows(db, s.consumer, active), labels = rowLabels(db, s.consumer, listed.ids);
+      const listed = unembeddableRows(db, s.consumer, active), labels = rowLabels(db, s.consumer, listed.ids, ctx);
       lines.push(unembeddableText(name, activeModel, refused, listed.ids.map(id => labels.get(id)!), listed.limit));
       anomalies.push(`${name}: ${refused} ${rowNoun(name, refused)} cannot be embedded by ${activeModel}; found by words only`);
     }
@@ -667,7 +673,7 @@ function renderConsumers(db: Database, ctx: SpaceStatusContext, statuses: readon
       entry.rowids.push(row.rowid); byTable.set(family.table, entry);
     }
     for (const { rowids, family } of byTable.values()) {
-      const labels = rowLabels(db, s.consumer, rowids), model = modelName(family.spaceId);
+      const labels = rowLabels(db, s.consumer, rowids, ctx), model = modelName(family.spaceId);
       const total = family.rowsWithThreeOrMoreAttempts || rowids.length;
       lines.push(retryingRowsText(name, model, total, [...new Set(rowids)].map(id => labels.get(id)!), family.role));
       anomalies.push(`${name}: ${total} ${rowNoun(name, total)} failed to embed in ${model} three or more times; see vector_provenance.consumers`);

@@ -87,7 +87,7 @@ function prepareProjects(db: Database, params: FileSearchParams, scope: SearchSc
       const lease = project.home ? { db, vecLoaded: true } : openSearchProject(project, db);
       if (!lease) { scope.not_searched.push(searchProjectFailure(project, 'unavailable')); continue; }
       if (!project.home) remote = lease.db;
-      targets.push({ project, ...lease, remote: !project.home, excluded, matches: hasMatchingManifest(lease.db, manifestFilterSql(params)) });
+      targets.push({ project, ...lease, remote: !project.home, excluded, matches: hasMatchingManifest(lease.db, manifestFilterSql(params), excluded) });
     } catch (error) {
       remote?.close();
       scope.not_searched.push(searchProjectFailure(project, 'error'));
@@ -192,6 +192,7 @@ const fileReadConfig = ({ file_include_patterns, file_exclude_patterns, file_sco
 function ownReadConfig(db: Database, root: string | undefined, config?: SamsConfig) {
   const excluded = rootExclusionsFrom(db, root);
   return {
+    excluded,
     reader: config || excluded.length ? { ...(config ? fileReadConfig(config) : {}), ...(excluded.length ? { file_root_exclusions: excluded } : {}) }
       : undefined,
     local: excluded.length ? { ...config, file_root_exclusions: excluded } : config,
@@ -274,7 +275,7 @@ export async function executeFileSearchAsync(
       config: own.reader })).result
       : searchFileProject(db, params, context.project_id, null, own.local, options);
     if (!sanitizeFTS5Query(params.query)) return { results: [], total_matches: 0, truncated: false };
-    if (!hasMatchingManifest(db, manifestFilterSql(params))) return filteredEmptyFileSearch(db);
+    if (!hasMatchingManifest(db, manifestFilterSql(params), own.excluded)) return filteredEmptyFileSearch(db);
     const { result, ...request } = await embedFileRequest([{ db, projectId: context.project_id }], embeddingProvider, params.query, spaceResolver);
     onRequestSpace?.(request);
     if (call) {

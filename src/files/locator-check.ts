@@ -31,7 +31,9 @@ export interface LocatorFs {
   /** At most `maxBytes` bytes from the start of the file. */
   read(path: string, maxBytes: number): Promise<Uint8Array>;
 }
-export interface LocatorStat { isSymbolicLink(): boolean; isFile(): boolean; isDirectory(): boolean; size: number }
+/** `dev` and `ino`, when the facade gives them, identify a folder for SAMS-03's alias check (bigint: inode numbers on
+ * Windows exceed 2^53). */
+export interface LocatorStat { isSymbolicLink(): boolean; isFile(): boolean; isDirectory(): boolean; size: number; dev?: bigint; ino?: bigint }
 
 export type RefusedWhy = 'secret_style_name' | 'database_file' | 'link' | 'not_regular_file' | 'sams_export';
 export type NotCheckedReason = 'carried' | 'not_requested' | 'time' | 'file_cap' | 'read_error' | 'changed_again' | 'fault';
@@ -114,8 +116,12 @@ export interface FileCheckOptions {
    * refused unlooked-at. Default: this process's platform. No Windows file name contains a colon. */
   windows?: boolean;
   /** Design audit SAMS-03: the home's excluded folders inside `root` (core/root-exclusions.ts). A path at or below one
-   * is `outside_project` with no filesystem call, as for the file index: SAMS stays off there. */
+   * is `outside_project` with no filesystem call, as for the file index: SAMS stays off there. Another spelling of one
+   * is `outside_project` before any read: by its real path's name, and off Windows by folder identity (files/scope.ts
+   * FileScopeOptions). */
   rootExclusions?: readonly string[];
+  /** Compare the folders on the way with the excluded folders by identity. Default: off Windows, as in FileScope. */
+  identityCheck?: boolean;
 }
 
 /**
@@ -128,8 +134,15 @@ export function fileCheckSession(root: string, fs: LocatorFs, now: () => number,
   const windows = options.windows ?? process.platform === 'win32';
   const exclusions = normaliseRootExclusions(options.rootExclusions);
   const excluded = (path: string) => underRootExclusion(path, exclusions);
+  const identityCheck = exclusions.length > 0 && (options.identityCheck ?? process.platform !== 'win32');
   const results = new Map<string, Promise<PathResult>>();
   let realRoot: Promise<string> | null = null;
+  // The excluded folders' identities, read once per call; a missing one has none to match.
+  let identities: Promise<Set<string>> | null = null;
+  const identityOf = (stat: LocatorStat) => stat.dev !== undefined && stat.ino !== undefined && stat.ino !== 0n ? `${stat.dev}:${stat.ino}` : null;
+  const excludedIdentities = () => identities ??= Promise.all(exclusions.map(folder =>
+    fs.lstat(posix.join(posixOf(root), folder)).then(identityOf, () => null)))
+    .then(found => new Set(found.filter((id): id is string => id !== null)));
   const timeSpent = () => now() - budget.started >= limits.timeBudgetMs;
 
   async function located(path: string, wantText: boolean): Promise<{ done: FileObservation } | { text: string; lossy: boolean } | 'place_found'> {
@@ -141,11 +154,15 @@ export function fileCheckSession(root: string, fs: LocatorFs, now: () => number,
     if (windows && parts.some(part => part.includes(':'))) return { done: { file: 'refused', why: 'not_regular_file' } };
     let last: LocatorStat | null = null;
     try {
+      const aliases = identityCheck ? await excludedIdentities() : null;
       for (let i = 0; i < parts.length; i++) {
         const stat = await fs.lstat(posix.join(posixOf(root), ...parts.slice(0, i + 1)));
         if (stat.isSymbolicLink()) return { done: { file: 'refused', why: 'link' } };
         const final = i === parts.length - 1;
         if (final ? !stat.isFile() : !stat.isDirectory()) return { done: { file: 'refused', why: 'not_regular_file' } };
+        // SAMS-03 review round 1: another spelling of an excluded folder.
+        const id = aliases?.size ? identityOf(stat) : null;
+        if (id !== null && aliases!.has(id)) return { done: { file: 'outside_project' } };
         last = stat;
       }
     } catch (error) {
@@ -210,7 +227,11 @@ export function fileCheckSession(root: string, fs: LocatorFs, now: () => number,
 export async function nodeLocatorFs(): Promise<LocatorFs> {
   const fsp = await import('node:fs/promises');
   return {
-    lstat: path => fsp.lstat(path),
+    async lstat(path) {
+      const stat = await fsp.lstat(path, { bigint: true });
+      return { isSymbolicLink: () => stat.isSymbolicLink(), isFile: () => stat.isFile(), isDirectory: () => stat.isDirectory(),
+        size: Number(stat.size), dev: stat.dev, ino: stat.ino };
+    },
     realpath: path => fsp.realpath(path),
     async read(path, maxBytes) {
       const handle = await fsp.open(path, 'r');

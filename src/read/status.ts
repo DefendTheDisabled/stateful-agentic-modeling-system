@@ -37,7 +37,8 @@ import { readVectorConsumer } from '../embedding/space-families.js';
 import { llamaRequestSpace } from '../embedding/space-readers.js';
 import { owlParamsForSpace } from './search-owl-production.js';
 import { majorityQualifiedSpace } from '../core/scope-space.js';
-import type { FileScopeConfig } from '../files/scope.js';
+import { normaliseFilePath, normaliseRootExclusions, underRootExclusion, type FileScopeConfig } from '../files/scope.js';
+import { rootExclusionsFrom } from '../core/root-exclusions.js';
 
 export interface StatusDeps {
   statusHostView?: StatusHostView;
@@ -579,10 +580,17 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
       maintenanceNotice: local ? deps.resolvedConfig?.maintenance_notice ?? 'unknown' : 'unknown' }), anomalies,
     search: searchStatus(db, local, anomalies),
   };
-  Object.assign(report, { file_index: fileIndexStatus(db, local ? deps.resolvedConfig : undefined) });
+  // Design audit SAMS-03 (review round 1): this home's excluded folders inside the project, or 'refused' when it does not
+  // admit the project's folder; a file there is never named in this report.
+  let rootExclusions: string[] | 'refused';
+  try { rootExclusions = rootExclusionsFrom(deps.readDb, path); } catch { rootExclusions = 'refused'; }
+  const folders = rootExclusions === 'refused' ? [] : normaliseRootExclusions(rootExclusions);
+  const filePathWithheld = rootExclusions === 'refused' ? () => true
+    : folders.length ? (file: string) => underRootExclusion(normaliseFilePath(file) ?? '', folders) : undefined;
+  Object.assign(report, { file_index: fileIndexStatus(db, local ? deps.resolvedConfig : undefined, rootExclusions) });
   try { Object.assign(report, { file_search_observations: fileObservationStatus(db, local, deps) }); }
   catch { Object.assign(report, { file_search_observations: { retained: 'unknown', ...(local ? { this_process: { ...fileSearchObservationProcessCounters } } : {}) } }); }
-  const spaces = spaceStatusContext(deps, local);
+  const spaces: SpaceStatusContext = { ...spaceStatusContext(deps, local), ...(filePathWithheld ? { filePathWithheld } : {}) };
   report.vector_provenance = vectorStatus(db, deps.embeddingProvider,
     new Map(rows.map(row => [row.key, row.value])), db.filename || `${path}/.state/sams.db`, anomalies, spaces);
   // CP-stm-108 C17: present only once a second space is in play; an unswitched project's report is unchanged.

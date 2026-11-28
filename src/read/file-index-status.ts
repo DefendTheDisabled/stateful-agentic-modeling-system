@@ -2,15 +2,26 @@
 import type { Database } from 'bun:sqlite';
 import { fileSourceState } from '../files/source-state.js';
 import { fileRows } from '../files/db.js';
-import { FileScope, type FileScopeConfig } from '../files/scope.js';
+import { FileScope, normaliseFilePath, normaliseRootExclusions, underRootExclusion, type FileScopeConfig } from '../files/scope.js';
 import { unembeddableCounts } from '../embedding/unembeddable.js';
 
-export function fileIndexStatus(db: Database, ownConfig?: Partial<FileScopeConfig>): Record<string, unknown> {
+/**
+ * Design audit SAMS-03 (review round 1): the calling home's view of a project's stored file index. `rootExclusions` are
+ * its excluded folders inside the project (core/root-exclusions.ts); 'refused' when it does not admit the project's
+ * folder at all. A file there is never named in the examples; the counts stay those of the stored index.
+ */
+export function fileIndexStatus(db: Database, ownConfig?: Partial<FileScopeConfig>,
+  rootExclusions?: readonly string[] | 'refused'): Record<string, unknown> {
   const state = fileSourceState(db);
+  const folders = rootExclusions === 'refused' ? [] : normaliseRootExclusions(rootExclusions);
+  const named = (path: string) => rootExclusions !== 'refused'
+    && (folders.length === 0 || !underRootExclusion(normaliseFilePath(path) ?? '', folders));
   const examples: { path: string; kind: string; code: string }[] = [];
   try {
-    for (const row of fileRows<{ file_path: string; error_message: string | null }>(db,
+    // The first ten by name, as before; those this home may not name are left out, not replaced.
+    for (const row of rootExclusions === 'refused' ? [] : fileRows<{ file_path: string; error_message: string | null }>(db,
       "SELECT file_path,error_message FROM project_file_manifest WHERE index_status='error' ORDER BY file_path LIMIT 10")) {
+      if (!named(row.file_path)) continue;
       let kind = 'unclassified', code = 'unclassified';
       try { const error = JSON.parse(row.error_message ?? ''); if (error.v === 1) {
         kind = ['decode', 'access', 'processing', 'integrity', 'size'].includes(error.kind) ? error.kind : 'unclassified';
@@ -49,7 +60,7 @@ export function fileIndexStatus(db: Database, ownConfig?: Partial<FileScopeConfi
     legacy_or_unconverted_files: state.legacy_files, invalid_or_legacy_spans: state.invalid_spans,
     oversized_chunks: state.invalid_spans === 0 ? 0 : 'unknown (legacy UTF-16 sizes are not read on a status call)',
     decode_lossy_files: state.decode_lossy_files, unresolved_scopes: state.unresolved_scopes,
-    unresolved_scope_examples: state.unresolved_scope_samples,
+    unresolved_scope_examples: state.unresolved_scope_samples.filter(sample => named(sample.path)),
     excluded_files_observed: state.excluded_files_observed,
     pruned_dirs: { counts: state.pruned_dirs, contents: 'not enumerated' }, removed_from_index: state.removed_from_index,
     exception_bound: state.exception_bound, exception_bound_ok: state.exception_bound_ok,
@@ -60,6 +71,9 @@ export function fileIndexStatus(db: Database, ownConfig?: Partial<FileScopeConfi
     // K-13: present only while a lost file watch is recorded (cleared by the next successful start).
     ...(state.watch ? { watch: state.watch } : {}),
     examples, vector_cleanup_pending: state.vector_cleanup_pending,
+    // SAMS-03: present only where this home excludes folders inside the project, or refuses its folder.
+    ...(rootExclusions === 'refused' ? { excluded_folders: "This OpenCode home does not admit this project's folder, so no file of it is named here; the counts are of its stored index." }
+      : folders.length ? { excluded_folders: "Files under this OpenCode home's projectRootsExclude folders are not named here, and file_search does not return them. The counts are of the stored index, which can still hold rows there until this home's next successful reconciliation of the project's files." } : {}),
     vector_progress: 'See vector_provenance for per-space file coverage; source readiness does not establish inference completion.',
     // CP-stm-111 v0.5.1: pieces the model cannot read (refused before inference); still found by words.
     unembeddable_chunks: unembeddableCounts(db, 'vec_project_files'),
