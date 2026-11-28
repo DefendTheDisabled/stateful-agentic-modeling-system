@@ -81,6 +81,7 @@ test('SAMS-03: an admitted parent never indexes, serves or keeps its excluded ch
   const first = await start(f, parent, open);
   expect(await waitFor(() => ready(first.state) && manifest(first.state).length === before.length)).toBe(true);
   expect(manifest(first.state)).toEqual(before);
+  const parentId = first.state.db!.query<{ value: string }, []>("SELECT value FROM project_meta WHERE key='project_uuid'").get()!.value;
   await first.cleanup();
 
   // 2. The children are excluded later, and the parent is not reopened. A peer's cross-project search reads the
@@ -90,6 +91,13 @@ test('SAMS-03: an admitted parent never indexes, serves or keeps its excluded ch
   expect(await waitFor(() => ready(other.state))).toBe(true);
   const fromPeer = await fileSearch(other.h, { query: MARK, cross_project: true, max_results: 20 });
   expect(served(fromPeer.results)).toEqual(kept);
+  // Review round 1 (MUST 5): the peer's status of the parent reads this home's exclusions for it; its own does not.
+  const statusText = async (args: object) => {
+    const result: any = await other.h.tools.get('sams_status')!.execute(args, call('ses_audit_a03_status'));
+    return result.content[0].text as string;
+  };
+  expect(await statusText({ projects: [parentId] })).toContain('excluded_folders');
+  expect(await statusText({})).not.toContain('excluded_folders');
   await other.cleanup();
 
   // 3. The parent reopened under the exclusion: its next start removes the child's rows, its own reads never serve them,
@@ -99,6 +107,11 @@ test('SAMS-03: an admitted parent never indexes, serves or keeps its excluded ch
   expect(manifest(again.state)).toEqual(kept);
   expect(served((await fileSearch(again.h, { query: MARK, max_results: 20 })).results)).toEqual(kept);
   expect(served((await fileSearch(again.h, { query: MARK, cross_project: true, max_results: 20 })).results)).toEqual(kept);
+  // Review round 1: the removal is physical, not only withheld at read: no chunk outlives its manifest row, and the
+  // keyword index holds the two kept files' chunks only.
+  const one = (sql: string) => again.state.db!.query<{ n: number }, []>(sql).get()!.n;
+  expect(one('SELECT COUNT(*) AS n FROM project_files WHERE file_id NOT IN (SELECT id FROM project_file_manifest)')).toBe(0);
+  expect(one("SELECT COUNT(*) AS n FROM project_files_fts WHERE project_files_fts MATCH 'quillon'")).toBe(2);
   expect(await waitFor(() => !!again.state.fileWatcher)).toBe(true);
   // The watcher queues a change and processes it after a 30 s quiet period; read its queue, then flush it, as
   // tests/files/v2-watcher.test.ts does. The pause separates the start's own events from the writes.
