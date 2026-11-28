@@ -56,7 +56,22 @@ export function projectRootsPolicy(options: Record<string, unknown> = {}) {
     } catch { return 'outside'; }
   };
   const allows = (path: string): boolean => refusal(path) === null;
-  return { contained, invalid: invalidOptions.length > 0, invalidOptions, allows, refusal, admit(path: string): void {
+  // SAMS-02: the roots as written (resolved, not followed) beside their resolved forms, for a check that reads no disk.
+  const fold = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path;
+  const written = !invalidOptions.length && Array.isArray(options.projectRoots)
+    ? (options.projectRoots as string[]).map(root => fold(resolve(root))) : [];
+  /**
+   * Whether `path`, as written, lies inside a root as written or as resolved, or inside one of `also` as written, without
+   * touching the filesystem. It is a cheap first test before `refusal`, never a substitute: a folder that reaches a root
+   * only through a link fails it.
+   */
+  const mayContain = (path: string, also: readonly string[] = []): boolean => {
+    if (invalidOptions.length || !roots?.length) return false;
+    const target = fold(resolve(path));
+    return [...written, ...roots, ...also.map(extra => fold(resolve(extra)))].some(root => { const suffix = relative(root, target);
+      return suffix === '' || suffix !== '..' && !suffix.startsWith('..\\') && !suffix.startsWith('../') && !isAbsolute(suffix); });
+  };
+  return { contained, invalid: invalidOptions.length > 0, invalidOptions, allows, refusal, mayContain, admit(path: string): void {
     if (!allows(path)) throw new SAMSError('OUTSIDE_PROJECT_ROOTS', "SAMS will not access storage outside this OpenCode home's projectRoots or under its projectRootsExclude.");
   } };
 }
@@ -112,6 +127,20 @@ export function storageAdmission(roots: { admit(path: string): void }, homes: re
     if (isUnsafeProjectStorage(path, homes)) throw new SAMSError('UNSAFE_PROJECT_LOCATION',
       "SAMS will not access a project's storage in a home folder or at the top of a drive.");
   };
+}
+
+/**
+ * SAMS-02: the home's opt-in applied to a conversation's recorded folder, for the session tools. It is the activation
+ * test (inside a root, not excluded, not a home folder or drive root) after a stricter first step: the folder, as
+ * recorded, must lie inside a root as written or as resolved, or inside one of `activated` (the project folders this
+ * activation admitted, as opened). That step reads no disk, so a history recorded on a disconnected drive or share
+ * outside the roots costs nothing; a folder that reaches a root only through a link elsewhere is refused.
+ */
+export function sessionDirectoryAdmission(
+  roots: { refusal(path: string): string | null; mayContain(path: string, also?: readonly string[]): boolean },
+  homes: readonly string[], activated: readonly string[] = []) {
+  return (directory: string): boolean => roots.mayContain(directory, activated) && roots.refusal(directory) === null
+    && !isUnsafeProjectLocation(directory, homes);
 }
 
 export function containedFederationRoot(options: Record<string, unknown>): string | false {

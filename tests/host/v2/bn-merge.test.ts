@@ -81,17 +81,19 @@ test('BN F3: CP-104 offer is in the native stored start, never stable instructio
   }
 });
 
-test('BN S2: native list uses Location directory, not the repository ID/canonical root; all remains explicit', async () => {
+test('BN S2: native list uses Location directory, not the repository ID/canonical root; all stays in scope', async () => {
   const f = await world(), db = v2Database();
   try {
     seedSession(db, 'ses_a'); seedSession(db, 'ses_b', { directory: 'C:/repository/sub-b' });
     seedSession(db, 'ses_c', { project: 'other', directory: 'C:/other' });
     for (const sid of ['ses_a', 'ses_b', 'ses_c']) seedMessage(db, sid, 1, 'user', { text: sid });
     f.host.location.directory = 'C:/repository/sub-a';
-    const state = { ...f.deps, readDb: f.db, sessionOwnership: listScope().ownership } as unknown as SAMSPluginState;
+    const state = { ...f.deps, readDb: f.db, sessionOwnership: listScope().ownership,
+      host: { sessionDirectoryAdmits: () => true } } as unknown as SAMSPluginState;
     const ops = sessionOperations(f.host, state, () => db);
     expect((await ops.list({}) as Array<{ session_id: string }>).map(row => row.session_id)).toEqual(['ses_a']);
-    expect((await ops.list({ project: 'all' }) as Array<{ session_id: string }>).map(row => row.session_id).sort()).toEqual(['ses_a', 'ses_b', 'ses_c']);
+    // SAMS-02: with no workspace, 'all' is this project's sessions, not the whole OpenCode home.
+    expect((await ops.list({ project: 'all' }) as Array<{ session_id: string }>).map(row => row.session_id)).toEqual(['ses_a']);
     expect(await ops.list({ project: 'missing' })).toMatchObject({ unavailable: true });
   } finally { db.close(); }
 });

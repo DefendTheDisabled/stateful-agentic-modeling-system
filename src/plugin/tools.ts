@@ -1750,7 +1750,12 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       to_date: z.string().optional().describe(deps.sessionOperations
         ? 'Session created on or before this bound (ISO 8601; no offset means UTC; date-only includes the whole day)'
         : 'Filter sessions until this date (ISO 8601; no offset means UTC)'),
-      project: z.string().optional().describe("Project filter: name, path, UUID, or 'all'. Defaults to current project."),
+      project: z.string().optional().describe(deps.sessionOperations
+        ? "Project filter: name, path, UUID, or 'all' (default: current project). The recorded folder must be at or under a configured root, "
+          + 'as written or resolved, or the current project as opened. After following links, the folder must be inside `projectRoots`, '
+          + 'outside `projectRootsExclude`, and neither a home folder nor a filesystem root. '
+          + "With a SAMS workspace, 'all' includes all sessions that pass these checks; without one, only this project's."
+        : "Project filter: name, path, UUID, or 'all'. Defaults to current project."),
       origin: z.enum(['all', 'direct', 'delegated']).optional().describe("Filter by session origin: 'direct' (no parent session), 'delegated' (created via Task tool), 'all' or omit for no filter"),
     },
     execute: async (args) => {

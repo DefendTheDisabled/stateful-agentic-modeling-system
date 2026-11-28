@@ -4,8 +4,9 @@ import type { SessionOperations } from '../../plugin/tools.js';
 import type { SAMSPluginState } from '../../plugin/index.js';
 import type { SessionReadParams, SessionMessage, SessionListParams, SessionListResult } from '../../types.js';
 import { resolveProjectFilter, buildSessionListScope, type SessionListScope } from '../../session/session-access.js';
-import { ProjectLabeler, directoryCandidateSql } from '../../session/session-directory.js';
+import { ProjectLabeler, SessionOwnership, catalogShape, directoryCandidateSql, directoryKey, getOnce, type DirectoryPlatform } from '../../session/session-directory.js';
 import { federationTenureExpected } from '../../plugin/federation-selection.js';
+import { samsDebug } from '../../core/debug.js';
 import { toSqliteUtcBound } from '../../utils/date-bounds.js';
 import { refused, record } from './normalize.js';
 import { S9Source } from './history.js';
@@ -86,15 +87,41 @@ function validListLimit(limit: number): boolean {
   return Number.isInteger(limit) && limit >= 0 && limit <= 200;
 }
 
-export function listSessions(db: Database, params: SessionListParams, scope: SessionListScope | null, names: Map<string, string>,
+/** The host facts a list decision reads for one candidate session. */
+export interface ListCandidate { session_id: string; directory: string; session_created: number }
+
+/**
+ * SAMS-02: which sessions one session_list call may return. `sql`, when present, narrows the candidates in SQL to a
+ * superset; `admits` decides each candidate before any message work. There is no unscoped list.
+ */
+export interface ListAdmission {
+  readonly sql?: { ownIds: readonly string[]; directories: readonly string[]; platform: DirectoryPlatform };
+  admits(row: ListCandidate): boolean;
+  /** Whether a listed session's parent may be named: the call's whole scope, which can be wider than `admits`. */
+  related?(row: ListCandidate): boolean;
+}
+
+/** A current/named project scope: its own certificates or its directory and tenure, optionally also an opt-in folder. */
+export function scopeAdmission(scope: SessionListScope, folderAdmitted?: (directory: string) => boolean): ListAdmission {
+  const own = new Set(scope.ownIds);
+  return {
+    sql: { ownIds: scope.ownIds, directories: scope.ownership.candidateDirectoryValues(), platform: scope.ownership.platform },
+    admits: row => (own.has(row.session_id) || scope.ownership.attribute(row.directory, row.session_created).kind === 'own')
+      && (!folderAdmitted || folderAdmitted(row.directory)),
+  };
+}
+
+export function listSessions(db: Database, params: SessionListParams, scope: SessionListScope | ListAdmission, names: Map<string, string>,
   options: { projectName?: string; labeler?: ProjectLabeler | null } = {}): SessionListResult[] {
   const limit = params.limit ?? 50;
   if (!validListLimit(limit)) throw new Error(LIST_LIMIT_ERROR);
+  if (!scope) throw new Error('session_list needs a target scope');
+  const admission = 'ownership' in scope ? scopeAdmission(scope) : scope;
   const conditions: string[] = [], values: (string | number)[] = [];
-  if (scope) {
+  if (admission.sql) {
     conditions.push(`(s.id IN (SELECT value FROM json_each(?))
-      OR ${directoryCandidateSql('s.directory', scope.ownership.platform)} IN (SELECT value FROM json_each(?)))`);
-    values.push(JSON.stringify(scope.ownIds), JSON.stringify(scope.ownership.candidateDirectoryValues()));
+      OR ${directoryCandidateSql('s.directory', admission.sql.platform)} IN (SELECT value FROM json_each(?)))`);
+    values.push(JSON.stringify(admission.sql.ownIds), JSON.stringify(admission.sql.directories));
   }
   // Inclusive overlap with the session's activity span, not with its public transcript.
   if (params.from_date) { conditions.push('s.time_updated >= ?'); values.push(listBound(params.from_date, 'lower', 'from_date')); }
@@ -102,30 +129,38 @@ export function listSessions(db: Database, params: SessionListParams, scope: Ses
   if (params.origin === 'direct') conditions.push('s.parent_id IS NULL');
   if (params.origin === 'delegated') conditions.push('s.parent_id IS NOT NULL');
   if (limit === 0) return [];
-  if (!scope) values.push(limit);
   type ListRow = { session_id: string; title: string; parent_id: string | null; project_id: string; agent: string | null;
     directory: string; session_created: number };
   type Stats = { message_count: number; first_date: string; last_date: string; has_compaction: number };
+  const hiddenParents = new Set<string>();
   // Keep the page and its details in one read snapshot. No await or cursor escapes it.
   const page = db.transaction(() => {
     const candidates = db.prepare<ListRow, (string | number)[]>(`
       SELECT s.id session_id, COALESCE(s.title, '') title, s.parent_id, s.project_id, s.agent,
         s.directory, s.time_created session_created
       FROM session_v2 s ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
-      ORDER BY s.time_updated DESC, s.id DESC ${scope ? '' : 'LIMIT ?'}`);
-    let rows: ListRow[] = [];
+      ORDER BY s.time_updated DESC, s.id DESC`);
+    const rows: ListRow[] = [];
     try {
-      if (!scope) rows = candidates.all(...values);
-      else {
-        const own = new Set(scope.ownIds);
-        for (const row of candidates.iterate(...values)) {
-          if (!own.has(row.session_id) && scope.ownership.attribute(row.directory, row.session_created).kind !== 'own') continue;
-          rows.push(row);
-          if (rows.length === limit) break;
-        }
+      for (const row of candidates.iterate(...values)) {
+        if (!admission.admits(row)) continue;
+        rows.push(row);
+        if (rows.length === limit) break;
       }
     } finally { candidates.finalize(); }
     if (!rows.length) return [];
+    // SAMS-02: a listed session names its parent only when the parent is in the call's scope too; an absent parent is
+    // treated as a refused one. Decided before any message work, in the same snapshot.
+    const parentIds = [...new Set(rows.flatMap(row => row.parent_id === null ? [] : [row.parent_id]))];
+    if (parentIds.length) {
+      const related = admission.related ?? admission.admits;
+      const parents = db.prepare<ListCandidate, [string]>(`SELECT s.id session_id, s.directory, s.time_created session_created
+        FROM session_v2 s WHERE s.id IN (SELECT value FROM json_each(?))`);
+      let named: Set<string>;
+      try { named = new Set(parents.all(JSON.stringify(parentIds)).filter(parent => related(parent)).map(parent => parent.session_id)); }
+      finally { parents.finalize(); }
+      for (const row of rows) if (row.parent_id !== null && !named.has(row.parent_id)) hiddenParents.add(row.session_id);
+    }
 
     // The date index has no type column; use two covering endpoint seeks over all rows.
     // Force the covering count plan and the narrow switch lookup, never a body scan.
@@ -156,7 +191,68 @@ export function listSessions(db: Database, params: SessionListParams, scope: Ses
   return page.map(({ parent_id, project_id, directory, session_created, ...row }) => ({ ...row,
     message_count_basis: 'Includes handover copies and all compactions',
     project_name: options.projectName ?? (options.labeler ? options.labeler.label(directory, session_created)?.name ?? '' : names.get(project_id) ?? ''),
-    origin: parent_id === null ? 'direct' : 'delegated', ...(parent_id === null ? {} : { parent_id }) }));
+    origin: parent_id === null ? 'direct' : 'delegated',
+    ...(parent_id === null || hiddenParents.has(row.session_id) ? {} : { parent_id }) }));
+}
+
+/**
+ * The answer for a session that does not exist, lies outside the target scope, or could not be looked up before its
+ * scope was checked: the three are not told apart.
+ */
+export const notInScope = (sessionID: string) =>
+  `Session ${sessionID} is not available to the session tools: it does not exist, is outside their scope, or could not be looked up. `
+  + "session_list with project 'all' lists from that scope.";
+
+/** A session as the scope reads it: its ID, its own folder and its creation time. */
+export interface SessionTarget { id: string; directory: string | null | undefined; created: number | null | undefined }
+
+/**
+ * SAMS-02: the one target scope shared by session_list, session_read, session_info and the search hint.
+ *
+ * A session is in scope only when its recorded folder lies inside this home's opt-in, by the host's
+ * `sessionDirectoryAdmits` (project-roots.ts sessionDirectoryAdmission): the rule that gates activation (inside a
+ * `projectRoots` entry, outside `projectRootsExclude`, never a home folder or drive root), after a stricter disk-free
+ * check of the folder as recorded. Without a workspace it must also be this project's own, by the attribution the
+ * project's own listing uses (a valid certificate in this project's index, or its directory and recorded tenure). With a
+ * workspace selected, the folder is enough: federation membership neither grants nor is needed for that reach. Without
+ * the host's rule nothing is in scope. Each folder's decision is kept for the life of the scope object, which is one call.
+ */
+export function sessionTargetScope(context: Context, state: SAMSPluginState) {
+  const federation = state.federationReadDb ?? state.federationDb;
+  // One rule with session tenure: a selected federation, even one unavailable now, is a workspace.
+  const workspace = state.federation ? federationTenureExpected(state.federation) : federation !== null;
+  const policy = state.host?.sessionDirectoryAdmits;
+  const uuid = () => getOnce<{ value: string }>(state.readDb!, "SELECT value FROM project_meta WHERE key = 'project_uuid'")?.value ?? null;
+  const ownership = state.sessionOwnership ?? new SessionOwnership({ projectPath: context.location.directory, sourceKey: null,
+    projectUuid: uuid, federation: () => federation, tenureExpected: () => workspace });
+  const decided = new Map<string, boolean>();
+  const folderAdmitted = (directory: string | null | undefined): boolean => {
+    // A relative, empty or aliased path never reaches the policy, which would resolve it against the service's folder.
+    if (typeof policy !== 'function' || typeof directory !== 'string' || directoryKey(directory, ownership.platform) === null) return false;
+    let admitted = decided.get(directory);
+    if (admitted === undefined) {
+      try { admitted = policy(directory) === true; } catch { admitted = false; }
+      decided.set(directory, admitted);
+    }
+    return admitted;
+  };
+  // A certificate counts only in a catalog of the exact shape the list and search paths accept.
+  let catalog: boolean | undefined;
+  const certified = (id: string): boolean => {
+    try {
+      catalog ??= catalogShape(state.readDb!) === 'present';
+      return catalog && getOnce(state.readDb!,
+        'SELECT 1 AS found FROM session_index_directories WHERE session_id = ? AND directory_key IS NOT NULL', id) !== null;
+    } catch { return false; }
+  };
+  const own = (session: SessionTarget) => ownership.attribute(session.directory, session.created).kind === 'own' || certified(session.id);
+  return {
+    workspace, folderAdmitted,
+    admits: (session: SessionTarget): boolean => folderAdmitted(session.directory) && (workspace || own(session)),
+    /** The same decision for a candidate row of the host's session table. */
+    admitsRow: (row: ListCandidate): boolean =>
+      folderAdmitted(row.directory) && (workspace || own({ id: row.session_id, directory: row.directory, created: row.session_created })),
+  };
 }
 
 export function sessionOperations(context: Context, state: SAMSPluginState, getDatabase: () => Database,
@@ -168,27 +264,54 @@ export function sessionOperations(context: Context, state: SAMSPluginState, getD
     return { projectName: values.get('project_name') ?? '', samsProjectUuid: values.get('project_uuid') ?? '', projectPath: state.projectPath };
   };
   const guarded = async (work: () => object | Promise<object>) => { try { return await work(); } catch (error) { return unavailable(error); } };
+  /**
+   * The session when it exists and is in scope; otherwise null. Any failure before the scope is decided (absent, a
+   * store fault, a row the host cannot decode) is null too: its text could carry the stored row, and a distinct answer
+   * would tell a refused session from an absent one. The failure goes to the debug log when debug logging is on;
+   * failures after admission are reported to the caller.
+   */
+  const scoped = async (sessionID: string): Promise<SessionInfo | null> => {
+    let session: SessionInfo;
+    try {
+      session = await context.session.get({ sessionID });
+      if (session.id !== sessionID) throw new Error('session.get identity mismatch');
+    } catch (error) {
+      samsDebug.warn('session-tools', 'session lookup failed before its scope was checked', { error: sourceFailure(error) });
+      return null;
+    }
+    return sessionTargetScope(context, state).admits({ id: session.id, directory: session.location?.directory, created: session.time?.created })
+      ? session : null;
+  };
   return {
     list: params => !validListLimit(params.limit ?? 50) ? { error: LIST_LIMIT_ERROR } : guarded(() => {
       const db = getDatabase(), current = { ...meta(), projectPath: context.location.directory };
       const federation = state.federationReadDb ?? state.federationDb;
       const resolved = resolveProjectFilter(params.project, current, federation, null);
       if ('error' in resolved) throw new Error(resolved.error);
-      // With federation the labeler owns project attribution; without it there is no name map.
-      if (resolved.scope === 'all') return listSessions(db, params, null, new Map(),
+      const targets = sessionTargetScope(context, state), related = targets.admitsRow;
+      // With a workspace, 'all' is every session in an opt-in folder, labelled by its own directory and recorded tenure
+      // (unknown history stays unlabelled). It needs no project's catalog.
+      if (resolved.scope === 'all' && targets.workspace) return listSessions(db, params, { admits: related, related }, new Map(),
         { labeler: federation ? new ProjectLabeler(federation) : null });
-      const scope = buildSessionListScope(resolved, db, state.readDb!, federation, {
-        current: state.sessionOwnership,
-        tenureExpected: () => state.federation ? federationTenureExpected(state.federation) : federation !== null,
-      });
+      // Otherwise a project's own sessions that are also in an opt-in folder: without a workspace 'all' is this project.
+      const own = resolved.scope === 'all' ? resolveProjectFilter(undefined, current, federation, null) : resolved;
+      const scope = buildSessionListScope(own, db, state.readDb!, federation, { current: state.sessionOwnership,
+        tenureExpected: () => state.federation ? federationTenureExpected(state.federation) : federation !== null });
       if ('error' in scope) throw new Error(scope.error);
-      return listSessions(db, params, scope, new Map(), { projectName: resolved.projectName });
+      return listSessions(db, params, { ...scopeAdmission(scope, targets.folderAdmitted), related }, new Map(),
+        { projectName: 'projectName' in own ? own.projectName : current.projectName });
     }),
-    read: params => guarded(async () => readProjection(await source.read(params.session_id), params)),
+    read: params => guarded(async () => {
+      if (!await scoped(params.session_id)) return { error: notInScope(params.session_id) };
+      return readProjection(await source.read(params.session_id), params);
+    }),
     info: params => guarded(async () => {
-      const session = await context.session.get({ sessionID: params.session_id });
-      if (session.id !== params.session_id) throw new Error('session.get identity mismatch');
+      const session = await scoped(params.session_id);
+      if (!session) return { error: notInScope(params.session_id) };
+      // History first, straight after the scope check, so no other lookup waits between the two.
       const rows = (await source.read(params.session_id)).filter(originalRow), projected = publicProjection(rows);
+      // The parent is named only when it is in scope too; an absent parent is treated as a refused one.
+      const parent = session.parentID === undefined ? undefined : (await scoped(session.parentID)) ? session.parentID : null;
       const agents = new Set([...projected.flatMap(row => row.agent ? [row.agent] : []), ...rows.flatMap(row => row.type === 'agent-switched' ? [row.agent] : [])]);
       if (session.agent) agents.add(session.agent);
       const project = session.location.directory === context.location.directory ? meta() : undefined;
@@ -197,7 +320,7 @@ export function sessionOperations(context: Context, state: SAMSPluginState, getD
         date_range: { first: projected[0]?.timestamp ?? '', last: projected.at(-1)?.timestamp ?? '' }, agents_used: [...agents],
         ...todoStatus(rows, session), project_name: project?.projectName ?? '', project_path: session.location.directory,
         sams_project_uuid: project?.samsProjectUuid ?? '', opencode_project_id: session.projectID,
-        origin: session.parentID === undefined ? 'direct' : 'delegated', parent_id: session.parentID,
+        origin: session.parentID === undefined ? 'direct' : 'delegated', parent_id: parent ?? undefined,
         indexed: project ? progress?.state === 'reconciled' && !progress?.excluded?.[session.id]
           && !!state.readDb!.query('SELECT 1 FROM session_message_embeddings WHERE session_id=? LIMIT 1').get(session.id) : null,
         indexing_reason: project ? (progress?.excluded?.[session.id] ?? (progress?.state === 'reconciled' ? 'Native v2 text-only index' : 'not yet reconciled on v2')) : 'Index state unknown for this session home',
@@ -220,8 +343,8 @@ export function sessionOperations(context: Context, state: SAMSPluginState, getD
     }),
     async homeHint(sessionID) {
       try {
-        const session = await context.session.get({ sessionID });
-        return `Session home: ${session.location.directory}.`;
+        const session = await scoped(sessionID);
+        return session ? `Session home: ${session.location.directory}.` : notInScope(sessionID);
       } catch (error) { return `Session home unavailable: ${sourceFailure(error)}`; }
     },
   };

@@ -34,6 +34,8 @@ SAMS adds 20 tools to OpenCode. Ten are available to every agent: nine that only
 | `session_info` | Metadata and statistics for one session. |
 | `sams_model_setup` | Embedding-model setup. `check` reads the computer and lists the models it can use, with their download and disk sizes and a recommendation; `install` downloads and verifies the chosen one in the background, after OpenCode's permission check for `sams_model_install`; `cancel` stops an install. See [Model setup](model-setup.md). |
 
+`session_list`, `session_read` and `session_info` reach only conversations whose folders lie inside the home's project roots and outside its exclusions, and without a workspace only the current project's; other conversations in the OpenCode home are answered as if they did not exist. `session_search` searches SAMS's indexes instead, which reach differently. See [Which conversations the session tools reach](search.md#project-files-and-conversation-history).
+
 **Write and curation tools — state-manager only**
 
 | Tool | What it does |

@@ -79,7 +79,8 @@ async function world(hooks?: {
   const provider = new AttributedMockEmbeddingProvider(); provider.registerQueryEmbedding(QUERY, unit());
   const state = { db: home.db, readDb: home.db, sessionManager: new SessionManager(), projectPath: home.project,
     embeddingProvider: provider, resolvedConfig: CONFIG_DEFAULTS, federationDb: fed, federationReadDb: fed,
-    host: { searchReader: reader } } as unknown as SAMSPluginState;
+    // SAMS-02: a host opt-in rule that admits every folder, so the session tools' own-session reach is what is tested.
+    host: { searchReader: reader, sessionDirectoryAdmits: () => true } } as unknown as SAMSPluginState;
   closes.push(() => { bulk.close(); fed.close(); home.db.close(); }, activation.cleanup);
   let bulkGets = 0;
   const get = () => { bulkGets++; return bulk; };

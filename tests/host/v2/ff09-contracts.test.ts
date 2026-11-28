@@ -93,7 +93,8 @@ test('packet-e ff09: Core-created schema59 admits readonly list/ancestry; column
     expect(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session_part','blob','blob_ref') ORDER BY name").all().map(row => row.name))
       .toEqual(['blob', 'blob_ref', 'session_part']);
     expect(db.query<{ query_only: number }, []>('PRAGMA query_only').get()!.query_only).toBe(1);
-    const list = listSessions(db, { limit: 10 }, null, new Map());
+    // This probe checks the host schema, not the tools' target scope (SAMS-02), so every row is a candidate.
+    const list = listSessions(db, { limit: 10 }, { admits: () => true }, new Map());
     expect(list.find(row => row.session_id === rootID)).toMatchObject({ message_count: 2, origin: 'direct', agents: ['build'] });
     expect(list.find(row => row.session_id === childID)).toMatchObject({ message_count: 1, origin: 'delegated', parent_id: rootID });
     expect(ancestry(db, childID)).toMatchObject({ root: rootID, evidence: { status: 'root', chain: [childID, rootID], hops: 1 } });

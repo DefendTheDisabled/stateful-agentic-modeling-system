@@ -1,6 +1,6 @@
 import { expect, test, spyOn } from 'bun:test';
 import type { EncodedSessionMessage, SessionInfo } from '@sams/opencode-v2';
-import { publicProjection, readProjection, sessionOperations, todoStatus, listSessions } from '../../../src/host/v2/session-tools.js';
+import { publicProjection, readProjection, sessionOperations, todoStatus, listSessions, notInScope } from '../../../src/host/v2/session-tools.js';
 import type { SAMSPluginState } from '../../../src/plugin/index.js';
 import { fakeHost } from './fake-host.js';
 import { world, call } from './p2-fixtures.js';
@@ -11,6 +11,20 @@ import { join } from 'node:path';
 import { v2Database, seedSession, seedMessage, listScope } from './fixtures/v2-db.js';
 
 const model = { providerID: 'fixture', id: 'served' };
+/** These tests exercise list mechanics (dates, limits, statements), not the target scope (SAMS-02): every row is a candidate. */
+const everyRow = { admits: () => true };
+/** An absolute folder on this platform: the session tools' scope attributes sessions by their own absolute directory. */
+const HOME_DIR = process.platform === 'win32' ? 'C:/p4-session-tools' : '/p4-session-tools';
+/**
+ * The fixture world with its Location, and the sessions it seeds, in HOME_DIR, and a host opt-in rule that admits every
+ * folder. With no workspace the tools then reach this project's own sessions (SAMS-02).
+ */
+async function homeWorld() {
+  const f = await world();
+  f.host.location.directory = HOME_DIR;
+  (f.deps as Record<string, unknown>).host = { sessionDirectoryAdmits: () => true };
+  return f;
+}
 const row = (type: string, id: string, extra: object = {}) => ({ id: `msg_${id}`, type, time: { created: 1000 }, ...extra }) as EncodedSessionMessage;
 const user = (id: string, text: string) => row('user', id, { text });
 const assistant = (id: string, content: unknown[], extra: object = {}) => row('assistant', id, { agent: 'specialist', model, content, ...extra });
@@ -52,8 +66,8 @@ test('P4-T1 projection is historical, text-only, role-filtered BEFORE paging; na
 });
 
 test('P4-T1 S9 explicit ascending, complete history and honest missing/decode/absent failures; info fields', async () => {
-  const f = await world();
-  f.host.sessions.set('ses_a', { id: 'ses_a', agent: 'second', projectID: 'p', title: 'A title' });
+  const f = await homeWorld();
+  f.host.sessions.set('ses_a', { id: 'ses_a', agent: 'second', projectID: 'p', title: 'A title', location: { directory: HOME_DIR } });
   f.host.messageRows.set('ses_a', conversation().map((message, i) => ({ seq: i * 3 + 2, message })));
   const spy = spyOn(f.host.session, 'messages');
   const ops = sessionOperations(f.host, f.deps as unknown as SAMSPluginState, () => { throw new Error('Per-session tools must never query SQL'); });
@@ -62,7 +76,8 @@ test('P4-T1 S9 explicit ascending, complete history and honest missing/decode/ab
   expect(spy.mock.calls[0][0]).toEqual({ sessionID: 'ses_a', order: 'asc' });
   expect(await ops.info({ session_id: 'ses_a' })).toMatchObject({ title: 'A title', message_count: 8,
     agents_used: ['specialist','compaction','second'], has_todos: null, indexed: false, opencode_project_id: 'p' });
-  expect(await ops.read({ session_id: 'ses_missing' })).toMatchObject({ unavailable: true, reason: expect.stringContaining('NotFound') });
+  // SAMS-02: an absent session gets the same answer as one outside the scope.
+  expect(await ops.read({ session_id: 'ses_missing' })).toEqual({ error: notInScope('ses_missing') });
   f.host.messageFailures.set('ses_a', new Error('MessageDecodeError: corrupt row'));
   expect(await ops.info({ session_id: 'ses_a' })).toMatchObject({ unavailable: true, reason: expect.stringContaining('corrupt row') });
   const missingS9 = { ...f.host, session: { ...f.host.session, messages: undefined } };
@@ -86,7 +101,7 @@ test('P4-T2 latest COMPLETED todowrite; all-completed nonempty, clear, failure, 
 });
 
 test('P4 public reads and info exclude text copyOf; native listing labels counts that include copies', async () => {
-  const f = await world(), db = v2Database();
+  const f = await homeWorld(), db = v2Database();
   const originals = [...conversation(), ...[null, false, 0, {}, []].map((copyOf, index) =>
     row('user', `nontext_${index}`, { text: `Non-text ${index}`, metadata: { acf: { copyOf } } }))];
   const copies = originals.map((message, index) => ({ ...message, id: `msg_copy_${index}`,
@@ -97,7 +112,7 @@ test('P4 public reads and info exclude text copyOf; native listing labels counts
   try {
     expect(publicProjection(rows)).toEqual(projected);
     expect(readProjection(rows, { session_id: 'ses_a', offset: 7, limit: 3 })).toEqual(projected.slice(7, 10));
-    f.host.sessions.set('ses_a', { id: 'ses_a', agent: 'second', projectID: 'p', title: 'Copy fixture' });
+    f.host.sessions.set('ses_a', { id: 'ses_a', agent: 'second', projectID: 'p', title: 'Copy fixture', location: { directory: HOME_DIR } });
     f.host.messageRows.set('ses_a', rows.map((message, i) => ({ seq: i + 1, message })));
     let sqlOpens = 0;
     const ops = sessionOperations(f.host, f.deps as unknown as SAMSPluginState, () => { sqlOpens++; throw new Error('No per-session SQL'); });
@@ -138,13 +153,13 @@ test('P4-T1 list uses exact directory plus own certificates, origin, overlapping
     }]);
     const window = { from_date:'1970-01-01T01:01:00+01:00', to_date:'1970-01-01 00:02:00' };
     expect(listSessions(db,window,moved,names).map(row => row.session_id)).toEqual(['ses_tie','ses_b']);
-    expect(listSessions(db,window,null,names).map(row => row.session_id)).toEqual(['ses_foreign','ses_tie','ses_b']);
+    expect(listSessions(db,window,everyRow,names).map(row => row.session_id)).toEqual(['ses_foreign','ses_tie','ses_b']);
     expect(listSessions(db,{ ...window, limit:1 },moved,names)[0]).toMatchObject({
       session_id:'ses_tie', message_count:0, first_date:'', last_date:'', agents:[], origin:'direct',
     });
     expect(listSessions(db,{ ...window, origin:'direct' },moved,names).map(row => row.session_id)).toEqual(['ses_tie']);
-    expect(listSessions(db,{ to_date:'1970-01-01',limit:1 },null,names)[0].session_id).toBe('ses_foreign');
-    expect(() => listSessions(db,{ from_date:'1970-02-30' },null,names)).toThrow('Invalid from_date');
+    expect(listSessions(db,{ to_date:'1970-01-01',limit:1 },everyRow,names)[0].session_id).toBe('ses_foreign');
+    expect(() => listSessions(db,{ from_date:'1970-02-30' },everyRow,names)).toThrow('Invalid from_date');
     db.exec('DROP TABLE session_message');
     expect(listSessions(db,{ limit:0 },listScope(),names)).toEqual([]);
     expect(listSessions(db,{ from_date:'2026-11-20' },listScope(),names)).toEqual([]);
@@ -201,7 +216,7 @@ test('P4 list fixes the page before message work, then uses only covering lookup
     ]);
     expect(switches.sql).toMatch(/WHERE session_id = \? AND type = 'agent-switched'/);
     // Without the page bound, the confusable malformed switch really fails.
-    expect(() => listSessions(db,{ limit:200 },null,new Map())).toThrow('malformed JSON');
+    expect(() => listSessions(db,{ limit:200 },everyRow,new Map())).toThrow('malformed JSON');
     expect(db.inTransaction).toBe(false);
   } finally { db.close(); }
 });
@@ -212,13 +227,13 @@ test('P4 list defaults to 50 and rejects limits above 200, before any select', (
     db.transaction(() => { for (let i = 0; i < 201; i++) seedSession(db,`ses_${i}`, { updated:i+1 }); })();
     // This old session is outside even the 200-row page. Enriching all rows before limiting would throw.
     db.query('INSERT INTO session_message VALUES (?,?,?,?,?,?,?)').run('off_page','ses_0','agent-switched',1,1,1,'not json');
-    const recent = listSessions(db,{},null,new Map());
+    const recent = listSessions(db,{},everyRow,new Map());
     expect(recent).toHaveLength(50);
     expect(recent.at(-1)?.session_id).toBe('ses_151');
     expect(listSessions(db,{ limit:200 },listScope(),new Map())).toHaveLength(200);
     const prepare = spyOn(db,'prepare'), query = spyOn(db,'query');
     try {
-      for (const limit of [201, 1.1, -1]) expect(() => listSessions(db,{ limit },null,new Map())).toThrow('integer from 0 to 200');
+      for (const limit of [201, 1.1, -1]) expect(() => listSessions(db,{ limit },everyRow,new Map())).toThrow('integer from 0 to 200');
       expect(prepare).not.toHaveBeenCalled();
       expect(query).not.toHaveBeenCalled();
     } finally { prepare.mockRestore(); query.mockRestore(); }
@@ -240,12 +255,18 @@ test('P4-T8 actual adapter call ID reaches one-snapshot ancestry telemetry; conf
 });
 
 test('P4/P7 search reports unavailable native source honestly; home hint uses unwrapped session.get', async () => {
-  const f = await world();
-  f.host.sessions.set('ses_v2',{id:'ses_v2',location:{directory:'C:/other-project'}});
+  const f = await homeWorld();
+  f.host.sessions.set('ses_v2',{id:'ses_v2',location:{directory:HOME_DIR}});
+  f.host.sessions.set('ses_other',{id:'ses_other',location:{directory:'C:/other-project'}});
   const ops = sessionOperations(f.host, f.deps as unknown as SAMSPluginState, () => { throw new Error('No host SQL for search'); });
   const result = await ops.search({ query:'nothing-indexed', session_id:'ses_v2' });
   expect(result).toMatchObject({ unavailable: true, error: 'session store unavailable', reason: 'No host SQL for search' });
   expect(result).not.toHaveProperty('results');
-  expect(await ops.homeHint('ses_v2')).toContain('C:/other-project');
-  expect(await ops.homeHint('ses_missing')).toContain('unavailable');
+  expect(await ops.homeHint('ses_v2')).toBe(`Session home: ${HOME_DIR}.`);
+  // SAMS-02: without a workspace another folder's session is out of scope, and it is answered as an absent one is.
+  expect(await ops.homeHint('ses_other')).toBe(notInScope('ses_other'));
+  expect(await ops.homeHint('ses_missing')).toBe(notInScope('ses_missing'));
+  // A lookup that fails before the scope is decided gets the same answer, never the host's text.
+  f.host.session.get = async () => { throw new Error('store offline: C:/other-project'); };
+  expect(await ops.homeHint('ses_v2')).toBe(notInScope('ses_v2'));
 });
