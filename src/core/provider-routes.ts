@@ -1,39 +1,29 @@
 /**
- * CP-stm-126 v0.5.1: one model, one key across a provider rename between OpenCode v1 and v2.
+ * CP-stm-126 v0.5.1: one model, one key, when a host's provider or model IDs change between versions.
  *
- * Maps model keys recorded before a provider was renamed for OpenCode v2 to their v2 keys, so history imported from v1
- * counts each model under one key; keys not listed pass through unchanged. Ported and derived rows carry the v2 served
- * key, and the original key is kept in `model_evidence`.
+ * The home's `model_key_aliases` setting (plugin/config.ts) maps a `provider/model` key a host recorded to the key the
+ * same model is counted under, so replies recorded under an older ID count with the replies under its current one.
+ * Keys not listed pass through unchanged, and none is listed by default. A derived row carries the mapped key, and the
+ * recorded key is kept in `model_evidence.served_as`.
  *
- * The table is explicit and frozen: each pair was confirmed in both the v1 and the v2 configuration when it was made,
- * and nothing is parsed from model names.
+ * Each pair is an exact key, written by whoever knows that both keys name the same model; nothing is parsed from model
+ * names. Aliases are not chained: the setting refuses a pair whose target is itself aliased, so one lookup is final.
  */
 
-/**
- * v1 served key -> v2 served key. Confirmed 2026-11-09 by the port's timeline builder: config master ced30a4e (231
- * commits of agent/ and opencode.json history) and config v2 59b1933a (reviewed-plugins/google-gateway MODELS and
- * service.jsonc). Not confirmed, so left as served: v1-only `google/gateway-claude-*` and
- * `google/gateway-gemini-3.1-pro-high|low` (absent from the v2 catalogue).
- */
-export const PROVIDER_ROUTE_RENAMES: Readonly<Record<string, string>> = Object.freeze({
-  'google/gateway-gemini-3-flash': 'google-gateway/gateway-gemini-3-flash',
-  'google/gateway-gemini-3-pro': 'google-gateway/gateway-gemini-3-pro',
-  'google/gateway-gemini-3.1-pro': 'google-gateway/gateway-gemini-3.1-pro',
-  'google/gateway-gemini-3.5-flash': 'google-gateway/gateway-gemini-3.5-flash',
-  'google/gateway-gemini-3.6-flash-tiered': 'google-gateway/gateway-gemini-3.6-flash-tiered',
-  'google/gateway-gemini-3.7-flash-high': 'google-gateway/gateway-gemini-3.7-flash-high',
-  'google/gateway-gemini-3.8-flash-high': 'google-gateway/gateway-gemini-3.8-flash-high',
-  'google/gateway-gemini-4-argon-high': 'google-gateway/gateway-gemini-4-argon-high',
-});
+/** Recorded `provider/model` key -> the `provider/model` key that model is counted under. */
+export type ModelKeyAliases = Readonly<Record<string, string>>;
 
-/** The served key `provider/model` for one reply, after the frozen rename; `servedAs` is the original when renamed. */
-export function servedModelKey(providerID: string, modelID: string): { key: string; servedAs: string | null } {
+/** No aliases: every key is counted as recorded. */
+export const NO_MODEL_KEY_ALIASES: ModelKeyAliases = Object.freeze({});
+
+/** The served key `provider/model` for one reply, after its alias; `servedAs` is the recorded key when aliased. */
+export function servedModelKey(providerID: string, modelID: string, aliases: ModelKeyAliases): { key: string; servedAs: string | null } {
   const raw = `${providerID}/${modelID}`;
-  const renamed = PROVIDER_ROUTE_RENAMES[raw];
-  return renamed ? { key: renamed, servedAs: raw } : { key: raw, servedAs: null };
+  const aliased = Object.hasOwn(aliases, raw) ? aliases[raw] : undefined;
+  return aliased ? { key: aliased, servedAs: raw } : { key: raw, servedAs: null };
 }
 
-/** The same rename for a whole `provider/model` key (configured models, projections). */
-export function routeModelKey(key: string): string {
-  return PROVIDER_ROUTE_RENAMES[key] ?? key;
+/** The same alias for a whole `provider/model` key (configured models, projections). */
+export function routeModelKey(key: string, aliases: ModelKeyAliases): string {
+  return Object.hasOwn(aliases, key) ? aliases[key] : key;
 }

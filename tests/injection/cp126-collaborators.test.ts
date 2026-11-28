@@ -236,11 +236,11 @@ describe('CP-stm-126 T7: session start', () => {
     for (let i = 0; i < 40; i++) profile(100 + i, `x-${i}`, `Filler ${i} ${'y'.repeat(400)}`);
     db.exec("UPDATE state_entries SET injection_priority = 'ALWAYS_LOADED', type = 'observation', section = NULL WHERE entry_id LIKE 'p:1__'");
     occasions(2, 'associate', SOL);
-    const state = await start({ status: 'known', agents: [agent('associate', SOL), agent('acf-explorer', 'google/gateway-gemini-3.8-flash-high')] }, SEED, 2500);
+    const state = await start({ status: 'known', agents: [agent('associate', SOL), agent('acf-explorer', 'exampleprov/model-x-flash')] }, SEED, 2500);
     const plan = state.snapshot!;
     expect(plan.profiles[0].representation.kind).toBe('summary');
     const text = collaborators(state);
-    expect(text).toContain('- not yet assessed here: gateway-gemini-3.8-flash-high (google)');
+    expect(text).toContain('- not yet assessed here: model-x-flash (exampleprov)');
     expect(text).toContain('Agent: associate · gpt-6.1-sol (openai) · assessed on 2 occasions here (<8)');
     const fit = observeStartFit(state, T, 's', null)!;
     expect(fit.entries.collaborators).toBe(1);
@@ -318,7 +318,7 @@ describe('CP-stm-126 T7: session start', () => {
     profile(6, 'partner:anthropic/opus-5-5', 'Partner on Opus 5.5');
     occasions(9, 'principal-confusable', SOL); // a tasked agent whose ID only starts like a Principal's
     const state = await start({ status: 'known', agents: [agent('principal', OPUS55),
-      agent('principal-gemini', 'google/gateway-gemini-3.8-flash-high'), agent('state-manager', SOL, OPUS55),
+      agent('principal-gemini', 'exampleprov/model-x-flash'), agent('state-manager', SOL, OPUS55),
       agent('partner', OPUS55), agent('principal-confusable', SOL)] }, {});
     const text = collaborators(state);
     expect(text).toContain('**partner**');

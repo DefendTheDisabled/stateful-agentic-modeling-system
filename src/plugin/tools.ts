@@ -1296,7 +1296,8 @@ export function createOpenCodeTools(deps: ToolRegistrationDeps): Record<string, 
       try {
         const sessionContext = resolveSessionContext(deps, ctx);
         const result = await executeAssessment(deps.db, deps.hostSessionReader, args as unknown as AssessmentArgs,
-          { session_id: sessionContext.session_id, agent: sessionContext.agent_name ?? ctx.agent ?? 'state-manager' });
+          { session_id: sessionContext.session_id, agent: sessionContext.agent_name ?? ctx.agent ?? 'state-manager' },
+          { modelKeyAliases: deps.resolvedConfig?.model_key_aliases });
         return result.text;
       } catch (e: unknown) {
         if (e instanceof AssessmentRefusedError) return `sams_assessment refused: ${e.message}`;

@@ -21,6 +21,7 @@ import { join, dirname, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { Database } from 'bun:sqlite';
 import type { ActivationMode, EmbeddingDevice } from '../types.js';
+import type { ModelKeyAliases } from '../core/provider-routes.js';
 import {
   DEFAULT_MAX_INJECTION_TOKENS,
   DEFAULT_ACTIVATION_MODE,
@@ -143,6 +144,13 @@ export interface SamsConfig {
    * Written by whoever changes a role's model, in the same change set; nothing is parsed from model names.
    */
   model_predecessors: ModelPredecessors;
+  /**
+   * CP-stm-126 v0.5.1: `{ "provider/recorded": "provider/counted" }` (default {}): a key the host recorded for a model,
+   * mapped to the key the same model is counted under when a provider renames IDs between host versions
+   * (core/provider-routes.ts). Exact keys; merged per pair across layers; home-owned when the home contains its projects.
+   * A malformed or chained pair is ignored with a diagnostic (mergeModelKeyAliases); the rest apply.
+   */
+  model_key_aliases: ModelKeyAliases;
   /** Agents with state-update write privilege (default: ['state-manager']) */
   state_update_agents: string[];
   /** Max results for sams_search (default: 10) */
@@ -261,6 +269,7 @@ const CONFIG_DEFAULTS: SamsConfig = {
   file_index_max_bytes: DEFAULT_FILE_INDEX_MAX_BYTES,
   sams_excluded_agents: [],
   model_predecessors: {},
+  model_key_aliases: {},
   state_update_agents: ['state-manager'],
   sams_search_max_results: 10,
   file_search_max_results: 8,
@@ -526,6 +535,38 @@ export function mergeModelPredecessors(base: ModelPredecessors, override: unknow
   return result;
 }
 
+/**
+ * Merge one layer's `model_key_aliases` onto the earlier layers', per recorded key: a later layer's pair replaces the
+ * same recorded key, other pairs stay. Ignored, each with a `config` warning and a message to `note`: a value that is not
+ * an object; a pair whose key or target is not shaped `provider/model`, or that maps a key to itself; and a pair whose
+ * target is itself aliased, because aliases are not chained. The other pairs still apply.
+ */
+export function mergeModelKeyAliases(base: ModelKeyAliases, override: unknown, note?: (message: string) => void): ModelKeyAliases {
+  if (override === undefined) return base;
+  const ignore = (message: string) => {
+    samsDebug.warn('config', `model_key_aliases: ${message}`);
+    note?.(`model_key_aliases: ${message}`);
+  };
+  if (!override || typeof override !== 'object' || Array.isArray(override)) {
+    ignore('ignored: the value is not an object of "provider/model": "provider/model" pairs');
+    return base;
+  }
+  const merged: Record<string, string> = { ...base };
+  for (const [recorded, counted] of Object.entries(override as Record<string, unknown>)) {
+    if (!MODEL_REF_PATTERN.test(recorded)) ignore(`"${recorded}" ignored: it is not a "provider/model" key`);
+    else if (typeof counted !== 'string' || !MODEL_REF_PATTERN.test(counted)) ignore(`"${recorded}" ignored: its target is not a "provider/model" key`);
+    else if (counted === recorded) ignore(`"${recorded}" ignored: it maps to itself`);
+    else merged[recorded] = counted;
+  }
+  // Found on the whole merged map before any removal, so a cycle loses every pair in it, whatever the key order.
+  const chained = Object.entries(merged).filter(([, counted]) => Object.hasOwn(merged, counted));
+  for (const [recorded, counted] of chained) {
+    delete merged[recorded];
+    ignore(`"${recorded}" ignored: its target "${counted}" is itself aliased; aliases are not chained, so map "${recorded}" to the final key`);
+  }
+  return merged;
+}
+
 function mergeStringRecord(base: Record<string, string>, override: unknown): Record<string, string> {
   if (override && typeof override === 'object' && !Array.isArray(override)) {
     const result: Record<string, string> = {};
@@ -640,7 +681,7 @@ function mergeFederationRoot(
   return base;
 }
 
-function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>): SamsConfig {
+function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>, note?: (message: string) => void): SamsConfig {
   return {
     debug: mergeBoolean(config.debug, overrides.debug),
     debug_verbose: mergeBoolean(config.debug_verbose, overrides.debug_verbose),
@@ -665,6 +706,7 @@ function applyOverrides(config: SamsConfig, overrides: Record<string, unknown>):
       FILE_INDEX_MAX_BYTES_MIN, FILE_INDEX_MAX_BYTES_MAX)),
     sams_excluded_agents: mergeStringArray(config.sams_excluded_agents, overrides.sams_excluded_agents),
     model_predecessors: mergeModelPredecessors(config.model_predecessors, overrides.model_predecessors),
+    model_key_aliases: mergeModelKeyAliases(config.model_key_aliases, overrides.model_key_aliases, note),
     state_update_agents: mergeAgentList(config.state_update_agents, overrides.state_update_agents),
     sams_search_max_results: mergeNumber(config.sams_search_max_results, overrides.sams_search_max_results, 1, 100),
     file_search_max_results: mergeNumber(config.file_search_max_results, overrides.file_search_max_results, 1, 100),
@@ -737,12 +779,16 @@ export interface ConfigSource {
 
 /** Retained contained-home keys. New file_scope_* globs only select within the admitted physical project; they keep ordinary layer precedence.
  * file_index_max_bytes (release item L, K-02) bounds work on the shared service thread, so one project cannot raise it for every window.
- * dev_registry (K-06) creates and registers a database at the workspace root, outside any one project. */
+ * dev_registry (K-06) creates and registers a database at the workspace root, outside any one project.
+ * model_key_aliases (CP-stm-126) describes the host's own provider and model IDs, which every project in the home reads. */
 export const HOME_PATH_CONFIG_KEYS = ['federation_root', 'backup_path', 'file_include_patterns',
-  'file_exclude_patterns', 'file_authority_patterns', 'file_index_max_bytes', 'dev_registry'] as const satisfies readonly (keyof SamsConfig)[];
+  'file_exclude_patterns', 'file_authority_patterns', 'file_index_max_bytes', 'dev_registry',
+  'model_key_aliases'] as const satisfies readonly (keyof SamsConfig)[];
 
 export interface ConfigResolveOptions {
   persist?: boolean; sources?: ConfigSource[]; homeOnlyPaths?: boolean; ignoredKeys?: string[];
+  /** Receives one message per present entry the merge ignored as malformed (today `model_key_aliases` only), with its file. */
+  invalidEntries?: string[];
   /** CP-stm-097 B: receives the embedding-selection layers this resolution used, for model setup's outcome preview. */
   embeddingLayers?: { value?: EmbeddingConfigLayers };
 }
@@ -782,6 +828,11 @@ export function resolveConfigDetailed(
       federationRootSource = { layer, file };
     }
   };
+  // One message per ignored entry and file; a file read as two layers (custom equal to global) reports it once.
+  const noteInvalid = (file: string) => (message: string) => {
+    const line = `${file}: ${message}`;
+    if (!options.invalidEntries?.includes(line)) options.invalidEntries?.push(line);
+  };
   let config: SamsConfig = { ...CONFIG_DEFAULTS,
     embedding_broker_execution_provider: defaultEmbeddingBrokerExecutionProvider(platform) };
   let customLayer: Record<string, unknown> | null = null;
@@ -816,7 +867,7 @@ export function resolveConfigDetailed(
             && !options.ignoredKeys?.includes(key)) options.ignoredKeys?.push(key);
           delete (effective as Record<string, unknown>)[key];
         }
-         config = applyOverrides(config, effective);
+         config = applyOverrides(config, effective, noteInvalid(path));
          noteFederationRoot(effective, name === 'global' ? 'installation' : name, path);
          return effective;
        }
@@ -845,7 +896,7 @@ export function resolveConfigDetailed(
     globalOverrides = readJsonFile(globalPath); // Re-read after backfill
   }
   if (globalOverrides) {
-    config = applyOverrides(config, globalOverrides);
+    config = applyOverrides(config, globalOverrides, noteInvalid(globalPath));
     noteFederationRoot(globalOverrides, 'installation', globalPath);
   }
 
@@ -864,7 +915,7 @@ export function resolveConfigDetailed(
     }
     if (customOverrides) {
       customLayer = customOverrides;
-      config = applyOverrides(config, customOverrides);
+      config = applyOverrides(config, customOverrides, noteInvalid(customPath));
       noteFederationRoot(customOverrides, 'custom', customPath);
     }
   }
@@ -873,7 +924,7 @@ export function resolveConfigDetailed(
   const projectJsonPath = join(projectPath, 'sams.json');
   projectOverrides = readJsonFile(projectJsonPath);
   if (projectOverrides) {
-    config = applyOverrides(config, projectOverrides);
+    config = applyOverrides(config, projectOverrides, noteInvalid(projectJsonPath));
     noteFederationRoot(projectOverrides, 'project', projectJsonPath);
   }
   }

@@ -151,7 +151,9 @@ test('packet c home pins all path settings and reports ignored custom/project ke
   const f = home('packet-c-pins');
   const homeConfig: SamsConfig = { ...CONFIG_DEFAULTS, federation_root: false, backup_enabled: false, backup_path: null,
     file_include_patterns: ['**/home-only.md'], file_exclude_patterns: ['**/home-excluded.md'],
-    file_authority_patterns: { user_authored: ['home/**'] } };
+    file_authority_patterns: { user_authored: ['home/**'] },
+    // CP-stm-126: the home's aliases apply; its one malformed pair is listed under invalid_entries.
+    model_key_aliases: { 'oldprov/model-x': 'newprov/model-x', 'no-provider': 'newprov/model-y' } };
   json(f.global, homeConfig);
   const expectedHome = resolveConfig(f.directory, f.environment, { persist: false, homeOnlyPaths: true });
   const escaped = { federation_root: join(f.root, 'named-federation'), backup_path: join(f.root, 'outside-backups'),
@@ -159,7 +161,9 @@ test('packet c home pins all path settings and reports ignored custom/project ke
     // Release item L (K-02): a project cannot raise the shared service's per-file read bound.
     file_index_max_bytes: 512 * 1024 * 1024,
     // Release item L (K-06): nor enable the workspace-root registry pseudo-project.
-    dev_registry: true };
+    dev_registry: true,
+    // CP-stm-126: nor alias the home's recorded model keys.
+    model_key_aliases: { 'otherprov/model-y': 'newprov/model-y' } };
   json(join(f.config, 'sams.json'), { ...escaped, backup_enabled: false }); json(join(f.directory, 'sams.json'), escaped);
   const beforeGlobal = tree(join(f.root, 'config')), beforeCustom = tree(f.config);
   const original = admission.admitStoredSchemas;
@@ -171,13 +175,15 @@ test('packet c home pins all path settings and reports ignored custom/project ke
     const { h, state } = await start(f, f.directory, { projectRoots: [f.directory], federationRoot: false });
     expect(state?.federationDb).toBeNull(); expect(h.tools.size).toBe(20); /* CP-stm-126 adds sams_assessment; CP-stm-128 sams_links; CP-stm-097 B sams_model_setup; release item M sams_adopt */
     expect(HOME_PATH_CONFIG_KEYS.slice().sort()).toEqual(['backup_path', 'dev_registry', 'federation_root', 'file_authority_patterns',
-      'file_exclude_patterns', 'file_include_patterns', 'file_index_max_bytes']);
+      'file_exclude_patterns', 'file_include_patterns', 'file_index_max_bytes', 'model_key_aliases']);
     expect(state!.resolvedConfig.file_index_max_bytes).toBe(4 * 1024 * 1024);
     expect(state!.resolvedConfig.dev_registry).toBe(false);
+    expect(state!.resolvedConfig.model_key_aliases).toEqual({ 'oldprov/model-x': 'newprov/model-x' });
     for (const key of HOME_PATH_CONFIG_KEYS) expect(state!.resolvedConfig[key]).toEqual(expectedHome[key]);
     const report = (await invoke(h, 'sams_status', {})).projects[0];
     expect(report.configuration.ignored_keys).toEqual(HOME_PATH_CONFIG_KEYS.slice().sort());
     expect(report.configuration.ignored).toBe(`Ignored in this OpenCode home: ${HOME_PATH_CONFIG_KEYS.slice().sort().join(', ')} (set only by the home's SAMS configuration).`);
+    expect(report.configuration.invalid_entries).toEqual([`${f.global}: model_key_aliases: "no-provider" ignored: it is not a "provider/model" key`]);
     expect(tree(join(f.root, 'config'))).toEqual(beforeGlobal); expect(tree(f.config)).toEqual(beforeCustom);
     expect(existsSync(join(f.root, 'outside-backups'))).toBe(false); expect(existsSync(join(f.root, '.sams'))).toBe(false);
   } finally { guard.mockRestore(); }
