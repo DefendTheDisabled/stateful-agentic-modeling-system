@@ -66,10 +66,14 @@ export function projectRootsPolicy(options: Record<string, unknown> = {}) {
    * paths relative to it with '/' separators, in the form refusal() compares them (resolved, and lower case on Windows).
    * A project's file index walks, watches and serves nothing at or below them (files/scope.ts). An excluded folder
    * reached only through a link inside the project is not listed: the file index never follows a link.
-   * Throws when `path` cannot be resolved, so a caller refuses rather than lists none.
+   * Throws when this home does not admit `path` itself (outside the roots, under an exclusion, invalid options) or it
+   * cannot be resolved, so a caller refuses that folder rather than reads it with no exclusions: a registered project
+   * whose storage passes admission through a link is still not read when its folder is refused (review round 1).
    */
   const excludedWithin = (path: string): string[] => {
-    if (invalidOptions.length || !exclusions?.length) return [];
+    const why = refusal(path);
+    if (why !== null) throw new SAMSError('OUTSIDE_PROJECT_ROOTS', `SAMS will not read files in a folder this OpenCode home does not admit (${why}).`);
+    if (!exclusions?.length) return [];
     const root = canonical(path);
     return exclusions.filter(excluded => excluded !== root && within(root, excluded))
       .map(excluded => relative(root, excluded).split(sep).join('/'));

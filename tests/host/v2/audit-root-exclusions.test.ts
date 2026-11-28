@@ -119,14 +119,35 @@ test('SAMS-03: an admitted parent never indexes, serves or keeps its excluded ch
 test('SAMS-03: the policy lists only the excluded folders inside a project, relative and in its comparison form', () => {
   const f = fixture('audit-a03-policy');
   const inside = join(f.directory, 'Scratch'), nested = join(f.directory, 'a', 'b'), elsewhere = join(f.root, 'elsewhere');
-  const policy = projectRootsPolicy({ projectRoots: [f.root], projectRootsExclude: [inside, nested, elsewhere, f.directory] });
+  const policy = projectRootsPolicy({ projectRoots: [f.root], projectRootsExclude: [inside, nested, elsewhere] });
   const windows = process.platform === 'win32';
-  // The project folder itself is refused outright, so it is never listed; a folder elsewhere is not either.
+  // A folder elsewhere is not listed for the project.
   expect(policy.excludedWithin(f.directory).sort()).toEqual([windows ? 'scratch' : 'Scratch', 'a/b'].sort());
   expect(policy.excludedWithin(join(f.root, 'peer'))).toEqual([]);
   expect(policy.excludedWithin(f.root).sort()).toEqual(
-    [windows ? 'project/scratch' : 'project/Scratch', 'project/a/b', 'elsewhere', 'project'].sort());
+    [windows ? 'project/scratch' : 'project/Scratch', 'project/a/b', 'elsewhere'].sort());
   expect(projectRootsPolicy({ projectRoots: [f.root] }).excludedWithin(f.directory)).toEqual([]);
+  // Review round 1 (MUST 2): a folder the home refuses is never read with an empty list. Excluded itself, below an
+  // exclusion, outside the roots, roots unset or options invalid: each throws, so the caller refuses that source.
+  const refusing = projectRootsPolicy({ projectRoots: [f.root], projectRootsExclude: [f.directory] });
+  expect(() => refusing.excludedWithin(f.directory)).toThrow(/does not admit \(excluded\)/);
+  expect(() => refusing.excludedWithin(join(f.directory, 'deeper'))).toThrow(/excluded/);
+  expect(() => policy.excludedWithin(join(f.root, '..'))).toThrow(/outside/);
+  expect(() => projectRootsPolicy({}).excludedWithin(f.directory)).toThrow(/unset/);
+  expect(() => projectRootsPolicy({ projectRoots: ['relative'] }).excludedWithin(f.directory)).toThrow(/invalid/);
+});
+
+test('SAMS-03: under a bound policy an unknown project folder refuses; with none bound there are no exclusions', async () => {
+  // Imported here, so that on a build without SAMS-03 this test fails by itself.
+  const roots = await import('../../../src/core/root-exclusions.js');
+  const { Database } = await import('bun:sqlite');
+  const bound = new Database(':memory:'), unbound = new Database(':memory:');
+  cleanups.push(() => bound.close(), () => unbound.close());
+  roots.bindRootExclusions(bound, () => ['scratch']);
+  expect(roots.rootExclusionsFrom(bound, 'C:/any')).toEqual(['scratch']);
+  for (const root of [undefined, null, '']) expect(() => roots.rootExclusionsFrom(bound, root)).toThrow(/without knowing its folder/);
+  expect(roots.rootExclusionsFrom(unbound, undefined)).toEqual([]);
+  expect(roots.rootExclusionsFrom(null, 'C:/any')).toEqual([]);
 });
 
 test('SAMS-03: FileScope treats the excluded folders as hard exclusions, by folder boundary, without changing the fingerprint', () => {
