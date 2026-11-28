@@ -148,7 +148,7 @@ export interface SamsConfig {
    * CP-stm-126 v0.5.1: `{ "provider/recorded": "provider/counted" }` (default {}): a key the host recorded for a model,
    * mapped to the key the same model is counted under when a provider renames IDs between host versions
    * (core/provider-routes.ts). Exact keys; merged per pair across layers; home-owned when the home contains its projects.
-   * A malformed or chained pair is ignored with a diagnostic (mergeModelKeyAliases); the rest apply.
+   * A malformed or chained pair is ignored with a diagnostic (mergeModelKeyAliases, unchainModelKeyAliases); the rest apply.
    */
   model_key_aliases: ModelKeyAliases;
   /** Agents with state-update write privilege (default: ['state-manager']) */
@@ -535,36 +535,49 @@ export function mergeModelPredecessors(base: ModelPredecessors, override: unknow
   return result;
 }
 
+/** A rejected `model_key_aliases` entry's message to the caller; without a receiver it is logged as a `config` warning. */
+const aliasProblem = (note: ((message: string) => void) | undefined, message: string) => {
+  const line = `model_key_aliases: ${message}`;
+  if (note) note(line); else samsDebug.warn('config', line);
+};
+
 /**
  * Merge one layer's `model_key_aliases` onto the earlier layers', per recorded key: a later layer's pair replaces the
- * same recorded key, other pairs stay. Ignored, each with a `config` warning and a message to `note`: a value that is not
- * an object; a pair whose key or target is not shaped `provider/model`, or that maps a key to itself; and a pair whose
- * target is itself aliased, because aliases are not chained. The other pairs still apply.
+ * same recorded key, other pairs stay. Rejected, each with a message: a value that is not an object, and a pair whose key
+ * or target is not shaped `provider/model` or that maps a key to itself. The other pairs still apply. Chains are checked
+ * once, on the merged map of every layer ({@link unchainModelKeyAliases}).
  */
 export function mergeModelKeyAliases(base: ModelKeyAliases, override: unknown, note?: (message: string) => void): ModelKeyAliases {
   if (override === undefined) return base;
-  const ignore = (message: string) => {
-    samsDebug.warn('config', `model_key_aliases: ${message}`);
-    note?.(`model_key_aliases: ${message}`);
-  };
   if (!override || typeof override !== 'object' || Array.isArray(override)) {
-    ignore('ignored: the value is not an object of "provider/model": "provider/model" pairs');
+    aliasProblem(note, 'ignored: the value is not an object of "provider/model": "provider/model" pairs');
     return base;
   }
   const merged: Record<string, string> = { ...base };
   for (const [recorded, counted] of Object.entries(override as Record<string, unknown>)) {
-    if (!MODEL_REF_PATTERN.test(recorded)) ignore(`"${recorded}" ignored: it is not a "provider/model" key`);
-    else if (typeof counted !== 'string' || !MODEL_REF_PATTERN.test(counted)) ignore(`"${recorded}" ignored: its target is not a "provider/model" key`);
-    else if (counted === recorded) ignore(`"${recorded}" ignored: it maps to itself`);
+    if (!MODEL_REF_PATTERN.test(recorded)) aliasProblem(note, `"${recorded}" ignored: it is not a "provider/model" key`);
+    else if (typeof counted !== 'string' || !MODEL_REF_PATTERN.test(counted)) aliasProblem(note, `"${recorded}" ignored: its target is not a "provider/model" key`);
+    else if (counted === recorded) aliasProblem(note, `"${recorded}" ignored: it maps to itself`);
     else merged[recorded] = counted;
   }
-  // Found on the whole merged map before any removal, so a cycle loses every pair in it, whatever the key order.
-  const chained = Object.entries(merged).filter(([, counted]) => Object.hasOwn(merged, counted));
-  for (const [recorded, counted] of chained) {
-    delete merged[recorded];
-    ignore(`"${recorded}" ignored: its target "${counted}" is itself aliased; aliases are not chained, so map "${recorded}" to the final key`);
-  }
   return merged;
+}
+
+/**
+ * Aliases are not chained: remove every pair whose target is itself a recorded key, found on the whole map before any
+ * removal, so a cycle loses every pair in it whatever the key order or the layers its pairs came from. `note` receives
+ * the removed pair's recorded key with its message. Returns `aliases` itself when nothing is chained.
+ */
+export function unchainModelKeyAliases(aliases: ModelKeyAliases, note?: (recorded: string, message: string) => void): ModelKeyAliases {
+  const chained = Object.entries(aliases).filter(([, counted]) => Object.hasOwn(aliases, counted));
+  if (chained.length === 0) return aliases;
+  const kept: Record<string, string> = { ...aliases };
+  for (const [recorded, counted] of chained) {
+    delete kept[recorded];
+    aliasProblem(note && (message => note(recorded, message)),
+      `"${recorded}" ignored: its target "${counted}" is itself aliased; aliases are not chained, so map "${recorded}" to the final key`);
+  }
+  return kept;
 }
 
 function mergeStringRecord(base: Record<string, string>, override: unknown): Record<string, string> {
@@ -828,13 +841,27 @@ export function resolveConfigDetailed(
       federationRootSource = { layer, file };
     }
   };
-  // One message per ignored entry and file; a file read as two layers (custom equal to global) reports it once.
+  // One message and one `config` warning per rejected entry and file: a file read as two layers (custom equal to
+  // global, in any spelling of its path) reports it once.
+  const reported = new Set<string>();
   const noteInvalid = (file: string) => (message: string) => {
-    const line = `${file}: ${message}`;
-    if (!options.invalidEntries?.includes(line)) options.invalidEntries?.push(line);
+    const key = `${process.platform === 'win32' ? resolve(file).toLowerCase() : resolve(file)}\0${message}`;
+    if (reported.has(key)) return;
+    reported.add(key);
+    samsDebug.warn('config', message, { file });
+    options.invalidEntries?.push(`${file}: ${message}`);
   };
   let config: SamsConfig = { ...CONFIG_DEFAULTS,
     embedding_broker_execution_provider: defaultEmbeddingBrokerExecutionProvider(platform) };
+  // The file whose pair each recorded `model_key_aliases` key holds, for the chain check after every layer.
+  const aliasSource = new Map<string, string>();
+  const apply = (overrides: Record<string, unknown>, file: string) => {
+    const before = config.model_key_aliases;
+    config = applyOverrides(config, overrides, noteInvalid(file));
+    for (const [recorded, counted] of Object.entries(config.model_key_aliases)) {
+      if (!Object.hasOwn(before, recorded) || before[recorded] !== counted) aliasSource.set(recorded, file);
+    }
+  };
   let customLayer: Record<string, unknown> | null = null;
   let customPath: string | null = null;
   let projectOverrides: Record<string, unknown> | null = null;
@@ -867,7 +894,7 @@ export function resolveConfigDetailed(
             && !options.ignoredKeys?.includes(key)) options.ignoredKeys?.push(key);
           delete (effective as Record<string, unknown>)[key];
         }
-         config = applyOverrides(config, effective, noteInvalid(path));
+         apply(effective, path);
          noteFederationRoot(effective, name === 'global' ? 'installation' : name, path);
          return effective;
        }
@@ -896,7 +923,7 @@ export function resolveConfigDetailed(
     globalOverrides = readJsonFile(globalPath); // Re-read after backfill
   }
   if (globalOverrides) {
-    config = applyOverrides(config, globalOverrides, noteInvalid(globalPath));
+    apply(globalOverrides, globalPath);
     noteFederationRoot(globalOverrides, 'installation', globalPath);
   }
 
@@ -915,7 +942,7 @@ export function resolveConfigDetailed(
     }
     if (customOverrides) {
       customLayer = customOverrides;
-      config = applyOverrides(config, customOverrides, noteInvalid(customPath));
+      apply(customOverrides, customPath);
       noteFederationRoot(customOverrides, 'custom', customPath);
     }
   }
@@ -924,10 +951,12 @@ export function resolveConfigDetailed(
   const projectJsonPath = join(projectPath, 'sams.json');
   projectOverrides = readJsonFile(projectJsonPath);
   if (projectOverrides) {
-    config = applyOverrides(config, projectOverrides, noteInvalid(projectJsonPath));
+    apply(projectOverrides, projectJsonPath);
     noteFederationRoot(projectOverrides, 'project', projectJsonPath);
   }
   }
+  config = { ...config, model_key_aliases: unchainModelKeyAliases(config.model_key_aliases,
+    (recorded, message) => noteInvalid(aliasSource.get(recorded) ?? globalPath)(message)) };
 
   const modeLayers = { global: globalOverrides, custom: customLayer,
     project: projectOverrides, brokerEnabled: config.embedding_broker_enabled, platform };

@@ -268,7 +268,7 @@ export async function setup(context: Context, options: SetupOptions = {}) {
       ...(ignoredKeys.length ? { ignored_keys: ignoredKeys.sort(),
         ignored: `Ignored in this OpenCode home: ${ignoredKeys.join(', ')} (set only by the home's SAMS configuration).` } : {}),
       ...(invalidEntries.length ? { invalid_entries: invalidEntries } : {}),
-      observation: 'SAMS reads sams.json on OpenCode v2 without writing it. Missing keys take defaults or higher-priority layers. Malformed model_key_aliases entries are ignored and listed under invalid_entries; other invalid present values are not diagnosed here.' };
+      observation: 'SAMS reads sams.json at project activation without writing it. Settings come from permitted layers and defaults. `invalid_entries` lists rejected `model_key_aliases` values or pairs and why; it is not a general configuration validation report.' };
     const statusHostView: StatusHostView = {
       searchReader: host.searchReader?.status,
       sessionPipeline: { host: 'v2', indexing: 'active', observation: 'Native v2 text-only background indexing; search admits reconciled homes only.' },
