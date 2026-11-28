@@ -11,7 +11,7 @@
 
 import { Database } from 'bun:sqlite';
 import { watchStatements } from './slow-statement.js';
-import { existsSync, mkdirSync, opendirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, opendirSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { applyFederationPragmas, applyConnectionPragmas, loadExtensions, FinalizingDatabase } from './database.js';
 import { migrationPlan } from './migration-gate.js';
@@ -22,7 +22,7 @@ import {
   FEDERATION_REGISTRATION_REQUIRED, FederationIdentityError, FederationRootError, SAMSError, ValidationError,
   type FederationRootProblem,
 } from '../errors.js';
-import { BUSY_TIMEOUT, DEV_REGISTRY_PROJECT_ID } from '../constants.js';
+import { BUSY_TIMEOUT, DEV_REGISTRY_PROJECT_ID, FEDERATION_DIR_GITIGNORE } from '../constants.js';
 import type { ProjectRegistration, RegistryEntryType } from '../types.js';
 
 /**
@@ -211,6 +211,10 @@ export function openFederation(
     }
     if (!isDirectory) throw new FederationRootError('marker_not_directory', workspaceRoot, 'Workspace .sams exists but is not a directory');
   }
+  // Design audit SAMS-08: .sams holds project names, paths and notices; a `*` rule file inside it keeps the folder out
+  // of Git when the workspace is inside a repository. Exclusive create: an existing .sams/.gitignore is never
+  // overwritten, and a failure to write one does not stop the federation opening (as for .state/.gitignore).
+  try { writeFileSync(join(samsDir, '.gitignore'), FEDERATION_DIR_GITIGNORE, { flag: 'wx' }); } catch { /* present, or not writable */ }
 
   const dbPath = join(samsDir, 'federation.db');
   const db = watchStatements(new Database(dbPath, { create: true }), 'federation-write');
