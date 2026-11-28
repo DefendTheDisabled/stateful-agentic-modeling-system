@@ -2,7 +2,7 @@
 import type { Database } from 'bun:sqlite';
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
-import { FileScope, type FileScopeConfig } from './scope.js';
+import { FileScope, rootExclusionFilter, type FileScopeConfig } from './scope.js';
 import { fileSourceState, readFileSourceReceipt } from './source-state.js';
 import { fileLayoutColumnsPresent, FILE_VALID_SPAN_SQL } from '../core/file-layout-schema.js';
 import { FILE_INDEX_LAYOUT_VERSION } from '../constants.js';
@@ -33,14 +33,17 @@ export function filteredEmptyFileSearch(db: Database): FileSearchOutput {
     ...(notes.length ? { note: notes.join(' ') } : {}) } };
 }
 
-export function fileSourceReadContext(db: Database, config?: Partial<FileScopeConfig>) {
+/** `sourceRoot` is the project folder the rows are of; with the home's excluded folders (SAMS-03), a stored name that could
+ * be another spelling of one is looked up there before the row is admitted (files/scope.ts rootExclusionFilter). */
+export function fileSourceReadContext(db: Database, config?: Partial<FileScopeConfig>, sourceRoot?: string) {
   const state = fileSourceState(db, { verifySpans: false }), columns = fileLayoutColumnsPresent(db), scope = new FileScope(config);
+  const withheld = rootExclusionFilter(sourceRoot, scope.config.file_root_exclusions);
   // Bun SQLite has no JavaScript UDF API. Inspect metadata first, then one JSON
   // parameter rejects unsafe parents BEFORE projecting bodies. No cardinality-sized
   // bind list, temporary table or write to the (possibly foreign read-only) DB.
   const rejected = fileRows<{ id: string; file_path: string }>(db,
     'SELECT CAST(id AS TEXT) AS id,file_path FROM project_file_manifest')
-    .filter(row => !scope.hardNameAllowed(row.file_path)).map(row => row.id);
+    .filter(row => !scope.hardNameAllowed(row.file_path) || !!withheld?.(row.file_path)).map(row => row.id);
   const params = [JSON.stringify(rejected)];
   const currentSql = columns && state.schema_available
     ? `m.layout_version=${FILE_INDEX_LAYOUT_VERSION} AND m.scope_generation=${state.scope_generation}` : '0';

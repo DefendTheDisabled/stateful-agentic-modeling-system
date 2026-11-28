@@ -15,6 +15,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { join, resolve, basename } from 'node:path';
 import { shouldReadGpuFacts } from '../embedding/mode.js';
 import { samsDebug } from '../core/debug.js';
+import { bindRootExclusions, rootExclusionsFrom } from '../core/root-exclusions.js';
 import { ensureBootIndexes } from '../core/boot-indexes.js';
 import {
   applyConnectionPragmas,
@@ -322,7 +323,12 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
   const startupTimers = host ? new Set<ReturnType<typeof setTimeout>>() : undefined;
   const backgroundTasks = host ? new Set<Promise<unknown>>() : undefined;
   const acquired: Database[] = [];
-  const track = (connection: Database): Database => { acquired.push(connection); host?.bindSearchCaches?.(connection); return connection; };
+  const track = (connection: Database): Database => {
+    acquired.push(connection); host?.bindSearchCaches?.(connection);
+    // Design audit SAMS-03: file reads and quote checks through this connection withhold the home's excluded folders.
+    if (host?.rootExclusions) bindRootExclusions(connection, host.rootExclusions);
+    return connection;
+  };
   const runOwned = <T>(kind: string, work: () => T | Promise<T>, leases: readonly string[] = []): Promise<T> => {
     const task = host?.run ? host.run(kind, work, leases) : Promise.resolve().then(work);
     backgroundTasks!.add(task);
@@ -843,6 +849,13 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
 
   schedule('file-startup', 0, () => {
     if (backgroundAbort.signal.aborted) return;
+    // Design audit SAMS-03: the home's excluded folders inside this project; unplaceable, the index is not walked.
+    let rootExclusions: string[];
+    try { rootExclusions = rootExclusionsFrom(db, projectPath); }
+    catch (error) {
+      samsDebug.warn('plugin', 'File indexing init failed (non-fatal): the excluded folders could not be placed', { error: String(error) });
+      return;
+    }
     return runFileIndexStartup({
       db,
       projectPath,
@@ -856,6 +869,7 @@ export function initializePlugin(options?: InitializePluginOptions): SAMSPluginS
         file_authority_patterns: resolvedConfig.file_authority_patterns,
         file_index_code_extensions: resolvedConfig.file_index_code_extensions,
         file_index_max_bytes: resolvedConfig.file_index_max_bytes,
+        file_root_exclusions: rootExclusions,
       },
       embeddingProvider: backgroundEmbeddingProvider,
       vecAvailable: vecLoaded,

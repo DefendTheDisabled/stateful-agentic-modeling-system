@@ -53,6 +53,8 @@ export interface SamsHostCapabilities {
    * tools reach only sessions in such folders (session-tools.ts sessionTargetScope); absent, they reach none.
    */
   sessionDirectoryAdmits?: (directory: string) => boolean;
+  /** Design audit SAMS-03: the home's excluded folders inside a project folder (project-roots.ts excludedWithin). */
+  rootExclusions?: (projectRoot: string) => string[];
 }
 
 /** Native history readers are separate. Never run the v1 discovery, indexer or tripwire. */

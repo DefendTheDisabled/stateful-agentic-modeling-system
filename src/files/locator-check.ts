@@ -22,7 +22,7 @@
  */
 import { posix } from 'node:path';
 import { decodeFileSource } from './source-text.js';
-import { fileDatabaseName, fileSecretName, normaliseFilePath } from './scope.js';
+import { fileDatabaseName, fileSecretName, normaliseFilePath, normaliseRootExclusions, underRootExclusion } from './scope.js';
 
 /** What the checks need from the filesystem: three calls, nothing else. */
 export interface LocatorFs {
@@ -31,7 +31,9 @@ export interface LocatorFs {
   /** At most `maxBytes` bytes from the start of the file. */
   read(path: string, maxBytes: number): Promise<Uint8Array>;
 }
-export interface LocatorStat { isSymbolicLink(): boolean; isFile(): boolean; isDirectory(): boolean; size: number }
+/** `dev` and `ino`, when the facade gives them, identify a folder for SAMS-03's alias check (bigint: inode numbers on
+ * Windows exceed 2^53). */
+export interface LocatorStat { isSymbolicLink(): boolean; isFile(): boolean; isDirectory(): boolean; size: number; dev?: bigint; ino?: bigint }
 
 export type RefusedWhy = 'secret_style_name' | 'database_file' | 'link' | 'not_regular_file' | 'sams_export';
 export type NotCheckedReason = 'carried' | 'not_requested' | 'time' | 'file_cap' | 'read_error' | 'changed_again' | 'fault';
@@ -113,6 +115,13 @@ export interface FileCheckOptions {
   /** Windows path rules: a path component holding a colon (an alternate data stream, `name:stream` or `name::$DATA`) is
    * refused unlooked-at. Default: this process's platform. No Windows file name contains a colon. */
   windows?: boolean;
+  /** Design audit SAMS-03: the home's excluded folders inside `root` (core/root-exclusions.ts). A path at or below one
+   * is `outside_project` with no filesystem call, as for the file index: SAMS stays off there. Another spelling of one
+   * is `outside_project` before any read: by its real path's name, and off Windows by folder identity (files/scope.ts
+   * FileScopeOptions). */
+  rootExclusions?: readonly string[];
+  /** Compare the folders on the way with the excluded folders by identity. Default: off Windows, as in FileScope. */
+  identityCheck?: boolean;
 }
 
 /**
@@ -123,8 +132,17 @@ export function fileCheckSession(root: string, fs: LocatorFs, now: () => number,
   options: FileCheckOptions = {}): FileCheckSession {
   const budget: SharedFileBudget = options.shared ?? { started: now(), filesRead: 0 };
   const windows = options.windows ?? process.platform === 'win32';
+  const exclusions = normaliseRootExclusions(options.rootExclusions);
+  const excluded = (path: string) => underRootExclusion(path, exclusions);
+  const identityCheck = exclusions.length > 0 && (options.identityCheck ?? process.platform !== 'win32');
   const results = new Map<string, Promise<PathResult>>();
   let realRoot: Promise<string> | null = null;
+  // The excluded folders' identities, read again for each file checked: one that is missing now may exist by the next file
+  // (review round 2), and a missing one has none to match.
+  const identityOf = (stat: LocatorStat) => stat.dev !== undefined && stat.ino !== undefined && stat.ino !== 0n ? `${stat.dev}:${stat.ino}` : null;
+  const excludedIdentities = () => Promise.all(exclusions.map(folder =>
+    fs.lstat(posix.join(posixOf(root), folder)).then(identityOf, () => null)))
+    .then(found => new Set(found.filter((id): id is string => id !== null)));
   const timeSpent = () => now() - budget.started >= limits.timeBudgetMs;
 
   async function located(path: string, wantText: boolean): Promise<{ done: FileObservation } | { text: string; lossy: boolean } | 'place_found'> {
@@ -136,11 +154,15 @@ export function fileCheckSession(root: string, fs: LocatorFs, now: () => number,
     if (windows && parts.some(part => part.includes(':'))) return { done: { file: 'refused', why: 'not_regular_file' } };
     let last: LocatorStat | null = null;
     try {
+      const aliases = identityCheck ? await excludedIdentities() : null;
       for (let i = 0; i < parts.length; i++) {
         const stat = await fs.lstat(posix.join(posixOf(root), ...parts.slice(0, i + 1)));
         if (stat.isSymbolicLink()) return { done: { file: 'refused', why: 'link' } };
         const final = i === parts.length - 1;
         if (final ? !stat.isFile() : !stat.isDirectory()) return { done: { file: 'refused', why: 'not_regular_file' } };
+        // SAMS-03 review round 1: another spelling of an excluded folder.
+        const id = aliases?.size ? identityOf(stat) : null;
+        if (id !== null && aliases!.has(id)) return { done: { file: 'outside_project' } };
         last = stat;
       }
     } catch (error) {
@@ -153,7 +175,9 @@ export function fileCheckSession(root: string, fs: LocatorFs, now: () => number,
       const [rootReal, targetReal] = await Promise.all([realRoot, fs.realpath(full)]);
       real = targetReal;
       if (!inside(rootReal, targetReal)) return { done: { file: 'outside_project' } };
-      const refusedReal = nameRefusal(posix.relative(posixOf(rootReal), posixOf(targetReal)));
+      const relativeReal = posix.relative(posixOf(rootReal), posixOf(targetReal));
+      if (excluded(relativeReal)) return { done: { file: 'outside_project' } };
+      const refusedReal = nameRefusal(relativeReal);
       if (refusedReal) return { done: { file: 'refused', why: refusedReal } };
     } catch (error) {
       return missing(error) ? { done: { file: 'file_not_found' } } : { done: { not_checked: 'read_error' } };
@@ -176,7 +200,7 @@ export function fileCheckSession(root: string, fs: LocatorFs, now: () => number,
   async function check(link: FileLinkToCheck): Promise<FileObservation> {
     if (timeSpent()) return { not_checked: 'time' };
     const path = normaliseFilePath(link.path);
-    if (path === null) return { file: 'outside_project' };
+    if (path === null || excluded(path)) return { file: 'outside_project' };
     if (link.quote === undefined) {
       const placed = await located(path, false);
       if (placed === 'place_found') return { file: 'found' };
@@ -203,7 +227,11 @@ export function fileCheckSession(root: string, fs: LocatorFs, now: () => number,
 export async function nodeLocatorFs(): Promise<LocatorFs> {
   const fsp = await import('node:fs/promises');
   return {
-    lstat: path => fsp.lstat(path),
+    async lstat(path) {
+      const stat = await fsp.lstat(path, { bigint: true });
+      return { isSymbolicLink: () => stat.isSymbolicLink(), isFile: () => stat.isFile(), isDirectory: () => stat.isDirectory(),
+        size: Number(stat.size), dev: stat.dev, ino: stat.ino };
+    },
     realpath: path => fsp.realpath(path),
     async read(path, maxBytes) {
       const handle = await fsp.open(path, 'r');

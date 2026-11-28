@@ -11,6 +11,7 @@ import type { SamsConfig } from '../plugin/config.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { resolveSearchScope, searchScopeMode, searchSources, searchProjectFailure, openSearchProject } from '../core/search-scope.js';
 import { admitDatabaseFrom } from '../core/remote-admission.js';
+import { rootExclusionsFrom } from '../core/root-exclusions.js';
 import { requestSpaceId } from '../embedding/space-readers.js';
 import { queryVector, queryLossFields, type QueryVectorResult } from '../embedding/query.js';
 import { defaultReaderSpaceResolver } from '../embedding/space-query.js';
@@ -71,7 +72,8 @@ async function embedFileRequest(
   return { result: await embedFileQuery(embeddingProvider, query), space: 'nomic', ...(scope ? { off_space: scope.off_space } : {}) };
 }
 
-interface PreparedProject { project: SearchProject; db: Database; vecLoaded: boolean; remote: boolean; matches: boolean; held?: boolean }
+/** `excluded`: this home's excluded folders inside the project's folder, whose rows no read serves (SAMS-03). */
+interface PreparedProject { project: SearchProject; db: Database; vecLoaded: boolean; remote: boolean; matches: boolean; excluded: string[]; held?: boolean }
 function prepareProjects(db: Database, params: FileSearchParams, scope: SearchScope, localOff = false): PreparedProject[] {
   const targets: PreparedProject[] = [];
   for (const project of scope.projects) {
@@ -80,10 +82,12 @@ function prepareProjects(db: Database, params: FileSearchParams, scope: SearchSc
     // empties them, and the sources report it as not searched for that reason.
     if (project.home && localOff) { scope.not_searched.push(searchProjectFailure(project, 'file_indexing_off')); continue; }
     try {
+      // Design audit SAMS-03: decided by this home's policy, whatever the project's own index still holds.
+      const excluded = rootExclusionsFrom(db, project.root);
       const lease = project.home ? { db, vecLoaded: true } : openSearchProject(project, db);
       if (!lease) { scope.not_searched.push(searchProjectFailure(project, 'unavailable')); continue; }
       if (!project.home) remote = lease.db;
-      targets.push({ project, ...lease, remote: !project.home, matches: hasMatchingManifest(lease.db, manifestFilterSql(params)) });
+      targets.push({ project, ...lease, remote: !project.home, excluded, matches: hasMatchingManifest(lease.db, manifestFilterSql(params), excluded, project.root) });
     } catch (error) {
       remote?.close();
       scope.not_searched.push(searchProjectFailure(project, 'error'));
@@ -168,12 +172,13 @@ function searchFileTarget(merge: FileSearchMerge, target: PreparedProject, posit
     if (!target.matches) return accept(filteredEmptyFileSearch(target.db), outcomes);
     const projectOptions = { filterAlreadyChecked: true, querySpace: queryResult.space, sourceRoot: project.root,
       ...(requestSpace ? { requestSpace } : {}) };
+    const excluded = target.excluded.length ? { file_root_exclusions: target.excluded } : undefined;
     if (native) return readFileTarget(native, target.db, {
       ...projectOptions, params: fileReadParams(params, maxResults), projectId: project.result_id,
-      vector: queryResult.vector, vecLoaded: false, collect: true,
+      vector: queryResult.vector, vecLoaded: false, collect: true, ...(excluded ? { config: excluded } : {}),
     }, target).then(({ result, outcomes }) => accept(result, new Map(outcomes))).catch(refuse);
     accept(searchFileProject(target.db, { ...params, max_results: maxResults }, project.result_id, queryResult.vector,
-      undefined, { outcomes, ...projectOptions, vecLoaded: target.vecLoaded }), outcomes);
+      excluded, { outcomes, ...projectOptions, vecLoaded: target.vecLoaded }), outcomes);
   } catch (error) {
     refuse(error);
   }
@@ -183,6 +188,16 @@ const fileReadParams = ({ query, file_category, file_path_pattern, section_headi
 const fileReadConfig = ({ file_include_patterns, file_exclude_patterns, file_scope_exclude_patterns, file_scope_allow_patterns,
   file_index_code_extensions, file_category_suffixes, file_authority_patterns }: SamsConfig) => ({ file_include_patterns,
   file_exclude_patterns, file_scope_exclude_patterns, file_scope_allow_patterns, file_index_code_extensions, file_category_suffixes, file_authority_patterns });
+/** Design audit SAMS-03: this project's own read, with the home's excluded folders inside it withheld. */
+function ownReadConfig(db: Database, root: string | undefined, config?: SamsConfig) {
+  const excluded = rootExclusionsFrom(db, root);
+  return {
+    excluded,
+    reader: config || excluded.length ? { ...(config ? fileReadConfig(config) : {}), ...(excluded.length ? { file_root_exclusions: excluded } : {}) }
+      : undefined,
+    local: excluded.length ? { ...config, file_root_exclusions: excluded } : config,
+  };
+}
 function finishFileMerge(merge: FileSearchMerge): FileSearchOutput {
   const { candidates, maxResults, totalMatches } = merge;
   candidates.sort((a, b) => (b.row.score - a.row.score) || (a.position - b.position) || (a.order - b.order));
@@ -225,7 +240,7 @@ export function executeFileSearch(
   const context = homeContext(home);
   const localOff = config ? fileIndexingOff(config) : false;
   if (!searchScopeMode(params).report) return localOff ? { results: [], total_matches: 0, truncated: false }
-    : searchFileProject(db, params, context.project_id, null, config, { sourceRoot: context.root });
+    : searchFileProject(db, params, context.project_id, null, ownReadConfig(db, context.root, config).local, { sourceRoot: context.root });
   const scope = resolveSearchScope(db, params, context, federationDb);
   if (!sanitizeFTS5Query(params.query)) return { sources: searchSources<'hybrid' | 'keyword', FileList>(scope), results: [], total_matches: 0, truncated: false };
   const targets = prepareProjects(db, params, scope, localOff);
@@ -254,22 +269,23 @@ export async function executeFileSearchAsync(
   if (!searchScopeMode(params).report) {
     if (localOff) return { results: [], total_matches: 0, truncated: false };
     const options = { sourceRoot: context.root };
+    const own = ownReadConfig(db, context.root, config);
     if (!embeddingProvider) return call ? (await readFileTarget(call, db, { ...options, params: fileReadParams(params, maxResults),
       projectId: context.project_id, vector: null, vecLoaded: false, collect: false,
-      config: config && fileReadConfig(config) })).result
-      : searchFileProject(db, params, context.project_id, null, config, options);
+      config: own.reader })).result
+      : searchFileProject(db, params, context.project_id, null, own.local, options);
     if (!sanitizeFTS5Query(params.query)) return { results: [], total_matches: 0, truncated: false };
-    if (!hasMatchingManifest(db, manifestFilterSql(params))) return filteredEmptyFileSearch(db);
+    if (!hasMatchingManifest(db, manifestFilterSql(params), own.excluded, context.root)) return filteredEmptyFileSearch(db);
     const { result, ...request } = await embedFileRequest([{ db, projectId: context.project_id }], embeddingProvider, params.query, spaceResolver);
     onRequestSpace?.(request);
     if (call) {
       checkNative();
       const reply = await readFileTarget(call, db, { ...options, params: fileReadParams(params, maxResults), projectId: context.project_id,
         vector: result.vector, querySpace: result.space, requestSpace: request.space, filterAlreadyChecked: true, vecLoaded: false, collect: false,
-        config: config && fileReadConfig(config) });
+        config: own.reader });
       return { ...reply.result, ...queryLossFields(result) };
     }
-    return { ...searchFileProject(db, params, context.project_id, result.vector, config,
+    return { ...searchFileProject(db, params, context.project_id, result.vector, own.local,
       { filterAlreadyChecked: true, querySpace: result.space, sourceRoot: context.root, requestSpace: request.space }), ...queryLossFields(result) };
   }
   const scope = resolveSearchScope(db, params, context, federationDb);
