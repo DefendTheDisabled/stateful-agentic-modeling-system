@@ -15,7 +15,7 @@ Backups are on by default.
 
 - **When:** SAMS checks for backups at eligible primary-session startup (a primary session is a top-level one, with no parent session: usually one you start, but also one another session started, for example through ACF's Interlink tool; a subagent's session is not primary): first if none is recorded and any entry has not been invalidated; then by default at every fifth new primary session or after seven days (a resumed session can trigger this age check), if tracked data changed (SAMS counts writes to what a backup keeps, such as entries, history, links, ratings and search records, not to the indexes and embeddings it can regenerate).
 - **What:** an integrity-checked copy of the project database, compacted when possible and Brotli-compressed when the cleaned copy is at most 100 MiB and there is room (otherwise kept uncompressed). Rotation normally keeps the 10 newest dated periodic backups (`backup_max_count`) and never removes the one just written, a backup taken before an upgrade or a restore's safety copy. Entries, history, audit, lineage, links, ratings and the keyword index over entries are kept; the file and conversation indexes and the embeddings are normally left out because they can be regenerated (a vector table that cannot be dropped can remain). The federation database is backed up separately, in `<workspace>/.sams/backups/`.
-- **Where:** `<project>/.state/backups/`, or, when `backup_path` is set in the home's `sams.json`, a folder for each project under that path. The backup folder must lie inside your project roots ([Plugin options](requirements-and-setup.md#plugin-options)) and has the permissions of the folder it is in ([Who can read a project's records](#who-can-read-a-projects-records)).
+- **Where:** `<project>/.state/backups/`, or, when `backup_path` is set in the home's `sams.json`, a folder for each project under that path. The backup folder must lie inside your project roots ([Plugin options](requirements-and-setup.md#plugin-options)); to keep backups private, see [Who can read a project's records](#who-can-read-a-projects-records).
 - **How:** in a background worker, so the session is not held up.
 - **Settings** (in the home's `sams.json`): `backup_enabled` (`true`), `backup_session_interval` (`5`), `backup_max_age_days` (`7`), `backup_max_count` (`10`) and `backup_path` (none). `backup_enabled: false` stops periodic backups only; the backup before an upgrade still runs.
 
@@ -23,14 +23,18 @@ With the default backup folder, each project's state and its backups live in its
 
 ## Who can read a project's records
 
-A project's SAMS files have the permissions of the folder they are in, as the project's other files do: SAMS adds no access control of its own and never changes the permissions of a folder it did not create. These files include copies of the text of the project's conversations, taken from OpenCode's own store, which is in your user profile by default. Backups normally leave those copies out but can still hold some of their text, and the safety copy a restore makes holds all of it.
+SAMS keeps copies of the text of a project's conversations in the project's `.state` folder, taken from OpenCode's own store, which is in your user profile by default. If other accounts on the computer should not read them, keep the project in a folder only you can open, or make `.state` private before you first open the project in ACF, as below. SAMS adds no access control of its own and never changes the permissions of an existing `.state`.
 
-So on a computer shared with other accounts, anyone who can read the project folder can read those copies. On Windows, a folder you make outside your user profile, such as `C:\projects`, usually lets every account on the computer read and change what is in it; on Linux, the modes of the project folder and the folders above it decide, and with the common umask 022 new folders and files let other accounts read them. To keep a project's records to yourself, keep the project in a folder only you can open, or create its `.state` folder, open only to you, before SAMS first runs in the project. SAMS uses an existing `.state` as it is, and everything it creates inside, such as the database with its `-wal` and `-shm` files, `.gitignore`, and the default backup folder with its backups and safety copies, is covered by that folder's permissions. In the project folder:
+Otherwise `.state` has the project folder's permissions, as the project's other files do. On Windows, a folder outside your user profile, such as `C:\projects`, often lets other accounts on the computer read and change what is in it. On Linux, the permissions of the project folder and the folders above it decide; with the usual setting (umask 022), new folders and files let other accounts read them.
+
+A private `.state` covers what SAMS creates inside it, such as the database with its `-wal` and `-shm` files, `.gitignore` and the default backup folder: on Windows those items take on the folder's permissions, and on Linux other accounts cannot reach anything inside a folder only you can open. In the project folder:
 
 ```powershell
-# Windows, in PowerShell: you, SYSTEM and Administrators, as for your user profile folder
+# Windows, in PowerShell: access for you, SYSTEM and Administrators, as for your user profile folder
 New-Item -ItemType Directory .state
-icacls .state /inheritance:r /grant:r "$(whoami):(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+icacls .state /inheritance:r /grant:r "*${me}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+icacls .state /T
 ```
 
 ```bash
@@ -38,9 +42,13 @@ icacls .state /inheritance:r /grant:r "$(whoami):(OI)(CI)F" "*S-1-5-18:(OI)(CI)F
 mkdir -m 700 .state
 ```
 
-Keeping SYSTEM and Administrators, as your user profile folder does, lets backup software that runs as the system account keep reading the folder. For a project that already has `.state`, close this home's ACF windows, run `acf-update stop`, and change the folder in place: on Windows, run the `icacls` line, which also applies to the files already inside; on Linux, run `chmod 700 .state`.
+On Windows, the last line lists who has access to `.state` and each file in it: only your account, `NT AUTHORITY\SYSTEM` and `BUILTIN\Administrators` should appear. Keeping SYSTEM and Administrators, as your user profile folder does, lets backup software that runs as the system account keep reading the folder.
 
-This covers `.state` only. The project's other files, a backup folder you set with `backup_path` and a workspace's `.sams` folder keep their own permissions; restrict them the same way if they need it. A `.state` open only to you also keeps out another account you work on the project with, because everyone working in one project folder uses its one database.
+For a project that already has `.state`, first close this home's ACF windows and run `acf-update stop`, then change the folder in place. On Linux, run `chmod 700 .state` as the folder's owner. On Windows, run the lines above without `New-Item`. They remove the access passed down from the project folder, from the files already inside too, but not access granted on `.state` or a file in it directly: if `icacls .state /T` still lists another account or group, remove it with `icacls .state /remove:g "<name as listed>" /T` before you start ACF. Neither removes a copy someone has already made.
+
+Backups need the same care. While SAMS makes a backup, the backup folder briefly holds a full copy of the database; the finished backup leaves the conversation copies out but can still contain some of their text; and the safety copy a restore makes holds all of it. Backups in the default folder, inside `.state`, are covered by it. A backup folder elsewhere, set with `backup_path` or named to the restore script with `--backup-dir`, keeps its own permissions, as does a workspace's `.sams` folder: make them private the same way if they need it.
+
+A `.state` open only to you also keeps out another account you work on the project with, because everyone working in one project folder uses its one database.
 
 ## Moving or copying a project's database
 
