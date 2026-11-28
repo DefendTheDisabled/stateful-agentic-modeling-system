@@ -20,6 +20,13 @@ export interface FileScopeConfig {
   file_authority_patterns: Record<string, string[]>;
   /** Release item L (K-02): per-file admission bound, applied by the planner and processFile; never in the fingerprint. */
   file_index_max_bytes?: number;
+  /**
+   * Design audit SAMS-03: the folders inside this project that the home's `projectRootsExclude` names, as
+   * project-relative paths (host/v2/project-roots.ts excludedWithin). Not a sams.json setting. Nothing at or below them
+   * is walked, watched, indexed or served, as a hard exclusion. Never in the fingerprint: a change removes or re-admits
+   * one subtree, as the size limit does a single file, and reads withhold the subtree's rows at once.
+   */
+  file_root_exclusions?: string[];
 }
 
 export type FileExclusionReason = 'unsafe_path' | 'secret_name' | 'database_name' | 'hard_exclusion'
@@ -50,6 +57,25 @@ export function fileIndexingOff(config: Pick<FileScopeConfig, 'file_include_patt
 }
 export const FILE_INDEXING_OFF_NOTE = "File indexing is off in this project: SAMS's file_include_patterns setting is empty, so its files are neither indexed nor searched here.";
 
+/**
+ * Design audit SAMS-03: whether the project-relative `path` is one of the project's excluded folders or lies below one.
+ * The folders come from the home's project-roots policy, resolved and in lower case on Windows, so the comparison is
+ * case-insensitive there. The file index never follows a link, so a walked path's resolved form is the resolved project
+ * folder joined with it, and this name comparison gives the policy's own answer without a filesystem call.
+ */
+export function underRootExclusion(path: string, exclusions: readonly string[], windows = process.platform === 'win32'): boolean {
+  if (exclusions.length === 0) return false;
+  const name = windows ? path.toLowerCase() : path;
+  return exclusions.some(folder => name === folder || name.startsWith(`${folder}/`));
+}
+/** The comparison form underRootExclusion expects: relative, '/'-separated, no trailing '/', lower case on Windows.
+ * A value that names no path inside the project (absolute, `..`, empty) is dropped. */
+export function normaliseRootExclusions(values: readonly string[] | undefined, windows = process.platform === 'win32'): string[] {
+  return [...new Set((values ?? [])
+    .map(value => normaliseFilePath(value)?.replace(/\/+$/, '') || null).filter((value): value is string => value !== null)
+    .map(value => windows ? value.toLowerCase() : value))];
+}
+
 const within = (root: string, target: string): boolean => {
   const rel = relative(root, target);
   return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\');
@@ -73,6 +99,7 @@ export class FileScope {
       file_index_max_bytes: typeof config.file_index_max_bytes === 'number' && Number.isFinite(config.file_index_max_bytes)
         ? Math.min(FILE_INDEX_MAX_BYTES_MAX, Math.max(FILE_INDEX_MAX_BYTES_MIN, Math.floor(config.file_index_max_bytes)))
         : DEFAULT_FILE_INDEX_MAX_BYTES,
+      file_root_exclusions: normaliseRootExclusions(config.file_root_exclusions),
     };
     for (const values of Object.values(this.config.file_authority_patterns)) Object.freeze(values);
     Object.freeze(this.config.file_category_suffixes);
@@ -87,6 +114,8 @@ export class FileScope {
     };
     // Sets have no priority; ordered maps DO (the first category/authority match wins).
     // file_index_max_bytes is deliberately absent: a limit change re-admits or omits single files, not the whole scope.
+    // So is file_root_exclusions (SAMS-03): it removes or re-admits one subtree, and a changed fingerprint would hide
+    // every row of the project until the next reconciliation restamped it.
     const sets = ['file_include_patterns', 'file_exclude_patterns', 'file_scope_exclude_patterns',
       'file_scope_allow_patterns', 'file_index_code_extensions'] as const;
     this.fingerprint = createHash('sha256').update(JSON.stringify({
@@ -101,6 +130,11 @@ export class FileScope {
     return this.compiled[kind].some(pattern => pattern.match(path));
   }
 
+  /** SAMS-03: at or below a folder the home's projectRootsExclude names inside this project. */
+  private rootExcluded(path: string): boolean {
+    return underRootExclusion(path, this.config.file_root_exclusions);
+  }
+
   /** Names/selection only; no filesystem or content reads. */
   classify(value: string, directory = false): FilePathDecision {
     const path = normaliseFilePath(value);
@@ -108,7 +142,7 @@ export class FileScope {
     if (!path) return no('unsafe_path');
     if (fileSecretName(path)) return no('secret_name');
     if (!directory && fileDatabaseName(path)) return no('database_name');
-    if (path.split('/').some(part => part.includes('.sams-export'))
+    if (path.split('/').some(part => part.includes('.sams-export')) || this.rootExcluded(path)
       || this.matches(directory ? `${path}/` : path, 'hard')) return no('hard_exclusion');
     if (directory) {
       // Any allow may name a descendant: conservative traversal is cheap and cannot hide it.
@@ -123,12 +157,12 @@ export class FileScope {
     return { selected: true, path };
   }
 
-  /** Hard names only, for legacy indexed payloads before any row body is loaded. */
+  /** Hard names only, for legacy indexed payloads before any row body is loaded; also every read's admission of a row. */
   hardNameAllowed(value: string): boolean {
     const path = normaliseFilePath(value);
     return path !== null && !fileSecretName(path) && !fileDatabaseName(path)
       && !path.split('/').some(part => part.includes('.sams-export'))
-      && !this.matches(path, 'hard');
+      && !this.rootExcluded(path) && !this.matches(path, 'hard');
   }
 
   /** Regular/no-child-link/root-contained target; metadata only. Missing/error is the caller's work state. */

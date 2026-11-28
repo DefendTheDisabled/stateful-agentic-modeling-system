@@ -37,6 +37,7 @@ import { isCurrentStartRow } from '../injection/snapshot-data.js';
 import { entryFilterSql } from './search.js';
 import { ENTRY_TYPES, isActiveEntryType, type SearchInput } from '../types.js';
 import { LINK_DATES_NOTE } from '../plugin/read-output-text.js';
+import { rootExclusionsFrom } from '../core/root-exclusions.js';
 
 // ─── Texts (§3.5 item 14, `sams_links`' refusals) ───────────────────────────────────────────────────────────────
 
@@ -476,7 +477,12 @@ class Call {
     if (project.root === null) { this.count('fault'); return { not_checked: 'fault' }; }
     let session = this.sessions.get(project.root);
     if (!session) {
-      session = fileCheckSession(project.root, this.fs, this.now, this.limits.files, { shared: this.budget, ...(this.ctx.windows !== undefined ? { windows: this.ctx.windows } : {}) });
+      // Design audit SAMS-03: the home's excluded folders inside this project's folder; unplaceable, the link is a fault.
+      let rootExclusions: string[];
+      try { rootExclusions = rootExclusionsFrom(this.ctx.db, project.root); }
+      catch { this.count('fault'); return { not_checked: 'fault' }; }
+      session = fileCheckSession(project.root, this.fs, this.now, this.limits.files, { shared: this.budget,
+        ...(this.ctx.windows !== undefined ? { windows: this.ctx.windows } : {}), ...(rootExclusions.length ? { rootExclusions } : {}) });
       this.sessions.set(project.root, session);
     }
     try {

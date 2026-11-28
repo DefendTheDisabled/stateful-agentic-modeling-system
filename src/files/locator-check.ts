@@ -22,7 +22,7 @@
  */
 import { posix } from 'node:path';
 import { decodeFileSource } from './source-text.js';
-import { fileDatabaseName, fileSecretName, normaliseFilePath } from './scope.js';
+import { fileDatabaseName, fileSecretName, normaliseFilePath, normaliseRootExclusions, underRootExclusion } from './scope.js';
 
 /** What the checks need from the filesystem: three calls, nothing else. */
 export interface LocatorFs {
@@ -113,6 +113,9 @@ export interface FileCheckOptions {
   /** Windows path rules: a path component holding a colon (an alternate data stream, `name:stream` or `name::$DATA`) is
    * refused unlooked-at. Default: this process's platform. No Windows file name contains a colon. */
   windows?: boolean;
+  /** Design audit SAMS-03: the home's excluded folders inside `root` (core/root-exclusions.ts). A path at or below one
+   * is `outside_project` with no filesystem call, as for the file index: SAMS stays off there. */
+  rootExclusions?: readonly string[];
 }
 
 /**
@@ -123,6 +126,8 @@ export function fileCheckSession(root: string, fs: LocatorFs, now: () => number,
   options: FileCheckOptions = {}): FileCheckSession {
   const budget: SharedFileBudget = options.shared ?? { started: now(), filesRead: 0 };
   const windows = options.windows ?? process.platform === 'win32';
+  const exclusions = normaliseRootExclusions(options.rootExclusions);
+  const excluded = (path: string) => underRootExclusion(path, exclusions);
   const results = new Map<string, Promise<PathResult>>();
   let realRoot: Promise<string> | null = null;
   const timeSpent = () => now() - budget.started >= limits.timeBudgetMs;
@@ -153,7 +158,9 @@ export function fileCheckSession(root: string, fs: LocatorFs, now: () => number,
       const [rootReal, targetReal] = await Promise.all([realRoot, fs.realpath(full)]);
       real = targetReal;
       if (!inside(rootReal, targetReal)) return { done: { file: 'outside_project' } };
-      const refusedReal = nameRefusal(posix.relative(posixOf(rootReal), posixOf(targetReal)));
+      const relativeReal = posix.relative(posixOf(rootReal), posixOf(targetReal));
+      if (excluded(relativeReal)) return { done: { file: 'outside_project' } };
+      const refusedReal = nameRefusal(relativeReal);
       if (refusedReal) return { done: { file: 'refused', why: refusedReal } };
     } catch (error) {
       return missing(error) ? { done: { file: 'file_not_found' } } : { done: { not_checked: 'read_error' } };
@@ -176,7 +183,7 @@ export function fileCheckSession(root: string, fs: LocatorFs, now: () => number,
   async function check(link: FileLinkToCheck): Promise<FileObservation> {
     if (timeSpent()) return { not_checked: 'time' };
     const path = normaliseFilePath(link.path);
-    if (path === null) return { file: 'outside_project' };
+    if (path === null || excluded(path)) return { file: 'outside_project' };
     if (link.quote === undefined) {
       const placed = await located(path, false);
       if (placed === 'place_found') return { file: 'found' };

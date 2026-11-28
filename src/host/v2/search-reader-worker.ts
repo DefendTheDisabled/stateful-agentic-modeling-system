@@ -104,7 +104,7 @@ function validRequest(value: unknown): value is SearchReaderRequest {
     || typeof input.vecLoaded !== 'boolean' || typeof input.collect !== 'boolean'
     || !optionalBoolean(input.filterAlreadyChecked) || !optionalString(input.sourceRoot) || !validSpace(input.querySpace)) return false;
   const config = input.config, arrays = ['file_include_patterns', 'file_exclude_patterns', 'file_scope_exclude_patterns',
-    'file_scope_allow_patterns', 'file_index_code_extensions'];
+    'file_scope_allow_patterns', 'file_index_code_extensions', 'file_root_exclusions'];
   if (config !== undefined && (!shape(config, [], [...arrays, 'file_category_suffixes', 'file_authority_patterns'])
     || !arrays.every(key => config[key] === undefined || strings(config[key]))
     || (config.file_category_suffixes !== undefined && !valuesAre(config.file_category_suffixes, item => typeof item === 'string'))

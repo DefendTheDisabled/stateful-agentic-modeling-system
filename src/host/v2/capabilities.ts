@@ -46,6 +46,8 @@ export interface SamsHostCapabilities {
    * then made in; startup creates, opens and writes there only through that binding.
    */
   admittedSource?: { resolved: string; source: SourceLocation | null; folder?: DirBinding | null; parent?: DirBinding | null };
+  /** Design audit SAMS-03: the home's excluded folders inside a project folder (project-roots.ts excludedWithin). */
+  rootExclusions?: (projectRoot: string) => string[];
 }
 
 /** Native history readers are separate. Never run the v1 discovery, indexer or tripwire. */

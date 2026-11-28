@@ -108,6 +108,8 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     host.resolvedConfig = resolveConfig(paths.project, paths.environment, { persist: false, sources,
       homeOnlyPaths: roots.contained, ignoredKeys });
     if (roots.contained) host.resolvedConfig.federation_root = federationRoot;
+    // Design audit SAMS-03: an excluded folder inside an admitted project is a hard exclusion for its file index too.
+    host.rootExclusions = root => roots.excludedWithin(root);
     // The debug setting is known now; the pre-migration backup's record below needs it before initializePlugin.
     sink = debugSink(paths.config, host.resolvedConfig.debug || host.resolvedConfig.debug_verbose);
     const projectDb = join(paths.project, '.state', 'sams.db');

@@ -32,6 +32,7 @@ import {
   type FileCheckLimits, type FileCheckSession, type FileObservation, type LocatorFs, type NotCheckedReason,
 } from '../files/locator-check.js';
 import { LINK_DATES_NOTE } from '../plugin/read-output-text.js';
+import { rootExclusionsFrom } from '../core/root-exclusions.js';
 
 /** §3.2's entry outcomes. Keys are structure; the values of `entry`, `status`, `via`, `after_check` and `quote` are words. */
 export type EntryObservation =
@@ -55,6 +56,8 @@ export interface LinkObservationContext {
   /** Milliseconds; the time budget is measured on it. */
   now?: () => number;
   limits?: FileCheckLimits;
+  /** Design audit SAMS-03: the home's excluded folders inside `root`; a file link there is `outside_project`. */
+  rootExclusions?: readonly string[];
   /** Closes what building the context opened (a target project's read connection). */
   close?: () => void;
 }
@@ -65,12 +68,14 @@ export interface LinkObservationContext {
  */
 export function handlerObservationContext(own: { db: Database; projectPath: string; federationDb: Database | null | undefined },
   targetProject: string | undefined): LinkObservationContext {
-  if (!targetProject) return { home: own.db, root: own.projectPath, federationDb: own.federationDb };
+  const excluded = (root: string) => { const found = rootExclusionsFrom(own.db, root); return found.length ? { rootExclusions: found } : {}; };
+  if (!targetProject) return { home: own.db, root: own.projectPath, federationDb: own.federationDb, ...excluded(own.projectPath) };
   const target = own.federationDb ? resolveTargetProject(own.federationDb, targetProject) : null;
   if (!target) throw new Error('the target project cannot be resolved for its link checks');
+  const rootExclusions = excluded(target.path);
   const home = new FinalizingDatabase(target.dbPath, { readonly: true });
   try { home.exec('PRAGMA busy_timeout = 2000'); } catch (error) { home.close(); throw error; }
-  return { home, root: target.path, federationDb: own.federationDb, close: () => home.close() };
+  return { home, root: target.path, federationDb: own.federationDb, ...rootExclusions, close: () => home.close() };
 }
 
 let testDefaults: Partial<Pick<LinkObservationContext, 'fs' | 'now' | 'limits'>> = {};
@@ -159,7 +164,7 @@ async function observe(pending: LinksToObserve, ctx: LinkObservationContext): Pr
     return out;
   }
   const files: FileCheckSession = fileCheckSession(ctx.root, ctx.fs ?? testDefaults.fs ?? await nodeLocatorFs(), now,
-    ctx.limits ?? testDefaults.limits ?? WRITE_FILE_CHECK_LIMITS);
+    ctx.limits ?? testDefaults.limits ?? WRITE_FILE_CHECK_LIMITS, ctx.rootExclusions?.length ? { rootExclusions: ctx.rootExclusions } : {});
   const homeForms = ownProjectForms(ctx.home);
   const own = ownIdForms(ctx.home, homeForms); // a stored ID compared with ID forms only, never with the name (final read, H2)
   const ownHome: EntryHome = { db: ctx.home, forms: homeForms, targets: new Map() };

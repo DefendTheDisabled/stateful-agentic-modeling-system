@@ -43,6 +43,8 @@ export interface FileIndexStartupConfig {
   file_scope_allow_patterns?: string[];
   /** Release item L (K-02); absent → DEFAULT_FILE_INDEX_MAX_BYTES. */
   file_index_max_bytes?: number;
+  /** Design audit SAMS-03: the home's excluded folders inside this project (FileScopeConfig). */
+  file_root_exclusions?: string[];
 }
 
 export interface FileIndexStartupDeps {

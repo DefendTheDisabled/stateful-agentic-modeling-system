@@ -1,6 +1,6 @@
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { SAMSError, ValidationError } from '../../errors.js';
 
 const absolute = (value: unknown): value is string => typeof value === 'string' && value.length > 0
@@ -27,6 +27,12 @@ function canonical(path: string): string {
   return process.platform === 'win32' ? current.toLowerCase() : current;
 }
 
+/** Whether canonical `target` equals or lies inside canonical `root`. */
+function within(root: string, target: string): boolean {
+  const suffix = relative(root, target);
+  return suffix === '' || suffix !== '..' && !suffix.startsWith('..\\') && !suffix.startsWith('../') && !isAbsolute(suffix);
+}
+
 /**
  * Release item M (K-03): SAMS is opt-in. It runs only in folders that equal or lie inside a
  * `projectRoots` entry and are not under a `projectRootsExclude` entry. Without `projectRoots`
@@ -49,14 +55,26 @@ export function projectRootsPolicy(options: Record<string, unknown> = {}) {
     if (roots === undefined || roots.length === 0) return 'unset';
     try {
       const target = canonical(path);
-      const matches = (root: string) => { const suffix = relative(root, target);
-        return suffix === '' || suffix !== '..' && !suffix.startsWith('..\\') && !suffix.startsWith('../') && !isAbsolute(suffix); };
+      const matches = (root: string) => within(root, target);
       if (!roots.some(matches)) return 'outside';
       return (exclusions ?? []).some(matches) ? 'excluded' : null;
     } catch { return 'outside'; }
   };
   const allows = (path: string): boolean => refusal(path) === null;
-  return { contained, invalid: invalidOptions.length > 0, invalidOptions, allows, refusal, admit(path: string): void {
+  /**
+   * Design audit SAMS-03: the `projectRootsExclude` entries that lie inside the folder `path` (never `path` itself), as
+   * paths relative to it with '/' separators, in the form refusal() compares them (resolved, and lower case on Windows).
+   * A project's file index walks, watches and serves nothing at or below them (files/scope.ts). An excluded folder
+   * reached only through a link inside the project is not listed: the file index never follows a link.
+   * Throws when `path` cannot be resolved, so a caller refuses rather than lists none.
+   */
+  const excludedWithin = (path: string): string[] => {
+    if (invalidOptions.length || !exclusions?.length) return [];
+    const root = canonical(path);
+    return exclusions.filter(excluded => excluded !== root && within(root, excluded))
+      .map(excluded => relative(root, excluded).split(sep).join('/'));
+  };
+  return { contained, invalid: invalidOptions.length > 0, invalidOptions, allows, refusal, excludedWithin, admit(path: string): void {
     if (!allows(path)) throw new SAMSError('OUTSIDE_PROJECT_ROOTS', "SAMS will not access storage outside this OpenCode home's projectRoots or under its projectRootsExclude.");
   } };
 }
