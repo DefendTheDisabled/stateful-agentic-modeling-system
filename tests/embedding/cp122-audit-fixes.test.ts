@@ -45,8 +45,8 @@ test('S1 only a 0.6B whole receipt: zero runtime rehash, tampering still caught;
   expect(await verifyModelArtifactSubset(c.modelsRoot, c.artifacts)).toMatchObject({ ok: true, rehashed: 0 });
   expect(await verifyModelArtifactSubset(c.modelsRoot, c.artifacts, { receiptPath: '' })).toMatchObject({ ok: true, rehashed: 2 });
 });
-test('C9 nomic samples are byte-identical to the 5f7d6b1b classifier snapshots; Vulkan-only extensions stay scoped', () => {
-  // Frozen outcomes from 5f7d6b1b PATTERNS (before CP122's Vulkan alternatives).
+test('C9 nomic samples are byte-identical to the 9ca4e24a classifier snapshots; Vulkan-only extensions stay scoped', () => {
+  // Frozen outcomes from 9ca4e24a PATTERNS (before CP122's Vulkan alternatives).
   for (const [text, old] of [['Vulkan adapter enumeration note', 'none'], ['VK_ERROR_UNKNOWN', 'none'],
     ['VK_ERROR_OUT_OF_DEVICE_MEMORY', 'none'], ['ErrorDeviceLost', 'none'], ['WebGPU validation failed', 'other_gpu_runtime'],
     ['DXGI_ERROR_DEVICE_REMOVED', 'device_removed'], ['out of video memory', 'gpu_out_of_memory']] as const) {

@@ -36,7 +36,7 @@ const stamps = (db: Database) => db.query<{ version: number; name: string }, []>
 // sorts after the backup, so the first entry is the backup on every platform.
 const premigrationFiles = (dir: string) => existsSync(dir) ? readdirSync(dir).filter(name => name.startsWith('sams-premigration-')).sort() : [];
 
-/** The real schema-22 database the upgrade tests use (tests/upgrade/fixtures; made by SAMS at c5cb9206). */
+/** The real schema-22 database the upgrade tests use (tests/upgrade/fixtures; made by SAMS at bf2cd8d1). */
 const S22_FIXTURE = resolve(import.meta.dir, '../upgrade/fixtures/pre-3.0.0-s22.db.br');
 
 /**

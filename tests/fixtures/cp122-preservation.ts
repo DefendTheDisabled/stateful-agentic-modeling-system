@@ -1,5 +1,5 @@
 /** CP-stm-122 T2. Model-free observation of the incumbent contract.
- * Frozen expectation captured BEFORE refactoring at 06ad77cebdee1ea367679f9ac6b256e3d9bc4508.
+ * Frozen expectation captured BEFORE refactoring at 1b487b352aae58cb3def06ea26a68989ed738a68.
  * No provider acquisition, model reads, process launch, or runtime-root resolution.
  */
 import { createHash } from 'node:crypto';

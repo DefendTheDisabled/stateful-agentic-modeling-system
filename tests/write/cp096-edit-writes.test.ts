@@ -2,8 +2,8 @@
  * CP-stm-096 §8 T7 (write path), T10–T20, T24–T25: content edits through updateEntry / supersedeEntry and the
  * native tools; parity of every derived effect with the same complete text sent whole; version guards.
  *
- * Calibration: tagged [CHANGE] tests are new behaviour and fail on d75a812 (no content_edits); [PRESERVE] tests
- * pass on both. This file deliberately imports nothing that d75a812 lacks, so its preservation tests run there.
+ * Calibration: tagged [CHANGE] tests are new behaviour and fail on cabc528 (no content_edits); [PRESERVE] tests
+ * pass on both. This file deliberately imports nothing that cabc528 lacks, so its preservation tests run there.
  * Author: Partner-Opus 2026-10-20T16:20-05:00
  */
 import { afterEach, describe, expect, test } from 'bun:test';
@@ -487,7 +487,7 @@ describe('CP-stm-096 T13–T16, T19 version guards', () => {
     await expect(raced).rejects.toMatchObject({ expected_version: 2, actual_version: 3 });
     expect(snapshot(db)).toBe(after());
   });
-  // Passes on d75a812 too, where `version` is ignored: the success path is unchanged by the guard.
+  // Passes on cabc528 too, where `version` is ignored: the success path is unchanged by the guard.
   test('[PRESERVE T16 negative] new_content with the current version succeeds', async () => {
     const { db } = fixture(); open.push(db);
     const id = seed(db, 1);

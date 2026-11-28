@@ -6,7 +6,7 @@
  * Instrument: every statement the database runs during the nudge-triggered run, by SQL text. A whole-family read is a
  * statement over the session family's population (its currentRowidsSql) not limited to a row list (json_each); both
  * familyPendingCount and the drain's cursor sweep are such reads. Calibration: the startup run must show them (positive);
- * the own-row drain's row-listed form must not count as one (confusable negative). Against 30b6660e the nudge tests
+ * the own-row drain's row-listed form must not count as one (confusable negative). Against 576d2cf2 the nudge tests
  * fail: its nudge resumes as 'maintenance' and runs the full count and the wrap-around sweep.
  *
  * Part 2 (owner terms 1-2): a nudge's nomic work is the logged pending rows, drained by the existing forms (sessions by

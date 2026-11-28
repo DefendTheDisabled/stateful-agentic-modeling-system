@@ -1,9 +1,9 @@
 {
   "about": "CP-stm-128's model-visible strings after part B, for stage 6. Taken by script from proposal §3.5 (v1.2.3), session 5's overlay (replacements.json) and the brief's two part-B drafts; nothing retyped. Tool-text constants: one constant per string, used by both the native tool (tools.ts, z...describe(X)) and the definition scaffold (mcp-bridge.ts, description: X), so the two renderings are one value. Constant names follow the builder's worktree at 23b67a40 where it has them; the rest are suggestions.",
   "revisions": {
-    "preLandingBase": "ae16d6ca8c3c31a683ec44f41188613a9365d2fc",
-    "firstLanding": "3e026bae2ea8756d512b294e6ed50532cd03060b",
-    "tip": "8657711f77f953de24fe5775661d4e952591cc20"
+    "preLandingBase": "2b361a22c0c42e8c19540c8281c0ce842ac10f72",
+    "firstLanding": "5837173a22f6d151c598a436bc6b6b0fb6bf4a0f",
+    "tip": "48564b86713ec68b054c6f79345fd787499c9601"
   },
   "checkedWording": {
     "source": "session 5, ISC 19341, as held in the proposal's v1.2.3 note",

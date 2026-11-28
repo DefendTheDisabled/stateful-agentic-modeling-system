@@ -74,7 +74,7 @@ describe('CP-099 Part A — row forms, page members, records', () => {
     expect(row).toMatchObject({ summary: 'Opening sentence copied by SAMS.', summary_source: 'opening extract, not an agent summary' });
   });
 
-  test("G-A2: rank 1 a 70 KB status entry and nine more rows — every row visible; d75a812's text shows none", async () => {
+  test("G-A2: rank 1 a 70 KB status entry and nine more rows — every row visible; cabc528's text shows none", async () => {
     await w.create(w.localDb, { type: 'decision', title: 'Project status', confidence: 1, content: 'status ' + long('status', 70_000) });
     for (let i = 0; i < 9; i++) await w.create(w.localDb, { title: `Row ${i}`, content: i % 3 === 0 ? 'status ' + long('status', 20_000) : `status note number ${i}` });
     const text = await search({ query: 'status', max_results: 10 });
@@ -83,7 +83,7 @@ describe('CP-099 Part A — row forms, page members, records', () => {
     expect(page.results[0]).toMatchObject({ title: 'Project status', shown: 'passages' });
     expect(visibleIds(text)).toEqual(page.results.map((r: any) => r.entry_id));
     expect(utf8Length(text)).toBeLessThanOrEqual(CONFIG_DEFAULTS.read_output_max_bytes);
-    // Negative control: the same search as d75a812 rendered it (full bodies, one row per line) — the host keeps no row.
+    // Negative control: the same search as cabc528 rendered it (full bodies, one row per line) — the host keeps no row.
     const raw = await w.tools().sams_search.execute({ query: 'status', max_results: 10 } as never, w.ctx('m-raw') as never);
     const rawRows = JSON.parse(raw).results.map((r: any) => r.entry_id);
     const { hybridSearch } = await import('../../src/read/search.js');

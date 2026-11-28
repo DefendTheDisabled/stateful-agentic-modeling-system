@@ -79,7 +79,7 @@ test('the read-only vector-space status CLI exposes overdue waiting work', async
   } finally { log.mockRestore(); date.mockRestore(); db.close(); }
 });
 
-test('unswitched empty-work status is byte-identical to the 444b4a8b capture', () => {
+test('unswitched empty-work status is byte-identical to the 67c934d5 capture', () => {
   const db = migratedDb();
   try {
     const rendered = JSON.stringify({ consumers: consumerSpaceReport(db, ctx),

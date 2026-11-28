@@ -11,7 +11,7 @@
  * that runner persisted them (typed by the `SessionIndexRunSummary` contract) and assert what the
  * retained status reader and the B1 index-table re-creation do with them.
  *
- * Positive control (implementation log): against canonical 06dbba6 source the first test fails:
+ * Positive control (implementation log): against canonical 2534dd2 source the first test fails:
  * after the cleanup-only run nothing reports the failed full run.
  *
  * Author: Partner-Opus 2026-10-19 (CP-stm-086 stage B, B3).

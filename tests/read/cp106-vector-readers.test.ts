@@ -1,4 +1,4 @@
-/** CP-stm-106 reader discriminants. Run unchanged with the production readers reverted to a8615f9.
+/** CP-stm-106 reader discriminants. Run unchanged with the production readers reverted to 45cc974.
  * The CP106 schema/store fixture stays identical in both arms; no absent-export/import is a red result.
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';

@@ -52,8 +52,8 @@ for paths, addresses and private names. The tests repeat the screen and check ea
 
 | Fixture | Schema | Made at | Why it exists |
 |---|---|---|---|
-| `pre-3.0.0-s22` | 22 | `c5cb9206` | The last sealed production build before schema 23. A `VACUUM INTO` derivative made on 2026-11-23 removes unallocated bytes without changing the fixture's logical contents. Exercises a real migration before any post-3.0.0 migration exists. |
-| `3.0.0-s23` | 23 | `f2af8102` | The first public release fixture, made with the release's product code at `3dae9b2c`. Checks an already-current store and supplies a baseline for later upgrades. |
+| `pre-3.0.0-s22` | 22 | `bf2cd8d1` | The last sealed production build before schema 23. A `VACUUM INTO` derivative made on 2026-11-23 removes unallocated bytes without changing the fixture's logical contents. Exercises a real migration before any post-3.0.0 migration exists. |
+| `3.0.0-s23` | 23 | `54de9f74` | The first public release fixture, made with the release's product code at `a8339402`. Checks an already-current store and supplies a baseline for later upgrades. |
 
 ## Adding a fixture for a release
 

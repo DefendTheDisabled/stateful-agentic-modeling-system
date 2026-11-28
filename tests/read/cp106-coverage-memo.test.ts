@@ -690,7 +690,7 @@ describe('CP-106 coverage refuses uniqueness constraints its victim triggers do 
  * generated in vector-coverage.ts, which no static pin reads. This pins what a database actually stores, so a change to
  * them is deliberate (re-pin here, with its reason) rather than silent. */
 describe('CP-106 V-21 companion: the stored coverage-log schema is pinned (fresh and migration-18 paths)', () => {
-  // Pinned at the final merge from the G-PERF definitions (SAMS 145a2da); fresh and migration-18 paths give the same value.
+  // Pinned at the final merge from the G-PERF definitions (SAMS 30239c9); fresh and migration-18 paths give the same value.
   const COVERAGE_SCHEMA_SHA256 = '84d8d2cd3ce4aa2346b07968704ed55b7de97205e6c4e53536792fdce71db82b';
   // Same normalization as vector-coverage.ts `normalized`: the prune trigger is stored from CORE_DDL's IF NOT EXISTS form
   // on one path and from the plain form on the other.

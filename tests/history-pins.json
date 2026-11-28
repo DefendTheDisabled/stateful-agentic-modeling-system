@@ -9,13 +9,13 @@
       }
     },
     {
-      "commit": "5e4f4629e8f22a4efeab33f49d4b80a7bb1f8cf3",
+      "commit": "e1d00c60ad02368069f1fa3abb98bc1cef37a22d",
       "use": "the earlier SAMS build whose clean checkout SAMS_TEST_SAMS_CONTROL names; tests require that checkout's HEAD",
       "sites": {
-        "tests/host/v2/operator-resources.test.ts": ["5e4f4629e8f22a4efeab33f49d4b80a7bb1f8cf3", "5e4f4629"],
-        "tests/host/v2/p2-instructions.test.ts": ["5e4f4629e8f22a4efeab33f49d4b80a7bb1f8cf3"],
-        "tests/host/v2/packet-b.test.ts": ["5e4f4629e8f22a4efeab33f49d4b80a7bb1f8cf3", "5e4f4629"],
-        "tests/README.md": ["5e4f4629"]
+        "tests/host/v2/operator-resources.test.ts": ["e1d00c60ad02368069f1fa3abb98bc1cef37a22d", "e1d00c60"],
+        "tests/host/v2/p2-instructions.test.ts": ["e1d00c60ad02368069f1fa3abb98bc1cef37a22d"],
+        "tests/host/v2/packet-b.test.ts": ["e1d00c60ad02368069f1fa3abb98bc1cef37a22d", "e1d00c60"],
+        "tests/README.md": ["e1d00c60"]
       }
     },
     {

@@ -63,7 +63,7 @@ const DIGESTS = join(EVIDENCE, 'stage-a', 'refs', 'artifact-closure-digests.json
  * Regenerated at the current tree through `NomicEmbeddingProvider('webgpu')` so §13.5.1
  * clause 1's *"same-version in-process provider at both bindings"* is true as worded; the
  * previous target (`stage-0/raw/filter2/selfcal-A.json`) was a raw `@huggingface/transformers`
- * pipeline at baseline `0728e601` (Fresh B-1). The two are **bitwise identical** — 22/22
+ * pipeline at baseline `a800e26f` (Fresh B-1). The two are **bitwise identical** — 22/22
  * scalar, 4/4 batch — so no assertion here changes value; see the fuller note in
  * `embedding-broker-end-to-end.test.ts` and `stage-b/harness/b1/selfcal-fp16.ts`.
  */

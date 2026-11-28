@@ -68,7 +68,7 @@ const highest = (path: string) => one<{ v: number }>(path, 'SELECT MAX(version) 
 const entryOf = (path: string, id = 'gate:1') => one<{ content: string } | null>(path, `SELECT content FROM state_entries WHERE entry_id = '${id}'`)?.content;
 const journalMode = (path: string) => one<{ journal_mode: string }>(path, 'PRAGMA journal_mode').journal_mode;
 
-/** A project folder holding the saved schema-22 database (made by SAMS at c5cb9206), and an isolated environment. */
+/** A project folder holding the saved schema-22 database (made by SAMS at bf2cd8d1), and an isolated environment. */
 function projectAt22(label: string, content = 'value-a', journal: 'WAL' | 'DELETE' = 'WAL') {
   const root = createIsolatedTestDir(label);
   const project = join(root, 'project');
@@ -222,7 +222,7 @@ describe('P2: the backup-and-upgrade sequence backs up and migrates the same fil
     }
   });
 
-  // Item D Linux follow-up (session 2's public-clone Linux gate, at 000d7c4a): on POSIX the sequence's file can be
+  // Item D Linux follow-up (session 2's public-clone Linux gate, at ddf0cdfe): on POSIX the sequence's file can be
   // renamed while it is held and another put at its path. SQLite opened the WAL by that path, so before the fix the
   // sequence's writes went into a WAL left beside the newcomer and SQLite skipped its own checkpoint at close: the held
   // file stayed at 22 while "upgraded" was reported, and the newcomer, once opened, read those frames as its own.

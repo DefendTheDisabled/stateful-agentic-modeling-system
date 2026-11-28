@@ -20,7 +20,7 @@ None known.
 
 SAMS on Linux is experimental, and its test suite is not green there. The failures below are tests written with Windows assumptions that also run on Linux; each passes on Windows. They say nothing about SAMS on Linux in either direction: where a test's own setup fails, the behaviour it checks is untested on Linux, not shown wrong.
 
-The list was made from a clone with its full history in a newly imported WSL2 Ubuntu 24.04 (the stock image plus `sudo apt install libgomp1`), as the image's own user, with a fresh HOME and XDG folders, no OpenCode configuration, a PATH of `/usr/bin`, `/bin` and the Bun under test, `bun install --frozen-lockfile` and then `bun run test`. Bun 1.4.4, commit 000d7c4a, 2026-11-23; the CP-121 tests that need a maintainer's Linux build now skip without it, and the connect and stale-text failures that run found have since been fixed.
+The list was made from a clone with its full history in a newly imported WSL2 Ubuntu 24.04 (the stock image plus `sudo apt install libgomp1`), as the image's own user, with a fresh HOME and XDG folders, no OpenCode configuration, a PATH of `/usr/bin`, `/bin` and the Bun under test, `bun install --frozen-lockfile` and then `bun run test`. Bun 1.4.4, commit ddf0cdfe, 2026-11-23; the CP-121 tests that need a maintainer's Linux build now skip without it, and the connect and stale-text failures that run found have since been fixed.
 
 | File | Failing tests | Why |
 |---|---|---|

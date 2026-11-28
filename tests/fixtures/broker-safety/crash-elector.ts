@@ -17,7 +17,7 @@ function crash(step: SupervisorSpawnStep, pid: number): void {
   throw new Error('self kill returned');
 }
 if (order === 'old') {
-  // Frozen old order at 47085def (also 77d37a1b/ad21a487): an unassigned
+  // Frozen old order at e1d00c60 (also 33990db6/cebfee3d): an unassigned
   // suspended child, or a suspended child holding its own job handle.
   const job = w32.createUnnamedJob();
   assert.equal(w32.setKillOnJobClose(job.handle).ok, true);

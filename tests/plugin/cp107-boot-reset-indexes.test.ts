@@ -179,8 +179,8 @@ test('all three rollback packets admit the extra indexes, with their unchanged r
   // Their migration/shape guards are byte-identical, and so is admission.ts apart from release item L's registry
   // gate (the probe of <root>/_dev-registry now needs dev_registry). admitDatabase, the guard exercised below, is
   // untouched by that difference. Running these same guards against this fixture therefore exercises each packet,
-  // without a second checkout or Core. SHA-256 of each guard file in all three packets (commits 665b2b20, 747d26aa
-  // and 277d165e hold the same bytes), so the test needs no particular history.
+  // without a second checkout or Core. SHA-256 of each guard file in all three packets (commits 30e4f0dd, 772f55dd
+  // and 3ba4b62b hold the same bytes), so the test needs no particular history.
   // Exact text, so no other line can hide inside the difference.
   const gated = "    // Release item L (K-06): the registry pseudo-project exists only where the home enables it. Probing an\n"
     + "    // ordinary sibling named _dev-registry would refuse a contained project whose roots do not reach it.\n"
@@ -225,7 +225,7 @@ test('all three rollback packets admit the extra indexes, with their unchanged r
   expect(asPacket('src/host/v2/admission.ts', smuggled)).toBeNull();
   const PACKET_GUARDS: Record<string, string> = {
     'src/host/v2/admission.ts': '2467d98a81970601b939f87139e0a70bbd2be19690e3a330e943edfe2ca21566',
-    // migrations.ts, schema.ts and entry-links-schema.ts re-pinned after release F (7dccfad4), whose only changes to
+    // migrations.ts, schema.ts and entry-links-schema.ts re-pinned after release F (7860f732), whose only changes to
     // them are comment lines (one, two and one); their executable text is unchanged.
     'src/core/migrations.ts': '53f15c9d208c305601db61fd7b053c89126cdcb0f08aa1c1a3dbd04d462ebbd7',
     'src/core/schema.ts': '83071b09f95cf94eb3b81587b1c901ede7d5003da5085db40ce933a7cb25fe11',

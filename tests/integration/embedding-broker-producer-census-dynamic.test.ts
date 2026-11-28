@@ -486,7 +486,7 @@ describe('CP-063 7.2c(a) - every caller-to-drain edge resolves to its frozen cla
   test('ONLY the composition root decides class; native P7 reads the composed BACKGROUND field at four pinned sites', () => {
     // P7's class choice has two hops: the root fills the state field from the background
     // member; the native receiver selects that field at these exact drain/guard sites. A
-    // `const x = state.<field>` alias (f719c602 names the pending drain's provider once) is
+    // `const x = state.<field>` alias (906af1b9 names the pending drain's provider once) is
     // followed within its block, so the guard and drain that use it stay pinned. A `let`/`var`
     // alias, or a later declaration of the same name inside that block (a shadow), is recorded as
     // such, so it cannot stand in for the alias the census pins.
@@ -801,7 +801,7 @@ describe('CP-063 7.2c - the factory pair collapses on every branch a test can re
     expect(pair.foreground.constructor.name).toBe('UnavailableEmbeddingProvider');
     expect(pair.foreground).toBe(pair.background);
 
-    // CP-stm-108 W1 (310ea6e2; an accepted behaviour change, CP-108 owner's commission): with
+    // CP-stm-108 W1 (bc9cdcd0; an accepted behaviour change, CP-108 owner's commission): with
     // several vector spaces, a provider that serves no model must not advertise nomic's identity
     // or width, so a refused composition reports modelId 'unavailable' and dimensions 0. This
     // replaces CP-063's earlier contract (the broker façade's fixed nomic facts), which this arm

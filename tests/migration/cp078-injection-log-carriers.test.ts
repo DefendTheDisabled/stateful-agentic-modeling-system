@@ -31,7 +31,7 @@ import { GOLDEN_ENTRIES } from '../fixtures/sample-entries.js';
 
 /**
  * The `injection_log` definition every SAMS database carried before CP-stm-078, in the form
- * SQLite stores it (no IF NOT EXISTS, no trailing `;`). Copied from CORE_DDL at SAMS cbf3b6a,
+ * SQLite stores it (no IF NOT EXISTS, no trailing `;`). Copied from CORE_DDL at SAMS 3ad76ec,
  * whose CREATE statement this CP leaves unchanged. The parity test below would fail if this copy
  * drifted from CORE_DDL's text, because a fresh database is CORE_DDL plus the appended columns.
  */

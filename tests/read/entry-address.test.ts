@@ -1,4 +1,4 @@
-/** CP-stm-084 T-A1/A1a/A2. CHANGE assertions fail behaviorally on 325bf41. */
+/** CP-stm-084 T-A1/A1a/A2. CHANGE assertions fail behaviorally on 69e2b8e. */
 import { test, expect, beforeEach, afterEach } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { getState, resolveEntryIds, executeSamsSQL } from '../../src/read/tools.js';

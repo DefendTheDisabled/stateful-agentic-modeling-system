@@ -70,7 +70,7 @@ test('non-fallback CP-099 paged outputs retain their exact base bytes, including
     line_limited: collect(formatLinedArray(Array.from({ length: 2_104 }, (_, i) => i)), { budget: 49_152, args: {} }),
     refused: collect(big(3, 6_000), { budget: 8_192, args: { entry_ids: Array.from({ length: 400 }, (_, i) => `long-project-identifier:${i}`) } }),
   };
-  // Captured from the unchanged fitter at 747d26aaa1f47ffa0eb34b97ede34977c6c70d65.
+  // Captured from the unchanged fitter at 772f55dd828153bed610e218b3936ee4bada9f87.
   expect(Object.fromEntries(Object.entries(cases).map(([name, parts]) => [name, { parts: parts.length, sha256: digest(parts) }]))).toEqual({
     large_rows: { parts: 5, sha256: 'd806048ee5a77953b1ad005b09fef1ff298b2ce592ae082efa7f9f97893643c6' },
     labelled_rows: { parts: 12, sha256: '067a9c6ba7a3b181ab019e3f057de2a084d5c378dd82afa64bc292e67a29785d' },

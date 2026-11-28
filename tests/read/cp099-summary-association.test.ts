@@ -5,7 +5,7 @@
  * A second connection commits a new content and summary immediately after the search has read the entry's content and
  * before it would have read anything else. Metadata (local and the reported cross-project route) and forced-L1 search
  * must still show the content's own summary; the next search shows the new pair. B2c (read snapshot) and the exact-ID
- * route (one SELECT *) are controls. On 4db016f, which read the summary in a second statement outside a snapshot, the
+ * route (one SELECT *) are controls. On c9efe50, which read the summary in a second statement outside a snapshot, the
  * metadata and L1 cases show the new summary beside the old passages and fail.
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';

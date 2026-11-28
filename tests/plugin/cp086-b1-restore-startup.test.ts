@@ -3,7 +3,7 @@
  * and the session index is rebuilt from all history. End to end: a real backup copy from the
  * backup code, a real restore of its bytes, then the real plugin startup.
  *
- * Positive control (implementation log): run against canonical 06dbba6 source, this file fails at
+ * Positive control (implementation log): run against canonical 2534dd2 source, this file fails at
  * the first table assertion — a restored database starts without the five tables.
  *
  * Author: Partner-Opus 2026-10-19 (CP-stm-086 stage B, B1).

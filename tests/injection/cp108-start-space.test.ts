@@ -91,7 +91,7 @@ test('unswitched: the resolver is never consulted; nomic at 0.65 on vec_state_en
     expect(withSeam.metadata.scoring_mode).toBe('query_aware');
     expect(matchFirst(withSeam)).toBe(enabled ? id(X) : null);
     expect(formatStateBlock(withSeam)).toBe(formatStateBlock(without));
-    // Printed for the base-vs-tip comparison (the same file run at 85de4751 must print the same digests).
+    // Printed for the base-vs-tip comparison (the same file run at 0d9118d1 must print the same digests).
     console.log(`CP108-START-DIGEST unswitched c=${c} ${sha(withSeam)}`);
   }
 });

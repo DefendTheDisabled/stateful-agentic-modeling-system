@@ -106,7 +106,7 @@ describe('item 1: a SAMS check heading without a closing colon', () => {
       // Audit S3: a real numbered bold heading (diag-funnel.json), other emphasis, and an entry ID's colon.
       '**6. SAMS check reports, from the implementer:**', '__SAMS check reports__', '*SAMS check reports:*', '**SAMS check reports**:',
       'SAMS check reports for demo-notes:1737:', '**SAMS check reports:', 'SAMS check:',
-      // Re-audit R1: a section number outside the emphasis (29aa72a0 accepted these; 25ff92d5 lost them).
+      // Re-audit R1: a section number outside the emphasis (c682827e accepted these; 24791535 lost them).
       '## 3. **SAMS check reports**', '## 3. **SAMS check reports:**', '3. SAMS check reports:'])
       expect(isForwardHeading(heading)).toBe(true);
   });

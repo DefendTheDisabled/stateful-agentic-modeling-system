@@ -2,7 +2,7 @@
  * Release item L, K-06 (design review 66ec0f37f): DTD/ACF conventions leave SAMS's public defaults; DTD keeps them
  * in its home sams.json. The binding condition: DTD's EFFECTIVE file scope, and so its scope fingerprint
  * (authority-map order included, src/files/scope.ts), must be unchanged, or every home re-plans.
- * The pins below were computed with base 6ca903df against a byte copy of DTD's daily-home sams.json taken
+ * The pins below were computed with base a6b83ad0 against a byte copy of DTD's daily-home sams.json taken
  * 2026-11-20 (evidence beside the item L report), with no project file and with state-model's project sams.json.
  */
 import { afterEach, describe, expect, test } from 'bun:test';
@@ -40,10 +40,10 @@ const DELTA = {
   dev_registry: true,
 };
 const STATE_MODEL_PROJECT = { file_exclude_patterns: ['**/sams-spec-archive/**'], file_scope_exclude_patterns: ['**/sams-spec-archive/**'] };
-/** Base 6ca903df, DTD home copy: no project file / state-model's project file. */
+/** Base a6b83ad0, DTD home copy: no project file / state-model's project file. */
 const BASE_HOME_FINGERPRINT = '6c12e7f3d65a325e14185f10ea4b3ef6c910f895242bc9acc66c2aca9b0fcb4b';
 const BASE_STATE_MODEL_FINGERPRINT = '4cc09aea193c9ddb7a2abcb07b91fc765b1cbe77cc2d13f02ddcd2facf4f78f4';
-/** Base 6ca903df's public defaults, frozen here so the effective sets can be compared member by member. */
+/** Base a6b83ad0's public defaults, frozen here so the effective sets can be compared member by member. */
 const BASE_SCOPE_EXCLUDES = ['**/raw/**', '**/logs/**', '**/run-output/**', '**/captures/**', '**/screenshots/**', '**/tmp/**', '**/temp/**',
   '**/.cache/**', '**/dist/**', '**/build/**', '**/coverage/**', '**/tui-captures/**',
   '**/{stdout,stderr,test-output,suite-output,run-output}.txt', '**/{stdout,stderr,test-output,suite-output,run-output}[-_.]*.txt',
@@ -77,7 +77,7 @@ describe('K-06 public defaults', () => {
 });
 
 describe('K-06 DTD home delta keeps DTD\'s effective file scope and fingerprint', () => {
-  test('home only: identical sets, authority order and fingerprint to base 6ca903df', () => {
+  test('home only: identical sets, authority order and fingerprint to base a6b83ad0', () => {
     const scope = new FileScope(resolveIn({ ...DTD_HOME, ...DELTA }));
     expect(scope.fingerprint).toBe(BASE_HOME_FINGERPRINT);
     expect(sorted(scope.config.file_exclude_patterns)).toEqual(sorted(DTD_HOME.file_exclude_patterns));

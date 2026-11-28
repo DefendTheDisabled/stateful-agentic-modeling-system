@@ -1,6 +1,6 @@
 /**
  * CP-stm-118 5: with no pointer and no promoted limit, the session start is byte-identical to the base build.
- * The golden (`tests/fixtures/cp118/untagged-golden.json`) was rendered by SAMS 421f0ff9 (on 1b00490d) from these same
+ * The golden (`tests/fixtures/cp118/untagged-golden.json`) was rendered by SAMS 44552163 (on 1b00490d) from these same
  * cases before any CP-118 code change; regenerating it from changed code would defeat the test.
  * Author: Partner-Opus 2026-10-31T19:05-05:00
  * Edited by: Partner-Opus 2026-11-01T19:58-06:00 — CP-stm-117: the golden is unchanged; CP-117's exact differences (C2's

@@ -1,4 +1,4 @@
-/** CP-stm-122 T4. Frozen 06ad77ce vector-space.ts table AND resolver.
+/** CP-stm-122 T4. Frozen 1b487b35 vector-space.ts table AND resolver.
  * Local type declarations replace erased production types; no production table imports.
  */
 import { createHash } from 'node:crypto';

@@ -1,5 +1,5 @@
 /**
- * CP-stm-104 code audit, Confirmation 6 (v0.9: f72fcf8 / 206dd3bb): regressions for I1 and I2, adapted from the
+ * CP-stm-104 code audit, Confirmation 6 (v0.9: dc93820 / 206dd3bb): regressions for I1 and I2, adapted from the
  * auditor's probe (cp104-audit/v09/confirmation-6.ts, M2 and C3). Every database is in memory.
  *
  * I1: a database another build stamped at slot 17 keeps its session-index rows and progress cursor at startup; index

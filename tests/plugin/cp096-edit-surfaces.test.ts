@@ -3,7 +3,7 @@
  * serialization (native) versus thrown errors (direct core), and the native schema. The MCP bridge's arms were retired
  * with src/plugin/mcp-bridge.ts (E1-B); the bridge handlers called core directly, so their thrown-error checks are kept
  * below against core, and the schema parity the bridge was held to is stated against the native schema.
- * [CHANGE] tests fail on d75a812; [PRESERVE] tests pass on both.
+ * [CHANGE] tests fail on cabc528; [PRESERVE] tests pass on both.
  * Author: Partner-Opus 2026-10-20T16:35-05:00
  */
 import { afterEach, describe, expect, test } from 'bun:test';

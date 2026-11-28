@@ -111,7 +111,7 @@ const REF_A = join(EVIDENCE, 'stage-a', 'refs', 'selfcal-cpu-q8-A.json');
  * **Regenerated at the current tree, and the move is what makes §13.5.1 clause 1 true as
  * worded.** That clause names the oracle a *"same-version in-process provider at both
  * bindings"*. The CPU/q8 half always was one; this half pointed at
- * `stage-0/raw/filter2/selfcal-A.json`, produced at baseline `0728e601` by a **raw
+ * `stage-0/raw/filter2/selfcal-A.json`, produced at baseline `a800e26f` by a **raw
  * `@huggingface/transformers` pipeline** — neither the provider nor this tree. (Fresh B-1.)
  *
  * **The substitution is a no-op in vectors, which is the result rather than an excuse.**

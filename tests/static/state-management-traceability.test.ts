@@ -1335,7 +1335,7 @@ describe.skipIf(noParent)('CP-061 hermetic machine-readable traceability contrac
       sequence: 'after-CP-061',
       approvalGate: 'explicit-user-approval',
     });
-    expect(followOn.introducingCommit).toBe('ac0438fb1b3dc4cb407e7e35dc4d2d7bf1db1239');
+    expect(followOn.introducingCommit).toBe('5dd5a8ab31487a504018e23ba58c571a289cd8c0');
     expect(followOn.cpPath).toBe('parent:Artifacts_Agents/proposal/pending/CP-064-sams-test-harness-lifecycle-supervision.md');
     expect(followOn.acceptedCommitBoundary).toEqual({
       id: 'CP-064-adjacent-proposal',

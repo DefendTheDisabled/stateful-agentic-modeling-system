@@ -337,7 +337,7 @@ describe('refusals', () => {
     expect(state).toBeUndefined();
     expect(warnings.map(event => event.selector)).toEqual(['disabled:backup_failed']);
     expect(outageToast(warnings[0]!).message).toContain('no record of the SAMS version that made them');
-    // c259f876 backed it up as a step from 0, then committed migrations 1-10 before failing at 11.
+    // 0c73065c backed it up as a step from 0, then committed migrations 1-10 before failing at 11.
     expect(readFileSync(w.dbPath).equals(bytes)).toBe(true);
     expect(premigrationFiles(w)).toEqual([]);
   });

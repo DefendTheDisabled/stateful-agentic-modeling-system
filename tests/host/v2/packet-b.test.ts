@@ -310,12 +310,12 @@ test('packet b federation shape admits 3.x and refuses unknown columns, indexes,
   }
 });
 
-// The genuine N+2.1 federation is made by the clean 5e4f4629 field build (SAMS_TEST_SAMS_CONTROL).
+// The genuine N+2.1 federation is made by the clean e1d00c60 field build (SAMS_TEST_SAMS_CONTROL).
 const CONTROL = samsControl();
 test.skipIf(skipWithout(CONTROL, import.meta.path, 'the N+2.1 field-build federation test'))('N2 federation guard admits genuine N+2.1 federation from the owned control, byte-identical at admission', async () => {
   const buildN = rootOf(CONTROL).replaceAll('\\', '/');
   const head = Bun.spawnSync(['git', '-C', buildN, 'rev-parse', 'HEAD'], { stdout: 'pipe', stderr: 'pipe' });
-  expect(head.exitCode).toBe(0); expect(head.stdout.toString().trim()).toBe('5e4f4629e8f22a4efeab33f49d4b80a7bb1f8cf3');
+  expect(head.exitCode).toBe(0); expect(head.stdout.toString().trim()).toBe('e1d00c60ad02368069f1fa3abb98bc1cef37a22d');
   expect(Bun.spawnSync(['git', '-C', buildN, 'diff', '--quiet', 'HEAD', '--'], { stdout: 'pipe', stderr: 'pipe' }).exitCode).toBe(0);
   const source = pathToFileURL(join(buildN, 'src/core/federation.ts')).href;
   const newer = await import(source);

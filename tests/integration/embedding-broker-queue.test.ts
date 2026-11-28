@@ -187,7 +187,7 @@ describe('CP-063 §4.7 / §5.2 — the B5-measured batch timeout and the derived
       }
       if (binding === 'llamacpp-cuda/q8_0') {
         // CP-stm-108 G-F3B Arm C measured longest-input broker costs. The retained 325 ms deadline
-        // basis is measured-sufficient (9a5e6460), not the earlier provisional native-HTTP estimate.
+        // basis is measured-sufficient (58e846de), not the earlier provisional native-HTTP estimate.
         expect(cost.provenance).toContain('perItemMs 325: measured-sufficient, kept as the deadline basis '
           + '(G-F3B Arm C, evidence/cp108/impl/g-f3b)');
         continue;

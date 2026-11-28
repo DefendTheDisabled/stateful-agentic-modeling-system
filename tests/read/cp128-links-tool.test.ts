@@ -602,7 +602,7 @@ describe('A12: the tool surface', () => {
   });
 });
 
-describe('Audit of 4db8dc80 (F1 to F5) and the rulings of 18:34', () => {
+describe('Audit of 196161c8 (F1 to F5) and the rulings of 18:34', () => {
   const idOf = (entryId: string) => db.query<{ id: number }, [string]>('SELECT id FROM state_entries WHERE entry_id = ?').get(entryId)!.id;
 
   test('F1: an earlier version is one the target replaced (a supersede, or a merge its witness names); a split source is not', async () => {

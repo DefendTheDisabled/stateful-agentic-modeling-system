@@ -70,7 +70,7 @@ for (const role of ['active', 'target', 'retained'] as const) test(`idle ${role}
     await f.c.advance(29_999); await f.wait();
     expect(f.hasVector()).toBe(false); expect(f.fullCounts()).toBe(counts);
     await f.c.advance(1); await f.wait();
-    expect(f.hasVector()).toBe(true); // fails on 444b4a8b: no timer invokes the due path
+    expect(f.hasVector()).toBe(true); // fails on 67c934d5: no timer invokes the due path
     expect(f.c.timers.size).toBe(0);
     const complete = f.fullCounts();
     await f.c.advance(120_000); await f.wait();
@@ -99,7 +99,7 @@ test('an idle window reclaims a dead window\'s claim at expiry without a nudge',
       VALUES (?,?,'claimed',?,'dead-claim','dead-window')`).run(f.family.lead, f.id, f.c.now());
     await f.runtime.resume('startup');
     expect(f.hasVector()).toBe(false); expect(f.eight.calls.length).toBe(0);
-    expect(f.c.timers.size).toBe(1); // bc22ade6 has no claim-expiry wake source
+    expect(f.c.timers.size).toBe(1); // e281ab54 has no claim-expiry wake source
     expect([...f.c.timers.values()][0]!.at).toBe(f.c.now() + FAMILY_CLAIM_EXPIRY_MS);
     const counts = f.fullCounts();
     await f.c.advance(FAMILY_CLAIM_EXPIRY_MS - 1); await f.wait();
@@ -164,7 +164,7 @@ for (const failedAt of ['before-count', 'inside-count'] as const) test(`a due ru
     f.eight.failAll = null; fail = true;
     await f.c.advance(30_000); await f.wait();
     expect(throws).toBe(1); expect(f.hasVector()).toBe(false);
-    expect(f.c.timers.size).toBe(1); // a019c5e4 consumes the deadline before the failed run
+    expect(f.c.timers.size).toBe(1); // d184f53e consumes the deadline before the failed run
     await f.c.advance(FAMILY_BACKOFF_BASE_MS); await f.wait();
     expect(f.hasVector()).toBe(true); expect(f.c.timers.size).toBe(0);
   } finally { f.close(); }

@@ -7,7 +7,7 @@
  * each maintenance edit, that the user must be present, and that headless runs reject maintenance.
  *
  * This is a bounded regression guard for those KNOWN retired assertions, as they stood at base
- * d75a812 (16 occurrences across the state-manager template, three skills/system instructions and
+ * cabc528 (16 occurrences across the state-manager template, three skills/system instructions and
  * both tools files), so that a composition merge or a branch still carrying the old text cannot
  * silently reintroduce them. Each pattern is scoped to its retired assertion's wording; it does
  * not judge conditionality in general, and a paraphrase (for example the claim split across two
@@ -57,7 +57,7 @@ const SURFACES: string[] = [
 
 describe('CP-stm-098 maintenance wording guard', () => {
   test('calibration: the retired assertions are flagged', () => {
-    // Passages as they stood at d75a812 (state-manager.md, sams-schema, sams-state-update, state-update.md, tools.ts).
+    // Passages as they stood at cabc528 (state-manager.md, sams-schema, sams-state-update, state-update.md, tools.ts).
     expect(retiredMaintenanceAssertions('maintenance mode is a privileged, human-approved recovery/correction path')).toEqual(['human-approved recovery/correction']);
     expect(retiredMaintenanceAssertions('the state-manager-only privileged path for human-attended recovery/correction')).toEqual(['human-attended recovery/correction']);
     expect(retiredMaintenanceAssertions('requires `reason` + `write_tables`, human-approved per session via `ctx.ask`')).toEqual(['human-approved per session via `ctx.ask']);

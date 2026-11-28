@@ -363,7 +363,7 @@ describe('CP-stm-080 Part B: file_search vector eligibility (C10) and k limit (C
   /** Records each vector query's SQL and its non-embedding bindings: the hard-name guard, the filter values, then k (last). */
   function spyVectorQueries() {
     const calls: { sql: string; args: unknown[] }[] = [];
-    // omit vector + CP106 table/space/binding-label bindings (CP-stm-106 G1: 173c650 added the binding guard, 2.4.4)
+    // omit vector + CP106 table/space/binding-label bindings (CP-stm-106 G1: 3d5d270 added the binding guard, 2.4.4)
     const restore = recordStatements(sql => sql.includes('chunk_embedding MATCH'), (sql, args) => calls.push({ sql, args: args.slice(4) }));
     return { calls, restore };
   }

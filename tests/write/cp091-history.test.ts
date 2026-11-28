@@ -6,7 +6,7 @@
  * at the boundary on every field of an expected policy enumerated in this file (checked against PRAGMA
  * table_info, not imported from src/write/history.ts). Each positive case has a confusable negative.
  *
- * This file imports only APIs that also exist at SAMS 14a59be, so it can be run there as calibration: the
+ * This file imports only APIs that also exist at SAMS 6b036ed, so it can be run there as calibration: the
  * summary, retirement, REINFORCE, validation and stale-read cases must fail on that build.
  * Author: Partner-Opus 2026-10-19T15:05-05:00
  */

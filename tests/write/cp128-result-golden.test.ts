@@ -1,6 +1,6 @@
 /**
  * CP-stm-128 A4, first bullet: a write that gives no links, on a database holding none, returns exactly the shape the
- * base returned (sams-3.x c4dd84d1, before any CP-128 change): same keys, same order, supersedes and text-changing
+ * base returned (sams-3.x 86e56bd9, before any CP-128 change): same keys, same order, supersedes and text-changing
  * updates included. So `links` (and `linked_from` inside it) is absent when there is nothing to report.
  * Author: Partner-Opus 2026-11-16.
  */
@@ -12,7 +12,7 @@ import { resultShapes, SCENARIOS } from './cp128-result-shapes.js';
 const golden = JSON.parse(readFileSync(join(import.meta.dir, '..', 'fixtures', 'cp128', 'result-shapes-golden.json'), 'utf8'));
 
 test('A4: the golden file covers every scenario and was taken from the base', () => {
-  expect(golden.generated_from).toBe('c4dd84d1121d2c2a954542f2313faa4b41ac1f63');
+  expect(golden.generated_from).toBe('86e56bd9fe1e91f0952dfaaa1c75bfd03cb44d15');
   expect(Object.keys(golden.shapes)).toEqual(Object.keys(SCENARIOS));
 });
 

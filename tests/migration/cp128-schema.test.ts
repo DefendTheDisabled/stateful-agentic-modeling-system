@@ -221,7 +221,7 @@ describe('A1 (d)/(e): the v2 newer-schema guard admits 23 by name and refuses a 
     expect(() => admitDatabase(write('foreign.db', [...manifest.slice(0, -1), [23, 'cp999_other']]))).toThrow(/newer SAMS/);
     expect(() => admitDatabase(write('newer.db', [...manifest, [24, 'later']]))).toThrow(/newer SAMS/);
     // (e), the mechanism: a build refuses every stamp its own manifest lacks, which for a build without 23 is 23.
-    // The run of the actual base build (c4dd84d1) against a migrated database is evidence/cp128/stage-1.
+    // The run of the actual base build (86e56bd9) against a migrated database is evidence/cp128/stage-1.
     expect(() => admitDatabase(write('without-23.db', manifest.slice(0, -1)))).not.toThrow();
   });
 });

@@ -1,4 +1,4 @@
-/** CP-stm-084 fixtures deliberately use only APIs present at 325bf41. */
+/** CP-stm-084 fixtures deliberately use only APIs present at 69e2b8e. */
 import { Database } from 'bun:sqlite';
 import { mkdtempSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';

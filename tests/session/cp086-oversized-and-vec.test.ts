@@ -150,7 +150,7 @@ describe('CP-stm-086 audit round - oversized message rows', () => {
       const plan = sessionDb.query<{ detail: string }, [string]>(`EXPLAIN QUERY PLAN ${sql}`).all('x').map(r => r.detail).join(' | ');
       expect(plan).toMatch(/SEARCH message USING (INDEX sqlite_autoindex_message_1|PRIMARY KEY) \(id=\?\)/);
     }
-    // No per-message statement selects `data` itself (97073fb: `SELECT session_id, time_created, data`).
+    // No per-message statement selects `data` itself (af5dfce: `SELECT session_id, time_created, data`).
     for (const sql of Object.values(SESSION_INDEX_SQL)) {
       expect(/SELECT[^;]*\bdata\b\s*(,|FROM)/i.test(sql.replace(/json_extract\([^)]*\)|octet_length\([^)]*\)/g, ''))).toBe(false);
     }
@@ -166,7 +166,7 @@ describe('CP-stm-086 audit round - oversized message rows', () => {
     let driven!: ReturnType<typeof indexAllPages>;
     const largest = await largestJsonParse(() => { driven = indexAllPages(sessionDb, samsDb); });
 
-    // 97073fb parsed each row in JS: 1.5 MiB here (146 MB live).
+    // af5dfce parsed each row in JS: 1.5 MiB here (146 MB live).
     expect(largest).toBeLessThan(MIB);
     // A stored notice stays unindexed when its marker is read in SQL.
     expect(ftsContents(samsDb)).toEqual(['small user text', 'oversized user text', 'small assistant text']);
@@ -191,7 +191,7 @@ describe('CP-stm-086 audit round - oversized message rows', () => {
 
     const options = { sessionDb, samsDb, embeddingProvider: null, vecAvailable: false, ownership: testOwnership(), page, onOversizedRead };
     const first = indexSessionPageSync(options);
-    // 97073fb read msg_b inside the first transaction (consumed 3).
+    // af5dfce read msg_b inside the first transaction (consumed 3).
     expect(first.consumed).toBe(1);
     expect(seen).toEqual([]);
 
@@ -338,7 +338,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 audit round - vector presence from t
 
       const log: string[] = [];
       expect(await indexSessionPart({ ownership: testOwnership(), samsDb: recording(samsDb, log), sessionDb, embeddingProvider: null, vecAvailable: true, part })).toBe(0);
-      // 97073fb read the vec0 table itself here.
+      // af5dfce read the vec0 table itself here.
       expect(log.some(sql => sql.includes('vec_session_messages_rowids'))).toBe(true);
       expect(log.some(sql => /FROM vec_session_messages WHERE rowid/.test(sql))).toBe(false);
 

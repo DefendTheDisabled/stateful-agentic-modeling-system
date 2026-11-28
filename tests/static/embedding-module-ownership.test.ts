@@ -451,7 +451,7 @@ const CP062_CREATED_SOURCES = [
   join('src', 'write', 'embedding-process-guard.ts'),
 ] as const;
 
-/** Every agent-reachable tool at baseline 0728e601. CP-062 adds none (§10.8).
+/** Every agent-reachable tool at baseline a800e26f. CP-062 adds none (§10.8).
  * CP-stm-084 C1 deliberately adds only the read-only sams_status inspection tool.
  * The CP-062 module-scoped no-Group-B assertions below remain unchanged.
  */
@@ -482,7 +482,7 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     //
     // Re-pinned by CP-063 Phase D pass 3 (§7.2c), which added migration 12
     // `cp063_vector_attribution` — a CREATE-only migration for the per-vector attribution
-    // sidecar. Previous pin c90ce2fd… (baseline 0728e601, pre-CP-068). CP-062 itself still
+    // sidecar. Previous pin c90ce2fd… (baseline a800e26f, pre-CP-068). CP-062 itself still
     // introduces no migration; that claim is carried by the CP-062 module arms below, not by
     // this digest.
     //
@@ -615,11 +615,11 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Re-pinned by CP-stm-108 stream B checkpoint 2: createLegacyVecTable (nomic's legacy table re-made as a target
     // after its purge) and applyVecSchema marking a re-created active per-space family catching up (a restore). No
     // CP-062 mechanism changed. Previous pin d53f06f1..
-    // Re-pinned to the whole schema.ts at CP-stm-108 b8b5955c after reviewing 663a7c02..b8b5955c:
-    // 6cffced5 removes obsolete 8B state/file pending-status triggers at provenance install and vec startup
-    // (the session trigger stays); c85ad25e merges an unseen rebuild record across a layout-only repair in
+    // Re-pinned to the whole schema.ts at CP-stm-108 72afc691 after reviewing 23b76ee3..72afc691:
+    // 6d4105c8 removes obsolete 8B state/file pending-status triggers at provenance install and vec startup
+    // (the session trigger stays); b876a9be merges an unseen rebuild record across a layout-only repair in
     // ensureIndexTables. No other schema-file or literal DDL change. Previous pin 60a865b4..
-    // Re-pinned at the CP-stm-108/111 N+2 member after reviewing 444b4a8b..1299fd74 (only 9b9de022): ensureIndexTables'
+    // Re-pinned at the CP-stm-108/111 N+2 member after reviewing 67c934d5..871c6c75 (only dc99e95e): ensureIndexTables'
     // startup probe also reads the three existing project_files query indexes (PROJECT_FILES_INDEX_NAMES) and re-creates
     // any missing one with the unchanged PROJECT_FILES_INDEX_DDL under its existing lock. No new table, index, trigger or
     // DDL text. Previous pin dd31e4c3..
@@ -632,7 +632,7 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // Migration 23's column and index are not in schema.ts. No new table, index, trigger or DDL text. Previous pin 9600ed7c..
     // CP-stm-107 M1 moves one existing catalog DDL literal to session-directory.ts, so the reader
     // need not load the schema initializer. Compare the moved literal to the original runtime
-    // bytes at 6ca903df as well as pinning the new schema.ts. Previous schema pin 722603f0..
+    // bytes at a6b83ad0 as well as pinning the new schema.ts. Previous schema pin 722603f0..
     // Release item F: comment-only privacy edits (internal entry-ID citations removed); no DDL change.
     // Previous pin a9713ace..
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
@@ -667,14 +667,14 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // notices), which edit message.ts under their own authority. None appends a part to
     // a host message: CP-stm-078 hands notices to OpenCode's writer (H2/H10) or, under
     // "allow", adds a whole SAMS message to the request, as before. Previous pins ef740d72…
-    // (SAMS cbf3b6a), 97741aae… (CP-stm-077, SAMS 8e56e32), 23234750… (CP-stm-078
-    // readers, SAMS 3f7883a), ef1358d5… (CP-stm-078 notice host, SAMS 99fe621), ffc60c86…
-    // (CP-stm-078 DeepSeek review fixes, SAMS fe33ca4), b3f57c64… (GPT-6.1 review fixes, SAMS
-    // e5277c6) and d440ced8… (GPT-6.1 closure fixes, SAMS be72482: a removal or completed compaction
+    // (SAMS 3ad76ec), 97741aae… (CP-stm-077, SAMS f1a764f), 23234750… (CP-stm-078
+    // readers, SAMS 532c889), ef1358d5… (CP-stm-078 notice host, SAMS 2ed6df7), ffc60c86…
+    // (CP-stm-078 DeepSeek review fixes, SAMS 2b111f0), b3f57c64… (GPT-6.1 review fixes, SAMS
+    // ec52502) and d440ced8… (GPT-6.1 closure fixes, SAMS cc3653e: a removal or completed compaction
     // recorded while SAMS awaits a selection or a store makes that result obsolete — not delivered,
     // confirmed or acknowledged), b907289f… (comment-only correction from the CP-stm-077 audit,
-    // SAMS 2dfc99e: a tombstone no longer names the removed count heuristic), 6ea572de… (GPT-6.1
-    // closure finding R4, SAMS b0aeafb: while a requested start write is in flight it is the
+    // SAMS ffab216: a tombstone no longer names the removed count heuristic), 6ea572de… (GPT-6.1
+    // closure finding R4, SAMS 2eeace1: while a requested start write is in flight it is the
     // session's only start; an admission supplies its key again; no second write is requested).
     // Re-pinned for the R4 residual: that write is released only by its own answer, not by seeing
     // its key in stored history (an admission saves the same key). CP-062's claim is unchanged:
@@ -692,7 +692,7 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // getContext; formatStartBlock/formatInjectionPayload call the shared formatStateBlock. No hook,
     // message part or push is added (the diff adds no parts/unshift/push). The file stays uniformly
     // CRLF like its baseline. Previous pin f4e52693…
-    // Re-pinned by CP-stm-086 stage A (SAMS 90b429d, a018678): maintenance receives a
+    // Re-pinned by CP-stm-086 stage A (SAMS 8c5c0d9, 8f6dbe0): maintenance receives a
     // session-index run starter instead of a provider (D7), and `runStartupBackup` launches a
     // backup Worker it does not await (D8). No hook, message part or payload is added; the
     // first-reply tests in tests/lifecycle/cp086-backup-worker.test.ts exercise that path.
@@ -727,15 +727,15 @@ describe('CP-062 V-21 - no Group-B-shaped mechanism', () => {
     // unacknowledged. v1's CP-094 fault part and all default paths stay as at 2e87a36.
     // Targeted Opus audit, raw CRLF check and BN hook controls cover the composed intent;
     // no new Group-B hook, provider or payload. Previous final3 pin 085a4dcf… .
-    // CP-stm-107 N2: reviewed 181cf3d3 adds keyed pending revisions only on history-bound native clones;
-    // default v1 acknowledgement values stay unchanged. Pin the immutable reviewed Git blob (also at 4ce3f0d0),
+    // CP-stm-107 N2: reviewed d80f4dd4 adds keyed pending revisions only on history-bound native clones;
+    // default v1 acknowledgement values stay unchanged. Pin the immutable reviewed Git blob (also at 596d3d96),
     // not a hash derived from the working candidate. These bytes include seven LF-only added lines amid CRLF;
     // no newline normalisation is performed. N2 C1 positive/negative tests cover pending vs delivered rows.
     // Re-pinned by SAMS release item M (K-10): deliverChangeNotice builds the semantic stimulus only when
     // Mode 2 is on, and getRecentTurns scans from the end for its last turns. Both remove work; no hook,
     // message part, push or payload is added. Added lines are CRLF; the seven LF-only lines are unchanged.
     // tests/host/v2/release-m.test.ts K-10 covers both. Previous pin f34a30f8.
-    // E1-B2 re-pin: 23664109/f836eb66 bound existing stimulus work, 03589ba3 binds backup source, and a4fcd6f7 moves a type import; checked each diff for no new message part or Group-B mechanism.
+    // E1-B2 re-pin: 1683d614/7be8fd22 bound existing stimulus work, a0b24dfa binds backup source, and 1bc0a73e moves a type import; checked each diff for no new message part or Group-B mechanism.
     const source = readFileSync(join(SRC_ROOT, 'plugin', 'message.ts'), 'utf8');
     expect(createHash('sha256').update(source, 'utf8').digest('hex'))
       .toBe('19dd84ee42466b7f03f64253efcbadc762b7823158f03ab78fb74dae852b8523');

@@ -2,7 +2,7 @@
  * CP-stm-106 G1 R-2: a write with NO embedding producer keeps the pre-CP-106 result shape.
  *
  * CP-060's semantic executor writes with a null provider and its post-execution verifier pins the exact
- * core-output key sets (agent-identity.ts, "core-output evidence mismatch"). On bdc0a00 every such write
+ * core-output key sets (agent-identity.ts, "core-output evidence mismatch"). On 360afe6 every such write
  * gained `embedding: {status:'pending', ...}`, so the CP-060 production command failed verification after
  * committing. The note still reports a requested vector that was not stored (confusable positive below).
  */

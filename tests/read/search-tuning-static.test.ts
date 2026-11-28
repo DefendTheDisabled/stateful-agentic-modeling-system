@@ -1,4 +1,4 @@
-/** CP-stm-081 preservation controls initially generated from B0 325bf41 by phase1/harness/static-pins.ts.
+/** CP-stm-081 preservation controls initially generated from B0 69e2b8e by phase1/harness/static-pins.ts.
  * The search-CTE pin tracks the approved candidate; the other preservation pins retain B0 (see each test).
  */
 import { test, expect } from 'bun:test';
@@ -57,7 +57,7 @@ test('CP-stm-083 static: full native state/file descriptions and input surfaces 
   expect([hash(input), hash(native), hash(nativeFileBeforeEnvelope)])
     // CP-stm-099 re-pin (Partner-Opus 2026-10-24): SearchInput gains `offset` and both sams_search descriptors gain the
     // `offset` argument (CP Appendix A.1/A.2), without a description (prompt-craft A5, G-T1 v2), verified by line diff
-    // against d75a812 to be the only change in each surface
+    // against cabc528 to be the only change in each surface
     // (evidence/cp099/implementation/results/pins099-strings.txt); the two file_search hashes are unchanged.
     .toEqual(['1d33de17b62372baa7188a1f088a708c63382e0cab45f5e0b55768031f51787d',
       // CP-stm-087 re-pin: the two sams_search descriptions now compose SEARCH_RANKING_DESCRIPTION/SEARCH_LABEL_DESCRIPTION
@@ -65,7 +65,7 @@ test('CP-stm-083 static: full native state/file descriptions and input surfaces 
       // CP-stm-114 F4/N1: HEAD241 blocks plus only the reviewed request-wide ranking sentence reproduce these hashes;
       // descriptor args/schemas, SearchInput/file_search and every other preservation pin are unchanged.
       // CP-stm-128 C9 re-pin (stage 5): session 3's clause (SEARCH_LINKS_CLAUSE, ISC 18323) inserted after the ID-lookup
-      // sentence of the native description; line diff against c5cb9206 shows that one insertion and nothing else.
+      // sentence of the native description; line diff against bf2cd8d1 shows that one insertion and nothing else.
       // Previous pin 0c9a052b.. (The scaffold's own pin, which moved with it, was retired with src/plugin/mcp-bridge.ts, E1-B.)
       'cd5286b74e191fd7b0d00cd738278b8fdc805629255f609cf5d88d5c0e5613fb',
       // CP-stm-111 8.1 re-pin (branch Full, 2026-10-28): the file_search descriptor now takes FILE_SEARCH_DESCRIPTION and
@@ -80,7 +80,7 @@ test('CP-stm-083 static: full native state/file descriptions and input surfaces 
   // CP-stm-128 stage 3 re-pin: READ_NOTE_LINKS (proposal §3.5 item 6) added; nothing else in the file changed. Previous pin e2a4d7bd..
   // CP-stm-128 stage 4 re-pin: LINKED_FROM_SCOPE (§3.5 item 14's scope sentence) and LINK_DATES_NOTE (§3.2/§3.6) added
   // after it; nothing else changed. Previous pin 8604a8e3..
-  // CP-stm-128 b2 re-pin (audit of 4db8dc80, ruling of 17:32 and 18:34): LINKS_PART_HEADER, sams_links' part-header
+  // CP-stm-128 b2 re-pin (audit of 196161c8, ruling of 17:32 and 18:34): LINKS_PART_HEADER, sams_links' part-header
   // words, added before READ_HOW_MESSAGES; nothing else changed. Previous pin 874435f6..
   // Release item F: the file header's Author line drops a session ID; no model-visible string changed. Previous pin d7436203..
   expect(hash(text('plugin/read-output-text.ts'))).toBe('8422ea69761067fa7bfce1ba26b912dd2c4c13bae21d97fc40b9926d061f158f');

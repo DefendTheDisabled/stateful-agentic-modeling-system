@@ -2111,7 +2111,7 @@ describe('CP-stm-078 review R4 — a start write in flight when a removal is rec
     }
   }
 
-  // Closure check of b0aeafb: an admission saves the in-flight key first; another admission sees
+  // Closure check of 2eeace1: an admission saves the in-flight key first; another admission sees
   // that copy; undo then removes it before the queued H2 request has run. Seeing the key did not
   // mean the request had run, so it must still hold back a different start.
   for (const removal of [true, false]) {

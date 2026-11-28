@@ -1,6 +1,6 @@
 /** CP-stm-106 G-PERF follow-up: maintained coverage leaves no prepared statement behind on the caller's connection.
  * Bun keeps a connection's first 20 distinct `db.query` statements and finalizes only those on close; a later one is
- * finalized by garbage collection alone, and until then the closed connection keeps its database file open. 145a2da
+ * finalized by garbage collection alone, and until then the closed connection keeps its database file open. 30239c9
  * prepared coverage's statements through `db.query`, which took a cross-project search's per-call connection past 20:
  * after the search the other project's sams.db could not be renamed (Windows EBUSY; temporary-connection-lifecycle).
  * - every statement the coverage module prepares is finalized before its call returns, on each path (build, replay,

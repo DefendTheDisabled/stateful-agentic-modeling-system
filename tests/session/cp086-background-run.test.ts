@@ -258,7 +258,7 @@ describe('CP-stm-086 recheck N4 — the batch cursor is safe at same-millisecond
 
   test('CALIBRATION (audit C1) - with the integer at t, an older build skips the rest of a split group', () => {
     seedTieGroup(3);
-    // What 90b429d..be9f737 wrote after the same split: integer 5000.
+    // What 8c5c0d9..09d9e0b wrote after the same split: integer 5000.
     const oldBuildNext = sessionDb.query<{ id: string }, [number]>(
       "SELECT id FROM message WHERE session_id = 'ses_tie' AND time_created > ? ORDER BY time_created, id"
     ).all(5_000).map(r => r.id);
@@ -517,7 +517,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 D12 step 5 — the pending drain', (
     expect(await embedPendingChunks(samsDb, new GatedProvider(), 5)).toBe(1);
   });
 
-  // CP-stm-106 G1: CP-106 commit 1a2c4c0 (ISC 6641; tests/lifecycle/cp106-recovery-disposal) makes
+  // CP-stm-106 G1: CP-106 commit 515bbe4 (ISC 6641; tests/lifecycle/cp106-recovery-disposal) makes
   // disposal perform ZERO database access, replacing CP-086's best-effort release against a closing
   // connection. The claims therefore wait, in_progress, for the next startup reset; nothing completes.
   test('disposal during an embedding await: no vector is written and the claims wait for the next startup reset', async () => {
@@ -655,7 +655,7 @@ describe('CP-stm-086 audit S4 - orphan cleanup is sliced (CP-stm-094 E5: source-
 
   test('Opus recheck S5: each cleanup transaction deletes at most 16 rows, so its COMMIT stays in a short slice', async () => {
     // Count the rows each COMMIT covers: a TEMP trigger counts deletions, a wrapper on exec
-    // reads and resets the count at every COMMIT. 97073fb/d19d873 deleted a whole 30-row
+    // reads and resets the count at every COMMIT. af5dfce/2b19687 deleted a whole 30-row
     // session per transaction under a generous slice budget.
     samsDb.exec(`
       CREATE TEMP TABLE cp086_deleted (n INTEGER NOT NULL);
@@ -743,7 +743,7 @@ describe('CP-stm-086 audit S4 - orphan cleanup is sliced (CP-stm-094 E5: source-
   });
 });
 
-// ─── GPT audit (be9f737): fractional times, disposal after an all-null call, BEGIN faults ─
+// ─── GPT audit (09d9e0b): fractional times, disposal after an all-null call, BEGIN faults ─
 
 describe('CP-stm-086 GPT audit - fractional time_created never repeats a message', () => {
   test('imported fractional times (and a fractional tie) progress and index once', async () => {
@@ -763,7 +763,7 @@ describe('CP-stm-086 GPT audit - fractional time_created never repeats a message
         fetched.push(r.fetched);
         if (r.fetched === 0) break;
       }
-      // be9f737 rounded the cursor down and refetched msg_f0 forever: 1, 1, 1, 1, 1, 1.
+      // 09d9e0b rounded the cursor down and refetched msg_f0 forever: 1, 1, 1, 1, 1, 1.
       expect(fetched).toEqual([1, 1, 1, 0]);
       expect(indexedMessageCount(samsDb, 'ses_frac')).toBe(3);
       expect(readSessionBatchCursor(samsDb)).toEqual({ time: 1_001.25, id: 'msg_f2' });
@@ -796,7 +796,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 GPT audit - the drain after disposal
   const count = (status: string) => samsDb.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM session_message_embeddings WHERE embedding_status = ?').get(status)!.c;
 
   // GPT code audit F02: every result kind returning after disposal - not only vectors.
-  // CP-stm-106 G1: after disposal nothing touches the database (commit 1a2c4c0, ISC 6641), so the
+  // CP-stm-106 G1: after disposal nothing touches the database (commit 515bbe4, ISC 6641), so the
   // claims stay in_progress for the next startup reset instead of a best-effort release.
   for (const result of ['all-null', 'mixed', 'all vectors'] as const) {
     test(`an embedding call that returns ${result} after disposal writes nothing`, async () => {
@@ -848,7 +848,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 GPT audit - the drain after disposal
     samsDb.exec('BEGIN');
     samsDb.exec("INSERT INTO project_meta (key, value) VALUES ('cp086_foreign_tx', '1')");
     provider.release();
-    const result = await drained; // be9f737: rejected ("cannot start a transaction within a transaction")
+    const result = await drained; // 09d9e0b: rejected ("cannot start a transaction within a transaction")
     expect(result.writeFailed).toBe(true);
     expect(result.embedded).toBe(0);
     // The foreign transaction is still open and intact; SAMS rolled nothing back.
@@ -888,7 +888,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 GPT audit - the drain after disposal
       await provider.entered;
       fault.arm();
       provider.release();
-      const result = await drained; // be9f737: rejected and left the claims in_progress
+      const result = await drained; // 09d9e0b: rejected and left the claims in_progress
       expect(result).toMatchObject({ embedded: 0, writeFailed: true, claimsStranded: 0 });
     } finally {
       fault.restore();
@@ -948,7 +948,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 GPT audit - the drain after disposal
     provider.release();
     await drained;
     const stats = slicer.finish();
-    // be9f737 counted the 400 ms await as work in one slice, then rested at least as long.
+    // 09d9e0b counted the 400 ms await as work in one slice, then rested at least as long.
     expect(stats.longestSliceMs).toBeLessThan(200);
     expect(stats.restMs).toBeLessThan(200);
   });

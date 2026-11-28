@@ -1,4 +1,4 @@
-/** CP-stm-107 S04a shared member; deliberately runs unchanged on the 47085def v1 base. */
+/** CP-stm-107 S04a shared member; deliberately runs unchanged on the e1d00c60 v1 base. */
 import { expect, test } from 'bun:test';
 import { join, resolve } from 'node:path';
 import { resolveRuntimeDirectoryWithBranch, embeddingRootOverride, EmbeddingRootInvalidError } from '../../src/embedding/broker/runtime-root.js';

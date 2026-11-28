@@ -165,7 +165,7 @@ test('T3/T4 partial: Location reload retains the running mark, removes only A, a
     fresh.state.db!.exec('PRAGMA busy_timeout=0; INSERT INTO reload_witness VALUES(2)');
     expect(checkpoint(fresh.state.db!).busy).toBe(0); // positive mark has actually been released
     expect(fresh.state.db!.query('SELECT count(*) AS n FROM reload_witness WHERE v=2').get()).toEqual({ n: 1 });
-    // Principal-Opus's 2026-11-20 T3 ruling: preserve the same-session overlap observed at 43360c5c on both Buns.
+    // Principal-Opus's 2026-11-20 T3 ruling: preserve the same-session overlap observed at 51301395 on both Buns.
     // These fields are informational. While A′ holds the session, A's delayed flush may restore the older
     // activity and stamp ended_at; the Worker must not change that baseline. Reopen if a consumer needs precision.
     expect(fresh.state.db!.query('SELECT last_activity_at, ended_at FROM sessions WHERE id=?').get(session))

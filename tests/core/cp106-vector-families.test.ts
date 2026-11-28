@@ -7,7 +7,7 @@ import { loadExtensions } from '../../src/core/database.js';
 import { BLOB_FAMILY, createBlobFixture, enrollBlobFixture } from '../fixtures/cp106-blob-family.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 
-// Optional runtime loaders keep whole-a8615f9 discovery intact. The feature contract is
+// Optional runtime loaders keep whole-45cc974 discovery intact. The feature contract is
 // asserted explicitly; internal semantic reverts (not import failure) prove the guards.
 const registryPath = '../../src/embedding/vector-family.js';
 const spacesPath = '../../src/embedding/vector-space.js';

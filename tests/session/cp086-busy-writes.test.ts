@@ -253,7 +253,7 @@ describe('CP-stm-086 audit S2 - writes defer on a busy write lock instead of blo
         sessionDb.prepare('UPDATE session SET directory = ? WHERE id = ?').run(PROJECT_DIRS.OTHER, 'ses_busy_1');
       });
       expect(decisions).toEqual([false]);
-      expect(indexed()).toBe(0); // d19d873 wrote the other project's text into this sams.db
+      expect(indexed()).toBe(0); // 2b19687 wrote the other project's text into this sams.db
     }, 30_000);
 
     test('disposed or pipeline-ineligible meanwhile: the retry is dropped', async () => {
@@ -322,7 +322,7 @@ describe('CP-stm-086 audit S2 - writes defer on a busy write lock instead of blo
 
     holder.exec('COMMIT');
     const next = await drainPendingSessionEmbeddings({ samsDb, embeddingProvider: provider, slicer: createSliceController(), passSize: 16, maxPasses: 1 });
-    expect(inProgress()).toBe(0); // 97073fb left them in_progress until a window restarted
+    expect(inProgress()).toBe(0); // af5dfce left them in_progress until a window restarted
     expect(next.embedded).toBe(16);
   }, 30_000);
 
@@ -345,7 +345,7 @@ describe('CP-stm-086 audit S2 - writes defer on a busy write lock instead of blo
       const result = await drained;
       expect(result).toMatchObject({ embedded: 0, busyGaveUp: true, writeFailed: false, claimsStranded: EMBEDDING_MAX_BATCH_SIZE });
     });
-    expect(giveUpGap).toBeLessThan(M1_GAP_BOUND_MS); // d19d873: ~7,300 ms (128 releases x ~57 ms)
+    expect(giveUpGap).toBeLessThan(M1_GAP_BOUND_MS); // 2b19687: ~7,300 ms (128 releases x ~57 ms)
     expect(inProgress()).toBe(EMBEDDING_MAX_BATCH_SIZE);
 
     // A message completes while the lock is still held: the real-time drain retries the
@@ -353,7 +353,7 @@ describe('CP-stm-086 audit S2 - writes defer on a busy write lock instead of blo
     const realtimeGap = await measureTickGaps(async () => {
       expect(await embedPendingChunks(samsDb, provider, 4)).toBe(0);
     });
-    expect(realtimeGap).toBeLessThan(M1_GAP_BOUND_MS); // d19d873: ~7,300 ms again
+    expect(realtimeGap).toBeLessThan(M1_GAP_BOUND_MS); // 2b19687: ~7,300 ms again
     expect(inProgress()).toBe(EMBEDDING_MAX_BATCH_SIZE);
 
     holder.exec('COMMIT');

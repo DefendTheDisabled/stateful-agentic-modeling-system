@@ -105,7 +105,7 @@ test('n21: the native sams_search writer records JSON payload version 5 without 
 test('n21 D4: assessment sections keep CP-126 wording, not the v1 transitional notes-prefix protocol', () => {
   const root = resolve(import.meta.dir, '../../..');
   const source = (path: string) => readFileSync(join(root, path), 'utf8');
-  // SHA-256 of each section as it stood at commit b7659fe7, so the test needs no particular history.
+  // SHA-256 of each section as it stood at commit a6c9ce1b, so the test needs no particular history.
   const B7659FE7 = {
     assessment: '7fb491310baba0d8249bc373b415e811be5ffb5e9084a73415afaccfee7405f3',
     patterns: '40cc8f5a5a4fbf4dd5c887e07d5d4f3a78bd614a187c4c0268c346c3ef427ec2',

@@ -37,7 +37,7 @@ describe('T-B13 sams_supersede', () => {
     expect(declaredFalse.subject_continues).toBe(true);
     expect(metadata(declaredFalse.new_entry_id)).not.toHaveProperty('subject_continuity');
     const omitted = await supersede({ entry_id: seed(db, 2) });
-    // The default output is unchanged from 06dbba6 (exact-key consumers such as the CP-060 verifier pin it).
+    // The default output is unchanged from 2534dd2 (exact-key consumers such as the CP-060 verifier pin it).
     expect(Object.keys(omitted).sort()).toEqual(['compact_summary_status', 'new_entry_id', 'old_entry_id', 'old_entry_invalidated_at', 'successor_metadata', ...('warnings' in omitted ? ['warnings'] : []),
       // CP-stm-106 G2 (Principal's ruling): an optional pending-embedding note, placed before any CP-096 receipt.
       ...('embedding' in omitted ? ['embedding'] : [])].sort());
@@ -106,9 +106,9 @@ describe('the no-write snapshot ignores only the activity heartbeat (T-B13 secon
 
 describe('older writers keep a declared cut on its original edge (audit S4; T-W11 declaration half)', () => {
   // A build before U2-C has no different_subject field. Its sams_update, sams_supersede and sams_merge execute the same
-  // statements as this build's with the field omitted: 06dbba6 -> U2-C adds to src/write/tools.ts only the boolean
+  // statements as this build's with the field omitted: 2534dd2 -> U2-C adds to src/write/tools.ts only the boolean
   // check, the metadata key written when the field is true and the optional output field. The implementation audit ran
-  // the real 06dbba6 functions on shared copies (flag-compat); this sequence keeps that evidence in the suite.
+  // the real 2534dd2 functions on shared copies (flag-compat); this sequence keeps that evidence in the suite.
   const id = (entry: string) => (db.query('SELECT id FROM state_entries WHERE entry_id = ?').get(entry) as { id: number }).id;
   const rate = (entry: string, at: string, score: number) => db.prepare(`INSERT INTO retrieval_feedback(state_entry_id,
     session_id, retrieval_mode, useful_score, created_at, feedback_actor_type) VALUES (?, 's', 'context', ?, ?, 'agent')`)

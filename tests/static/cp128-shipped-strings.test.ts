@@ -34,7 +34,7 @@ import type { SessionContext } from '../../src/types.js';
 const ROOT = join(import.meta.dir, '../..');
 const FIXTURE = join(ROOT, 'tests/fixtures/cp128/final-strings.json');
 /** SHA-256 of strings.json at state-model 63c8a36d8. */
-const FIXTURE_SHA256 = 'a689496bdf5a3adaaf4006d5f67157daf979024a482a62c20a4fb462de9764e6';
+const FIXTURE_SHA256 = '3823703026c8544a5928efd88c33a2133ccba487146bb12f59b3d8177864c75a';
 
 type Place = { file: string; anchor: string; insertAfterAnchor: string; sentenceAfter: string };
 type Region = { id: string; file: string; insertedRelativeToAnchor: 'before' | 'after'; anchor: string; text: string };

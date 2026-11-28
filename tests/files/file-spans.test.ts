@@ -256,7 +256,7 @@ describe('the oracle discriminates (mutation controls)', () => {
   });
 
   test('the pre-CP-111 splitter (paragraph packing, no hard bound) fails on one big paragraph', () => {
-    // Simplified from 8938cc2 src/files/chunkers.ts splitAtParagraphs: pack paragraphs to 512 estimated tokens, nothing finer.
+    // Simplified from 117f6b4 src/files/chunkers.ts splitAtParagraphs: pack paragraphs to 512 estimated tokens, nothing finer.
     const legacy = (content: string): Piece[] => {
       const estimate = (t: string) => Math.ceil(t.length / 4);
       const packed: string[] = [];

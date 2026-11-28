@@ -34,7 +34,7 @@ function event(kind: SessionCompactionSummary['kind'] = 'initial'): SessionCompa
     summary: { kind, instruction: 'native', accept: { lines: ['## Objective'] }, nudge: 'native nudge' } };
 }
 
-test('K1 drift: the five native prompt values equal the reviewed 3226f8c8 byte pins', () => {
+test('K1 drift: the five native prompt values equal the reviewed 1d612b1e byte pins', () => {
   // Freeze the runtime strings independently of the source under test; changing one
   // prompt or swapping two must not satisfy its predecessor's pin.
   expect(Object.fromEntries(Object.entries(prompts).map(([name, text]) =>

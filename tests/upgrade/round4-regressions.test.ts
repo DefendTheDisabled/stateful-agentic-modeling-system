@@ -1,7 +1,7 @@
 /**
  * Release item D, round 5: the round-4 review's reproduced defects as regression tests (review
  * `2026-11-20T22-30_review_sams-release-d-round4.md`; its witnesses, `audit-release-d-round4.test.ts`, are the source).
- * Each regression fails on the round-4 member (13422f36) and passes on round 5; each confusable control passes on
+ * Each regression fails on the round-4 member (b89b7f4a) and passes on round 5; each confusable control passes on
  * both. The file uses only surfaces both builds have (v2 setup through the test host, the restore and migration
  * scripts, openTargetDb, performBackup), so it runs unchanged against either.
  *
@@ -17,45 +17,45 @@
  *
  * Round 6 adds the round-5 review's witnesses (`2026-11-21T00-48_review_sams-release-d-round5.md`; source
  * `audit-release-d-round5.test.ts`, lines 96, 434, 402 and 299) at the end: each regression fails on the round-5 member
- * (51ceb054) and passes on round 6, each control on both. From round 6 the file also imports the backup-and-upgrade
- * sequence directly, so it runs against round 5 or later, no longer against 13422f36.
+ * (a73bc19e) and passes on round 6, each control on both. From round 6 the file also imports the backup-and-upgrade
+ * sequence directly, so it runs against round 5 or later, no longer against b89b7f4a.
  *
  * Round 7 adds the round-6 review's witnesses (`2026-11-21T01-57_review_sams-release-d-round6.md`; source
  * `audit-release-d-round6.test.ts`, lines 226, 182, 276 and 257): each regression fails on the round-6 member
- * (7acd410b) and passes on round 7, each control on both.
+ * (f0b02066) and passes on round 7, each control on both.
  *
  * Round 8 adds the round-7 review's witnesses (`2026-11-21T02-30_review_sams-release-d-round7.md`; source
  * `audit-release-d-round7.test.ts`, lines 220 and 248) and a project-binding case: each regression fails on the
- * round-7 member (d3bdc8dd) and passes on round 8, each control on both.
+ * round-7 member (d9559fb6) and passes on round 8, each control on both.
  *
  * Round 9 adds the round-8 review's witnesses (`2026-11-21T03-05_review_sams-release-d-round8.md`; source
  * `audit-release-d-round8.test.ts`, lines 142, 165 and 212) and the v2-start case of R8-02: each regression fails on
- * the round-8 member (406cdb9c) and passes on round 9, each control on both.
+ * the round-8 member (e98740d0) and passes on round 9, each control on both.
  *
  * Round 10 adds the round-9 review's witnesses (`2026-11-21T03-45_review_sams-release-d-round9.md`; source
  * `audit-release-d-round9.test.ts`, lines 337, 385 and 422) and the other paths of the same class (a check on one file,
  * a change to another): the main connections and the periodic Worker (R9-01), a target replaced in place or put at an
- * absent path after the restore was decided (R9-02). Each regression fails on the round-9 member (9d564c7c) and passes
+ * absent path after the restore was decided (R9-02). Each regression fails on the round-9 member (560d9884) and passes
  * on round 10, each control on both. Direct calls of the sequence and the Worker body pass a source binding
  * (`bindSource`), which older members ignore.
  *
  * Round 11 adds the round-10 review's witnesses (`2026-11-21T04-40_review_sams-release-d-round10.md`; source
  * `audit-release-d-round10.test.ts`, lines 229, 268 and 295) and the journal-removal SHOULD: each regression fails on
- * the round-10 member (f602d590) and passes on round 11, each control on both.
+ * the round-10 member (04549743) and passes on round 11, each control on both.
  *
  * Round 12 adds the round-11 review's witnesses (`2026-11-21T05-55_review_sams-release-d-round11.md`; source
  * `audit-release-d-round11.test.ts`, lines 194, 234 and 265) and the undo-location SHOULD: each regression fails on the
- * round-11 member (270686d1) and passes on round 12, each control on both. The enumeration itself is enforced by
+ * round-11 member (7f296eb7) and passes on round 12, each control on both. The enumeration itself is enforced by
  * tests/static/release-d-bound-fs.test.ts.
  *
  * Round 13 adds the round-12 review's findings (`2026-11-21T07-00_review_sams-release-d-round12.md`; source-traced there,
- * reproduced here) and three of its SHOULDs: each regression fails on the round-12 member (ac627835) and passes on round
+ * reproduced here) and three of its SHOULDs: each regression fails on the round-12 member (565ab838) and passes on round
  * 13, each control on both. Tests restoring another project's file now name its folder with --backup-dir (an explicit
  * import): a default restore installs only this project's own backups (R12-01).
  *
  * Round 14 adds the round-13 verification's notes (review relay above, "Round 13 verification"; witness
  * `audit-release-d-round13-location.test.ts`, lines 11-48): R13-S1 (the backup reported and recorded where it is
- * after a .state alias is retired) and the R13-S2 wording. Each regression fails on the round-13 member (eada8869) and
+ * after a .state alias is retired) and the R13-S2 wording. Each regression fails on the round-13 member (886181b5) and
  * passes on round 14, each control on both.
  *
  * Author: Partner-Opus 2026-11-20, SAMS release item D round 5; round 6 2026-11-21.
@@ -1861,7 +1861,7 @@ test('R13-S2 control: an explicit restore of the same image still says "restorin
   expect({ exit: r.exit, restoring: r.out.includes('restoring it as named') }).toEqual({ exit: 0, restoring: true });
 }, 60_000);
 
-// Item D Linux follow-up (session 2's public-clone Linux gate, at 000d7c4a): a database whose path stops leading to it
+// Item D Linux follow-up (session 2's public-clone Linux gate, at ddf0cdfe): a database whose path stops leading to it
 // during the backup-and-upgrade sequence is reported as moved, never as upgraded, and no change of the sequence reaches
 // the file now at the path. The POSIX rename cases are in tests/lifecycle/migration-gate.test.ts; this one runs on
 // Windows too, through a re-pointed .state junction (a symlink on POSIX).
@@ -1896,7 +1896,7 @@ test('Linux follow-up control: the same upgrade with .state left in place is rep
 // Each scenario is the reviewer's (`2026-11-23T04-45_review_sams-release-d-linux.md`; probes in its scratch
 // zz-review-probe.test.ts). Replacing a database or its WAL while SQLite holds them is SQLite's own corruption hazard;
 // inside it the sequence owes: never `upgraded` when it sees the path no longer leads to the held file; no outcome
-// worse than the parent (39fa5d3f) gives; no file it does not hold removed, emptied or written by name; the approved
+// worse than the parent (a4786852) gives; no file it does not hold removed, emptied or written by name; the approved
 // backup kept restorable. The POSIX scenarios rename the held file while it is open, which Windows refuses (EBUSY): there
 // they assert the Windows outcome instead.
 

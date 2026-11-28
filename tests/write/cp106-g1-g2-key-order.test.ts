@@ -1,7 +1,7 @@
 /**
  * CP-stm-106 G1 / G2 interface ruling (Principal): when an edited update or supersede stores no vector, the
  * pending `embedding` note comes BEFORE CP-096's `content_edits` receipt, which stays the last output key.
- * On bdc0a00 the note followed the receipt (write/tools.ts update and supersede returns).
+ * On 360afe6 the note followed the receipt (write/tools.ts update and supersede returns).
  */
 import { afterEach, expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';

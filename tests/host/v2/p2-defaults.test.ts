@@ -41,7 +41,7 @@ test('P2 v1 defaults: unchanged output, recursive SQL and thresholds without inj
     expect(appendSearchObservation(db, sessionDb, { kind: 'search', ownerProjectUuid: 'fixture', executorSessionId: SESSION_IDS.S4,
       executorMessageId: 'msg_fixture', observedAgentId: 'build', startedAtMs: 1, producedAtMs: 2, payload: { produced: facts } })).toBe(true);
     expect(sql.some(query => query.includes('WITH RECURSIVE chain'))).toBe(true);
-    // The scratch runner executes this exact test against 956308e's two original
+    // The scratch runner executes this exact test against c626aea's two original
     // modules and the candidate, then compares these outputs and ALL SQL verbatim.
     // The supervisor deliberately strips arbitrary environment variables; stdout
     // is its supported child-result channel. The scratch runner decodes this line.

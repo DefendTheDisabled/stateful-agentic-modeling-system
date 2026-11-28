@@ -3,7 +3,7 @@
  * for it (FIFO) and then claims exactly the rows its write produced, instead of skipping and
  * leaving them `pending` until a window start or maintenance.
  *
- * Positive controls (implementation log): against canonical 06dbba6 source the first test fails —
+ * Positive controls (implementation log): against canonical 2534dd2 source the first test fails —
  * both messages' rows stay `pending` after the holder finishes — and so does the 129-chunk case,
  * which leaves one row `pending` with no contention at all (a pass claims at most 128 rows).
  * The paired 129-row claim-count cases (GPT stage-B code audit B-F01) kill the mutant that drops

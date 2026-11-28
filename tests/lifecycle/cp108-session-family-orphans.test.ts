@@ -31,7 +31,7 @@ test('maintenance deletes at most 32 of 40 orphans, records eight remaining, the
     const source = JSON.stringify(f.db.query('SELECT * FROM session_message_embeddings ORDER BY id').all());
     const text = JSON.stringify(f.db.query('SELECT rowid,content FROM session_content_fts ORDER BY rowid').all());
     const first = await runProgrammaticMaintenance(f.db, 20, { vecAvailable: true, budgetMs: 10_000 });
-    expect(f.gones.filter(f.physical)).toHaveLength(8); // dba52e76 deletes all 40 in one run
+    expect(f.gones.filter(f.physical)).toHaveLength(8); // 404761a1 deletes all 40 in one run
     expect(f.gones.filter(f.provenance)).toHaveLength(8);
     expect(f.db.query('SELECT count(*) AS n FROM vector_family_work WHERE vec_table=?').get(f.family.lead)).toEqual({ n: 8 });
     expect(first.tasks_run).toContain('session_family_orphan_cleanup:32:remaining=8');

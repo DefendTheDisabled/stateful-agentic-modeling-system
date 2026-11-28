@@ -470,7 +470,7 @@ describe.skipIf(!VEC_AVAILABLE)('CP-stm-086 recheck N3 — the drain commits and
     expect(samsDb.inTransaction).toBe(false);
   });
 
-  // CP-stm-106 G1: an abort is disposal, and CP-106 commit 1a2c4c0 (ISC 6641) makes disposal touch the
+  // CP-stm-106 G1: an abort is disposal, and CP-106 commit 515bbe4 (ISC 6641) makes disposal touch the
   // database not at all; the unwritten claims wait in_progress for the next startup reset. An ordinary
   // yield failure still releases them (tests/lifecycle/cp106-recovery-disposal, the session slice case).
   test('an abort at a yield leaves the unwritten claims for the next startup reset and nothing open', async () => {

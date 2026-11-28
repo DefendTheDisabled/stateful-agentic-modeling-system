@@ -61,7 +61,7 @@ test('a stale removal rejected by the existing revision fence is not counted', a
   } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test('an old receipt omits unrecorded reason counts and keeps file_index JSON byte-identical to 444b4a8b', () => {
+test('an old receipt omits unrecorded reason counts and keeps file_index JSON byte-identical to 67c934d5', () => {
   const db = new Database(':memory:');
   try {
     applySchema(db);
