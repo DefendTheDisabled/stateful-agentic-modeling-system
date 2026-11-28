@@ -1,7 +1,8 @@
 /** Private, model-free broker process: real Supervisor/pipe/proofs/queue; fake vectors.
  * The shortened fixture retirement is NOT qualification of production idle windows. */
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
+import { makeRuntimeFolder } from '../../fixtures/broker-runtime-folder.js';
 import { assertPathInsideIsolationRoot } from '../../isolation/harness.js';
 import { profile } from './s04d-profile.js';
 import { createWindowsChannelAdapter } from '../../../src/embedding/broker/adapter-win32.js';
@@ -14,7 +15,7 @@ const [root, parent, idle = '3000', mode = 'ready'] = process.argv.slice(2);
 // The S04d test passes a fresh directory inside its own supervised isolation root.
 if (!root || !/^cp107-s04d-/u.test(basename(resolve(root, '..')))) throw new Error('Private S04d root required');
 assertPathInsideIsolationRoot(resolve(root));
-mkdirSync(root, { recursive: true });
+makeRuntimeFolder(root); // SAMS-01: the broker uses only a runtime folder SAMS made private.
 const endpoint = freshEndpointName(root);
 writeToken(root, generateToken()); writeEndpoint(root, endpoint);
 const vector = new Float32Array(768); vector[0] = 1;

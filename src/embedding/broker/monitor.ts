@@ -413,6 +413,11 @@ export type MonitorOutcome =
   /** Records failed closed under the lock. No termination. */
   | { readonly status: 'records_unusable'; readonly detail: string }
   /**
+   * SAMS-01 round 2: the runtime folder does not qualify, checked under the lease before any
+   * record is read, any endpoint dialled or any tree terminated. Released with nothing done.
+   */
+  | { readonly status: 'runtime_directory_refused'; readonly detail: string }
+  /**
    * The generation pair was ABSENT when re-read under the lock: the generation retired
    * between this client's discovery and now. Not a proof failure, so NOT destructive
    * (§4.11.3) — and gated on the observation rather than on the entrance, so it protects
@@ -823,6 +828,14 @@ export async function monitor(
   note('repair_lock_held');
 
   try {
+    // SAMS-01 round 2: the runtime folder must qualify before this episode reads its records,
+    // dials the endpoint they name, or terminates the tree they lead to. The same check the
+    // successor election makes (it creates nothing for an existing folder), made first.
+    if (deps.election.qualifyRuntimeDirectory !== undefined) {
+      const qualified = await deps.election.qualifyRuntimeDirectory(dir);
+      if (!qualified.ok) return { status: 'runtime_directory_refused', detail: qualified.reason ?? 'runtime folder refused' };
+    }
+
     /**
      * One under-lock probe: a FRESH paired read plus one health proof, with the pair's
      * identity captured so two probes can be compared.

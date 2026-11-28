@@ -8,9 +8,17 @@
  * election had also already written `R/token` into that folder before anything verified it.
  *
  * The rule under test: a missing folder is created already private; an existing folder is used
- * only if it already qualifies (a real folder, owned by the user, granting only the user through
- * a protected `OICI` ACE with no inherited ACE, profile-shape label) and is otherwise refused,
- * byte for byte unchanged, before the election reads or writes anything in it.
+ * only if it already qualifies (a real folder, owned by the user, whose access list is exactly the
+ * one SAMS sets: one protected allow entry giving the user full control, inherited by files and
+ * folders below, profile-shape label) and is otherwise refused, byte for byte unchanged, before
+ * any client, election or repair reads or writes anything in it.
+ *
+ * Round 2 (review ses_de070295dffetBeh9R1xSgCave) adds: Windows path spellings that name another
+ * folder to Bun than to Win32 are refused; the descriptor is read whole, past 8,192 characters; a
+ * read-only, inherit-only or no-propagate grant is refused; a Qwen realm qualifies the configured
+ * base first; discovery and repair check before reading a record; record writers never recreate a
+ * folder that has gone; GPU detection writes nothing into a refused folder; setup refuses a model
+ * folder inside R.
  *
  * Every Windows arm compares full descriptors before and after through the same reader, and each
  * refusal has a positive control through the same function. Off Windows the descriptor arms skip
@@ -19,7 +27,16 @@
 import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { AvailabilitySeam, type AvailabilityUpdate } from '../../src/embedding/broker/availability.js';
+import { BrokerClient, type AutoStartOutcome } from '../../src/embedding/broker/client.js';
 import { elect, type ElectionDependencies, type ElectionLock } from '../../src/embedding/broker/election.js';
+import { buildComparedCore } from '../../src/embedding/broker/execution-profile.js';
+import { writeEndpoint, writeToken } from '../../src/embedding/broker/failure-record.js';
+import { monitor, type MonitorStep } from '../../src/embedding/broker/monitor.js';
+// A namespace import, so an arm whose export is missing (the base comparison) fails alone.
+import * as runtimeRoot from '../../src/embedding/broker/runtime-root.js';
+import { setupRoots } from '../../src/embedding/setup/tool.js';
+import { refusingLiveness } from '../fixtures/broker-liveness-fixtures.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 
@@ -62,6 +79,64 @@ function snapshot(dir: string): Record<string, string> {
 }
 
 const SAMS_DACL = (sid: string): string => `D:P(A;OICI;FA;;;${sid})`;
+
+/**
+ * Create a folder with a descriptor in the same call, through this test's own binding rather than
+ * the code under test: `CreateDirectoryW` keeps the `D:P` form exactly, which a rewrite through
+ * `SetNamedSecurityInfoW` turns into `D:PAI`. That difference is what lets an arm see a rewrite.
+ */
+function createWithDescriptor(path: string, sddl: string): void {
+  const { dlopen, FFIType } = require('bun:ffi') as typeof import('bun:ffi');
+  const advapi = dlopen('advapi32.dll', {
+    ConvertStringSecurityDescriptorToSecurityDescriptorW: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+  });
+  const kernel = dlopen('kernel32.dll', {
+    CreateDirectoryW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+    LocalFree: { args: [FFIType.u64], returns: FFIType.u64 },
+    GetLastError: { args: [], returns: FFIType.u32 },
+  });
+  try {
+    const out = Buffer.alloc(8);
+    expect(advapi.symbols.ConvertStringSecurityDescriptorToSecurityDescriptorW(Buffer.from(`${sddl}\0`, 'utf16le'), 1, out, null)).not.toBe(0);
+    const sd = out.readBigUInt64LE(0);
+    const attributes = Buffer.alloc(24);
+    attributes.writeUInt32LE(24, 0);
+    attributes.writeBigUInt64LE(sd, 8);
+    const made = kernel.symbols.CreateDirectoryW(Buffer.from(`${path}\0`, 'utf16le'), attributes);
+    const error = kernel.symbols.GetLastError();
+    kernel.symbols.LocalFree(sd);
+    expect(made, `CreateDirectoryW error ${error}`).not.toBe(0);
+  } finally { advapi.close(); kernel.close(); }
+}
+
+const PROFILE = buildComparedCore({
+  model: 'nomic-ai/nomic-embed-text-v1.5', modelArtifactManifest: 'sha256:aa', tokenizerArtifactManifest: 'sha256:bb',
+  queryPrefix: 'search_query: ', documentPrefix: 'search_document: ', pooling: 'mean', normalize: true, dimensions: 768,
+  dtype: 'q8', executionProvider: 'cpu', transformersVersion: '4.0.1', onnxruntimeVersion: '1.24.3', os: 'windows', arch: 'x64',
+});
+const QUERY = { kind: 'query' as const, texts: ['hello'], serviceClass: 'foreground' as const };
+
+/** A client composed as production composes it on Windows, with the election and connect counted. */
+function clientRig(dir: string, folders: readonly string[], electOutcome: AutoStartOutcome = { status: 'blocked', reason: 'election_bound' }) {
+  const events: AvailabilityUpdate[] = [];
+  const seam = new AvailabilitySeam();
+  seam.subscribe(u => { events.push(u); });
+  let connects = 0, elections = 0;
+  const client = new BrokerClient(
+    { runtimeDirectory: dir, expectedProfile: PROFILE, embeddingMode: 'cpu_only', handshakeTimeoutMs: 2_000, runtimeFolders: folders },
+    {
+      connect: async () => { connects += 1; throw Object.assign(new Error('fixture: no peer'), { code: 'ENOENT' }); },
+      nowMs: () => Date.now(), availability: seam,
+      autoStart: {
+        supervisorEntry: join(dir, 'UNUSED-supervisor.ts'), workerEntry: join(dir, 'UNUSED-worker.ts'), cacheRoot: join(dir, 'UNUSED-cache'),
+        buildIdentity: 'sams01-test', executionProvider: 'cpu', lockWaitMs: 50, startWaitMs: 100, startPollMs: 20,
+        failureBound: { threshold: 3, windowMs: 60_000, cooldownMs: 30_000 },
+      },
+      electOverride: async () => { elections += 1; return electOutcome; },
+    },
+  );
+  return { client, events, connects: () => connects, elections: () => elections };
+}
 
 /* ========================================================================= */
 /* The adapter: create, accept as-is, or refuse unchanged                    */
@@ -113,18 +188,60 @@ describe('SAMS-01 — ensureRuntimeDirectory sets the DACL only on a folder it c
     }
     expect(paths.map(w.sddl)).toEqual(before);
 
-    // DISCRIMINATING: a qualifying folder whose DACL a rewrite WOULD change. The extra deny ACE
-    // grants nobody, so every predicate passes; re-applying SAMS's DACL would drop it. Before
-    // SAMS-01 this arm failed, because every start re-applied the DACL.
-    const narrower = join(base, 'narrower');
-    mkdirSync(narrower);
-    expect(w.ffi.applyProtectedDaclToPath(narrower, `D:P(D;OICI;FA;;;AN)(A;OICI;FA;;;${w.sid})`).rc).toBe(0);
-    expect(w.isPrivate(narrower), 'calibration: the deny ACE leaves the folder qualifying').toBe(true);
-    const narrowerBefore = w.sddl(narrower);
-    expect(narrowerBefore).toContain(';;;AN)');
-    const accepted = await w.channel.ensureRuntimeDirectory(narrower, []);
+    // DISCRIMINATING: a qualifying folder whose descriptor a rewrite WOULD change. Created in one
+    // call with SAMS's DACL, it reads `D:P(...)`; re-applying the DACL makes it `D:PAI(...)`.
+    // Before SAMS-01 this arm failed, because every start re-applied the DACL.
+    const exact = join(base, 'exact');
+    createWithDescriptor(exact, SAMS_DACL(w.sid));
+    const exactBefore = w.sddl(exact);
+    expect(exactBefore, 'calibration: the one-call form').toContain(`D:P(A;OICI;FA;;;${w.sid})`);
+    const accepted = await w.channel.ensureRuntimeDirectory(exact, []);
     expect(accepted.ok, accepted.reason).toBe(true);
-    expect(w.sddl(narrower)).toBe(narrowerBefore);
+    expect(w.sddl(exact)).toBe(exactBefore);
+  });
+
+  test.skipIf(!WIN)('the access list must be exactly the one SAMS sets: weaker or wider grants are refused unchanged', async () => {
+    const w = await win();
+    const base = createIsolatedTestDir('sams01-shape-');
+    // Each passes owner, grant-set, protection, label and OI/CI checks; each is still not SAMS's.
+    const shapes: Record<string, string> = {
+      'read-only': `D:P(A;OICI;FR;;;${w.sid})`,               // a record write inside fails
+      'inherit-only': `D:P(A;OICIIO;FA;;;${w.sid})`,          // the folder itself grants nothing
+      'no-propagate': `D:P(A;OICINP;FA;;;${w.sid})`,          // a grandchild inherits nothing from it
+      'extra deny': `D:P(D;OICI;FA;;;AN)(A;OICI;FA;;;${w.sid})`, // a second entry
+    };
+    for (const [name, sddl] of Object.entries(shapes)) {
+      const dir = join(base, name.replace(' ', '-'));
+      createWithDescriptor(dir, sddl);
+      const before = w.sddl(dir);
+      const refused = await w.channel.ensureRuntimeDirectory(dir, []);
+      expect(refused.ok, name).toBe(false);
+      expect(refused.reason, name).toContain('its access list is not the one SAMS sets');
+      expect(w.sddl(dir), name).toBe(before);
+    }
+
+    // The pure predicate, on both accepted forms and on confusable near misses.
+    const { runtimeDaclProblem } = w.adapter;
+    for (const ok of [`D:P(A;OICI;FA;;;${w.sid})`, `D:PAI(A;OICI;FA;;;${w.sid})`, `D:PAI(A;CIOI;FA;;;${w.sid})`,
+      `O:${w.sid}G:${w.sid}D:P(A;OICI;0x1f01ff;;;${w.sid})`]) expect(runtimeDaclProblem(ok, w.sid), ok).toBeNull();
+    for (const bad of [`D:(A;OICI;FA;;;${w.sid})`, `D:AI(A;OICI;FA;;;${w.sid})`, `D:P(A;OICIID;FA;;;${w.sid})`,
+      `D:P(A;OICI;FA;;;${w.sid})(A;OICI;FA;;;${w.sid})`, `D:P(A;OICI;FA;;;WD)`, `D:P(A;OICI;0x1f01fe;;;${w.sid})`,
+      `D:P(A;OI;FA;;;${w.sid})`, `D:P(XA;OICI;FA;;;${w.sid};(x))`, `D:P`, 'O:SY']) expect(runtimeDaclProblem(bad, w.sid), bad).not.toBeNull();
+  });
+
+  test.skipIf(!WIN)('a descriptor longer than 8,192 characters is read whole: a grant at its end is seen and refused', async () => {
+    const w = await win();
+    const dir = join(createIsolatedTestDir('sams01-long-'), 'R');
+    mkdirSync(dir);
+    const denies = Array.from({ length: 260 }, (_, i) => `(D;OICI;FA;;;S-1-5-21-1000000000-2000000000-3000000000-${1000 + i})`).join('');
+    expect(w.ffi.applyProtectedDaclToPath(dir, `D:P${denies}(A;OICI;FA;;;${w.sid})(A;OICI;FA;;;WD)`).rc).toBe(0);
+    const text = w.sddl(dir);
+    expect(text.length, 'calibration: past the old 8,192-unit read').toBeGreaterThan(8_192);
+    expect(text.endsWith('(A;OICI;FA;;;WD)'), 'the final Everyone grant survives the read').toBe(true);
+    const refused = await w.channel.ensureRuntimeDirectory(dir, []);
+    expect(refused.ok).toBe(false);
+    expect(refused.reason).toContain('granted set is not current-user-only');
+    expect(w.sddl(dir)).toBe(text);
   });
 
   test.skipIf(!WIN)('an existing folder SAMS did not make private is refused, and left exactly as it was', async () => {
@@ -140,7 +257,7 @@ describe('SAMS-01 — ensureRuntimeDirectory sets the DACL only on a folder it c
 
     const refused = await w.channel.ensureRuntimeDirectory(data, ['token', 'endpoint']);
     expect(refused.ok).toBe(false);
-    expect(refused.reason).toContain(`the existing folder ${data} is not one SAMS made private`);
+    expect(refused.reason).toContain(`the existing folder ${data} does not have the access SAMS requires`);
     expect(refused.reason).toContain('Name a folder that does not exist yet');
     expect(paths.map(w.sddl)).toEqual(before);
     expect(snapshot(data)).toEqual(contents);
@@ -173,7 +290,7 @@ describe('SAMS-01 — ensureRuntimeDirectory sets the DACL only on a folder it c
     const before = w.sddl(empty);
     const refused = await w.channel.ensureRuntimeDirectory(empty, ['token', 'endpoint']);
     expect(refused.ok).toBe(false);
-    expect(refused.reason).toContain('is not one SAMS made private');
+    expect(refused.reason).toContain('does not have the access SAMS requires');
     expect(w.sddl(empty)).toBe(before);
     expect(readdirSync(empty)).toEqual([]);
   });
@@ -281,14 +398,17 @@ describe('SAMS-01 — writers that run before any broker create R the way a brok
     expect(await claimGpuProbe(claimed, 'CUDA', '00000000-0000-0000-0000-000000000001', '0'.repeat(32), () => false)).not.toBeNull();
     expect(w.isPrivate(claimed)).toBe(true);
 
-    // An existing folder is written into, never re-permissioned; the broker still refuses it.
-    const data = join(base, 'data');
+    // Round 2: an existing folder that does not qualify receives nothing, not even a record over a
+    // file that happens to carry the record's name, and its access is not changed.
+    const data = join(base, 'data'), sentinel = join(data, 'gpu-detection-last-check.json');
     mkdirSync(data);
-    const before = w.sddl(data);
-    expect((await measureCudaGpu({ runtimeRoot: data, modelsRoot: models, platform: 'win32' }))?.outcome).toBe('ineligible');
-    expect(existsSync(join(data, 'gpu-detection-last-check.json'))).toBe(true);
-    expect(w.sddl(data)).toBe(before);
-    expect((await w.channel.ensureRuntimeDirectory(data, [])).ok).toBe(false);
+    writeFileSync(sentinel, 'the user\'s file');
+    const before = [w.sddl(data), w.sddl(sentinel), snapshot(data)];
+    const refused = await measureCudaGpu({ runtimeRoot: data, modelsRoot: models, platform: 'win32' });
+    expect(refused?.outcome).toBe('failed');
+    expect(refused?.cause).toBe('record_unwritable');
+    await expect(claimGpuProbe(data, 'CUDA', '00000000-0000-0000-0000-000000000001', '0'.repeat(32), () => false)).rejects.toThrow();
+    expect([w.sddl(data), w.sddl(sentinel), snapshot(data)]).toEqual(before);
   });
 });
 
@@ -350,9 +470,23 @@ describe('SAMS-01 — the election qualifies R before it reads, rotates or write
     expect(await wired.qualifyRuntimeDirectory!('C:\\x\\R')).toEqual({ ok: false, reason: 'r' });
     expect(calls).toEqual([['C:\\x\\R', []]]);
     expect(windowsRuntimeQualification({ platform: 'linux' } as never)).toEqual({});
-    // Both production compositions (auto-start and repair) spread it into their election deps.
+    // Round 2: configured folders first, in order, then the elected one; the first refusal stops.
+    calls.length = 0;
+    const ordered = windowsRuntimeQualification({ platform: 'win32', channel: { ensureRuntimeDirectory: async (path: string) => {
+      calls.push(path); return { ok: true };
+    } }, custody: {} } as never, ['C:\\x\\R', 'C:\\x\\R\\spaces\\k']);
+    expect(await ordered.qualifyRuntimeDirectory!('C:\\x\\R\\spaces\\k')).toEqual({ ok: true });
+    expect(calls).toEqual(['C:\\x\\R', 'C:\\x\\R\\spaces\\k']);
+    // Both production compositions (auto-start and repair) spread it into their election deps,
+    // with the client's configured folders.
     const source = readFileSync(resolve(import.meta.dir, '../../src/embedding/broker/client.ts'), 'utf8');
-    expect(source.match(/\.\.\.windowsRuntimeQualification\(platform\),/g)).toHaveLength(2);
+    expect(source.match(/\.\.\.windowsRuntimeQualification\(platform, this\.config\.runtimeFolders\),/g)).toHaveLength(2);
+    // And both production client compositions supply those folders on Windows: R for nomic, R
+    // then the realm for a Qwen space.
+    const production = readFileSync(resolve(import.meta.dir, '../../src/embedding/broker/production.ts'), 'utf8');
+    expect(production).toContain("...(process.platform === 'win32' ? { runtimeFolders: [runtime.path] } : {}),");
+    const space = readFileSync(resolve(import.meta.dir, '../../src/embedding/broker/space-broker.ts'), 'utf8');
+    expect(space).toContain("...(process.platform === 'win32' ? { runtimeFolders: [baseRuntimeDirectory, runtimeDirectory] } : {}),");
   });
 
   test.skipIf(!WIN)('Windows end to end: an election in a user folder is refused before its token is written', async () => {
@@ -377,5 +511,194 @@ describe('SAMS-01 — the election qualifies R before it reads, rotates or write
     expect((await elect({ runtimeDirectory: runtime, executionProvider: 'cpu', lockWaitMs: 50 }, ok.deps)).status).toBe('elected');
     expect(w.isPrivate(runtime)).toBe(true);
     expect(w.adapter.parseSddlFacts(w.sddl(join(runtime, 'token')))!.grantedPrincipals).toEqual([w.sid]);
+  });
+});
+
+/* ========================================================================= */
+/* Round 2: one address, base first, check before reading, no recreation     */
+/* ========================================================================= */
+
+describe('SAMS-01 round 2 — a Windows path names one folder, or it is refused', () => {
+  test('spellings Win32 and Bun read as different folders are recognised; ordinary ones are not', () => {
+    for (const bad of ['C:\\x\\R.', 'C:\\x\\R ', 'C:\\x.\\R', 'C:\\x\\NUL', 'C:\\x\\com1.txt', 'C:\\x\\LPT9', 'C:\\x\\R:stream',
+      '\\\\?\\C:\\x\\R', '\\\\.\\C:\\x\\R', '\\??\\C:\\x\\R', 'C:\\x\\CONIN$']) expect(runtimeRoot.windowsPathAmbiguity(bad), bad).not.toBeNull();
+    for (const ok of ['C:\\x\\R', 'C:\\x\\R.d', 'C:\\x\\.R', 'C:\\x\\console', 'C:\\x\\nul-folder', 'D:\\SAMS\\broker',
+      'C:\\ai-work\\DTD\\.sams\\embedding\\broker', '\\\\server\\share\\R', 'C:\\x\\com10', 'C:\\x\\R\\']) expect(runtimeRoot.windowsPathAmbiguity(ok), ok).toBeNull();
+  });
+
+  test('the Linux setting is not subject to the Windows rule', () => {
+    expect(runtimeRoot.embeddingRootOverride('SAMS_BROKER_RUNTIME_DIR', { SAMS_BROKER_RUNTIME_DIR: '/srv/R.' }, 'linux')).toBe(resolve('/srv/R.'));
+  });
+
+  test.skipIf(!WIN)('SAMS_BROKER_RUNTIME_DIR with a trailing dot or space is refused, and nothing is created at either spelling', async () => {
+    const w = await win();
+    const base = createIsolatedTestDir('sams01-alias-');
+    for (const name of ['R.', 'R ', 'NUL']) {
+      const configured = `${base}\\${name}`;
+      expect(() => runtimeRoot.embeddingRootOverride('SAMS_BROKER_RUNTIME_DIR', { SAMS_BROKER_RUNTIME_DIR: configured }, 'win32'), name)
+        .toThrow(runtimeRoot.EmbeddingRootInvalidError);
+      // The adapter refuses the spelling too, for a path that reached it some other way.
+      const refused = await w.channel.ensureRuntimeDirectory(configured, []);
+      expect(refused.ok, name).toBe(false);
+      expect(refused.reason, name).toContain('cannot be used');
+      expect(w.adapter.inspectRuntimeDirectory(configured, [], w.sid).ok, name).toBe(false);
+    }
+    expect(readdirSync(base)).toEqual([]);
+    // The model folder setting keeps its rule: it is read and written through Bun alone.
+    expect(runtimeRoot.embeddingRootOverride('SAMS_MODELS_ROOT', { SAMS_MODELS_ROOT: `${base}\\M.` }, 'win32')).toBe(`${base}\\M.`);
+  });
+});
+
+describe('SAMS-01 round 2 — a Qwen realm qualifies the configured base first', () => {
+  test.skipIf(!WIN)('a missing base is created private before the realm, and the realm private inside it', async () => {
+    const w = await win();
+    const { windowsRuntimeQualification } = await import('../../src/embedding/broker/client.js');
+    const base = createIsolatedTestDir('sams01-realm-');
+    const runtime = join(base, 'R'), realm = join(runtime, 'spaces', '3fb765ed');
+    // Nothing exists yet: the pre-read check has nothing to read and creates nothing.
+    expect(w.adapter.inspectRuntimeFolders([runtime, realm])).toEqual({ ok: true });
+    expect(existsSync(runtime)).toBe(false);
+    const qualify = windowsRuntimeQualification({ platform: 'win32', channel: w.channel, custody: {} } as never, [runtime, realm]).qualifyRuntimeDirectory!;
+    expect(await qualify(realm)).toEqual({ ok: true });
+    expect(w.isPrivate(runtime), 'the base is SAMS-private').toBe(true);
+    expect(w.isPrivate(realm), 'the realm is SAMS-private').toBe(true);
+    expect(w.adapter.daclIsWhollyInherited(w.sddl(join(runtime, 'spaces'))), '`spaces` inherits from the base').toBe(true);
+    expect(w.adapter.inspectRuntimeFolders([runtime, realm])).toEqual({ ok: true });
+  });
+
+  test.skipIf(!WIN)('a base that does not qualify refuses the realm, and nothing is created below it', async () => {
+    const w = await win();
+    const { windowsRuntimeQualification } = await import('../../src/embedding/broker/client.js');
+    const runtime = join(createIsolatedTestDir('sams01-realm-bad-'), 'data'), realm = join(runtime, 'spaces', '3fb765ed');
+    mkdirSync(runtime);
+    writeFileSync(join(runtime, 'notes.txt'), 'the user\'s data');
+    const before = [w.sddl(runtime), snapshot(runtime)];
+    expect(w.adapter.inspectRuntimeFolders([runtime, realm]).ok).toBe(false);
+    const qualify = windowsRuntimeQualification({ platform: 'win32', channel: w.channel, custody: {} } as never, [runtime, realm]).qualifyRuntimeDirectory!;
+    const refused = await qualify(realm);
+    expect(refused.ok).toBe(false);
+    expect(refused.reason).toContain('does not have the access SAMS requires');
+    expect([w.sddl(runtime), snapshot(runtime)]).toEqual(before);
+    expect(existsSync(join(runtime, 'spaces'))).toBe(false);
+  });
+});
+
+describe('SAMS-01 round 2 — a client checks its folders before it reads a record or dials an endpoint', () => {
+  test.skipIf(!WIN)('a refused folder: no record read, no connect, no election; reported as a refusal', async () => {
+    const w = await win();
+    const data = join(createIsolatedTestDir('sams01-client-'), 'data');
+    mkdirSync(data);
+    // A token and endpoint that would be read and dialled if discovery ran.
+    writeToken(data, new Uint8Array(32).fill(7));
+    writeEndpoint(data, '\\\\.\\pipe\\sams01-never-dialled');
+    const before = [w.sddl(data), snapshot(data)];
+    const r = clientRig(data, [data]);
+    try {
+      expect(await r.client.embed(QUERY)).toEqual([null]);
+      // `unavailable`, a refusal rather than `unreachable`; the closed broker reasons are shared
+      // with the search-reader closure, which this change does not touch.
+      expect(r.events.map(e => e.reason)).toEqual(['unavailable']);
+      expect(r.connects()).toBe(0);
+      expect(r.elections()).toBe(0);
+      expect([w.sddl(data), snapshot(data)]).toEqual(before);
+    } finally { await r.client.close(); }
+  });
+
+  test.skipIf(!WIN)('POSITIVE CONTROL: an absent folder passes the check and the client proceeds to its election', async () => {
+    const runtime = join(createIsolatedTestDir('sams01-client-ok-'), 'R');
+    const r = clientRig(runtime, [runtime]);
+    try {
+      expect(await r.client.embed(QUERY)).toEqual([null]);
+      expect(r.elections()).toBe(1);
+      expect(existsSync(runtime), 'the check itself creates nothing').toBe(false);
+    } finally { await r.client.close(); }
+  });
+});
+
+describe('SAMS-01 round 2 — repair checks the folder under its lease before any probe or termination', () => {
+  async function repairWith(qualify: { ok: boolean; reason?: string }) {
+    const dir = join(createIsolatedTestDir('sams01-repair-'), 'R');
+    mkdirSync(dir);
+    writeToken(dir, new Uint8Array(32).fill(10));
+    writeEndpoint(dir, 'fixture-endpoint');
+    let probes = 0, treeCalls = 0, released = 0, qualified = 0;
+    const steps: MonitorStep[] = [];
+    const lock = { tryAcquire: async () => ({ release: async () => { released++; } }) };
+    const outcome = await monitor({
+      runtimeDirectory: dir, trigger: { status: 'unproven_peer', detail: 'fixture' }, executionProvider: 'cpu', lockWaitMs: 1,
+      triageContext: { drainingForMs: null, stuckDrainingAfterMs: 75_000 },
+    }, {
+      lock, probe: async () => { probes++; return { status: 'proof_failed', detail: 'fixture' }; },
+      sleep: async () => {}, note: step => { steps.push(step); },
+      tree: {
+        treeLiveness: async () => { treeCalls++; return 'alive'; },
+        terminateTree: async () => { treeCalls++; return { terminated: true, deathVerified: true }; },
+      },
+      election: {
+        lock, liveness: refusingLiveness(), nowMs: () => 1_000,
+        failureBound: { threshold: 5, windowMs: 600_000, cooldownMs: 300_000 }, spawn: async () => {},
+        qualifyRuntimeDirectory: async () => { qualified++; return qualify; },
+      },
+    });
+    return { outcome, probes, treeCalls, released, qualified, steps };
+  }
+
+  test('a refused folder: no probe, no tree operation, the lease released once', async () => {
+    const r = await repairWith({ ok: false, reason: 'not private' });
+    expect(r.outcome).toEqual({ status: 'runtime_directory_refused', detail: 'not private' });
+    expect([r.probes, r.treeCalls, r.released, r.qualified]).toEqual([0, 0, 1, 1]);
+    expect(r.steps).toEqual(['repair_triage_passed', 'repair_lock_held']);
+  });
+
+  test('POSITIVE CONTROL: a qualifying folder is probed as before', async () => {
+    const r = await repairWith({ ok: true });
+    expect(r.probes).toBeGreaterThan(0);
+    expect(r.released).toBe(1);
+  });
+});
+
+describe('SAMS-01 round 2 — on Windows, record writers never create the runtime folder', () => {
+  test.skipIf(!WIN)('a folder gone since it was qualified is not recreated by a record, the working folder or a GPU record', async () => {
+    const { atomicReplace } = await import('../../src/embedding/broker/failure-record.js');
+    const { ensureSafeWorkingDirectory } = await import('../../src/embedding/broker/launch.js');
+    const { publishGpuRecord } = await import('../../src/embedding/gpu-record-files.js');
+    const base = createIsolatedTestDir('sams01-gone-');
+    const gone = join(base, 'R');
+    expect(() => atomicReplace(gone, 'token', 'secret')).toThrow('runtime folder missing');
+    expect(ensureSafeWorkingDirectory(gone).ok).toBe(false);
+    await expect(publishGpuRecord(join(gone, 'gpu-detection-last-check.json'), '{}')).rejects.toThrow('runtime folder missing');
+    expect(readdirSync(base)).toEqual([]);
+    // POSITIVE CONTROL: the same writers into an existing folder.
+    mkdirSync(gone);
+    atomicReplace(gone, 'token', 'secret');
+    expect(ensureSafeWorkingDirectory(gone).ok).toBe(true);
+    await publishGpuRecord(join(gone, 'gpu-detection-last-check.json'), '{}');
+    expect(readdirSync(gone).sort()).toEqual(['gpu-detection-last-check.json', 'run', 'token']);
+  });
+});
+
+describe('SAMS-01 round 2 — model setup keeps the model folder out of R and checks the command-line R', () => {
+  const ctx = (modelsRoot: string, runtimeRoot: string, platform = process.platform) =>
+    ({ modelsRoot, runtimeRoot, environment: {}, platform, arch: process.arch }) as never;
+
+  test('a model folder that is R or inside it is refused before anything is written; siblings are not', () => {
+    const base = createIsolatedTestDir('sams01-setup-');
+    const runtime = join(base, 'broker');
+    for (const models of [runtime, join(runtime, 'models'), join(runtime, 'spaces', 'x')]) {
+      const roots = setupRoots(ctx(models, runtime));
+      expect(roots.refusal?.cause, models).toBe('root_invalid');
+      expect(roots.refusal?.action, models).toContain('is the broker runtime folder');
+    }
+    expect(setupRoots(ctx(join(base, 'models'), runtime)).refusal).toBeUndefined();
+    expect(setupRoots(ctx(join(base, 'broker-models'), runtime)).refusal).toBeUndefined();
+    if (WIN) expect(setupRoots(ctx(join(runtime.toUpperCase(), 'models'), runtime)).refusal?.cause, 'case-folded on Windows').toBe('root_invalid');
+    expect(readdirSync(base)).toEqual([]);
+  });
+
+  test.skipIf(!WIN)('--runtime-root takes the Windows spelling rule', () => {
+    const base = createIsolatedTestDir('sams01-setup-alias-');
+    const roots = setupRoots(ctx(join(base, 'models'), `${base}\\broker.`, 'win32'));
+    expect(roots.refusal?.cause).toBe('root_invalid');
+    expect(roots.refusal?.action).toContain('dot or a space');
   });
 });

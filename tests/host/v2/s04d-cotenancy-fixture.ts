@@ -15,6 +15,7 @@ import { testInterpreterProof } from '../../fixtures/broker-interpreter-fixture.
 import { fixture, start } from './p1-fixtures.js';
 import { profile } from './s04d-profile.js';
 import { createIsolatedTestDir } from '../../fixtures/isolation-paths.js';
+import { makeRuntimeFolder } from '../../fixtures/broker-runtime-folder.js';
 
 type Result = boolean | 'UNESTABLISHED';
 const assertionKey = Symbol.for('acf.cotenancy.assert');
@@ -48,7 +49,7 @@ export async function exerciseS04dCotenancy(external?: (probe: ExternalProbe) =>
   const record=(control:string,value:Result,expected:Result)=>{console.log('S04D '+JSON.stringify({control,value,expected,root}));expect(value,control).toBe(expected);};
   try {
     for(const name of ['nomic','space','cold']) {
-      const directory=join(root,name);mkdirSync(directory);
+      const directory=makeRuntimeFolder(join(root,name)); // SAMS-01: private, as SAMS makes it
       const child=Bun.spawn([process.execPath,'--no-env-file',join(import.meta.dir,'s04d-fixture-broker.ts'),directory,'','3000',name==='cold'?'starting-once':'ready'],
         {env:{...process.env,BUN_OPTIONS:''},stdin:'ignore',stdout:'ignore',stderr:'ignore',detached:true});processes.push(child);
       await until(()=>existsSync(join(directory,'ready.json')));const broker=client(directory);clients.push(broker);

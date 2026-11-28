@@ -157,6 +157,7 @@ export const WAIT_OBJECT_0 = 0;
 export const WAIT_ABANDONED = 128;
 export const WAIT_TIMEOUT = 258;
 export const ERROR_FILE_NOT_FOUND = 2;
+export const ERROR_PATH_NOT_FOUND = 3;
 export const ERROR_ALREADY_EXISTS = 183;
 export const FILE_ATTRIBUTE_DIRECTORY = 0x10;
 export const FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
@@ -630,7 +631,36 @@ function readWide(address: bigint): string {
   return out;
 }
 
-/** Render a `PSECURITY_DESCRIPTOR` as SDDL, then free the string Win32 allocated. */
+/**
+ * A NUL-terminated UTF-16LE string in a native buffer of `capacity` units, or `null` when the
+ * buffer holds no terminator (see {@link readWide} for the cast).
+ */
+function readWideWithin(address: bigint, capacity: number): string | null {
+  const base = Number(address) as unknown as Parameters<typeof read.u16>[0];
+  const units: number[] = [];
+  for (let i = 0; i < capacity; i += 1) {
+    const unit = read.u16(base, i * 2);
+    if (unit === 0) {
+      let out = '';
+      for (let j = 0; j < units.length; j += 4096) out += String.fromCharCode(...units.slice(j, j + 4096));
+      return out;
+    }
+    units.push(unit);
+  }
+  return null;
+}
+
+/**
+ * Render a `PSECURITY_DESCRIPTOR` as SDDL, then free the string Win32 allocated.
+ *
+ * SAMS-01 round 2: the whole string, bounded by the buffer size Win32 reports rather than a fixed
+ * count. This used {@link readWide}, which stops at 8,192 units, so a long descriptor with a grant
+ * near its end (measured: 8,814 characters ending in an inheritable Everyone grant) read back
+ * without that grant and passed the current-user-only predicate. The reported size is the
+ * buffer's, terminator and padding included (measured: 233 units for a 228-character string),
+ * so the string ends at the first NUL inside it. No NUL inside it, or an empty string, is an
+ * unreadable descriptor, never a shorter one.
+ */
 function sddlFrom(securityDescriptor: bigint): string | null {
   const out = Buffer.alloc(8);
   const len = Buffer.alloc(4);
@@ -639,9 +669,9 @@ function sddlFrom(securityDescriptor: bigint): string | null {
   ) !== 0;
   if (!ok) return null;
   const p = out.readBigUInt64LE(0);
-  const s = readWide(p);
+  const text = readWideWithin(p, len.readUInt32LE(0));
   S.LocalFree(p);
-  return s;
+  return text === null || text.length === 0 ? null : text;
 }
 
 export interface SddlRead {

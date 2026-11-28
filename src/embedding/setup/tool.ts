@@ -1,9 +1,10 @@
 /** CP-stm-097 B: check / install / cancel over one module, for the v2 tool and the foreground CLI.
  * Loaded on first use only (T-BOOT). Text output stays far below the host's output limits (T-TOOL-1). */
 import { readdir, stat } from 'node:fs/promises';
-import { isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { readDefaultSelectionFacts } from '../default-selection.js';
-import { brokerJoinOnly, EmbeddingRootInvalidError, embeddingRootOverride, resolveRuntimeDirectoryWithBranch } from '../broker/runtime-root.js';
+import { brokerJoinOnly, EmbeddingRootInvalidError, embeddingRootOverride, resolveRuntimeDirectoryWithBranch,
+  windowsPathAmbiguity } from '../broker/runtime-root.js';
 import { resolveModelsRoot } from '../broker/constants.js';
 import { inspectOption, isSetupOptionId, LINUX_LINK_TARGETS, optionFiles, setupOption, setupOptions, stagedCredit, type SetupOption, type SetupOptionId } from './catalog.js';
 import { freeBytes, readLinuxFacts, readNvidia, type ProbeRunner } from './probe.js';
@@ -49,6 +50,20 @@ function roots(ctx: SetupContext): Roots {
   catch (error) {
     if (!(error instanceof EmbeddingRootInvalidError)) throw error;
     refusal = { cause: 'root_invalid', action: `${error.message}. Correct or unset it before restarting the service.` };
+  }
+  // SAMS-01 round 2. The command line's --runtime-root takes the same Windows spelling check as
+  // SAMS_BROKER_RUNTIME_DIR; and the model folder may not be R or lie inside it, where setup's own
+  // folder creation would make R an ordinary folder before the broker could create it private.
+  const ambiguity = runtimeRoot !== null && ctx.platform === 'win32' ? windowsPathAmbiguity(resolve(runtimeRoot)) : null;
+  if (ambiguity !== null) {
+    refusal = { cause: 'root_invalid', action: `The broker runtime folder ${runtimeRoot} cannot be used: on Windows, ${ambiguity}. Choose another path.` };
+  } else if (runtimeRoot !== null) {
+    const fold = (path: string) => ctx.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
+    const inside = relative(fold(runtimeRoot), fold(modelsRoot));
+    if (inside === '' || (!inside.startsWith('..') && !isAbsolute(inside))) {
+      refusal = { cause: 'root_invalid', action: `The model folder ${modelsRoot} is the broker runtime folder ${runtimeRoot} or inside it. `
+        + 'Give them separate locations (SAMS_MODELS_ROOT and SAMS_BROKER_RUNTIME_DIR, or --models-root and --runtime-root).' };
+    }
   }
   const joinOnly = brokerJoinOnly(ctx.environment);
   if (joinOnly === 'invalid') refusal = { cause: 'join_only', action: 'SAMS_BROKER_JOIN_ONLY must be unset, empty or exactly 1. Correct this environment key and restart the service.' };

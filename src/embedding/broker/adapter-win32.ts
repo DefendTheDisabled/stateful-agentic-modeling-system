@@ -68,6 +68,7 @@ import type {
 import { TREE_DEATH_VERIFICATION_MS, TREE_DEATH_VERIFICATION_POLL_MS } from './constants.js';
 import * as w32 from './ffi-win32.js';
 import { buildCommandLine, encodeEnvironmentBlock } from './launch.js';
+import { windowsPathAmbiguity } from './runtime-root.js';
 
 /** The 'error' listener every accepted socket gets: see the connection handler in createRestrictedEndpoint. */
 const ignorePeerGone = (): void => { /* 'close' follows and its owner releases the connection */ };
@@ -1316,28 +1317,227 @@ export function createRuntimeDirectoryIfAbsent(path: string, userSid: string): R
   return { ok: false, reason: `mkdir failed: CreateDirectoryW error ${made.error}` };
 }
 
-/**
- * For SAMS code that writes into the runtime directory before any broker has started there:
- * GPU detection's records and claims, which are often the first thing written. If nothing is
- * at `path`, it is created exactly as a broker creates it, so a broker that starts later finds
- * its own private folder rather than an ordinary one it may not use. Anything already there is
- * left as it is: these writers change no access and write no secret. Whether an existing folder
- * may hold the broker's records is decided by `ensureRuntimeDirectory`, before any token is
- * written into it. Throws when the folder cannot be created.
- */
-export function createRuntimeDirectoryForRecords(path: string): void {
-  if (existsSync(path)) return;
-  const looked = w32.currentUserSid();
-  if (!looked.ok || looked.sid === null) throw new Error('current user SID unavailable');
-  const made = createRuntimeDirectoryIfAbsent(path, looked.sid);
-  if (!made.ok) throw new Error(made.reason);
-}
-
 /** The refusal for a folder SAMS found rather than created, naming the cause and the remedy. */
 function existingFolderRefusal(path: string, cause: string): string {
-  return `the existing folder ${path} is not one SAMS made private (${cause}). `
+  return `the existing folder ${path} does not have the access SAMS requires (${cause}). `
     + 'SAMS sets permissions only on a folder it creates, so it has left this one unchanged. '
     + 'Name a folder that does not exist yet, and SAMS will create it.';
+}
+
+/** `FILE_ALL_ACCESS`, the mask SDDL writes as `FA`. */
+const FILE_ALL_ACCESS_HEX = 0x1f01ff;
+const SDDL_DACL_FLAGS = ['NO_ACCESS_CONTROL', 'AR', 'AI', 'P'] as const;
+
+/** Split a flags field into its tokens, or `null` if anything in it is not one of `known`. */
+function sddlTokens(field: string, known: readonly string[]): string[] | null {
+  const tokens: string[] = [];
+  for (let rest = field; rest.length > 0;) {
+    const token = known.find(k => rest.startsWith(k));
+    if (token === undefined) return null;
+    tokens.push(token);
+    rest = rest.slice(token.length);
+  }
+  return tokens;
+}
+
+/**
+ * SAMS-01 round 2: why a folder's DACL is not exactly the one SAMS gives a runtime folder, or
+ * `null` when it is. Exactly one ACE: allow, the current user, full control, the flags `OI` and
+ * `CI` and no other; the DACL protected, its flags only `P`, `AI` or `AR`. That accepts both the
+ * `D:P(A;OICI;FA;;;<user>)` SAMS's creation writes and the `D:PAI(...)` the pre-SAMS-01 code
+ * applied, which DTD's production folders carry. It refuses what the separate predicates let
+ * through: a read-only or inherit-only grant (a child write fails), a no-propagate grant (a
+ * grandchild inherits other principals) and any second ACE.
+ */
+export function runtimeDaclProblem(sddl: string, userSid: string): string | null {
+  const dacl = splitSddlSections(sddl).dacl;
+  if (dacl === null) return 'it has no DACL';
+  const daclFlags = sddlTokens(dacl.flags, SDDL_DACL_FLAGS);
+  if (daclFlags === null || !daclFlags.includes('P') || daclFlags.includes('NO_ACCESS_CONTROL')) {
+    return `DACL flags '${dacl.flags}' are not protected`;
+  }
+  if (dacl.aces.length !== 1) return `it has ${dacl.aces.length} entries, not one`;
+  const [type, flags, rights, objectType, inheritedType, principal, ...extra] = dacl.aces[0]!.split(';');
+  if (type !== 'A' || objectType !== '' || inheritedType !== '' || extra.length > 0) return `its entry (${dacl.aces[0]}) is not a plain allow`;
+  if (normalizePrincipal(principal ?? '') !== userSid) return `its entry grants ${principal}, not the current user`;
+  const aceFlags = sddlTokens(flags ?? '', ['OI', 'CI', 'NP', 'IO', 'ID', 'SA', 'FA', 'TP', 'CR']);
+  if (aceFlags === null || aceFlags.length !== 2 || !aceFlags.includes('OI') || !aceFlags.includes('CI')) {
+    return `its entry's inheritance flags are '${flags}', not exactly OICI`;
+  }
+  const mask = rights === 'FA' ? FILE_ALL_ACCESS_HEX : /^0x[0-9a-f]+$/i.test(rights ?? '') ? Number.parseInt(rights!, 16) : -1;
+  if (mask !== FILE_ALL_ACCESS_HEX) return `its entry grants '${rights}', not full control`;
+  return null;
+}
+
+export interface RuntimeFolderVerdict {
+  readonly ok: boolean;
+  readonly reason?: string;
+  readonly facts?: SecurityDescriptorFacts;
+  /** Set only by {@link inspectRuntimeDirectory}: nothing is at the path. */
+  readonly absent?: boolean;
+}
+
+/**
+ * Judge a runtime folder: read only, never written. `found` marks a folder this call did not
+ * create, whose own attributes are checked and whose refusal names the remedy.
+ */
+function judgeRuntimeFolder(path: string, userSid: string, childRecords: readonly string[], found: boolean): RuntimeFolderVerdict {
+  const refuse = (cause: string, facts?: SecurityDescriptorFacts): RuntimeFolderVerdict =>
+    ({ ok: false, reason: found ? existingFolderRefusal(path, cause) : cause, ...(facts ? { facts } : {}) });
+
+  if (found) {
+    // The path's OWN attributes: `GetNamedSecurityInfoW` below follows a junction or symbolic
+    // link and would read, and judge, its target.
+    const attributes = w32.readPathAttributes(path);
+    if (!attributes.ok) return refuse(`its attributes are unreadable: error ${attributes.error}`);
+    if ((attributes.attributes & w32.FILE_ATTRIBUTE_DIRECTORY) === 0) return refuse('it is not a folder');
+    if ((attributes.attributes & w32.FILE_ATTRIBUTE_REPARSE_POINT) !== 0) return refuse('it is a link or junction to another folder');
+  }
+
+  const read = w32.readPathSecurity(path);
+  if (read.rc !== 0 || read.sddl === null) return refuse(`readback rc ${read.rc}`);
+
+  const facts = parseSddlFacts(read.sddl);
+  if (facts === null) return refuse('readback descriptor unparseable');
+
+  // Enforce-or-refuse, each predicate separately so the refusal names its cause.
+  if (facts.ownerSid !== userSid) {
+    // The two independent derivations disagree — see `w32.currentUserSid`. Refuse rather than
+    // grant a principal we inferred but the OS does not agree is us.
+    return refuse(`owner ${facts.ownerSid} is not the current user ${userSid}`, facts);
+  }
+  if (!(facts.grantedPrincipals.length === 1 && facts.grantedPrincipals[0] === userSid)) {
+    return refuse(`granted set is not current-user-only: ${facts.grantedPrincipals.join(',')}`, facts);
+  }
+  if (!daclIsInheritanceBlocked(read.sddl)) {
+    return refuse('DACL is not protected, or an inherited ACE survives', facts);
+  }
+  if (facts.mandatoryLabel !== PROFILE_SHAPE_MANDATORY_LABEL) {
+    return refuse(`mandatory label ${facts.mandatoryLabel} is not the same-user profile shape`, facts);
+  }
+
+  // **`OI`/`CI` retained.** The four predicates above all pass on `(A;;FA;;;<user>)` — an ACE
+  // that grants the right principal and inherits to nothing. `R` would be conformant and
+  // `R/token` would take the token's default DACL, which grants SYSTEM too, so item 9's
+  // current-user-only predicate would fail for a reason no care at the write site could fix.
+  // The flags are the only place that distinction lives, and the fact record does not carry
+  // them.
+  const aceFlags = grantingAceFlagsFor(read.sddl, userSid);
+  if (aceFlags === null || !(aceFlags.includes('OI') && aceFlags.includes('CI'))) {
+    return refuse(`user ACE did not retain OI/CI inheritance: flags '${aceFlags ?? '(no granting ACE)'}'`, facts);
+  }
+  // SAMS-01 round 2: and nothing but SAMS's own entry, at full strength (see the function).
+  const shape = runtimeDaclProblem(read.sddl, userSid);
+  if (shape !== null) return refuse(`its access list is not the one SAMS sets: ${shape}`, facts);
+
+  // **The children `R` already has.** The check above establishes that *future* children
+  // inherit correctly — it is read back from the descriptor the OS reports, and with one
+  // protected `OICI` ACE the inheritance is settled by construction. What it cannot say is
+  // anything about a record created **before** the shaping, or one an explicit `Set` call
+  // re-ACLed afterwards. Those hold `T` and the endpoint name, so they are read.
+  //
+  // Absence is not a discrepancy here: §4.11.5's issuance order has the lock holder write both
+  // records before the supervisor is spawned, and `Supervisor.start` refuses on an absent
+  // `R/token` immediately after this returns. Unreadable-but-present IS a discrepancy — a child
+  // we cannot establish anything about is not a passing child.
+  for (const child of childRecords) {
+    const childPath = join(path, child);
+    if (!existsSync(childPath)) continue;
+    const childRead = w32.readPathSecurity(childPath);
+    if (childRead.rc !== 0 || childRead.sddl === null) {
+      return { ok: false, reason: `child ${child} descriptor unreadable: rc ${childRead.rc}`, facts };
+    }
+    const childFacts = parseSddlFacts(childRead.sddl);
+    if (childFacts === null) return { ok: false, reason: `child ${child} descriptor unparseable`, facts };
+    if (childFacts.ownerSid !== userSid) {
+      return { ok: false, reason: `child ${child} owner ${childFacts.ownerSid} is not the current user`, facts };
+    }
+    if (!(childFacts.grantedPrincipals.length === 1 && childFacts.grantedPrincipals[0] === userSid)) {
+      return { ok: false, reason: `child ${child} is not current-user-only: ${childFacts.grantedPrincipals.join(',')}`, facts };
+    }
+    if (childFacts.mandatoryLabel !== PROFILE_SHAPE_MANDATORY_LABEL) {
+      return { ok: false, reason: `child ${child} mandatory label ${childFacts.mandatoryLabel} is not the profile shape`, facts };
+    }
+    if (!daclIsWhollyInherited(childRead.sddl)) {
+      return { ok: false, reason: `child ${child} carries a non-inherited or protected ACE`, facts };
+    }
+  }
+  return { ok: true, facts };
+}
+
+/** A path that names a different folder to the Win32 calls than to Bun's file APIs is never used. */
+function ambiguityRefusal(path: string): RuntimeFolderVerdict | null {
+  const ambiguity = windowsPathAmbiguity(path);
+  return ambiguity === null ? null : { ok: false, reason: `the runtime folder ${path} cannot be used: ${ambiguity}` };
+}
+
+/**
+ * §4.2 item 1 with SAMS-01: create a missing runtime folder private, or judge the one found;
+ * never change an existing folder's descriptor.
+ */
+export function establishRuntimeDirectory(path: string, childRecords: readonly string[], userSid: string): RuntimeFolderVerdict {
+  const ambiguous = ambiguityRefusal(path);
+  if (ambiguous !== null) return ambiguous;
+  const made = createRuntimeDirectoryIfAbsent(path, userSid);
+  if (!made.ok) return { ok: false, reason: made.reason };
+  return judgeRuntimeFolder(path, userSid, childRecords, made.origin === 'existing');
+}
+
+/**
+ * SAMS-01 round 2: judge a runtime folder without creating anything, before a client reads a
+ * record in it. Nothing at the path is reported as `absent` (there is nothing to read), not
+ * refused.
+ */
+export function inspectRuntimeDirectory(path: string, childRecords: readonly string[], userSid: string): RuntimeFolderVerdict {
+  const ambiguous = ambiguityRefusal(path);
+  if (ambiguous !== null) return ambiguous;
+  const attributes = w32.readPathAttributes(path);
+  if (!attributes.ok && (attributes.error === w32.ERROR_FILE_NOT_FOUND || attributes.error === w32.ERROR_PATH_NOT_FOUND)) {
+    return { ok: true, absent: true };
+  }
+  return judgeRuntimeFolder(path, userSid, childRecords, true);
+}
+
+let processUserSid: string | null | undefined;
+/** The current user's SID for the module-level entry points below, looked up once per process. */
+function currentProcessUserSid(): string | null {
+  if (processUserSid === undefined) {
+    const looked = w32.currentUserSid();
+    processUserSid = looked.ok ? looked.sid : null;
+  }
+  return processUserSid;
+}
+
+/**
+ * SAMS-01 round 2: the broker runtime folders a client uses, in order (the configured base `R`,
+ * then a Qwen realm's `R\spaces\<key>`), checked before anything in them is read. Nothing is
+ * created; the first absent folder ends the check, since nothing under it can exist to be read.
+ * The election creates them (`ElectionDependencies.qualifyRuntimeDirectory`).
+ */
+export function inspectRuntimeFolders(folders: readonly string[]): { readonly ok: boolean; readonly reason?: string } {
+  const userSid = currentProcessUserSid();
+  if (userSid === null) return { ok: false, reason: 'current user SID unavailable' };
+  for (const folder of folders) {
+    const verdict = inspectRuntimeDirectory(folder, [], userSid);
+    if (!verdict.ok) return { ok: false, ...(verdict.reason ? { reason: verdict.reason } : {}) };
+    if (verdict.absent) break;
+  }
+  return { ok: true };
+}
+
+/**
+ * For SAMS code that writes into the base runtime folder before any broker has started there:
+ * GPU detection's records and claims, often the first thing written. A missing folder is created
+ * exactly as a broker creates it, so a broker that starts later finds its own private folder; an
+ * existing one is used only if it qualifies, and is never changed. Throws with the reason when it
+ * cannot be used, so that the caller writes nothing (round 2: a record could otherwise replace a
+ * same-named file in a folder the broker refuses).
+ */
+export function prepareRuntimeDirectoryForRecords(path: string): void {
+  const userSid = currentProcessUserSid();
+  if (userSid === null) throw new Error('current user SID unavailable');
+  const verdict = establishRuntimeDirectory(path, [], userSid);
+  if (!verdict.ok) throw new Error(verdict.reason ?? 'runtime folder refused');
 }
 
 const readFacts = (target: { kind: 'path' | 'endpoint'; value: string }): SecurityDescriptorFacts | null => {
@@ -1393,92 +1593,9 @@ export function createWindowsChannelAdapter(): ChannelAdapter {
     async ensureRuntimeDirectory(path: string, childRecords: readonly string[]) {
       const userSid = sid();
       if (userSid === null) return { ok: false, reason: 'current user SID unavailable' };
-
-      const made = createRuntimeDirectoryIfAbsent(path, userSid);
-      if (!made.ok) return { ok: false, reason: made.reason };
-      // What this call created is verified as created; what it found is judged as found, and a
-      // refusal of a found folder names the remedy.
-      const found = made.origin === 'existing';
-      const refuse = (cause: string, facts?: SecurityDescriptorFacts) =>
-        ({ ok: false, reason: found ? existingFolderRefusal(path, cause) : cause, ...(facts ? { facts } : {}) });
-
-      if (found) {
-        // The path's OWN attributes: `GetNamedSecurityInfoW` below follows a junction or
-        // symbolic link and would read, and judge, its target.
-        const attributes = w32.readPathAttributes(path);
-        if (!attributes.ok) return refuse(`its attributes are unreadable: error ${attributes.error}`);
-        if ((attributes.attributes & w32.FILE_ATTRIBUTE_DIRECTORY) === 0) return refuse('it is not a folder');
-        if ((attributes.attributes & w32.FILE_ATTRIBUTE_REPARSE_POINT) !== 0) {
-          return refuse('it is a link or junction to another folder');
-        }
-      }
-
-      const read = w32.readPathSecurity(path);
-      if (read.rc !== 0 || read.sddl === null) return refuse(`readback rc ${read.rc}`);
-
-      const facts = parseSddlFacts(read.sddl);
-      if (facts === null) return refuse('readback descriptor unparseable');
-
-      // Enforce-or-refuse, each predicate separately so the refusal names its cause.
-      if (facts.ownerSid !== userSid) {
-        // The two independent derivations disagree — see `w32.currentUserSid`. Refuse rather
-        // than grant a principal we inferred but the OS does not agree is us.
-        return refuse(`owner ${facts.ownerSid} is not the current user ${userSid}`, facts);
-      }
-      if (!(facts.grantedPrincipals.length === 1 && facts.grantedPrincipals[0] === userSid)) {
-        return refuse(`granted set is not current-user-only: ${facts.grantedPrincipals.join(',')}`, facts);
-      }
-      if (!daclIsInheritanceBlocked(read.sddl)) {
-        return refuse('DACL is not protected, or an inherited ACE survives', facts);
-      }
-      if (facts.mandatoryLabel !== PROFILE_SHAPE_MANDATORY_LABEL) {
-        return refuse(`mandatory label ${facts.mandatoryLabel} is not the same-user profile shape`, facts);
-      }
-
-      // **`OI`/`CI` retained.** The four predicates above all pass on `(A;;FA;;;<user>)` —
-      // an ACE that grants the right principal and inherits to nothing. `R` would be
-      // conformant and `R/token` would take the token's default DACL, which grants SYSTEM
-      // too, so item 9's current-user-only predicate would fail for a reason no care at the
-      // write site could fix. The flags are the only place that distinction lives, and the
-      // fact record does not carry them.
-      const aceFlags = grantingAceFlagsFor(read.sddl, userSid);
-      if (aceFlags === null || !(aceFlags.includes('OI') && aceFlags.includes('CI'))) {
-        return refuse(`user ACE did not retain OI/CI inheritance: flags '${aceFlags ?? '(no granting ACE)'}'`, facts);
-      }
-
-      // **The children `R` already has.** The check above establishes that *future* children
-      // inherit correctly — it is read back from the descriptor the OS reports, and with one
-      // protected `OICI` ACE the inheritance is settled by construction. What it cannot say
-      // is anything about a record created **before** the shaping, or one an explicit `Set`
-      // call re-ACLed afterwards. Those hold `T` and the endpoint name, so they are read.
-      //
-      // Absence is not a discrepancy here: §4.11.5's issuance order has the lock holder write
-      // both records before the supervisor is spawned, and `Supervisor.start` refuses on an
-      // absent `R/token` immediately after this returns. Unreadable-but-present IS a
-      // discrepancy — a child we cannot establish anything about is not a passing child.
-      for (const child of childRecords) {
-        const childPath = join(path, child);
-        if (!existsSync(childPath)) continue;
-        const childRead = w32.readPathSecurity(childPath);
-        if (childRead.rc !== 0 || childRead.sddl === null) {
-          return { ok: false, reason: `child ${child} descriptor unreadable: rc ${childRead.rc}`, facts };
-        }
-        const childFacts = parseSddlFacts(childRead.sddl);
-        if (childFacts === null) return { ok: false, reason: `child ${child} descriptor unparseable`, facts };
-        if (childFacts.ownerSid !== userSid) {
-          return { ok: false, reason: `child ${child} owner ${childFacts.ownerSid} is not the current user`, facts };
-        }
-        if (!(childFacts.grantedPrincipals.length === 1 && childFacts.grantedPrincipals[0] === userSid)) {
-          return { ok: false, reason: `child ${child} is not current-user-only: ${childFacts.grantedPrincipals.join(',')}`, facts };
-        }
-        if (childFacts.mandatoryLabel !== PROFILE_SHAPE_MANDATORY_LABEL) {
-          return { ok: false, reason: `child ${child} mandatory label ${childFacts.mandatoryLabel} is not the profile shape`, facts };
-        }
-        if (!daclIsWhollyInherited(childRead.sddl)) {
-          return { ok: false, reason: `child ${child} carries a non-inherited or protected ACE`, facts };
-        }
-      }
-      return { ok: true, facts };
+      // What this call creates is verified as created; what it finds is judged as found, never
+      // changed, and a refusal of a found folder names the remedy.
+      return establishRuntimeDirectory(path, childRecords, userSid);
     },
 
     /**
