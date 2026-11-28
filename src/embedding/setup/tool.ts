@@ -38,7 +38,23 @@ function projectRootsText(roots: NonNullable<SetupContext['projectRoots']>): str
     'To use SAMS in another folder, ask the user, then add that folder or one above it to projectRoots in the options of the SAMS entry '
       + 'under "plugins" in the OpenCode config (keeping it out of projectRootsExclude), and restart OpenCode.'].join('\n');
 }
-interface Roots { readonly modelsRoot: string; readonly runtimeRoot: string | null; readonly refusal?: PlanMachine['installRefusal'] }
+interface Roots {
+  readonly modelsRoot: string; readonly runtimeRoot: string | null; readonly refusal?: PlanMachine['installRefusal'];
+  readonly runtimeRefusal?: string;
+}
+/**
+ * SAMS-01 round 2: on Windows, why the broker would refuse the existing runtime folder, read without
+ * changing or creating anything (`null` when it is absent or qualifies). Shown by check and status,
+ * so a user whose meaning search is off can see the cause and the remedy. Lazy and string-literal:
+ * the adapter binds Windows DLLs when it loads.
+ */
+function runtimeFolderRefusal(runtimeRoot: string): string | null {
+  if (process.platform !== 'win32') return null;
+  try {
+    const inspected = (require('../broker/adapter-win32.js') as typeof import('../broker/adapter-win32.js')).inspectRuntimeFolders([runtimeRoot]);
+    return inspected.ok ? null : (inspected.reason ?? 'the broker would refuse this folder');
+  } catch (error) { return `its access could not be read: ${(error as Error).message}`; }
+}
 function roots(ctx: SetupContext): Roots {
   let modelsRoot: string, runtimeRoot: string | null = null, refusal: PlanMachine['installRefusal'];
   try { modelsRoot = ctx.modelsRoot ?? resolveModelsRoot(); }
@@ -68,7 +84,8 @@ function roots(ctx: SetupContext): Roots {
   const joinOnly = brokerJoinOnly(ctx.environment);
   if (joinOnly === 'invalid') refusal = { cause: 'join_only', action: 'SAMS_BROKER_JOIN_ONLY must be unset, empty or exactly 1. Correct this environment key and restart the service.' };
   else if (joinOnly) refusal = { cause: 'join_only', action: 'This home joins another home\'s embedding service (SAMS_BROKER_JOIN_ONLY=1) and never writes its model folder; install from the home that owns it.' };
-  return { modelsRoot, runtimeRoot, ...(refusal ? { refusal } : {}) };
+  const runtimeRefusal = runtimeRoot !== null && ambiguity === null ? runtimeFolderRefusal(runtimeRoot) : null;
+  return { modelsRoot, runtimeRoot, ...(refusal ? { refusal } : {}), ...(runtimeRefusal ? { runtimeRefusal } : {}) };
 }
 /** The roots check, install and status use, also for the CLI's own lines (audit R2-11). */
 export const setupRoots = (ctx: SetupContext): Roots => roots(ctx);
@@ -132,7 +149,7 @@ export async function gatherMachine(ctx: SetupContext, from?: string): Promise<P
   try { embeddingRootOverride('SAMS_MODELS_ROOT', ctx.environment); facts = r.runtimeRoot ? readDefaultSelectionFacts(ctx.platform, { environment: ctx.environment, runtimeRoot: r.runtimeRoot }) : undefined; }
   catch { facts = undefined; }
   return { platform: ctx.platform, arch: ctx.arch, modelsRoot: r.modelsRoot, runtimeRoot: r.runtimeRoot,
-    ...(r.refusal ? { installRefusal: r.refusal } : {}), nvidia, ...(linux ? { linux } : {}), facts, installed, staged,
+    ...(r.refusal ? { installRefusal: r.refusal } : {}), ...(r.runtimeRefusal ? { runtimeRefusal: r.runtimeRefusal } : {}), nvidia, ...(linux ? { linux } : {}), facts, installed, staged,
     ...(from ? { from } : {}), freeBytes: free, nowMs: ctx.nowMs?.() ?? Date.now() };
 }
 /** The plan for installs from this source: from-folder installs transfer nothing over the network but copy. */
@@ -163,6 +180,7 @@ export function renderPlan(plan: SetupPlan, detail?: SetupOptionId, job?: string
   lines.push(`SAMS model setup — ${m.platform} ${m.arch}`);
   lines.push(`Model folder (M): ${m.modelsRoot}`);
   lines.push(`Broker runtime (R): ${m.runtimeRoot ?? 'unresolved'}`);
+  if (m.runtimeRefusal) lines.push(`Meaning search cannot start here (keyword search still works): ${m.runtimeRefusal}`);
   const card = m.nvidia?.find(c => c.index === 0);
   lines.push(`NVIDIA: ${m.nvidia === null ? 'not read (nvidia-smi absent or failed; not a negative result)'
     : `${card?.name}, ${card?.totalMiB.toLocaleString('en-US')} MiB, driver ${card?.driver}, compute capability ${card?.computeCapability ?? 'unknown'}`

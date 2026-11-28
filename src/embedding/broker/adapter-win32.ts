@@ -1317,11 +1317,18 @@ export function createRuntimeDirectoryIfAbsent(path: string, userSid: string): R
   return { ok: false, reason: `mkdir failed: CreateDirectoryW error ${made.error}` };
 }
 
-/** The refusal for a folder SAMS found rather than created, naming the cause and the remedy. */
+/**
+ * The refusal for a folder SAMS found rather than created, naming the cause and the remedies.
+ * Round 2: an inherited default `...\ACF\sams\broker` from pre-release code is refused too, so the
+ * text names deletion for SAMS's own folder (its records are rebuilt) beside the other two routes.
+ */
 function existingFolderRefusal(path: string, cause: string): string {
   return `the existing folder ${path} does not have the access SAMS requires (${cause}). `
     + 'SAMS sets permissions only on a folder it creates, so it has left this one unchanged. '
-    + 'Name a folder that does not exist yet, and SAMS will create it.';
+    + 'If it is SAMS\'s own broker folder, holding only SAMS\'s files, it can be deleted once every OpenCode service that uses it '
+    + 'has stopped; SAMS then creates it again with access for your account only and rebuilds what it held. Otherwise set '
+    + 'SAMS_BROKER_RUNTIME_DIR to a folder that does not exist yet, or give this folder that access yourself as '
+    + 'docs/requirements-and-setup.md shows.';
 }
 
 /** `FILE_ALL_ACCESS`, the mask SDDL writes as `FA`. */

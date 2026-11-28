@@ -258,7 +258,7 @@ describe('SAMS-01 — ensureRuntimeDirectory sets the DACL only on a folder it c
     const refused = await w.channel.ensureRuntimeDirectory(data, ['token', 'endpoint']);
     expect(refused.ok).toBe(false);
     expect(refused.reason).toContain(`the existing folder ${data} does not have the access SAMS requires`);
-    expect(refused.reason).toContain('Name a folder that does not exist yet');
+    expect(refused.reason).toContain('set SAMS_BROKER_RUNTIME_DIR to a folder that does not exist yet');
     expect(paths.map(w.sddl)).toEqual(before);
     expect(snapshot(data)).toEqual(contents);
 
@@ -693,6 +693,32 @@ describe('SAMS-01 round 2 — model setup keeps the model folder out of R and ch
     expect(setupRoots(ctx(join(base, 'broker-models'), runtime)).refusal).toBeUndefined();
     if (WIN) expect(setupRoots(ctx(join(runtime.toUpperCase(), 'models'), runtime)).refusal?.cause, 'case-folded on Windows').toBe('root_invalid');
     expect(readdirSync(base)).toEqual([]);
+  });
+
+  test.skipIf(!WIN)('check and status name a refused R and its remedies, without changing it; an absent or private R shows nothing', async () => {
+    const w = await win();
+    const base = createIsolatedTestDir('sams01-setup-refused-');
+    // The pre-release layout: an inherited default broker folder with a GPU record in it.
+    const inherited = join(base, 'ACF', 'sams', 'broker');
+    mkdirSync(inherited, { recursive: true });
+    writeFileSync(join(inherited, 'gpu-detection-last-check.json'), '{}');
+    const before = [w.sddl(inherited), snapshot(inherited)];
+    const refused = setupRoots(ctx(join(base, 'models'), inherited)).runtimeRefusal;
+    expect(refused).toContain('does not have the access SAMS requires');
+    expect(refused).toContain('it can be deleted once every OpenCode service that uses it has stopped');
+    expect(refused).toContain('set SAMS_BROKER_RUNTIME_DIR to a folder that does not exist yet');
+    expect(refused).toContain('docs/requirements-and-setup.md');
+    expect([w.sddl(inherited), snapshot(inherited)]).toEqual(before);
+    // POSITIVE CONTROLS: absent (nothing is created), then private.
+    const fresh = join(base, 'fresh');
+    expect(setupRoots(ctx(join(base, 'models'), fresh)).runtimeRefusal).toBeUndefined();
+    expect(existsSync(fresh)).toBe(false);
+    expect((await w.channel.ensureRuntimeDirectory(fresh, [])).ok).toBe(true);
+    expect(setupRoots(ctx(join(base, 'models'), fresh)).runtimeRefusal).toBeUndefined();
+    // Both renderers print it (the tool's and the command line's check share renderPlan).
+    for (const file of ['../../src/embedding/setup/tool.ts', '../../src/cli/model-setup.ts']) {
+      expect(readFileSync(resolve(import.meta.dir, file), 'utf8'), file).toContain('Meaning search cannot start here (keyword search still works): ${');
+    }
   });
 
   test.skipIf(!WIN)('--runtime-root takes the Windows spelling rule', () => {

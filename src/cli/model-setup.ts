@@ -81,6 +81,7 @@ export async function main(argv: readonly string[], print: (text: string) => voi
     const r = setupRoots(ctx), root = r.modelsRoot;
     print(`Model folder (M): ${root}`);
     print(`Broker runtime (R): ${r.runtimeRoot ?? `invalid (${r.refusal?.action ?? 'unresolved'})`}`);
+    if (r.runtimeRefusal) print(`Meaning search cannot start here (keyword search still works): ${r.runtimeRefusal}`);
     if (root === '(invalid)') { print(r.refusal?.action ?? 'The model folder setting is invalid.'); return 1; }
     for (const candidate of setupOptions(ctx.platform, ctx.arch)) print(`- ${candidate.id}: ${(await inspectOption(root, candidate)).state}`);
     const view = await currentJobView(root);
