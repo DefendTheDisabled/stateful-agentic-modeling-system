@@ -7,7 +7,7 @@
  *   That test checks something only where the test's temporary folder is on such a volume.
  */
 import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -163,7 +163,48 @@ test('SAMS-03 round 2: which stored names could be another spelling of an exclud
   expect(candidate('Scratchpad/x.md', ['scratch'], false)).toBe(false);
   expect(candidate('kept/x.md', ['scratch'], false)).toBe(false);
   expect(candidate('kept/x.md', ['scratch'], true)).toBe(false);
+  // Round 3: names a filesystem folds together though JavaScript lower-cases them apart, and Unicode normalisation.
+  expect(candidate('Review Aσ/x.md', ['review aς'], true)).toBe(true);
+  expect(candidate('items/x.md', ['ıtems'], true)).toBe(true);
+  expect(candidate('scratch/x.md', ['ſcratch'], true)).toBe(true);
+  expect(candidate('cafe\u0301/x.md', ['caf\u00e9'], false)).toBe(true);
+  expect(candidate('kept/x.md', ['ſcratch'], true)).toBe(false);
+  expect(candidate('Review Ab/x.md', ['review aς'], true)).toBe(false);
 });
+
+test.skipIf(!windows)('SAMS-03 round 3: a stored name NTFS folds to an excluded folder, though JavaScript lower-cases it apart, is withheld (Windows)', async () => {
+  const f = fixture('audit-a03-r3-fold'), project = f.directory;
+  const first = 'Review Aσ', renamed = 'Review AΣ';
+  for (const folder of [first, 'kept']) mkdirSync(join(project, folder), { recursive: true });
+  writeFileSync(join(project, first, 'hidden.md'), '# Test\n\nemberquillon in the folder\n');
+  writeFileSync(join(project, 'kept', 'kept.md'), '# Test\n\nemberquillon kept\n');
+  const db = new Database(':memory:');
+  try {
+    db.exec('PRAGMA foreign_keys=ON');
+    expect(initializeProjectDatabase(db).migrationResult.success).toBe(true);
+    const include = { file_include_patterns: ['**/*.md'] };
+    // Indexed by the ordinary walk under the first spelling; then the folder is renamed in case only, and excluded.
+    await processFileSourcePlan(db, project, await planFileSourceReconciliation(db, project, new scope.FileScope(include)));
+    const stored = () => db.query<{ file_path: string }, []>('SELECT file_path FROM project_file_manifest ORDER BY file_path').all()
+      .map(row => row.file_path);
+    expect(stored()).toEqual([`${first}/hidden.md`, 'kept/kept.md']);
+    renameSync(join(project, first), join(project, renamed));
+    expect(readdirSync(project)).toContain(renamed);
+    const excluded = projectRootsPolicy({ projectRoots: [f.root], projectRootsExclude: [join(project, renamed)] }).excludedWithin(project);
+    expect(excluded).toEqual(['review aς']);
+    // The gap: in JavaScript's lower case the stored spelling is not under the excluded folder's.
+    expect(`${first}/hidden.md`.toLowerCase().startsWith(`${excluded[0]}/`)).toBe(false);
+    const read = (config: object) => served(searchFileProject(db, { query: 'emberquillon', max_results: 20 }, 'p', null,
+      config as any, { sourceRoot: project }));
+    expect(read(include)).toEqual([`${first}/hidden.md`, 'kept/kept.md']);
+    const config = { ...include, file_root_exclusions: excluded };
+    expect(read(config)).toEqual(['kept/kept.md']);
+    expect(scope.rootExclusionFilter(project, excluded)!(`${first}/hidden.md`)).toBe(true);
+    // This home's reconciliation removes the row.
+    await processFileSourcePlan(db, project, await planFileSourceReconciliation(db, project, new scope.FileScope(config)));
+    expect(stored()).toEqual(['kept/kept.md']);
+  } finally { db.close(true); }
+}, 60_000);
 
 // Off Windows only: there canonical() already folds case. It checks something only where the test's temporary folder is
 // on a case-insensitive volume (macOS's default; on WSL, run the supervisor with SAMS_TEST_SYSTEM_TEMP_ROOT under /mnt/c).

@@ -104,16 +104,33 @@ function excludedFolderIdentities(projectRoot: string, exclusions: readonly stri
   return found.size ? found : null;
 }
 
+const nonAscii = /[^\x00-\x7f]/;
 /**
- * SAMS-03 review round 2: whether a stored name could be another spelling of a folder at or above which an excluded folder
- * lies, so that a name comparison alone cannot clear it: an 8.3 short name (`PRIVAT~1`), and on Windows a name ending in a
- * dot or space, which Windows drops; off Windows, another case of an excluded folder's name. Names only.
+ * A key under which names that some filesystem treats as one compare equal: compatibility-normalised, then upper-cased.
+ * NTFS compares names through its own upper-case table, so `Aσ` and `AΣ`, or `items` and `ıtems`, are one folder there
+ * though JavaScript lower-cases them apart; macOS also ignores Unicode normalisation. The key merges more names than any
+ * filesystem does (ß and SS, ligatures, full-width forms); a merged name only costs a metadata lookup.
+ */
+const foldName = (value: string) => value.normalize('NFKC').toUpperCase();
+function aliasCandidates(exclusions: readonly string[], windows: boolean): (path: string) => boolean {
+  if (exclusions.length === 0) return () => false;
+  const lower = exclusions.map(folder => folder.toLowerCase()), folded = exclusions.map(foldName);
+  const unicode = exclusions.some(folder => nonAscii.test(folder));
+  return path => {
+    if (path.split('/').some(part => /~\d/.test(part) || windows && /[. ]$/.test(part))) return true;
+    if (unicode || nonAscii.test(path)) return underRootExclusion(foldName(path), folded, false);
+    // ASCII names: Windows already compares them in lower case, which is NTFS's rule for ASCII.
+    return !windows && underRootExclusion(path.toLowerCase(), lower, false);
+  };
+}
+/**
+ * SAMS-03 review rounds 2 and 3: whether a stored name could be another spelling of a folder at or above which an excluded
+ * folder lies, so that a name comparison alone cannot clear it: an 8.3 short name (`PRIVAT~1`); on Windows a name ending
+ * in a dot or space, which Windows drops; a name equal to an excluded one under foldName (Unicode case and normalisation,
+ * on any platform); off Windows, another ASCII case of it. Names only; the filesystem decides (rootExclusionFilter).
  */
 export function rootExclusionAliasCandidate(path: string, exclusions: readonly string[], windows = process.platform === 'win32'): boolean {
-  if (exclusions.length === 0) return false;
-  const parts = path.split('/');
-  if (parts.some(part => /~\d/.test(part) || windows && /[. ]$/.test(part))) return true;
-  return !windows && underRootExclusion(path.toLowerCase(), exclusions.map(folder => folder.toLowerCase()), false);
+  return aliasCandidates(exclusions, windows)(path);
 }
 
 /**
@@ -129,6 +146,7 @@ export function rootExclusionFilter(projectRoot: string | undefined, values: rea
   windows = process.platform === 'win32'): ((path: string) => boolean) | null {
   const exclusions = normaliseRootExclusions(values, windows);
   if (exclusions.length === 0) return null;
+  const candidate = aliasCandidates(exclusions, windows);
   const answers = new Map<string, boolean>();
   let identities: Set<string> | null | undefined, realRoot: string | null | undefined;
   const looksExcluded = (path: string): boolean => {
@@ -153,7 +171,7 @@ export function rootExclusionFilter(projectRoot: string | undefined, values: rea
     const path = normaliseFilePath(value);
     if (path === null) return true;
     if (underRootExclusion(path, exclusions, windows)) return true;
-    if (!rootExclusionAliasCandidate(path, exclusions, windows)) return false;
+    if (!candidate(path)) return false;
     let answer = answers.get(path);
     if (answer === undefined) answers.set(path, answer = looksExcluded(path));
     return answer;
