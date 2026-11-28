@@ -125,7 +125,9 @@ async function measureGpu(backend: GpuBackend, options: GpuDetectionOptions): Pr
       claim = await claimGpuProbe(root, backend, facts.bootId, facts.machineId, completed, options.force);
       if (!claim) { skipped = true; return null; }
     }
-    await mkdir(root, { recursive: true, mode: 0o700 });
+    // Windows: R was made or checked by prepareGpuRecordRoot above and is never recreated here
+    // (SAMS-01 round 2); if it has gone, mkdtemp fails and the check reports a failure.
+    if (process.platform !== 'win32') await mkdir(root, { recursive: true, mode: 0o700 });
     configRoot = await mkdtemp(join(root, 'llama-config-detect-'));
     await mkdir(join(configRoot, 'llama.cpp'));
     options.signal?.throwIfAborted();

@@ -16,11 +16,12 @@ import { NOMIC_GPU_SPACE_LABEL, QWEN3_8B_SPACE, labelFor } from '../../src/embed
 import { getStatus } from '../../src/read/status.js';
 import { migratedDb } from '../fixtures/cp108-families.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+import { makeRuntimeFolder } from '../fixtures/broker-runtime-folder.js';
 const MACHINE = '1'.repeat(32), BOOT = '11111111-1111-1111-1111-111111111111', NEXT = '22222222-2222-2222-2222-222222222222';
 const listed = (text = 'CUDA0: NVIDIA fixture (16311 MiB, 14000 MiB free)\n', extra = {}) => ({ exitCode: 0, text, overflow: false, timedOut: false, aborted: false, ...extra });
 const vulkan = 'ggml_vulkan: 0 = AMD fixture (AMD driver) | uma: 0 | fp16: 1\nAvailable devices:\nVulkan0: AMD fixture (16311 MiB, 14000 MiB free)\n';
 function rig() {
-  const root = createIsolatedTestDir('cp122-audit-'), modelsRoot = join(root, 'M'), runtimeRoot = join(root, 'R'); mkdirSync(modelsRoot); mkdirSync(runtimeRoot);
+  const root = createIsolatedTestDir('cp122-audit-'), modelsRoot = join(root, 'M'), runtimeRoot = join(root, 'R'); mkdirSync(modelsRoot); makeRuntimeFolder(runtimeRoot); // SAMS-01: R as SAMS makes it
   const artifacts = ['server', 'backend'].map(path => { writeFileSync(join(modelsRoot, path), path); return { path, bytes: path.length, sha256: createHash('sha256').update(path).digest('hex') }; });
   const facts: any = { platform: 'win32', machineId: MACHINE, bootId: BOOT, recordPath: join(runtimeRoot, GPU_DETECTION_RECORD_FILE),
     record: { state: 'no_measurement' }, vulkanRecord: { state: 'no_measurement' }, lastCheck: null };

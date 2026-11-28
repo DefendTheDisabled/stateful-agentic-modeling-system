@@ -57,6 +57,8 @@ const spawnConfig = cp122TestSpawnConfig(autoStart, proof.proof); assert.equal(s
 let captured: readonly string[] | null = null;
 const fakeCustody: any = { platform: 'win32', deriveTreeAddress: async () => ({ ok: true, value: null }),
   spawnCustodiedSupervisor: async (spec: any) => { captured = spec.arguments; return { ok: true, value: { dispose: async () => {} } }; } };
+// SAMS-01: an election spawns only into a runtime folder it has qualified, so the folder exists; the launch makes R\run without recursion.
+mkdirSync(join(root, 'fake-elector'));
 await createSupervisorSpawn(spawnConfig, fakeCustody)({ endpoint: 'public-fake-endpoint', runtimeDirectory: join(root, 'fake-elector'), executionProvider: 'llamacpp-cuda' });
 assert(captured); const args = captured as readonly string[];
 const supervisor = parseSupervisorArguments(args.slice(args.indexOf('--runtime-dir'))); assert(supervisor.ok);

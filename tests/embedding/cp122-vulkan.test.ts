@@ -19,6 +19,7 @@ import { spaceBrokerPrecondition } from '../../src/embedding/broker/space-broker
 import { GpuStderrClassifier } from '../../src/embedding/broker/gpu-incidents.js';
 import { defaultSelectionStatusText, insufficientGpuMemoryText } from '../../src/embedding/visibility.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+import { makeRuntimeFolder } from '../fixtures/broker-runtime-folder.js';
 import { migratedDb, arrange, addEntry } from '../fixtures/cp108-families.js';
 
 const capture = readFileSync(new URL('../fixtures/cp122-vulkan-devices.txt', import.meta.url), 'utf8');
@@ -122,7 +123,7 @@ test('enabled 4B calibration and OWL do not upgrade its provisional derived memo
 });
 test('T8 actual CUDA and Vulkan writers interleave in either order; either failure preserves both prior successes', async () => {
   for (const order of [['CUDA', 'Vulkan'], ['Vulkan', 'CUDA']] as const) {
-    const root = createIsolatedTestDir('cp122-two-writers-'), models = join(root, 'M'), runtime = join(root, 'R'); mkdirSync(models); mkdirSync(runtime);
+    const root = createIsolatedTestDir('cp122-two-writers-'), models = join(root, 'M'), runtime = join(root, 'R'); mkdirSync(models); makeRuntimeFolder(runtime); // SAMS-01: R as SAMS makes it
     const artifacts = ['llama-bench.exe', 'ggml-vulkan.dll'].map(path => {
       writeFileSync(join(models, path), path); return { path, bytes: Buffer.byteLength(path), sha256: createHash('sha256').update(path).digest('hex') };
     });

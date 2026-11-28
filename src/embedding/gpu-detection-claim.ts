@@ -29,7 +29,9 @@ export interface GpuProbeClaim { failed(): Promise<void> }
 export async function claimGpuProbe(root: string, backend: GpuBackend, bootId: string, machineId: string,
   completed: (claimedAtMs: number) => boolean, force = false, nowMs?: number): Promise<GpuProbeClaim | null> {
   prepareGpuRecordRoot(root);
-  await mkdir(root, { recursive: true, mode: 0o700 });
+  // On Windows prepareGpuRecordRoot has made or checked R; a recursive mkdir here would recreate a
+  // folder that has gone since as an ordinary one (SAMS-01 round 2). The claim then fails instead.
+  if (process.platform !== 'win32') await mkdir(root, { recursive: true, mode: 0o700 });
   for (let generation = 0; ; generation++) {
     const path = gpuProbeClaimPath(root, backend, bootId, machineId, generation);
     const info = await stat(path).catch(error => { if (error.code === 'ENOENT') return null; throw error; });

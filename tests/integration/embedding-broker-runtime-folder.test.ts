@@ -210,14 +210,22 @@ describe('SAMS-01 — ensureRuntimeDirectory sets the DACL only on a folder it c
       'no-propagate': `D:P(A;OICINP;FA;;;${w.sid})`,          // a grandchild inherits nothing from it
       'extra deny': `D:P(D;OICI;FA;;;AN)(A;OICI;FA;;;${w.sid})`, // a second entry
     };
-    for (const [name, sddl] of Object.entries(shapes)) {
-      const dir = join(base, name.replace(' ', '-'));
-      createWithDescriptor(dir, sddl);
-      const before = w.sddl(dir);
-      const refused = await w.channel.ensureRuntimeDirectory(dir, []);
-      expect(refused.ok, name).toBe(false);
-      expect(refused.reason, name).toContain('its access list is not the one SAMS sets');
-      expect(w.sddl(dir), name).toBe(before);
+    const made: string[] = [];
+    try {
+      for (const [name, sddl] of Object.entries(shapes)) {
+        const dir = join(base, name.replace(' ', '-'));
+        createWithDescriptor(dir, sddl);
+        made.push(dir);
+        const before = w.sddl(dir);
+        const refused = await w.channel.ensureRuntimeDirectory(dir, []);
+        expect(refused.ok, name).toBe(false);
+        expect(refused.reason, name).toContain('its access list is not the one SAMS sets');
+        expect(w.sddl(dir), name).toBe(before);
+      }
+    } finally {
+      // Fixture-owned folders only, after the checks above: make them deletable again so the test
+      // run's own cleanup can remove them (an inherit-only grant blocks listing the folder).
+      for (const dir of made) w.ffi.applyProtectedDaclToPath(dir, SAMS_DACL(w.sid));
     }
 
     // The pure predicate, on both accepted forms and on confusable near misses.
@@ -258,7 +266,7 @@ describe('SAMS-01 — ensureRuntimeDirectory sets the DACL only on a folder it c
     const refused = await w.channel.ensureRuntimeDirectory(data, ['token', 'endpoint']);
     expect(refused.ok).toBe(false);
     expect(refused.reason).toContain(`the existing folder ${data} does not have the access SAMS requires`);
-    expect(refused.reason).toContain('set SAMS_BROKER_RUNTIME_DIR to a folder that does not exist yet');
+    expect(refused.reason).toContain('Choose a new, unused NTFS folder and set SAMS_BROKER_RUNTIME_DIR to it');
     expect(paths.map(w.sddl)).toEqual(before);
     expect(snapshot(data)).toEqual(contents);
 
@@ -674,6 +682,13 @@ describe('SAMS-01 round 2 — on Windows, record writers never create the runtim
     expect(ensureSafeWorkingDirectory(gone).ok).toBe(true);
     await publishGpuRecord(join(gone, 'gpu-detection-last-check.json'), '{}');
     expect(readdirSync(gone).sort()).toEqual(['gpu-detection-last-check.json', 'run', 'token']);
+    // GPU detection's own recursive mkdir of R (after its private creation) is not made on
+    // Windows either; a folder gone in between fails the check instead (review round 2, MUST 3).
+    for (const file of ['../../src/embedding/gpu-detection-claim.ts', '../../src/embedding/gpu-detection.ts']) {
+      const source = readFileSync(resolve(import.meta.dir, file), 'utf8');
+      expect(source.match(/mkdir\(root, \{ recursive: true/g), file).toHaveLength(1);
+      expect(source, file).toContain("if (process.platform !== 'win32') await mkdir(root, { recursive: true, mode: 0o700 });");
+    }
   });
 });
 
@@ -684,13 +699,16 @@ describe('SAMS-01 round 2 — model setup keeps the model folder out of R and ch
   test('a model folder that is R or inside it is refused before anything is written; siblings are not', () => {
     const base = createIsolatedTestDir('sams01-setup-');
     const runtime = join(base, 'broker');
-    for (const models of [runtime, join(runtime, 'models'), join(runtime, 'spaces', 'x')]) {
+    for (const models of [runtime, join(runtime, 'models'), join(runtime, 'spaces', 'x'), join(runtime, '..models')]) {
       const roots = setupRoots(ctx(models, runtime));
       expect(roots.refusal?.cause, models).toBe('root_invalid');
-      expect(roots.refusal?.action, models).toContain('is the broker runtime folder');
+      expect(roots.refusal?.action, models).toContain('overlap: one is the other or lies inside it');
     }
+    // Either way round: R inside M (setup's own .sams-setup included) is refused too.
+    expect(setupRoots(ctx(join(base, 'models'), join(base, 'models', '.sams-setup'))).refusal?.cause).toBe('root_invalid');
     expect(setupRoots(ctx(join(base, 'models'), runtime)).refusal).toBeUndefined();
     expect(setupRoots(ctx(join(base, 'broker-models'), runtime)).refusal).toBeUndefined();
+    expect(setupRoots(ctx(join(base, '..models'), runtime)).refusal).toBeUndefined();
     if (WIN) expect(setupRoots(ctx(join(runtime.toUpperCase(), 'models'), runtime)).refusal?.cause, 'case-folded on Windows').toBe('root_invalid');
     expect(readdirSync(base)).toEqual([]);
   });
@@ -705,9 +723,9 @@ describe('SAMS-01 round 2 — model setup keeps the model folder out of R and ch
     const before = [w.sddl(inherited), snapshot(inherited)];
     const refused = setupRoots(ctx(join(base, 'models'), inherited)).runtimeRefusal;
     expect(refused).toContain('does not have the access SAMS requires');
-    expect(refused).toContain('it can be deleted once every OpenCode service that uses it has stopped');
-    expect(refused).toContain('set SAMS_BROKER_RUNTIME_DIR to a folder that does not exist yet');
-    expect(refused).toContain('docs/requirements-and-setup.md');
+    expect(refused).toContain('Choose a new, unused NTFS folder and set SAMS_BROKER_RUNTIME_DIR to it before restarting OpenCode');
+    expect(refused).toContain('Do not change the refused folder\'s permissions');
+    expect(refused).toContain('every service and broker process using it has stopped');
     expect([w.sddl(inherited), snapshot(inherited)]).toEqual(before);
     // POSITIVE CONTROLS: absent (nothing is created), then private.
     const fresh = join(base, 'fresh');
@@ -719,6 +737,47 @@ describe('SAMS-01 round 2 — model setup keeps the model folder out of R and ch
     for (const file of ['../../src/embedding/setup/tool.ts', '../../src/cli/model-setup.ts']) {
       expect(readFileSync(resolve(import.meta.dir, file), 'utf8'), file).toContain('Meaning search cannot start here (keyword search still works): ${');
     }
+  });
+
+  test.skipIf(!WIN)('through the real install admission: no overlap by any spelling creates or writes R; a sibling is admitted without R', async () => {
+    // The review's harness (ses_de070295dffetBeh9R1xSgCave): the real admission and claim, with a
+    // download stub that stops before contacting any source, and no hardware probe.
+    const { installJob } = await import('../../src/embedding/setup/tool.js');
+    const { symlinkSync } = await import('node:fs');
+    const base = createIsolatedTestDir('sams01-install-overlap-');
+    const install = (modelsRoot: string, runtimeRoot: string) => installJob({
+      platform: 'win32', arch: 'x64', modelsRoot, runtimeRoot, environment: { PATH: '' },
+      probe: async () => ({ exitCode: 1, text: '' }) as never, which: () => null,
+      layers: () => ({ brokerEnabled: true, global: { embedding_broker_enabled: true, embedding_broker_execution_provider: 'cpu' },
+        globalPath: join(base, 'no-config.json') }) as never,
+      install: { download: async () => { throw new Error('fixture stops here without contacting any source'); } } as never,
+    }, 'nomic-cpu', undefined, null);
+    const cases: Record<string, () => { models: string; runtime: string }> = {
+      'M inside R': () => ({ runtime: join(base, 'a', 'R'), models: join(base, 'a', 'R', 'models') }),
+      'M at R\\..models': () => ({ runtime: join(base, 'b', 'R'), models: join(base, 'b', 'R', '..models') }),
+      'M inside R through a junction': () => {
+        const real = join(base, 'c', 'real'), alias = join(base, 'c', 'alias');
+        mkdirSync(real, { recursive: true });
+        symlinkSync(real, alias, 'junction');
+        return { runtime: join(real, 'R'), models: join(alias, 'R', 'models') };
+      },
+      'R inside M (as its .sams-setup)': () => ({ models: join(base, 'd', 'models'), runtime: join(base, 'd', 'models', '.sams-setup') }),
+    };
+    for (const [name, make] of Object.entries(cases)) {
+      const { models, runtime } = make();
+      const run = await install(models, runtime);
+      expect(run.job, name).toBeUndefined();
+      expect(run.text, name).toContain('Install refused (root_invalid)');
+      expect(existsSync(runtime), `${name}: R not created`).toBe(false);
+      expect(existsSync(models), `${name}: M not created`).toBe(false);
+    }
+    // POSITIVE CONTROL: siblings are admitted (the stub then stops the job), and setup never makes R.
+    const models = join(base, 'e', 'models'), runtime = join(base, 'e', 'R');
+    const run = await install(models, runtime);
+    expect(run.job, run.text).toBeDefined();
+    await run.job!.done;
+    expect(existsSync(models)).toBe(true);
+    expect(existsSync(runtime)).toBe(false);
   });
 
   test.skipIf(!WIN)('--runtime-root takes the Windows spelling rule', () => {

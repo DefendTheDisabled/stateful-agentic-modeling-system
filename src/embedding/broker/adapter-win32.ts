@@ -1319,16 +1319,19 @@ export function createRuntimeDirectoryIfAbsent(path: string, userSid: string): R
 
 /**
  * The refusal for a folder SAMS found rather than created, naming the cause and the remedies.
- * Round 2: an inherited default `...\ACF\sams\broker` from pre-release code is refused too, so the
- * text names deletion for SAMS's own folder (its records are rebuilt) beside the other two routes.
+ * Round 2 (review wording): an inherited default `...\ACF\sams\broker` from pre-release code is
+ * refused too, so the text says how to reuse a path safely. It offers no permission change: an
+ * ACL edit can leave explicit grants elsewhere in the tree (measured in review), and a broker
+ * supervisor can outlive OpenCode, so the folder is moved aside only once every process using it
+ * has stopped.
  */
 function existingFolderRefusal(path: string, cause: string): string {
   return `the existing folder ${path} does not have the access SAMS requires (${cause}). `
     + 'SAMS sets permissions only on a folder it creates, so it has left this one unchanged. '
-    + 'If it is SAMS\'s own broker folder, holding only SAMS\'s files, it can be deleted once every OpenCode service that uses it '
-    + 'has stopped; SAMS then creates it again with access for your account only and rebuilds what it held. Otherwise set '
-    + 'SAMS_BROKER_RUNTIME_DIR to a folder that does not exist yet, or give this folder that access yourself as '
-    + 'docs/requirements-and-setup.md shows.';
+    + 'Choose a new, unused NTFS folder and set SAMS_BROKER_RUNTIME_DIR to it before restarting OpenCode. '
+    + 'Do not change the refused folder\'s permissions. To reuse the old path, move the old folder aside only if it is a real, '
+    + 'dedicated folder containing only SAMS broker runtime files (not model or project files) and every service and broker '
+    + 'process using it has stopped. SAMS recreates runtime files as needed; it does not restore their history.';
 }
 
 /** `FILE_ALL_ACCESS`, the mask SDDL writes as `FA`. */

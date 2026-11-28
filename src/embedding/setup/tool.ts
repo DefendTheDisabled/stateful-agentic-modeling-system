@@ -1,7 +1,8 @@
 /** CP-stm-097 B: check / install / cancel over one module, for the v2 tool and the foreground CLI.
  * Loaded on first use only (T-BOOT). Text output stays far below the host's output limits (T-TOOL-1). */
 import { readdir, stat } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { readDefaultSelectionFacts } from '../default-selection.js';
 import { brokerJoinOnly, EmbeddingRootInvalidError, embeddingRootOverride, resolveRuntimeDirectoryWithBranch,
   windowsPathAmbiguity } from '../broker/runtime-root.js';
@@ -43,6 +44,30 @@ interface Roots {
   readonly runtimeRefusal?: string;
 }
 /**
+ * SAMS-01 round 2: the folder a path names after its existing part is resolved through links and
+ * junctions, with any missing tail appended; case-folded on Windows. Read-only. Used so that model
+ * setup, which creates folders under M, can never create or write in R, by any spelling.
+ */
+function physicalPath(path: string, platform: string): string {
+  let head = resolve(path);
+  const tail: string[] = [];
+  for (;;) {
+    try { head = realpathSync.native(head); break; } catch {
+      const parent = dirname(head);
+      if (parent === head) break;
+      tail.unshift(basename(head));
+      head = parent;
+    }
+  }
+  const full = tail.length ? join(head, ...tail) : head;
+  return platform === 'win32' ? full.toLowerCase() : full;
+}
+/** True when `inner` is `outer` or lies inside it, comparing whole path components. */
+function within(outer: string, inner: string): boolean {
+  const rel = relative(outer, inner);
+  return rel === '' || (!isAbsolute(rel) && rel.split(/[\\/]/)[0] !== '..');
+}
+/**
  * SAMS-01 round 2: on Windows, why the broker would refuse the existing runtime folder, read without
  * changing or creating anything (`null` when it is absent or qualifies). Shown by check and status,
  * so a user whose meaning search is off can see the cause and the remedy. Lazy and string-literal:
@@ -74,10 +99,9 @@ function roots(ctx: SetupContext): Roots {
   if (ambiguity !== null) {
     refusal = { cause: 'root_invalid', action: `The broker runtime folder ${runtimeRoot} cannot be used: on Windows, ${ambiguity}. Choose another path.` };
   } else if (runtimeRoot !== null) {
-    const fold = (path: string) => ctx.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
-    const inside = relative(fold(runtimeRoot), fold(modelsRoot));
-    if (inside === '' || (!inside.startsWith('..') && !isAbsolute(inside))) {
-      refusal = { cause: 'root_invalid', action: `The model folder ${modelsRoot} is the broker runtime folder ${runtimeRoot} or inside it. `
+    const m = physicalPath(modelsRoot, ctx.platform), r = physicalPath(runtimeRoot, ctx.platform);
+    if (within(r, m) || within(m, r)) {
+      refusal = { cause: 'root_invalid', action: `The model folder ${modelsRoot} and the broker runtime folder ${runtimeRoot} overlap: one is the other or lies inside it. `
         + 'Give them separate locations (SAMS_MODELS_ROOT and SAMS_BROKER_RUNTIME_DIR, or --models-root and --runtime-root).' };
     }
   }
