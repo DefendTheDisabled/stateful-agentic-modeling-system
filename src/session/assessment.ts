@@ -11,6 +11,7 @@ import type { Database } from 'bun:sqlite';
 import { ATTRIBUTED_BASES } from '../core/served-model-schema.js';
 import { attributionValid, changedInputs, deriveServedModel, inputsCurrent, parseEvidence, rowAsOf, sqliteUtc, SERVED_MODEL_RULE_VERSION,
   type HostRepliesResult, type HostSessionReader, type ModelEvidence, type ServedModelDerivation } from './served-model.js';
+import type { ModelKeyAliases } from '../core/provider-routes.js';
 
 export const ASSESSMENT_AGENT_ROLES = ['principal', 'partner', 'associate', 'assistant', 'state-manager', 'acf-explorer'] as const;
 export const ASSESSMENT_QUALITY_RATINGS = ['exceptional', 'excellent', 'high', 'good-high', 'good', 'medium-high', 'medium', 'low'] as const;
@@ -32,6 +33,9 @@ export interface AssessmentArgs extends Partial<Record<Correctable, string | nul
 }
 
 export interface AssessmentCaller { session_id: string; agent: string; now?: () => number }
+
+/** Settings the derivation reads: the home's `model_key_aliases` (plugin/config.ts); absent, no key is aliased. */
+export interface AssessmentOptions { modelKeyAliases?: ModelKeyAliases }
 
 export interface SessionAgentRow {
   id: number; session_id: string; agent_id: string; agent_role: string | null; task_type: string | null;
@@ -190,20 +194,21 @@ function transaction<T>(db: Database, work: () => T): T {
 }
 
 export async function executeAssessment(db: Database, reader: HostSessionReader | null | undefined,
-  args: AssessmentArgs, caller: AssessmentCaller): Promise<AssessmentResult> {
+  args: AssessmentArgs, caller: AssessmentCaller, options: AssessmentOptions = {}): Promise<AssessmentResult> {
   validateAssessmentArgs(args);
   const t = Math.floor((caller.now ?? Date.now)());
-  if (args.action === 'record') return record(db, memoReader(reader), args.assessments!, caller, t);
-  if (args.action === 'correct') return correct(db, memoReader(reader), args, caller);
+  const aliases = options.modelKeyAliases;
+  if (args.action === 'record') return record(db, memoReader(reader), args.assessments!, caller, t, aliases);
+  if (args.action === 'correct') return correct(db, memoReader(reader), args, caller, aliases);
   return remove(db, args, caller);
 }
 
 async function record(db: Database, reader: HostSessionReader | null, items: AssessmentItem[], caller: AssessmentCaller,
-  t: number): Promise<AssessmentResult> {
+  t: number, aliases: ModelKeyAliases | undefined): Promise<AssessmentResult> {
   const createdAt = sqliteUtc(t);
   // Step 2: host reads, before the lock.
   const derivations = await Promise.all(items.map(item => deriveServedModel(reader,
-    { assessedSessionId: item.assessed_session_id ?? null, agentId: item.agent_id, asOfMs: t })));
+    { assessedSessionId: item.assessed_session_id ?? null, agentId: item.agent_id, asOfMs: t, modelKeyAliases: aliases })));
   const outcomes = transaction(db, () => {
     const results: AssessmentOutcome[] = [];
     const insert = db.query(`INSERT INTO session_agents (session_id, agent_id, agent_role, task_type, task_description,
@@ -239,7 +244,7 @@ async function record(db: Database, reader: HostSessionReader | null, items: Ass
 }
 
 async function correct(db: Database, reader: HostSessionReader | null, args: AssessmentArgs,
-  caller: AssessmentCaller): Promise<AssessmentResult> {
+  caller: AssessmentCaller, aliases: ModelKeyAliases | undefined): Promise<AssessmentResult> {
   const id = args.id!;
   // Step 2: the row is read first to learn its agent and session; the host read follows, both before the lock.
   const before = readRow(db, id) ?? refuse(`row ${id} not found`);
@@ -254,11 +259,13 @@ async function correct(db: Database, reader: HostSessionReader | null, args: Ass
     const unattributed = before.model_basis === null || before.model_basis === 'unknown';
     if (refresh || determinantChanged || stale || unattributed) {
       const asOf = rowAsOf(before) ?? refuse(`row ${id} has an unreadable created_at`);
-      derivation = await deriveServedModel(reader, { assessedSessionId: after.assessed_session_id, agentId: after.agent_id, asOfMs: asOf });
+      derivation = await deriveServedModel(reader, { assessedSessionId: after.assessed_session_id, agentId: after.agent_id, asOfMs: asOf,
+        modelKeyAliases: aliases });
     }
   } else if (before.assessed_session_id !== null) {
     // The binding was removed: say so, rather than leave a named derivation whose inputs no longer match.
-    derivation = await deriveServedModel(reader, { assessedSessionId: null, agentId: after.agent_id, asOfMs: rowAsOf(before) ?? 0 });
+    derivation = await deriveServedModel(reader, { assessedSessionId: null, agentId: after.agent_id, asOfMs: rowAsOf(before) ?? 0,
+      modelKeyAliases: aliases });
   }
   // A row without an assessed session is not re-derived: ported evidence stays as history, and when the correction
   // changes one of its inputs the row reads, and is reported, as unknown (effectiveModel), never as its old model.

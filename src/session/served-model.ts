@@ -9,7 +9,7 @@
  * usage is recorded at step end and missing usage defaults to zero, so zero usage does not show a reply did no work.
  */
 import { ATTRIBUTED_BASES, type ModelBasis } from '../core/served-model-schema.js';
-import { servedModelKey } from '../core/provider-routes.js';
+import { NO_MODEL_KEY_ALIASES, servedModelKey, type ModelKeyAliases } from '../core/provider-routes.js';
 
 /** Bumped when the derivation rule changes; recorded in every `model_evidence` written live. */
 export const SERVED_MODEL_RULE_VERSION = 1;
@@ -52,7 +52,7 @@ export interface ServedModelDerivation {
   models: Record<string, ModelTally>;
   variants: Record<string, string[]>;
   reason?: string;
-  /** Served keys renamed by the frozen provider-route table (v0.5.1): v2 key -> the keys the host recorded. */
+  /** Served keys mapped by `model_key_aliases` (v0.5.1): counted key -> the keys the host recorded. */
   served_as?: Record<string, string[]>;
   /** Agents with original replies in the session up to as-of, for the zero-match diagnosis. */
   agents_present?: string[];
@@ -67,12 +67,13 @@ export interface ModelEvidence extends Omit<ServedModelDerivation, 'agents_prese
   inputs: ModelEvidenceInputs;
 }
 
-/** The served key, after the frozen provider-route rename (an imported v1 `google/gateway-*` reply is the v2 key). */
-export const modelKey = (reply: Pick<HostReply, 'providerID' | 'modelID'>) => servedModelKey(reply.providerID, reply.modelID).key;
+/** The served key, after the configured `model_key_aliases` (a reply recorded under an aliased key counts under its target). */
+export const modelKey = (reply: Pick<HostReply, 'providerID' | 'modelID'>, aliases: ModelKeyAliases) =>
+  servedModelKey(reply.providerID, reply.modelID, aliases).key;
 
 /** Read `assessedSessionId`'s replies of exactly `agentId` up to `asOfMs` and derive the served model. */
 export async function deriveServedModel(reader: HostSessionReader | null | undefined,
-  input: { assessedSessionId: string | null; agentId: string; asOfMs: number }): Promise<ServedModelDerivation> {
+  input: { assessedSessionId: string | null; agentId: string; asOfMs: number; modelKeyAliases?: ModelKeyAliases }): Promise<ServedModelDerivation> {
   const { assessedSessionId, agentId, asOfMs } = input;
   const empty = { models: {}, variants: {}, as_of: asOfMs };
   if (!assessedSessionId) return { ...empty, model: null, basis: 'unknown', scope: { kind: 'none' }, reason: 'no assessed session named' };
@@ -82,18 +83,19 @@ export async function deriveServedModel(reader: HostSessionReader | null | undef
   try { result = await reader.assistantReplies(assessedSessionId, asOfMs); }
   catch (error) { result = { status: 'unavailable', reason: error instanceof Error ? error.message : String(error) }; }
   if (result.status !== 'ok') return { ...empty, model: null, basis: 'unknown', scope, reason: `host session record unreadable: ${result.reason}` };
-  return derive(result.replies, scope, agentId, asOfMs);
+  return derive(result.replies, scope, agentId, asOfMs, input.modelKeyAliases);
 }
 
 /** The pure step, shared by the live reader and any fixture or projection that yields the same reply facts. */
-export function derive(replies: readonly HostReply[], scope: ServedModelDerivation['scope'], agentId: string, asOfMs: number): ServedModelDerivation {
+export function derive(replies: readonly HostReply[], scope: ServedModelDerivation['scope'], agentId: string, asOfMs: number,
+  aliases: ModelKeyAliases = NO_MODEL_KEY_ALIASES): ServedModelDerivation {
   const original = replies.filter(reply => !reply.copied && reply.createdMs <= asOfMs);
   const own = original.filter(reply => reply.agent === agentId);
   const models: Record<string, ModelTally> = {};
   const variants: Record<string, Set<string>> = {};
   const renamed: Record<string, Set<string>> = {};
   for (const reply of own) {
-    const { key, servedAs } = servedModelKey(reply.providerID, reply.modelID);
+    const { key, servedAs } = servedModelKey(reply.providerID, reply.modelID, aliases);
     const tally = models[key] ??= { messages: 0, output_tokens: 0 };
     tally.messages++;
     tally.output_tokens += reply.outputTokens ?? 0;

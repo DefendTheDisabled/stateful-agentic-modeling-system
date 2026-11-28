@@ -109,8 +109,9 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     host.sessionDirectoryAdmits = sessionDirectoryAdmission(roots, homes, [paths.project]);
     const sources: ConfigSource[] = [];
     const ignoredKeys: string[] = [];
+    const invalidEntries: string[] = [];
     host.resolvedConfig = resolveConfig(paths.project, paths.environment, { persist: false, sources,
-      homeOnlyPaths: roots.contained, ignoredKeys });
+      homeOnlyPaths: roots.contained, ignoredKeys, invalidEntries });
     if (roots.contained) host.resolvedConfig.federation_root = federationRoot;
     // Design audit SAMS-03: an excluded folder inside an admitted project is a hard exclusion for its file index too.
     host.rootExclusions = root => roots.excludedWithin(root);
@@ -268,15 +269,18 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     if (!availability.modelWork && embeddingProvider?.setup_action) {
       outage.local(FROZEN_TOAST_PAYLOADS['entered:operator_change'], undefined, embeddingProvider.setup_action);
     }
+    // invalid_entries is declared here rather than in types.ts, which the search reader's identity covers.
+    const configuration: StatusHostView['configuration'] & { invalid_entries?: string[] } = { mode: 'read-only', sources,
+      ...(ignoredKeys.length ? { ignored_keys: ignoredKeys.sort(),
+        ignored: `Ignored in this OpenCode home: ${ignoredKeys.join(', ')} (set only by the home's SAMS configuration).` } : {}),
+      ...(invalidEntries.length ? { invalid_entries: invalidEntries } : {}),
+      observation: 'SAMS reads sams.json at project activation without writing it. Settings come from permitted layers and defaults. `invalid_entries` lists rejected `model_key_aliases` values or pairs and why; it is not a general configuration validation report.' };
     const statusHostView: StatusHostView = {
       searchReader: host.searchReader?.status,
       sessionPipeline: { host: 'v2', indexing: 'active', observation: 'Native v2 text-only background indexing; search admits reconciled homes only.' },
       sessionIndexing: { active: true, existing_indexes: 'writable', observation: 'Imported coordinates reconcile once per project; no remote writes from search.' },
       sessionReconciliation: db=>indexStatus(db)??{state:'not yet reconciled on v2'},
-      configuration: { mode: 'read-only', sources,
-        ...(ignoredKeys.length ? { ignored_keys: ignoredKeys.sort(),
-          ignored: `Ignored in this OpenCode home: ${ignoredKeys.join(', ')} (set only by the home's SAMS configuration).` } : {}),
-        observation: 'SAMS reads sams.json on OpenCode v2 without writing it. Missing keys take defaults or higher-priority layers; invalid present values are not diagnosed here.' },
+      configuration,
     };
     // Release item D (round 5): initializePlugin classifies the file on the connection it writes through, before any
     // write-affecting pragma (core/migration-gate.ts), on every start. A database put at the path after the plan read
