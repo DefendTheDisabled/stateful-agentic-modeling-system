@@ -34,7 +34,7 @@ function applyHomeOverrides(agent: AgentInfo, value: StateManagerOverrides | und
   agent.permissions.push(...value.permissions ?? []);
 }
 
-/** R6 step 1: the consumed v1 ConfigMigrateV1.migrateAgent fields (Core 8408fe5178).
+/** R6 step 1: the consumed v1 ConfigMigrateV1.migrateAgent fields (Core 588c9f7eee).
  * Keep config's `model` distinct from Agent.Info's `id`; no host runtime import. */
 export function migrateAgentTemplate(source: string) {
   const { data, content } = matter(source);

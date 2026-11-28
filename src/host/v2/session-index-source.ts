@@ -1,4 +1,4 @@
-/** P7 bulk text reader, targeting Core 84fdf60235. Native qualification is separate.
+/** P7 bulk text reader, targeting Core f8b6a85654. Native qualification is separate.
  * No host iterator/snapshot crosses a yield.
  * Mirrors §5.5/publicProjection and SessionLegacy's compaction upgrade, not P3's stimulus.
  * SQL returns text only: native session_part wins over imported inline assistant content.

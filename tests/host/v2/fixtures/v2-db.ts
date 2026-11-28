@@ -5,7 +5,7 @@ export const listScope = (projectPath = 'C:/repository/sub-a', ownIds: string[] 
   ownership: new SessionOwnership({ projectPath, sourceKey: null, tenureExpected: () => false }) });
 
 /** Vendored relevant CREATE TABLE statements, schema.gen.ts:102–118,160–170,184–224,
- * OpenCode 8408fe5178787b83a9abb0d1d26c4c2acea2f482; session_part added from dcafd401ec
+ * OpenCode 588c9f7eee75019faa26d9aa8e4add6b6a212225; session_part added from a0ff01241f
  * packages/core/src/session/sql.ts:110-131 (CP-stm-107 console). Not a renamed v1 fixture. */
 export const V2_DDL = `
 CREATE TABLE project (

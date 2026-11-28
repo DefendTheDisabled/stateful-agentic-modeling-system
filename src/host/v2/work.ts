@@ -145,7 +145,7 @@ export async function registerWork(context: Context, activation: Activation, sta
     if (read.status !== 'available') return null;
     if (read.storedSnapshot.noticeKeys.has(key)) { pendingForkFacts.delete(id); return null; }
     const start = read.storedSnapshot.notices.findLast(notice => notice.kind === 'context');
-    // Core ede71dcb74: projector.ts:187,213 makes copy IDs `fromEvent_seq`; fresh admission notices
+    // Core c851dd742d: projector.ts:187,213 makes copy IDs `fromEvent_seq`; fresh admission notices
     // use message-updater.ts:168-174, and our synthetic writes omit id (session/session.ts:313).
     // Import preserves these IDs but drops Session.Info.fork (transfer.ts:93-109), so the
     // stored row's origin, not the session flag, governs. Normal own starts pay no SQL read.

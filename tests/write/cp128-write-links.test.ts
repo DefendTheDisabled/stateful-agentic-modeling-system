@@ -93,7 +93,7 @@ describe('A2: unknown nested keys are refused on both hosts, never stripped', ()
 describe('ruling 3: a wrong or missing `rel` is refused by the v2 host with core\'s sentence', () => {
   /**
    * The lines the running Core shows the agent: it calls the schema's `~standard.validate` and writes each issue as
-   * `- <path>: <message>` (opencode_main-v2-a packages/core/src/tool/runtime.ts:63–99 at c347fd6d, decodeInput and
+   * `- <path>: <message>` (opencode_main-v2-a packages/core/src/tool/runtime.ts:63–99 at b8040f3c, decodeInput and
    * formatInputIssues), then the arguments and "Update the arguments and call the tool again."
    */
   async function hostLines(input: { '~standard': { validate: (v: unknown) => unknown } }, value: unknown): Promise<string[]> {

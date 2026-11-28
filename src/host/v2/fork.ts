@@ -14,7 +14,7 @@ import type { Activation } from './activation.js';
 import type { HistoryDeps } from './history.js';
 
 /**
- * Core schema/identifier.ts:34-37 and session/projector.ts:187,213-216 (ede71dcb74): a fork copy's ID is
+ * Core schema/identifier.ts:34-37 and session/projector.ts:187,213-216 (c851dd742d): a fork copy's ID is
  * `${fromEvent(forkEvent)}_${seq}`. This proves copy origin, NOT a current parent's row identity:
  * remove/import and the legacy migration can reuse seq under the same session ID (ISC 11710).
  */

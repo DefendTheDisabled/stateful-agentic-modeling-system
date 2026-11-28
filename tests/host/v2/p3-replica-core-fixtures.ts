@@ -11,7 +11,7 @@ export const CORE = opencodeCore();
 /** True when a real-Core test file must skip; prints the reason once for that file. */
 export const skipWithoutCore = (testFile: string) => skipWithout(CORE, testFile, 'real-Core tests');
 
-export const CORE_PIN = process.env.CP107_P3A_CORE_PIN ?? '011c55d8aef8f91995890100bc42dc80c2c445f2';
+export const CORE_PIN = process.env.CP107_P3A_CORE_PIN ?? '61f07ceb7258d7ea34229e5f4be348971b8501c5';
 export const served = { providerID: 'fixture', id: 'served' };
 export const other = { providerID: 'fixture', id: 'other' };
 export const tokens = { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } };
