@@ -17,7 +17,8 @@
  *
  * Author: Partner-Opus 2026-11-27T18:05-06:00, SAMS-04 docs member (a04docs).
  * Edited by: Partner-Opus 2026-11-27T18:40-06:00 - review round 1: a pre-existing shared .state stays shared; Linux
- * runs under a fixed umask 022; the backup checked is the file performBackup returned.
+ * runs under a fixed umask 022; the backup checked is the file performBackup returned. Round 2: a folder counts as
+ * open to others only with both read and search permission.
  */
 import { afterEach, expect, test } from 'bun:test';
 import { chmodSync, existsSync, lstatSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
@@ -132,9 +133,11 @@ test.skipIf(process.platform !== 'linux')('Linux: an existing .state keeps its m
     const steps = relative(stateDir, item).split(sep).filter(Boolean);
     let path = stateDir;
     for (const step of steps) { if ((mode(path) & 0o001) === 0) return false; path = join(path, step); }
-    return (mode(item) & (statSync(item).isDirectory() ? 0o005 : 0o004)) !== 0;
+    const required = statSync(item).isDirectory() ? 0o005 : 0o004;
+    return (mode(item) & required) === required;
   };
-  // The common setting, fixed here so the control means the same thing on every machine.
+  // The common setting, fixed here so the control means the same thing on every machine. The umask is process-wide;
+  // this file's tests run one at a time (no --concurrent), so nothing else in the process creates files meanwhile.
   const previous = process.umask(0o022);
   try {
     // Control: a .state SAMS creates takes the umask's mode, so other accounts can open what is inside.
