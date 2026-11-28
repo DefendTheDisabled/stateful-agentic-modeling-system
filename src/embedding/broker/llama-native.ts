@@ -49,11 +49,12 @@ import { llamaAddedMiB, requiredLlamaTotalMiB } from './llama-capacity.js';
 export { LLAMA_ADDED_MIB, NOMIC_RESIDENT_MIB, LLAMA_TOTAL_MARGIN_MIB, requiredLlamaTotalMiB } from './llama-capacity.js';
 
 /**
- * Design audit (triage §3): the loopback request to llama-server never uses a proxy, whatever the process environment
- * says. Probed with HTTP_PROXY set and NO_PROXY empty: Bun 1.4.4 connects directly for `proxy: false`, while an empty
- * string still goes through the proxy; Bun 1.4.2 ignores `proxy: false`. The first guarantee remains the engine
- * worker's allowlisted environment, which carries no proxy variable (launch.ts); this makes it local to the call where
- * Bun honours it. Bun's types allow only a string or an object, hence the cast.
+ * Design audit (triage §3): defence in depth for the loopback request to llama-server. What keeps it off a proxy is
+ * the engine worker's environment: production launches on Windows and Linux give it an allowlisted environment with
+ * no proxy variable, and Linux also passes `--no-env-file` (launch.ts); a test override can supply its own. This adds
+ * a per-request bypass where Bun honours it. Probed with HTTP_PROXY set and NO_PROXY empty: Bun 1.4.4 connects
+ * directly for `proxy: false`, while an empty string still goes through the proxy; Bun 1.4.2 ignores `proxy: false`.
+ * Bun's types allow only a string or an object, hence the cast.
  */
 const LOOPBACK_DIRECT = { proxy: false } as unknown as { proxy?: string };
 
