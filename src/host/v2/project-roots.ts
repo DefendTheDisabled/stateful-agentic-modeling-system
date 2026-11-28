@@ -1,4 +1,4 @@
-import { realpathSync, statSync } from 'node:fs';
+import { readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { SAMSError, ValidationError } from '../../errors.js';
@@ -44,6 +44,28 @@ const identity = (path: string): string | null => {
  * cannot see; on Windows canonical() already gives the on-disk name, so this is not used there. A missing tail of
  * `target` is skipped, as canonical() keeps it unresolved; a missing `folder` contains nothing.
  */
+/**
+ * SAMS-03 review round 4: `rel` (a '/'-separated path below canonical `root`) with each existing folder named as its own
+ * directory entry is. Off Windows realpath keeps a name as configured, so an exclusion configured as an 8.3 short name
+ * (WSL's /mnt/c) or in another case would otherwise be compared with stored names in that spelling, which rows stored
+ * under the entry's name never match. A part already listed under its configured name costs one directory read; another
+ * is found by identity; a missing or unreadable part, and everything below it, is kept as configured.
+ */
+function entrySpelling(root: string, rel: string): string {
+  const parts = rel.split('/'), named: string[] = [];
+  let at = root;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!, wanted = identity(join(at, part));
+    if (wanted === null) return [...named, ...parts.slice(i)].join('/');
+    let name = part;
+    try {
+      const entries = readdirSync(at);
+      if (!entries.includes(part)) name = entries.find(entry => identity(join(at, entry)) === wanted) ?? part;
+    } catch { /* keep the configured name */ }
+    named.push(name); at = join(at, name);
+  }
+  return named.join('/');
+}
 function physicallyBelow(folder: string, target: string): string | null {
   const wanted = identity(folder);
   if (wanted === null) return null;
@@ -95,7 +117,9 @@ export function projectRootsPolicy(options: Record<string, unknown> = {}) {
    * cannot be resolved, so a caller refuses that folder rather than reads it with no exclusions: a registered project
    * whose storage passes admission through a link is still not read when its folder is refused (review round 1).
    * Off Windows an exclusion spelled through another spelling of `path`'s folder is listed too, found by folder identity
-   * (review round 2); its part below that folder keeps the configured spelling, which files/scope.ts also checks by identity.
+   * (review round 2); off Windows each listed folder that exists is named as its directory entry is (review round 4), as
+   * canonical() names it on Windows. A part that does not exist yet keeps the configured spelling; files/scope.ts checks
+   * a stored name that could be another spelling of it by identity.
    */
   const excludedWithin = (path: string): string[] => {
     const why = refusal(path);
@@ -104,9 +128,10 @@ export function projectRootsPolicy(options: Record<string, unknown> = {}) {
     const root = canonical(path);
     return [...new Set(exclusions.flatMap(excluded => {
       if (excluded === root) return [];
-      if (within(root, excluded)) return [relative(root, excluded).split(sep).join('/')];
-      const below = byIdentity ? physicallyBelow(root, excluded) : null;
-      return below ? [below] : [];
+      const below = within(root, excluded) ? relative(root, excluded).split(sep).join('/')
+        : byIdentity ? physicallyBelow(root, excluded) : null;
+      if (!below) return [];
+      return byIdentity ? [entrySpelling(root, below)] : [below];
     }))];
   };
   return { contained, invalid: invalidOptions.length > 0, invalidOptions, allows, refusal, excludedWithin, admit(path: string): void {

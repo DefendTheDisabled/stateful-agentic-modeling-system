@@ -226,39 +226,64 @@ test.skipIf(windows)('SAMS-03 round 2: another case of the project folder or of 
     expect(policy(join(aliasRoot, 'Private')).refusal(join(project, 'Private', 'deep'))).toBe('excluded');
     expect(() => policy(aliasRoot).excludedWithin(project)).toThrow(/excluded/);
 
-    const run = async (exclusions: string[], storedFirst?: string[]) => {
+    /** Optionally index with no exclusion first, then `between`, then list the exclusions, read, reconcile and read. */
+    const run = async (exclusionsOf: () => string[], storeFirst = false, between?: () => void) => {
       const db = new Database(':memory:');
       const walked: string[] = [];
       try {
         db.exec('PRAGMA foreign_keys=ON');
         expect(initializeProjectDatabase(db).migrationResult.success).toBe(true);
-        if (storedFirst) {
-          const openScope = new scope.FileScope({ file_include_patterns: ['**/*.md'], file_root_exclusions: storedFirst });
-          await processFileSourcePlan(db, project, await planFileSourceReconciliation(db, project, openScope));
-        }
-        const config = { file_include_patterns: ['**/*.md'], file_root_exclusions: exclusions };
+        if (storeFirst) await processFileSourcePlan(db, project,
+          await planFileSourceReconciliation(db, project, new scope.FileScope({ file_include_patterns: ['**/*.md'] })));
+        const stored = db.query<{ file_path: string }, []>('SELECT file_path FROM project_file_manifest ORDER BY file_path').all()
+          .map(row => row.file_path);
+        between?.();
+        const listed = exclusionsOf();
+        const config = { file_include_patterns: ['**/*.md'], file_root_exclusions: listed };
         const before = searchFileProject(db, { query: 'emberquillon', max_results: 20 }, 'p', null, config, { sourceRoot: project });
         const plan = await planFileSourceReconciliation(db, project, new scope.FileScope(config), {
           readDirectory: (dir: string) => { walked.push(dir.slice(project.length)); return readdirSync(dir, { withFileTypes: true }); },
         });
         await processFileSourcePlan(db, project, plan);
         const after = searchFileProject(db, { query: 'emberquillon', max_results: 20 }, 'p', null, config, { sourceRoot: project });
-        return { walked, before: served(before), after: served(after) };
+        return { listed, stored, walked, before: served(before), after: served(after) };
       } finally { db.close(true); }
     };
+    const enters = (walked: string[], folder: string) => walked.some(dir => dir.toLowerCase() === `/${folder}` || dir.toLowerCase().startsWith(`/${folder}/`));
     // The policy's list for the alias spelling, through the walk and both reads.
-    const listed = policy(join(aliasRoot, 'Private')).excludedWithin(project);
-    const fresh = await run(listed);
+    const fresh = await run(() => policy(join(aliasRoot, 'Private')).excludedWithin(project));
     expect(fresh.after).toEqual([kept]);
-    expect(fresh.walked.some(dir => dir.startsWith('/Private/') || dir === '/Private')).toBe(false);
-    // An exclusion typed in another case than the folder on disk: rows stored earlier are withheld before reconciliation,
-    // the walk does not list the folder, and the reconciliation removes them.
-    const typed = policy(join(project, 'private')).excludedWithin(project);
-    expect(typed).toEqual(['private']);
-    const stale = await run(typed, []);
-    expect(stale.before).toEqual([kept]);
-    expect(stale.after).toEqual([kept]);
-    expect(stale.walked.some(dir => dir.startsWith('/Private/') || dir === '/Private')).toBe(false);
+    expect(enters(fresh.walked, 'private')).toBe(false);
+    // Round 4: an exclusion typed in another case than the folder on disk is listed as the folder's own entry.
+    expect(policy(join(project, 'private')).excludedWithin(project)).toEqual(['Private']);
+    // A folder renamed in case only after its rows were stored, then excluded: the list names the entry as it is now, the
+    // rows stored under the old case are withheld before reconciliation (by identity), the walk does not enter the folder,
+    // and the reconciliation removes them.
+    const renamed = await run(() => policy(join(project, 'PRIVATE')).excludedWithin(project), true,
+      () => renameSync(join(project, 'Private'), join(project, 'PRIVATE')));
+    expect(renamed.stored).toEqual([hidden, kept]);
+    expect(renamed.listed).toEqual(['PRIVATE']);
+    expect(renamed.before).toEqual([kept]);
+    expect(renamed.after).toEqual([kept]);
+    expect(enters(renamed.walked, 'private')).toBe(false);
+
+    // Round 4: an exclusion configured by an 8.3 short name (WSL's /mnt/c exposes them) is listed under the long name, so
+    // rows stored under the long name are withheld. The short name comes from Windows, when interop is available.
+    const long = 'Private Long Folder';
+    mkdirSync(join(project, long));
+    writeFileSync(join(project, long, 'long.md'), '# Test\n\nemberquillon in the long folder\n');
+    const windowsPath = spawnSync('wslpath', ['-w', join(project, long)], { encoding: 'utf8' }).stdout?.trim();
+    const shortPath = windowsPath ? spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      `(New-Object -ComObject Scripting.FileSystemObject).GetFolder('${windowsPath.replaceAll("'", "''")}').ShortPath`],
+      { encoding: 'utf8', windowsHide: true }).stdout?.trim() : '';
+    const short = shortPath?.split('\\').at(-1) ?? '';
+    if (short && short !== long && id(join(project, short)) === id(join(project, long))) {
+      const shortly = await run(() => policy(join(project, short)).excludedWithin(project), true);
+      expect(shortly.listed).toEqual([long]);
+      expect(shortly.stored).toContain(`${long}/long.md`);
+      expect(shortly.before).not.toContain(`${long}/long.md`);
+      expect(shortly.after).not.toContain(`${long}/long.md`);
+    } else console.warn('SAMS-03 round 4: no 8.3 name reachable from here; the short-name exclusion is not checked');
 
     // The quote check: an excluded folder that appears during a call, in another case than the one configured.
     const fs = await nodeLocatorFs();
