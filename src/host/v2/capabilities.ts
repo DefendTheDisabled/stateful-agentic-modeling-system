@@ -46,6 +46,13 @@ export interface SamsHostCapabilities {
    * then made in; startup creates, opens and writes there only through that binding.
    */
   admittedSource?: { resolved: string; source: SourceLocation | null; folder?: DirBinding | null; parent?: DirBinding | null };
+  /**
+   * SAMS-02: whether a session's recorded folder lies inside this home's opt-in (project-roots.ts
+   * sessionDirectoryAdmission): the activation test (inside a `projectRoots` entry, not under a `projectRootsExclude`
+   * entry, not a home folder or drive root), after a stricter disk-free check of the folder as recorded. The session
+   * tools reach only sessions in such folders (session-tools.ts sessionTargetScope); absent, they reach none.
+   */
+  sessionDirectoryAdmits?: (directory: string) => boolean;
 }
 
 /** Native history readers are separate. Never run the v1 discovery, indexer or tripwire. */

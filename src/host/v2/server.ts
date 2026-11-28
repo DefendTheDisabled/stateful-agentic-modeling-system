@@ -23,7 +23,8 @@ import { registerTemplates, validateStateManagerOverrides } from './templates.js
 import { registerCompaction } from './compaction.js';
 import { registerOutage } from './outage.js';
 import { SAMSError } from '../../errors.js';
-import { projectRootsPolicy, containedFederationRoot, isUnsafeProjectLocation, accountHomes, storageAdmission, canonicalStoragePath } from './project-roots.js';
+import { projectRootsPolicy, containedFederationRoot, isUnsafeProjectLocation, accountHomes, storageAdmission, canonicalStoragePath,
+  sessionDirectoryAdmission } from './project-roots.js';
 import { SAMS_OFF_LOG, coreLogDirectory, logSamsOffOnce, serviceLogFile } from './service-log.js';
 import { bindDatabaseAdmission } from '../../core/remote-admission.js';
 import { FROZEN_TOAST_PAYLOADS } from '../../core/embedding-health.js';
@@ -103,6 +104,9 @@ export async function setup(context: Context, options: SetupOptions = {}) {
     }
     // The same rule for every database or backup SAMS opens by path, registered federation peers included.
     const admitStorage = storageAdmission(roots, homes);
+    // SAMS-02: the session tools reach a session only when its recorded folder passes this home's opt-in: the activation
+    // test, after a disk-free check that the folder as recorded lies under a root or this project as opened.
+    host.sessionDirectoryAdmits = sessionDirectoryAdmission(roots, homes, [paths.project]);
     const sources: ConfigSource[] = [];
     const ignoredKeys: string[] = [];
     host.resolvedConfig = resolveConfig(paths.project, paths.environment, { persist: false, sources,
