@@ -4,7 +4,7 @@
  * `model_key_aliases` setting counts both under the new key, with the recorded key kept in `served_as`. Keys the setting
  * does not list are left exactly as served, and with no setting nothing is aliased.
  */
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, setSystemTime, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -104,7 +104,11 @@ describe('CP-stm-126 v0.5.1 model_key_aliases setting', () => {
       writeFileSync(join(xdg, 'opencode', 'sams.json'), JSON.stringify({ model_key_aliases: PAIRS }));
       const configured = resolveConfig(project, { XDG_CONFIG_HOME: xdg }, { persist: false, homeOnlyPaths: true, sources: [], ignoredKeys: [] });
       const db = createCp126Db();
-      const reader = fixtureReader({ ses_a: [reply('associate', OLD, Date.now() - 1000)] });
+      // A controlled clock: the refresh runs a minute after the record, and a reply of another model falls between them,
+      // so a refresh that used its own time instead of the stored cutoff would read mixed.
+      const RECORDED = Date.parse('2026-11-27T20:00:00.000Z');
+      setSystemTime(new Date(RECORDED));
+      const reader = fixtureReader({ ses_a: [reply('associate', OLD, RECORDED - 1000), reply('associate', 'otherprov/model-y', RECORDED + 30_000)] });
       const toolsWith = (resolvedConfig: typeof CONFIG_DEFAULTS) => createOpenCodeTools({ db, readDb: db, embeddingProvider: null,
         federationDb: null, projectPath: project, sessionDb: null, resolvedConfig, hostSessionReader: reader,
         sessionManager: { getOrCreateSession: () => ({ context: { session_id: 'sm-session', agent_name: 'state-manager' } }) } } as never);
@@ -118,15 +122,17 @@ describe('CP-stm-126 v0.5.1 model_key_aliases setting', () => {
       // Loading the setting rewrites nothing; a refresh (correct with id and reason only) re-derives the row.
       const tools = toolsWith(configured);
       expect(row()).toEqual(before);
+      setSystemTime(new Date(RECORDED + 60_000));
       expect(String(await tools.sams_assessment.execute({ action: 'correct', id: 1, reason: 'aliases configured' } as never, {} as never)))
         .toContain(NEW);
       const after = row();
       const evidence = JSON.parse(after.model_evidence);
       expect(after).toMatchObject({ model: NEW, model_basis: 'named', created_at: before.created_at });
       expect(evidence.served_as).toEqual({ [NEW]: [OLD] });
-      expect(evidence.as_of).toBe(JSON.parse(before.model_evidence).as_of);
+      expect(evidence.as_of).toBe(RECORDED);
+      expect(JSON.parse(before.model_evidence).as_of).toBe(RECORDED);
       db.close();
-    } finally { rmSync(root, { recursive: true, force: true }); }
+    } finally { setSystemTime(); rmSync(root, { recursive: true, force: true }); }
   });
   test('malformed entries are ignored with a message each and the other pairs apply; chains are removed once, on the merged map', () => {
     const notes: string[] = [];
@@ -161,20 +167,21 @@ describe('CP-stm-126 v0.5.1 model_key_aliases setting', () => {
     expect(whole).toEqual(['model_key_aliases: ignored: the value is not an object of "provider/model": "provider/model" pairs']);
     expect(mergeModelKeyAliases(PAIRS, undefined)).toBe(PAIRS);
   });
-  test('a cycle split across layers loses every pair, each reported against the file that declared it', () => {
+  test('a cycle split across layers loses every pair, each reported against the last file that declared it', () => {
     const root = mkdtempSync(join(tmpdir(), 'cp126-aliases-cycle-'));
     try {
       const xdg = join(root, 'xdg'), project = join(root, 'project');
       for (const dir of [join(xdg, 'opencode'), project]) mkdirSync(dir, { recursive: true });
       const home = join(xdg, 'opencode', 'sams.json'), local = join(project, 'sams.json');
       writeFileSync(home, JSON.stringify({ model_key_aliases: { [OLD]: NEW, 'a/m': 'b/m', 'b/m': 'c/m' } }));
-      writeFileSync(local, JSON.stringify({ model_key_aliases: { 'c/m': 'a/m' } }));
+      // The project repeats a/m's pair unchanged, so it, not the home file, supplies the pair that wins.
+      writeFileSync(local, JSON.stringify({ model_key_aliases: { 'a/m': 'b/m', 'c/m': 'a/m' } }));
       const invalidEntries: string[] = [];
       const config = resolveConfig(project, { XDG_CONFIG_HOME: xdg }, { persist: false, sources: [], invalidEntries });
       expect(config.model_key_aliases).toEqual({ [OLD]: NEW });
       const chain = (key: string, target: string) =>
         `model_key_aliases: "${key}" ignored: its target "${target}" is itself aliased; aliases are not chained, so map "${key}" to the final key`;
-      expect(invalidEntries).toEqual([`${home}: ${chain('a/m', 'b/m')}`, `${home}: ${chain('b/m', 'c/m')}`, `${local}: ${chain('c/m', 'a/m')}`]);
+      expect(invalidEntries).toEqual([`${local}: ${chain('a/m', 'b/m')}`, `${home}: ${chain('b/m', 'c/m')}`, `${local}: ${chain('c/m', 'a/m')}`]);
       // Without the project's pair nothing is chained but a -> b -> c, which loses its first link only.
       rmSync(local);
       expect(resolveConfig(project, { XDG_CONFIG_HOME: xdg }, { persist: false, sources: [] }).model_key_aliases)

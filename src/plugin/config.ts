@@ -853,13 +853,15 @@ export function resolveConfigDetailed(
   };
   let config: SamsConfig = { ...CONFIG_DEFAULTS,
     embedding_broker_execution_provider: defaultEmbeddingBrokerExecutionProvider(platform) };
-  // The file whose pair each recorded `model_key_aliases` key holds, for the chain check after every layer.
+  // The last file to declare each accepted `model_key_aliases` pair, a repeated identical pair included, for the chain
+  // check after every layer.
   const aliasSource = new Map<string, string>();
   const apply = (overrides: Record<string, unknown>, file: string) => {
-    const before = config.model_key_aliases;
     config = applyOverrides(config, overrides, noteInvalid(file));
-    for (const [recorded, counted] of Object.entries(config.model_key_aliases)) {
-      if (!Object.hasOwn(before, recorded) || before[recorded] !== counted) aliasSource.set(recorded, file);
+    const declared = overrides.model_key_aliases;
+    if (!declared || typeof declared !== 'object' || Array.isArray(declared)) return;
+    for (const [recorded, counted] of Object.entries(declared as Record<string, unknown>)) {
+      if (Object.hasOwn(config.model_key_aliases, recorded) && config.model_key_aliases[recorded] === counted) aliasSource.set(recorded, file);
     }
   };
   let customLayer: Record<string, unknown> | null = null;
