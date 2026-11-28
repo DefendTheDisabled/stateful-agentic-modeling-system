@@ -1,8 +1,8 @@
 /** CP-stm-097 B: check / install / cancel over one module, for the v2 tool and the foreground CLI.
  * Loaded on first use only (T-BOOT). Text output stays far below the host's output limits (T-TOOL-1). */
 import { readdir, stat } from 'node:fs/promises';
-import { realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { lstatSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { readDefaultSelectionFacts } from '../default-selection.js';
 import { brokerJoinOnly, EmbeddingRootInvalidError, embeddingRootOverride, resolveRuntimeDirectoryWithBranch,
   windowsPathAmbiguity } from '../broker/runtime-root.js';
@@ -46,15 +46,20 @@ interface Roots {
 /**
  * SAMS-01 round 2: the folder a path names after its existing part is resolved through links and
  * junctions, with any missing tail appended; case-folded on Windows. Read-only. Used so that model
- * setup, which creates folders under M, can never create or write in R, by any spelling.
+ * setup, which creates folders under M, can never create or write in R, by any spelling. Only a
+ * component that `lstat` confirms absent joins the tail: one that exists but cannot be resolved
+ * (a link or junction whose target is gone) or cannot be inspected gives `null`, never a guess.
  */
-function physicalPath(path: string, platform: string): string {
+function physicalPath(path: string, platform: string): string | null {
   let head = resolve(path);
   const tail: string[] = [];
   for (;;) {
     try { head = realpathSync.native(head); break; } catch {
+      try { lstatSync(head); return null; } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null;
+      }
       const parent = dirname(head);
-      if (parent === head) break;
+      if (parent === head) return null;
       tail.unshift(basename(head));
       head = parent;
     }
@@ -62,10 +67,10 @@ function physicalPath(path: string, platform: string): string {
   const full = tail.length ? join(head, ...tail) : head;
   return platform === 'win32' ? full.toLowerCase() : full;
 }
-/** True when `inner` is `outer` or lies inside it, comparing whole path components. */
+/** True when `inner` is `outer` or lies inside it, comparing whole components with the native separator. */
 function within(outer: string, inner: string): boolean {
   const rel = relative(outer, inner);
-  return rel === '' || (!isAbsolute(rel) && rel.split(/[\\/]/)[0] !== '..');
+  return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`));
 }
 /**
  * SAMS-01 round 2: on Windows, why the broker would refuse the existing runtime folder, read without
@@ -100,7 +105,10 @@ function roots(ctx: SetupContext): Roots {
     refusal = { cause: 'root_invalid', action: `The broker runtime folder ${runtimeRoot} cannot be used: on Windows, ${ambiguity}. Choose another path.` };
   } else if (runtimeRoot !== null) {
     const m = physicalPath(modelsRoot, ctx.platform), r = physicalPath(runtimeRoot, ctx.platform);
-    if (within(r, m) || within(m, r)) {
+    if (m === null || r === null) {
+      refusal = { cause: 'root_invalid', action: `The model folder ${modelsRoot} or the broker runtime folder ${runtimeRoot} passes through a link `
+        + 'or junction whose target cannot be followed. Give both as folders that can be reached directly.' };
+    } else if (within(r, m) || within(m, r)) {
       refusal = { cause: 'root_invalid', action: `The model folder ${modelsRoot} and the broker runtime folder ${runtimeRoot} overlap: one is the other or lies inside it. `
         + 'Give them separate locations (SAMS_MODELS_ROOT and SAMS_BROKER_RUNTIME_DIR, or --models-root and --runtime-root).' };
     }
