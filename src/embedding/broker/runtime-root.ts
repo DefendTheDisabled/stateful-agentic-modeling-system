@@ -7,17 +7,43 @@ import { isAbsolute, join, resolve } from 'node:path';
 export type EmbeddingRootKey = 'SAMS_BROKER_RUNTIME_DIR' | 'SAMS_MODELS_ROOT';
 export class EmbeddingRootInvalidError extends Error {
   readonly code = 'SAMS_EMBEDDING_ROOT_INVALID';
-  constructor(readonly key: EmbeddingRootKey) {
-    super(`${key} must be an absolute path without NUL characters`);
+  constructor(readonly key: EmbeddingRootKey, detail?: string) {
+    super(`${key} must be an absolute path without NUL characters${detail ? `; on Windows, ${detail}` : ''}`);
     this.name = 'EmbeddingRootInvalidError';
   }
 }
+const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)$/i;
+/**
+ * SAMS-01 round 2: why a Windows path could name one folder to the Win32 security calls and
+ * another to Bun's file APIs, or `null` when it cannot. Win32 path parsing drops a trailing dot
+ * or space from a name and maps a reserved device name (`NUL`, `COM1`, ...) to the device, while
+ * Bun can address the literal name: measured, an `R.` setting had its DACL checked on `R` and its
+ * token written into a different literal `R.` folder. A stream name (`R:x`) and the device
+ * namespaces (`\\?\`, `\\.\`) are refused for the same reason. Pure: no I/O.
+ */
+export function windowsPathAmbiguity(path: string): string | null {
+  if (/^[\\/]{2}[?.][\\/]/.test(path) || /^[\\/]\?\?[\\/]/.test(path)) return 'the path must not use a \\\\?\\ or \\\\.\\ prefix';
+  const rest = /^[A-Za-z]:/.test(path) ? path.slice(2) : path;
+  for (const name of rest.split(/[\\/]+/)) {
+    if (name === '' || name === '.' || name === '..') continue;
+    if (/[. ]$/.test(name)) return `no folder name may end in a dot or a space ("${name}")`;
+    if (name.includes(':')) return `no folder name may contain a colon ("${name}")`;
+    if (WINDOWS_RESERVED_NAME.test(name.split('.')[0]!.trimEnd())) return `no folder name may be a reserved device name ("${name}")`;
+  }
+  return null;
+}
 /** Empty is absent; a malformed address never silently selects another realm. No I/O. */
-export function embeddingRootOverride(key: EmbeddingRootKey, env: RuntimeDirectoryEnvironment = process.env): string | undefined {
+export function embeddingRootOverride(key: EmbeddingRootKey, env: RuntimeDirectoryEnvironment = process.env,
+  platform: string = process.platform): string | undefined {
   const value = env[key];
   if (!value) return undefined;
   if (!isAbsolute(value) || value.includes('\0')) throw new EmbeddingRootInvalidError(key);
-  return resolve(value);
+  const resolved = resolve(value);
+  // The broker runtime folder only: its security is checked through Win32 and its records are
+  // written through Bun. The model folder is read and written through Bun alone.
+  const ambiguity = platform === 'win32' && key === 'SAMS_BROKER_RUNTIME_DIR' ? windowsPathAmbiguity(resolved) : null;
+  if (ambiguity !== null) throw new EmbeddingRootInvalidError(key, ambiguity);
+  return resolved;
 }
 /** Acceptance borrows a realm without acquiring process-lifecycle authority. No I/O. */
 export function brokerJoinOnly(env: RuntimeDirectoryEnvironment = process.env): boolean | 'invalid' {
@@ -71,7 +97,7 @@ export function resolveRuntimeDirectoryWithBranch(
   platform: string = process.platform,
   home: string = homedir(),
 ): ResolvedRuntimeDirectory {
-  const supplied = embeddingRootOverride('SAMS_BROKER_RUNTIME_DIR', env);
+  const supplied = embeddingRootOverride('SAMS_BROKER_RUNTIME_DIR', env, platform);
   if (supplied) return { path: supplied, branch: 'supplied' };
   // `||` is intentional: an empty XDG value must not fork R relative to a caller's cwd.
   let base: string;

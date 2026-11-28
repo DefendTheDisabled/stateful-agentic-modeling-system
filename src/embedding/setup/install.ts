@@ -524,6 +524,9 @@ function currentBootRecord(request: InstallRequest, provider: string, sinceMs: n
 const LINUX_DETECTION_ACTIONS = new Set(['system_config', 'runtime_library', 'device', 'artifact', 'identity_unavailable', 'record_unwritable']);
 function detectionFailureText(platform: string, cause: string): string {
   if (platform === 'linux' && LINUX_DETECTION_ACTIONS.has(cause)) return linuxGpuSetupAction(cause);
+  // SAMS-01 round 2: on Windows too an unusable broker folder (one SAMS refused and left unchanged
+  // included) is a folder-access cause, never a driver or runtime one.
+  if (cause === 'record_unwritable') return linuxGpuSetupAction(cause);
   const meaning = MODEL_SETUP_CAUSES[cause];
   return `${meaning ? `${meaning}. ` : ''}Fix the driver or runtime the cause names, then run install again.`;
 }

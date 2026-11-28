@@ -9,6 +9,7 @@ import { windowsMachineId } from '../../src/embedding/gpu-identity.js';
 import { GPU_DETECTION_SCHEMA, GPU_DETECTION_RECORD_FILE, GPU_DETECTION_VULKAN_RECORD_FILE, readDefaultSelectionFacts,
   readGpuDetectionRecord, type DefaultSelectionFacts, type GpuDetectionRecord } from '../../src/embedding/default-selection.js';
 import { createIsolatedTestDir } from '../fixtures/isolation-paths.js';
+import { makeRuntimeFolder } from '../fixtures/broker-runtime-folder.js';
 const MACHINE = windowsMachineId('public-fixture-host')!, BOOT = '11111111-1111-1111-1111-111111111111';
 const output = (text = 'CUDA0: Public fixture GPU (16311 MiB, 14000 MiB free)\n', more = {}) =>
   ({ exitCode: 0, text, overflow: false, timedOut: false, aborted: false, ...more });
@@ -17,7 +18,7 @@ const record = (backend: 'CUDA' | 'Vulkan'): GpuDetectionRecord => ({ schema: GP
     name: 'Public fixture GPU', vendor: backend === 'CUDA' ? 'NVIDIA' : 'AMD', deviceType: null, totalMiB: 16311 }] });
 function rig() {
   const root = createIsolatedTestDir('cp122-detection-'), models = join(root, 'models'), runtime = join(root, 'R');
-  mkdirSync(models); mkdirSync(runtime);
+  mkdirSync(models); makeRuntimeFolder(runtime); // SAMS-01: R as SAMS makes it
   const artifacts = ['llama-server.exe', 'ggml-cuda.dll'].map(path => {
     writeFileSync(join(models, path), path); return { path, bytes: Buffer.byteLength(path), sha256: createHash('sha256').update(path).digest('hex') };
   });

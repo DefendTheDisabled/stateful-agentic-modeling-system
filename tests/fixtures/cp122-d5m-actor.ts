@@ -10,7 +10,7 @@ import ts from 'typescript';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { resolve, join, basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -137,6 +137,8 @@ Object.defineProperty(process.stdout, 'write', { configurable: true, writable: t
 } });
 const input = Object.assign(new EventEmitter(), { pause() {} }); Object.defineProperty(process, 'stdin', { value: input });
 const gpuTimingRoot = join(process.cwd(), 'gpu-facts');
+// SAMS-01: production's timing root is R, which holds the detection record and so exists; the writer never creates it.
+if (timingMode) mkdirSync(gpuTimingRoot, { recursive: true });
 const llamaSelection = { provider: 'llamacpp-cuda' as const, modelManifest: profile.modelArtifactManifest,
   deviceIndex: 0, deviceName: wrongName ? 'NVIDIA GeForce RTX 5060' : deviceName };
 const running = runLlamaWorker({ modelsRoot, unitItems: 1,

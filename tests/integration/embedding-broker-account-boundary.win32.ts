@@ -91,6 +91,7 @@ import { enteredRepair, monitor, triage, type MonitorTreeOps, type TriageContext
 import type { ProbeOutcome } from '../../src/embedding/broker/discovery.js';
 import type { ElectionLock, LockHandle } from '../../src/embedding/broker/election.js';
 import { refusingLiveness } from '../fixtures/broker-liveness-fixtures.js';
+import { makeRuntimeFolder } from '../fixtures/broker-runtime-folder.js';
 import {
   WINDOWS_OVERRIDE_PRINCIPALS,
   createWindowsChannelAdapter,
@@ -468,12 +469,11 @@ describe('CP-063 §9.1 item 9.2 — `R` and `R/token` against the validated refe
   }
 
   test('§4.2 item 1 REFUSES a child whose descriptor was widened after creation', async () => {
-    // The child predicates have a **reachable** refusal branch, unlike the four on `R`
-    // itself — the directory DACL is re-applied immediately before it is read back, so
-    // those can only be reached by fault injection, and this file says so below. A child is
-    // different: nothing re-applies it, so widening one is a real state the next supervisor
-    // start encounters, and this is the confusable negative for `daclIsWhollyInherited` and
-    // the child grant-set check driven through the PRODUCTION function.
+    // The child predicates have a **reachable** refusal branch: nothing re-applies a child's
+    // descriptor, so widening one is a real state the next supervisor start encounters, and
+    // this is the confusable negative for `daclIsWhollyInherited` and the child grant-set
+    // check driven through the PRODUCTION function. (Since SAMS-01 nothing re-applies `R`'s
+    // either; see the widened-`R` arm below.)
     const dir = join(root, 'R-child-widened');
     const ensured = await channel.ensureRuntimeDirectory(dir, [TOKEN_FILE]);
     expect(ensured.ok).toBe(true);
@@ -583,39 +583,32 @@ describe('CP-063 §9.1 item 9.2 — `R` and `R/token` against the validated refe
     // rest on a function never observed refusing anything. A path that already exists as a
     // FILE cannot become a directory, so the refusal is genuine rather than simulated.
     //
-    // Stated honestly about what this does NOT establish: the three descriptor predicates
-    // (owner, current-user-only grant set, inheritance-blocked) are each unit-tested on
-    // their own inputs above, but their refusal branches inside this function are not
-    // reachable in-process — the DACL is re-applied immediately before it is read back, so
-    // triggering them would need fault injection between the two calls. They are
-    // defence-in-depth against later external modification, and are recorded as such.
+    // Since SAMS-01 the descriptor predicates' refusal branches are reachable in-process too:
+    // an existing `R` is read and never re-permissioned, so a widened one reaches them (the
+    // arm below, and `embedding-broker-runtime-folder.test.ts`).
     const asFile = join(root, 'R-is-a-file');
     writeFileSync(asFile, 'not a directory');
     const refused = await channel.ensureRuntimeDirectory(asFile, []);
     expect(refused.ok).toBe(false);
-    expect(refused.reason).toContain('mkdir failed');
+    expect(refused.reason).toContain('it is not a folder');
   });
 
-  test('§4.2 item 1 CORRECTS AND VERIFIES a widened `R` — the "enforce" half', () => {
-    // **Retitled at pass 16.** The previous title said "REFUSED," which this body has never
-    // asserted and the implementation deliberately does not do: re-applying a correct DACL
-    // and then verifying it is the *enforce* half of enforce-or-refuse, and it is the right
-    // behaviour for a pre-existing discrepancy. What must refuse is a postcondition that
-    // application and readback cannot establish — the child arm above drives exactly that.
-    //
-    // The DACL is re-read on EVERY supervisor start, not once at creation, precisely because
-    // a directory that was correct when created can be changed afterwards.
+  test('§4.2 item 1 REFUSES a widened `R` and leaves it as it found it (SAMS-01)', async () => {
+    // **Reversed at SAMS-01.** Through pass 16 this arm asserted that the adapter re-applied
+    // the correct DACL to a widened `R` and converged. That same re-application replaced the
+    // access list of any existing folder `SAMS_BROKER_RUNTIME_DIR` named, so it is gone: the
+    // DACL is set only by the call that creates `R`, and an existing `R` that does not already
+    // qualify is refused unchanged. The DACL is still re-read on EVERY supervisor start,
+    // because a directory that was correct when created can be changed afterwards.
     const victim = join(root, 'R-widened');
     mkdirSync(victim);
     const widened = applyProtectedDaclToPath(victim, `D:P(A;OICI;FA;;;${userSid})(A;OICI;FR;;;WD)`);
     expect(widened.rc).toBe(0);
-    return channel.ensureRuntimeDirectory(victim, []).then((result) => {
-      // `ensureRuntimeDirectory` re-applies the correct DACL, so the interesting assertion is
-      // that it CONVERGES rather than accepting what it found — and that the granted set
-      // afterwards is user-only.
-      expect(result.ok).toBe(true);
-      expect(result.facts!.grantedPrincipals).toEqual([userSid]);
-    });
+    const before = readPathSecurity(victim).sddl;
+    const result = await channel.ensureRuntimeDirectory(victim, []);
+    expect(result.ok).toBe(false);
+    expect(result.reason).toContain('granted set is not current-user-only');
+    expect(readPathSecurity(victim).sddl).toBe(before);
   });
 });
 
@@ -980,8 +973,7 @@ const openServers: Server[] = [];
 /** Provision `R` with a fresh generation pair, exactly as the election lock holder does
  *  (§4.11.5 issuance order: token, then endpoint). */
 function provision(name: string): { dir: string; endpoint: string; token: Uint8Array } {
-  const dir = join(root, name);
-  mkdirSync(dir, { recursive: true });
+  const dir = makeRuntimeFolder(join(root, name));
   const token = generateToken();
   writeToken(dir, token);
   const endpoint = freshEndpointName(dir);

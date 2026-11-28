@@ -46,6 +46,7 @@ import { FrameReader } from '../../src/embedding/broker/framing.js';
 import { createBrokerProviders, BrokerEmbeddingProvider } from '../../src/embedding/broker/provider.js';
 import { generateToken, parseEmbeddingRequestBytes, type EmbeddingRequest } from '../../src/embedding/broker/protocol.js';
 import { Supervisor, type WorkerHost } from '../../src/embedding/broker/supervisor.js';
+import { makeRuntimeFolder } from '../fixtures/broker-runtime-folder.js';
 import {
   backgroundBatchDrainFixture,
   backgroundDrainFixture,
@@ -364,8 +365,7 @@ async function startHarness(name: string): Promise<{
   dir: string;
   dispatched: Array<{ texts: string[]; kind: string }>;
 }> {
-  const dir = join(root, name);
-  mkdirSync(dir, { recursive: true });
+  const dir = makeRuntimeFolder(join(root, name));
   writeToken(dir, generateToken());
   const endpoint = freshEndpointName(dir);
   writeEndpoint(dir, endpoint);

@@ -12,7 +12,7 @@ import { llamaBindingFor } from './broker/llama-selection.js';
 import { bindingAdmitted } from './broker/binding-admissions.js';
 import { LLAMA_MODELS, llamaModelEnabled } from './llama-models.js';
 import { publishGpuRecord } from './gpu-record-files.js';
-import { claimGpuProbe, type GpuProbeClaim } from './gpu-detection-claim.js';
+import { claimGpuProbe, prepareGpuRecordRoot, type GpuProbeClaim } from './gpu-detection-claim.js';
 import { runOwnedProbe, type OwnedProbeOptions, type OwnedProbeResult } from './broker/owned-probe.js';
 import { GPU_DETECTION_SCHEMA, GPU_DETECTION_RECORD_FILE, GPU_DETECTION_CHECK_FILE, GPU_DETECTION_VULKAN_RECORD_FILE,
   GPU_DETECTION_VULKAN_CHECK_FILE, cuda0Device,
@@ -86,6 +86,10 @@ async function measureGpu(backend: GpuBackend, options: GpuDetectionOptions): Pr
   let configRoot: string | undefined;
   let skipped = false;
   let claim: GpuProbeClaim | null = null, measuredDevice = false;
+  // SAMS-01: every path below writes into R. Where none exists yet, create it as the broker does;
+  // use an existing one only if it qualifies. Otherwise write nothing: neither an ordinary R the
+  // broker would refuse, nor a record over a same-named file in someone else's folder.
+  try { prepareGpuRecordRoot(root); } catch { return result('failed', 'record_unwritable'); }
   try {
     if (!facts.machineId || !facts.bootId) { check = result('failed', 'identity_unavailable'); return check; }
     const artifacts = options.artifacts ?? llamaRuntimeArtifacts(platform, provider);
@@ -121,7 +125,9 @@ async function measureGpu(backend: GpuBackend, options: GpuDetectionOptions): Pr
       claim = await claimGpuProbe(root, backend, facts.bootId, facts.machineId, completed, options.force);
       if (!claim) { skipped = true; return null; }
     }
-    await mkdir(root, { recursive: true, mode: 0o700 });
+    // Windows: R was made or checked by prepareGpuRecordRoot above and is never recreated here
+    // (SAMS-01 round 2); if it has gone, mkdtemp fails and the check reports a failure.
+    if (process.platform !== 'win32') await mkdir(root, { recursive: true, mode: 0o700 });
     configRoot = await mkdtemp(join(root, 'llama-config-detect-'));
     await mkdir(join(configRoot, 'llama.cpp'));
     options.signal?.throwIfAborted();

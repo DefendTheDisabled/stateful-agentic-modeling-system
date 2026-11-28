@@ -69,6 +69,7 @@ import { writeEndpoint, writeToken } from '../../src/embedding/broker/failure-re
 import { freshEndpointName } from '../../src/embedding/broker/election.js';
 import { FrameReader } from '../../src/embedding/broker/framing.js';
 import { createBrokerProviders } from '../../src/embedding/broker/provider.js';
+import { makeRuntimeFolder } from '../fixtures/broker-runtime-folder.js';
 import {
   generateToken,
   parseEmbeddingRequestBytes,
@@ -431,8 +432,7 @@ function makeFollowRig(name: string, options: {
   readonly initialProfile: ComparedCore;
 }): Promise<FollowRig> {
   return (async () => {
-    const dir = join(root, name);
-    mkdirSync(dir, { recursive: true });
+    const dir = makeRuntimeFolder(join(root, name));
     writeToken(dir, generateToken());
     const endpoint = freshEndpointName(dir);
     writeEndpoint(dir, endpoint);

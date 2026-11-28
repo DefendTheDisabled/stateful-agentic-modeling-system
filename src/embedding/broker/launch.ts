@@ -565,7 +565,11 @@ export function ensureSafeWorkingDirectory(
       const linux = require('./linux-ownership.js') as typeof import('./linux-ownership.js');
       linux.validateEffectiveLinuxRuntime(runtimeDirectory);
       linux.ensurePrivateLinuxDirectory(dir);
-    } else mkdirSync(dir, { recursive: true });
+    } else if (!existsSync(dir)) {
+      // SAMS-01 round 2: not recursive, so a runtime folder that has gone since it was qualified
+      // is not recreated here as an ordinary folder.
+      mkdirSync(dir);
+    }
   } catch (error) {
     return { ok: false, path: dir, reason: `could not create working directory: ${(error as Error).message}` };
   }

@@ -591,6 +591,8 @@ function composeRuntimeBroker(options: ProductionBrokerOptions, binding: Profile
       embeddingModeAnomaly: options.embeddingModeAnomaly,
       handshakeTimeoutMs: HANDSHAKE_DEADLINE_MS,
       onDiagnostic,
+      // SAMS-01 round 2: R is checked before any record in it is read, and created private.
+      ...(process.platform === 'win32' ? { runtimeFolders: [runtime.path] } : {}),
     },
     {
       connect: productionConnect,

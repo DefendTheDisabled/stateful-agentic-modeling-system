@@ -1,9 +1,11 @@
 /** CP-stm-097 B: check / install / cancel over one module, for the v2 tool and the foreground CLI.
  * Loaded on first use only (T-BOOT). Text output stays far below the host's output limits (T-TOOL-1). */
 import { readdir, stat } from 'node:fs/promises';
-import { isAbsolute, join, resolve } from 'node:path';
+import { lstatSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { readDefaultSelectionFacts } from '../default-selection.js';
-import { brokerJoinOnly, EmbeddingRootInvalidError, embeddingRootOverride, resolveRuntimeDirectoryWithBranch } from '../broker/runtime-root.js';
+import { brokerJoinOnly, EmbeddingRootInvalidError, embeddingRootOverride, resolveRuntimeDirectoryWithBranch,
+  windowsPathAmbiguity } from '../broker/runtime-root.js';
 import { resolveModelsRoot } from '../broker/constants.js';
 import { inspectOption, isSetupOptionId, LINUX_LINK_TARGETS, optionFiles, setupOption, setupOptions, stagedCredit, type SetupOption, type SetupOptionId } from './catalog.js';
 import { freeBytes, readLinuxFacts, readNvidia, type ProbeRunner } from './probe.js';
@@ -37,7 +39,52 @@ function projectRootsText(roots: NonNullable<SetupContext['projectRoots']>): str
     'To use SAMS in another folder, ask the user, then add that folder or one above it to projectRoots in the options of the SAMS entry '
       + 'under "plugins" in the OpenCode config (keeping it out of projectRootsExclude), and restart OpenCode.'].join('\n');
 }
-interface Roots { readonly modelsRoot: string; readonly runtimeRoot: string | null; readonly refusal?: PlanMachine['installRefusal'] }
+interface Roots {
+  readonly modelsRoot: string; readonly runtimeRoot: string | null; readonly refusal?: PlanMachine['installRefusal'];
+  readonly runtimeRefusal?: string;
+}
+/**
+ * SAMS-01 round 2: the folder a path names after its existing part is resolved through links and
+ * junctions, with any missing tail appended; case-folded on Windows. Read-only. Used so that model
+ * setup, which creates folders under M, can never create or write in R, by any spelling. Only a
+ * component that `lstat` confirms absent joins the tail: one that exists but cannot be resolved
+ * (a link or junction whose target is gone) or cannot be inspected gives `null`, never a guess.
+ */
+function physicalPath(path: string, platform: string): string | null {
+  let head = resolve(path);
+  const tail: string[] = [];
+  for (;;) {
+    try { head = realpathSync.native(head); break; } catch {
+      try { lstatSync(head); return null; } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null;
+      }
+      const parent = dirname(head);
+      if (parent === head) return null;
+      tail.unshift(basename(head));
+      head = parent;
+    }
+  }
+  const full = tail.length ? join(head, ...tail) : head;
+  return platform === 'win32' ? full.toLowerCase() : full;
+}
+/** True when `inner` is `outer` or lies inside it, comparing whole components with the native separator. */
+function within(outer: string, inner: string): boolean {
+  const rel = relative(outer, inner);
+  return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`));
+}
+/**
+ * SAMS-01 round 2: on Windows, why the broker would refuse the existing runtime folder, read without
+ * changing or creating anything (`null` when it is absent or qualifies). Shown by check and status,
+ * so a user whose meaning search is off can see the cause and the remedy. Lazy and string-literal:
+ * the adapter binds Windows DLLs when it loads.
+ */
+function runtimeFolderRefusal(runtimeRoot: string): string | null {
+  if (process.platform !== 'win32') return null;
+  try {
+    const inspected = (require('../broker/adapter-win32.js') as typeof import('../broker/adapter-win32.js')).inspectRuntimeFolders([runtimeRoot]);
+    return inspected.ok ? null : (inspected.reason ?? 'the broker would refuse this folder');
+  } catch (error) { return `its access could not be read: ${(error as Error).message}`; }
+}
 function roots(ctx: SetupContext): Roots {
   let modelsRoot: string, runtimeRoot: string | null = null, refusal: PlanMachine['installRefusal'];
   try { modelsRoot = ctx.modelsRoot ?? resolveModelsRoot(); }
@@ -50,10 +97,28 @@ function roots(ctx: SetupContext): Roots {
     if (!(error instanceof EmbeddingRootInvalidError)) throw error;
     refusal = { cause: 'root_invalid', action: `${error.message}. Correct or unset it before restarting the service.` };
   }
+  // SAMS-01 round 2. The command line's --runtime-root takes the same Windows spelling check as
+  // SAMS_BROKER_RUNTIME_DIR; and the model folder may not be R or lie inside it, where setup's own
+  // folder creation would make R an ordinary folder before the broker could create it private.
+  const ambiguity = runtimeRoot !== null && ctx.platform === 'win32' ? windowsPathAmbiguity(resolve(runtimeRoot)) : null;
+  if (ambiguity !== null) {
+    refusal = { cause: 'root_invalid', action: `The broker runtime folder ${runtimeRoot} cannot be used: on Windows, ${ambiguity}. Choose another path.` };
+  } else if (runtimeRoot !== null) {
+    const m = physicalPath(modelsRoot, ctx.platform), r = physicalPath(runtimeRoot, ctx.platform);
+    if (m === null || r === null) {
+      refusal = { cause: 'root_invalid', action: `SAMS could not resolve the model folder ${modelsRoot} or the broker runtime folder ${runtimeRoot}: `
+        + 'a link or junction on the path has a target that cannot be followed, or a folder on it cannot be inspected. '
+        + 'Give both as folders that can be reached directly.' };
+    } else if (within(r, m) || within(m, r)) {
+      refusal = { cause: 'root_invalid', action: `The model folder ${modelsRoot} and the broker runtime folder ${runtimeRoot} overlap: one is the other or lies inside it. `
+        + 'Give them separate locations (SAMS_MODELS_ROOT and SAMS_BROKER_RUNTIME_DIR, or --models-root and --runtime-root).' };
+    }
+  }
   const joinOnly = brokerJoinOnly(ctx.environment);
   if (joinOnly === 'invalid') refusal = { cause: 'join_only', action: 'SAMS_BROKER_JOIN_ONLY must be unset, empty or exactly 1. Correct this environment key and restart the service.' };
   else if (joinOnly) refusal = { cause: 'join_only', action: 'This home joins another home\'s embedding service (SAMS_BROKER_JOIN_ONLY=1) and never writes its model folder; install from the home that owns it.' };
-  return { modelsRoot, runtimeRoot, ...(refusal ? { refusal } : {}) };
+  const runtimeRefusal = runtimeRoot !== null && ambiguity === null ? runtimeFolderRefusal(runtimeRoot) : null;
+  return { modelsRoot, runtimeRoot, ...(refusal ? { refusal } : {}), ...(runtimeRefusal ? { runtimeRefusal } : {}) };
 }
 /** The roots check, install and status use, also for the CLI's own lines (audit R2-11). */
 export const setupRoots = (ctx: SetupContext): Roots => roots(ctx);
@@ -117,7 +182,7 @@ export async function gatherMachine(ctx: SetupContext, from?: string): Promise<P
   try { embeddingRootOverride('SAMS_MODELS_ROOT', ctx.environment); facts = r.runtimeRoot ? readDefaultSelectionFacts(ctx.platform, { environment: ctx.environment, runtimeRoot: r.runtimeRoot }) : undefined; }
   catch { facts = undefined; }
   return { platform: ctx.platform, arch: ctx.arch, modelsRoot: r.modelsRoot, runtimeRoot: r.runtimeRoot,
-    ...(r.refusal ? { installRefusal: r.refusal } : {}), nvidia, ...(linux ? { linux } : {}), facts, installed, staged,
+    ...(r.refusal ? { installRefusal: r.refusal } : {}), ...(r.runtimeRefusal ? { runtimeRefusal: r.runtimeRefusal } : {}), nvidia, ...(linux ? { linux } : {}), facts, installed, staged,
     ...(from ? { from } : {}), freeBytes: free, nowMs: ctx.nowMs?.() ?? Date.now() };
 }
 /** The plan for installs from this source: from-folder installs transfer nothing over the network but copy. */
@@ -148,6 +213,7 @@ export function renderPlan(plan: SetupPlan, detail?: SetupOptionId, job?: string
   lines.push(`SAMS model setup — ${m.platform} ${m.arch}`);
   lines.push(`Model folder (M): ${m.modelsRoot}`);
   lines.push(`Broker runtime (R): ${m.runtimeRoot ?? 'unresolved'}`);
+  if (m.runtimeRefusal) lines.push(`Meaning search cannot start here (keyword search still works): ${m.runtimeRefusal}`);
   const card = m.nvidia?.find(c => c.index === 0);
   lines.push(`NVIDIA: ${m.nvidia === null ? 'not read (nvidia-smi absent or failed; not a negative result)'
     : `${card?.name}, ${card?.totalMiB.toLocaleString('en-US')} MiB, driver ${card?.driver}, compute capability ${card?.computeCapability ?? 'unknown'}`

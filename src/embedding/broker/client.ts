@@ -229,6 +229,16 @@ export interface BrokerClientConfig {
    * would be indistinguishable from a broker that never changed binding.
    */
   readonly onDiagnostic?: (diagnostic: ClientDiagnostic) => void;
+  /**
+   * SAMS-01 round 2, Windows production compositions: the broker runtime folders this client
+   * uses, base first: `[R]` for nomic, `[R, R\spaces\<key>]` for a Qwen realm, the last being
+   * {@link runtimeDirectory}. Before an establishment reads any record they are inspected
+   * without creating anything (a found folder must already qualify); the election then creates
+   * any that are missing, private, base first, before it writes. Absent = no inspection, and the
+   * election qualifies {@link runtimeDirectory} alone: test constructions, and Linux, which
+   * qualifies its effective runtime directory when the client is composed.
+   */
+  readonly runtimeFolders?: readonly string[];
 }
 
 /* ------------------------------------------------------------------------- */
@@ -261,7 +271,7 @@ export type AutoStartOutcome =
    */
   | {
     readonly status: 'blocked';
-    readonly reason: 'election_bound' | 'gpu_posture' | 'records_unusable' | 'liveness_unanswerable';
+    readonly reason: 'election_bound' | 'gpu_posture' | 'records_unusable' | 'liveness_unanswerable' | 'runtime_directory_refused';
   }
   /** The spawn was attempted and failed, or the platform composition could not be loaded. */
   | { readonly status: 'failed'; readonly detail: string; readonly preflight?: import('./launch.js').InterpreterPreflightDetail };
@@ -338,6 +348,7 @@ type ElectionOutcomeLike =
   | { readonly status: 'gpu_blocked' }
   | { readonly status: 'records_unusable' }
   | { readonly status: 'liveness_unanswerable' }
+  | { readonly status: 'runtime_directory_refused' }
   | { readonly status: 'spawn_failed'; readonly detail: string };
 
 /**
@@ -417,6 +428,35 @@ function supervisorSpawnConfig(config: AutoStartConfig, proof: import('./launch.
   };
 }
 
+/**
+ * SAMS-01: the election's `qualifyRuntimeDirectory` on Windows, from the same channel adapter
+ * the supervisor verifies `R` with, so the elector refuses an unusable `R` before it reads or
+ * writes a record there rather than after it has written `R/token`. Shared by `runElection` and
+ * `runRepair` for the reason {@link supervisorSpawnConfig} is. Linux qualifies its effective
+ * runtime directory when the client is composed, so it adds nothing here. `[]`: the election is
+ * about to replace the token and endpoint pair, so their descriptors are not yet the question.
+ *
+ * Round 2: `folders` ({@link BrokerClientConfig.runtimeFolders}) are qualified first, in order,
+ * so a Qwen realm creates or verifies the configured base `R` before its own `R\spaces\<key>`;
+ * the elected directory itself is always qualified last.
+ */
+export function windowsRuntimeQualification(platform: import('./adapter.js').BrokerPlatformAdapter, folders: readonly string[] = []): {
+  readonly qualifyRuntimeDirectory?: (runtimeDirectory: string) => Promise<{ readonly ok: boolean; readonly reason?: string }>;
+} {
+  if (platform.platform !== 'win32') return {};
+  const channel = platform.channel;
+  return {
+    qualifyRuntimeDirectory: async (runtimeDirectory) => {
+      const ordered = folders.at(-1) === runtimeDirectory ? folders : [...folders, runtimeDirectory];
+      for (const folder of ordered) {
+        const qualified = await channel.ensureRuntimeDirectory(folder, []);
+        if (!qualified.ok) return qualified;
+      }
+      return { ok: true };
+    },
+  };
+}
+
 export function mapElectionOutcome(outcome: ElectionOutcomeLike): AutoStartOutcome {
   switch (outcome.status) {
     case 'elected': return { status: 'started', endpoint: outcome.endpoint };
@@ -425,6 +465,8 @@ export function mapElectionOutcome(outcome: ElectionOutcomeLike): AutoStartOutco
     case 'gpu_blocked': return { status: 'blocked', reason: 'gpu_posture' };
     case 'records_unusable': return { status: 'blocked', reason: 'records_unusable' };
     case 'liveness_unanswerable': return { status: 'blocked', reason: 'liveness_unanswerable' };
+    // SAMS-01: a refused runtime folder is a deliberate refusal that retrying cannot clear.
+    case 'runtime_directory_refused': return { status: 'blocked', reason: 'runtime_directory_refused' };
     // `spawn_failed` is named rather than left to `default`: a `default` reading `detail` off
     // the outcome would typecheck against a future member that carries none, which is exactly
     // the drift this function exists to make visible (see `failHandshake`).
@@ -1423,6 +1465,12 @@ export class BrokerClient {
 
     const joinOnly = brokerJoinOnly();
     if (joinOnly === 'invalid') return { status: 'refused', reason: 'broker_join_only_invalid' };
+    // SAMS-01 round 2: no record in a runtime folder is read, and no endpoint named there is
+    // dialled, before the folder is known to qualify. Join-only included; nothing is created.
+    // `unavailable`, as for a blocked election: a deliberate refusal, not a channel fault. (A
+    // reason of its own would extend EmbeddingBrokerReason in src/types.ts, which is inside the
+    // pinned search-reader closure.)
+    if (await this.runtimeFolderRefusal() !== null) return refused('unavailable');
     if (this.deps.beforeEstablish && !await this.deps.beforeEstablish()) return refused('unavailable');
 
     let result = await this.discoverOnce(attempt);
@@ -1643,6 +1691,23 @@ export class BrokerClient {
   /** Provider-local current observation; Windows never reports a Linux detail. */
   get startup_detail(): import('./custody-backend.js').BrokerStartupDetail | undefined {
     return this.startupDetail ?? undefined;
+  }
+
+  /**
+   * SAMS-01 round 2: why this client may not read its runtime folders, or `null`. Windows
+   * production compositions only ({@link BrokerClientConfig.runtimeFolders}); nothing is
+   * created. The adapter import is dynamic and string-literal for the reason `loadPlatform`'s is.
+   */
+  private async runtimeFolderRefusal(): Promise<string | null> {
+    const folders = this.config.runtimeFolders;
+    if (folders === undefined || folders.length === 0 || process.platform !== 'win32') return null;
+    try {
+      const win32 = await import('./adapter-win32.js');
+      const inspected = win32.inspectRuntimeFolders(folders);
+      return inspected.ok ? null : (inspected.reason ?? 'runtime folder refused');
+    } catch (error) {
+      return `runtime folder check unavailable: ${(error as Error).message}`;
+    }
   }
 
   private async loadPlatform(): Promise<import('./adapter.js').BrokerPlatformAdapter> {
@@ -1906,6 +1971,7 @@ export class BrokerClient {
         failureBound: config.failureBound,
         nowMs: this.deps.nowMs,
         verifyAcl: this.deps.verifyAcl,
+        ...windowsRuntimeQualification(platform, this.config.runtimeFolders),
         ...(platform.platform === 'linux' ? { freshEndpoint: () => platform.channel.freshEndpointName(),
           beforeIssue: () => {
             const proof = platform.custody.modelOwnerProof();
@@ -2016,6 +2082,7 @@ export class BrokerClient {
             failureBound: config.failureBound,
             nowMs: this.deps.nowMs,
             verifyAcl: this.deps.verifyAcl,
+            ...windowsRuntimeQualification(platform, this.config.runtimeFolders),
             ...(platform.platform === 'linux' ? { freshEndpoint: () => platform.channel.freshEndpointName(),
               beforeIssue: () => {
                 const proof = platform.custody.modelOwnerProof();
@@ -2035,6 +2102,11 @@ export class BrokerClient {
       // started none (§4.11.3: *"If death cannot be verified, no successor is started"*), and
       // `successor_not_started` reached repair but elected nobody. Treating it as "started" would
       // put this client into a bounded wait for a supervisor nobody elected.
+      // SAMS-01 round 2: a refused runtime folder keeps its own repair reason on both routes,
+      // under the monitor's lease before any probe, or at the successor's election.
+      if (outcome.status === 'successor_not_started' && outcome.successor.status === 'runtime_directory_refused') {
+        return { status: 'not_repaired', reason: 'runtime_directory_refused' };
+      }
       return outcome.status === 'repaired'
         ? { status: 'repaired' }
         : { status: 'not_repaired', reason: outcome.status };

@@ -144,10 +144,11 @@ export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptio
   const unitItems = (options.unitItems ?? cost.unitItems) as LlamaUnitItems;
   const selection = Object.freeze({ ...(options.llamaSelection ?? incumbentLlamaSelection()), modelManifest: space.modelManifest });
   const profile = buildLlamaComparedCore(unitItems, process.platform, selection);
-  let runtimeDirectory: string, modelsRoot: string;
+  let runtimeDirectory: string, modelsRoot: string, baseRuntimeDirectory: string;
   try {
     modelsRoot = options.modelsRoot ?? resolveModelsRoot();
-    runtimeDirectory = spaceRuntimeDirectory(options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path, space);
+    baseRuntimeDirectory = options.runtimeRoot ?? resolveRuntimeDirectoryWithBranch().path;
+    runtimeDirectory = spaceRuntimeDirectory(baseRuntimeDirectory, space);
   } catch (error) { return { ok: false, reason: error instanceof EmbeddingRootInvalidError ? 'embedding_root_invalid' : 'space_unavailable_here' }; }
   const idleShutdownMs = options.idleShutdownMs ?? cost.idleRetirementMs;
 
@@ -187,6 +188,9 @@ export function composeSpaceBroker(space: VectorSpace, options: SpaceBrokerOptio
     runtimeDirectory, expectedProfile: profile, embeddingMode: 'gpu',
     foregroundEstablishmentPatienceMs: options.establishmentPatienceMs ?? cost.establishmentPatienceMs,
     handshakeTimeoutMs: HANDSHAKE_DEADLINE_MS,
+    // SAMS-01 round 2: the configured base R first, then this realm's own folder. Both are
+    // checked before any record in them is read, and created private, base first.
+    ...(process.platform === 'win32' ? { runtimeFolders: [baseRuntimeDirectory, runtimeDirectory] } : {}),
   }, {
     // Host supply check (2.2.3): size, time and receipt; never a synchronous 8 GB hash at composition.
     // A differing file is a setup refusal: not an outage, not retried on CP-106's schedule.

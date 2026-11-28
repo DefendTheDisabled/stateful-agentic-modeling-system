@@ -181,7 +181,12 @@ export function atomicReplace(dir: string, name: string, contents: string): void
     linux.writePrivateLinuxRecord(join(dir, name), JSON.parse(contents), 65536);
     return;
   }
-  mkdirSync(dir, { recursive: true });
+  // SAMS-01 round 2: on Windows only the private-creation path (adapter-win32.ts) creates a
+  // runtime folder. A folder that has gone since it was qualified is a failure here, never
+  // recreated as an ordinary folder that then receives `R/token`.
+  if (process.platform === 'win32') {
+    if (!existsSync(dir)) throw new Error('runtime folder missing: it is created only by the broker\'s qualification');
+  } else mkdirSync(dir, { recursive: true });
   const target = join(dir, name);
   const temp = join(dir, `.${name}.${process.pid}.${Date.now()}.tmp`);
   const fd = openSync(temp, 'w');

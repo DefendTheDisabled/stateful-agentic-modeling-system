@@ -31,6 +31,8 @@ export interface PlanMachine {
   readonly modelsRoot: string; readonly runtimeRoot: string | null;
   /** Installs refuse (join-only or invalid settings, an invalid root); check still reports. */
   readonly installRefusal?: { readonly cause: 'join_only' | 'root_invalid'; readonly action: string };
+  /** SAMS-01 (Windows): why the broker would refuse the existing runtime folder R, read without changing it. */
+  readonly runtimeRefusal?: string;
   readonly nvidia: NvidiaRead;
   readonly linux?: LinuxFacts;
   /** The real detection records, as activation reads them (readDefaultSelectionFacts). */

@@ -11,6 +11,7 @@ import {
   type InterpreterProbeChild, type InterpreterProbeRequest, type InterpreterProbeSpawner,
 } from '../../src/embedding/broker/launch.js';
 import { spawnTestInterpreterProbe } from '../fixtures/broker-interpreter-fixture.js';
+import { makeRuntimeFolder } from '../fixtures/broker-runtime-folder.js';
 import { BrokerClient, type AutoStartConfig } from '../../src/embedding/broker/client.js';
 import { buildComparedCore, RUNTIME_DEFAULT_SESSION_OPTIONS } from '../../src/embedding/broker/execution-profile.js';
 import { initialGenerations, readGenerations, writeEndpoint, writeGenerations, writeSupervisorExit, writeToken } from '../../src/embedding/broker/failure-record.js';
@@ -63,7 +64,7 @@ afterAll(() => {
 });
 
 function newRuntime(name: string): string {
-  const dir = join(ROOT, name);
+  const dir = makeRuntimeFolder(join(ROOT, name));
   mkdirSync(join(dir, 'run'), { recursive: true, mode: 0o700 });
   writeFileSync(join(dir, 'profile.json'), JSON.stringify(PROFILE));
   OWNED_RUNTIMES.push(dir);
