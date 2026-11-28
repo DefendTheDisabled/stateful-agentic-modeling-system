@@ -1,4 +1,4 @@
-import { readdirSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { SAMSError, ValidationError } from '../../errors.js';
@@ -37,19 +37,20 @@ const identity = (path: string): string | null => {
   try { const stat = statSync(path, { bigint: true }); return stat.ino === 0n ? null : `${stat.dev}:${stat.ino}`; }
   catch { return null; }
 };
-/**
- * SAMS-03 review round 2: canonical `target`'s path below canonical `folder` ('' when they are the same folder), found by
- * folder identity (bigint device and inode), or null. Off Windows realpath keeps a name as spelled, so on a
- * case-insensitive volume (macOS's, WSL's /mnt/c) `pROJECT/Private` and `Project/Private` are one folder that within()
- * cannot see; on Windows canonical() already gives the on-disk name, so this is not used there. A missing tail of
- * `target` is skipped, as canonical() keeps it unresolved; a missing `folder` contains nothing.
- */
+/** A directory entry's own identity, or null for a link (never the folder it points to) or one that cannot be read. */
+const entryIdentity = (path: string): string | null => {
+  try {
+    const stat = lstatSync(path, { bigint: true });
+    return stat.isSymbolicLink() || stat.ino === 0n ? null : `${stat.dev}:${stat.ino}`;
+  } catch { return null; }
+};
 /**
  * SAMS-03 review round 4: `rel` (a '/'-separated path below canonical `root`) with each existing folder named as its own
  * directory entry is. Off Windows realpath keeps a name as configured, so an exclusion configured as an 8.3 short name
  * (WSL's /mnt/c) or in another case would otherwise be compared with stored names in that spelling, which rows stored
  * under the entry's name never match. A part already listed under its configured name costs one directory read; another
- * is found by identity; a missing or unreadable part, and everything below it, is kept as configured.
+ * is found by identity among the entries that are not links; a missing or unreadable part, and everything below it, is
+ * kept as configured.
  */
 function entrySpelling(root: string, rel: string): string {
   const parts = rel.split('/'), named: string[] = [];
@@ -60,12 +61,20 @@ function entrySpelling(root: string, rel: string): string {
     let name = part;
     try {
       const entries = readdirSync(at);
-      if (!entries.includes(part)) name = entries.find(entry => identity(join(at, entry)) === wanted) ?? part;
+      // An entry's own identity, not a link's target: a sibling link to the folder is not its directory entry (round 5).
+      if (!entries.includes(part)) name = entries.find(entry => entryIdentity(join(at, entry)) === wanted) ?? part;
     } catch { /* keep the configured name */ }
     named.push(name); at = join(at, name);
   }
   return named.join('/');
 }
+/**
+ * SAMS-03 review round 2: canonical `target`'s path below canonical `folder` ('' when they are the same folder), found by
+ * folder identity (bigint device and inode), or null. Off Windows realpath keeps a name as spelled, so on a
+ * case-insensitive volume (macOS's, WSL's /mnt/c) `pROJECT/Private` and `Project/Private` are one folder that within()
+ * cannot see; on Windows canonical() already gives the on-disk name, so this is not used there. A missing tail of
+ * `target` is skipped, as canonical() keeps it unresolved; a missing `folder` contains nothing.
+ */
 function physicallyBelow(folder: string, target: string): string | null {
   const wanted = identity(folder);
   if (wanted === null) return null;

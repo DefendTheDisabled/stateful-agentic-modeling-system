@@ -7,7 +7,7 @@
  *   That test checks something only where the test's temporary folder is on such a volume.
  */
 import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -220,6 +220,8 @@ test.skipIf(windows)('SAMS-03 round 2: another case of the project folder or of 
       console.warn(`SAMS-03 round 2: ${sandbox} is case-sensitive; nothing to check`); return;
     }
     const policy = (excluded: string) => projectRootsPolicy({ projectRoots: [sandbox], projectRootsExclude: [excluded] });
+    // Round 5: a sibling link to the folder, listed before it, is not the folder's directory entry.
+    symlinkSync(join(project, 'Private'), join(project, '00-link-to-private'), 'dir');
 
     // MUST 2: an exclusion spelled through another case of the project's folder is still the project's.
     expect(policy(join(aliasRoot, 'Private')).excludedWithin(project)).toEqual(['Private']);
@@ -272,6 +274,7 @@ test.skipIf(windows)('SAMS-03 round 2: another case of the project folder or of 
     const long = 'Private Long Folder';
     mkdirSync(join(project, long));
     writeFileSync(join(project, long, 'long.md'), '# Test\n\nemberquillon in the long folder\n');
+    symlinkSync(join(project, long), join(project, '00-link-to-long'), 'dir');
     const windowsPath = spawnSync('wslpath', ['-w', join(project, long)], { encoding: 'utf8' }).stdout?.trim();
     const shortPath = windowsPath ? spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
       `(New-Object -ComObject Scripting.FileSystemObject).GetFolder('${windowsPath.replaceAll("'", "''")}').ShortPath`],
