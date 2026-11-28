@@ -853,8 +853,8 @@ export function resolveConfigDetailed(
   };
   let config: SamsConfig = { ...CONFIG_DEFAULTS,
     embedding_broker_execution_provider: defaultEmbeddingBrokerExecutionProvider(platform) };
-  // The last file to declare each accepted `model_key_aliases` pair, a repeated identical pair included, for the chain
-  // check after every layer.
+  // The last file to declare each accepted `model_key_aliases` pair, a repeated identical pair included, for the single
+  // chain check after all layers have merged.
   const aliasSource = new Map<string, string>();
   const apply = (overrides: Record<string, unknown>, file: string) => {
     config = applyOverrides(config, overrides, noteInvalid(file));
