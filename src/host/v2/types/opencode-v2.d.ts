@@ -1,4 +1,4 @@
-/** Type-only public subset: OpenCode 011c55d8aef8f91995890100bc42dc80c2c445f2.
+/** Type-only public subset: OpenCode 61f07ceb7258d7ea34229e5f4be348971b8501c5.
  * P3d+P4: optional S14 and CP075 context fields plus native tools/roster surfaces.
  * No runtime host import. Opaque nested payloads below are deliberately not decoded here. */
 declare module '@sams/opencode-v2' {

@@ -1,5 +1,5 @@
 /** CP-stm-107 / CP-104: bounded host-store reads through P4's read-only, schema-probed connection.
- * Core dcafd401ec: session/sql.ts:28-131; schema/session-message.ts:78-101,187-249.
+ * Core a0ff01241f: session/sql.ts:28-131; schema/session-message.ts:78-101,187-249.
  * This is a console-wide bulk operation, not the public per-session S9 tool reader. */
 import type { Database } from 'bun:sqlite';
 import { readFunnelText, type FunnelHostReader } from '../../console/funnel.js';

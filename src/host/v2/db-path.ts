@@ -1,7 +1,7 @@
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-/** CLI database-path.ts at 8408fe5178. No directory-name/channel inference. */
+/** CLI database-path.ts at 588c9f7eee. No directory-name/channel inference. */
 export function resolveDatabasePath(channel: string, environment: NodeJS.ProcessEnv = process.env,
   homeDirectory: () => string = homedir): string {
   // Native global-roots.ts uses os.homedir(), including on Windows. HOME/USERPROFILE

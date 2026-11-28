@@ -4,7 +4,7 @@ import type { Availability, Outage, OutageRpcHost } from '../../../src/host/v2/r
 
 // Native IDs are unique across Locations, not per fakeHost invocation (P4 moves).
 let nextID = 0;
-/** 8408fe5178 Promise subset. Sequence positions are private to S9, public on S14.
+/** 588c9f7eee Promise subset. Sequence positions are private to S9, public on S14.
  * This is a controllable fixture, not Core's complete decoder, scheduler or durable event log. */
 export function fakeHost(directory: string, canonical = directory) {
   let disposer: Cleanup | undefined;
@@ -53,7 +53,7 @@ export function fakeHost(directory: string, canonical = directory) {
   };
   const host = {
     location: { directory, project: { id: 'fixture-project', directory: canonical, canonical } },
-    app: { name: 'opencode', version: '8408fe5178', channel: 'test' },
+    app: { name: 'opencode', version: '588c9f7eee', channel: 'test' },
     // Release item M (K-03): SAMS is opt-in, so the fixture home names its Location as a root by
     // default. Tests of the off-everywhere default set `options = {}` explicitly.
     options: { projectRoots: [directory] } as Record<string, unknown>, generationCalls: 0, subscriptions: 0,

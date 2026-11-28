@@ -3,7 +3,7 @@ import type { ConfiguredRoster, RosterModelKey } from '../../types.js';
 import { record } from './normalize.js';
 import { isCompatibilityDefinition } from '../../core/agent-key.js';
 
-/** CP107 R7; core/plugin/agent.ts at 8408fe5178. IDs, never display names. */
+/** CP107 R7; core/plugin/agent.ts at 588c9f7eee. IDs, never display names. */
 export const HOST_BUILTIN_IDS = ['build', 'general', 'explore', 'compaction', 'title', 'summary'] as const;
 const builtins: ReadonlySet<string> = new Set(HOST_BUILTIN_IDS);
 const text = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;

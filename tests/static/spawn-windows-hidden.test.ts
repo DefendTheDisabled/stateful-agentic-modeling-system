@@ -126,7 +126,7 @@ describe('child processes are started hidden on Windows', () => {
   test('the scanner tells a hidden launch from an unhidden one', () => {
     expect(spawnSites("Bun.spawn(['x'], { cwd: c, windowsHide: true })")).toEqual([{ line: 1, call: 'Bun.spawn', hidden: true }]);
     expect(spawnSites("Bun.spawn(['x'], {\n  cwd: f(a),\n  stdin: 'ignore' })")).toEqual([{ line: 1, call: 'Bun.spawn', hidden: false }]);
-    // The reviewer's false pass, false failure and skipped call (ses_de8f82e7affe).
+    // The reviewer's false pass, false failure and skipped call (from the review session).
     expect(spawnSites("Bun.spawn(['x'], { /* windowsHide: true */ })")[0]?.hidden).toBe(false);
     expect(spawnSites("Bun.spawn([')', 'x'], { windowsHide: true })")[0]?.hidden).toBe(true);
     expect(spawnSites("Bun.spawn (['x'], {})")[0]?.hidden).toBe(false);
