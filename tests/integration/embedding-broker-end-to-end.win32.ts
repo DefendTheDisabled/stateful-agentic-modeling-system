@@ -87,6 +87,7 @@ import {
   getCurrentIsolationLayout,
 } from '../isolation/harness.js';
 import { privateParentPath } from '../fixtures/external-material.js';
+import { makeRuntimeFolder } from '../fixtures/broker-runtime-folder.js';
 
 const IS_WINDOWS = process.platform === 'win32';
 const RUN_ID = `e2e-${Date.now()}`;
@@ -519,7 +520,8 @@ afterAll(async () => {
 });
 
 function freshRuntimeDir(name: string): string {
-  const dir = join(ROOT, name);
+  // SAMS-01: `R` is made the way SAMS makes it, since the broker refuses an `R` it did not.
+  const dir = makeRuntimeFolder(join(ROOT, name));
   // Only `R` — **not** `R/run`. Creating the safe working directory here would mask
   // `ensureSafeWorkingDirectory`, the producer §24.6 found missing behind its own checker.
   mkdirSync(dir, { recursive: true });

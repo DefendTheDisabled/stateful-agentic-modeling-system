@@ -72,6 +72,8 @@ const kernel32 = dlopen('kernel32.dll', {
   ReleaseMutex: { args: [P], returns: FFIType.i32 },
   GetLastError: { args: [], returns: FFIType.u32 },
   CreateFileW: { args: [P, FFIType.u32, FFIType.u32, P, FFIType.u32, FFIType.u32, P], returns: P },
+  CreateDirectoryW: { args: [P, P], returns: FFIType.i32 },
+  GetFileAttributesW: { args: [P], returns: FFIType.u32 },
   LocalFree: { args: [P], returns: P },
   K32EmptyWorkingSet: { args: [P], returns: FFIType.i32 },
 });
@@ -156,6 +158,11 @@ export const WAIT_ABANDONED = 128;
 export const WAIT_TIMEOUT = 258;
 export const ERROR_FILE_NOT_FOUND = 2;
 export const ERROR_ALREADY_EXISTS = 183;
+export const FILE_ATTRIBUTE_DIRECTORY = 0x10;
+export const FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+const INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF;
+/** `SECURITY_ATTRIBUTES` on x64: `nLength` (4) + pad (4) + `lpSecurityDescriptor` (8) + `bInheritHandle` (4) + pad (4). */
+const SECURITY_ATTRIBUTES_SIZE = 24;
 
 /** `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is 144 bytes on x64. */
 const EXT_LIMIT_SIZE = 144;
@@ -700,6 +707,45 @@ export function applyProtectedDaclToPath(path: string, daclSddl: string): { rc: 
   ));
   S.LocalFree(built.securityDescriptor);
   return { rc, error: rc === 0 ? 0 : rc };
+}
+
+/**
+ * Create ONE directory whose DACL is `daclSddl` from the moment it exists (SAMS-01).
+ *
+ * `CreateDirectoryW` with a `SECURITY_ATTRIBUTES` is a single kernel operation: there is no
+ * window in which the directory exists with its parent's inherited access, and success means
+ * **this call** created it. `ERROR_ALREADY_EXISTS` (183) is returned for anything already at
+ * the path — a directory, a file or a junction — so `created: false` with that error says only
+ * that something is there; the caller inspects it. The parent must already exist (error 3
+ * otherwise). Owner and group are not in the descriptor, so the OS assigns them exactly as for
+ * an ordinary directory. Measured: `D:P(A;OICI;FA;;;<user>)` reads back as that DACL, protected,
+ * with no inherited ACE, and children read back `(A;ID;…)` / `(A;OICIID;…)` for the user only.
+ */
+export function createDirectoryWithDacl(path: string, daclSddl: string): { created: boolean; error: number } {
+  const psd = Buffer.alloc(8);
+  if (A.ConvertStringSecurityDescriptorToSecurityDescriptorW(bufPtr(wstr(daclSddl)), SDDL_REVISION_1, bufPtr(psd), NULL_HANDLE) === 0) {
+    return { created: false, error: lastError() };
+  }
+  const sd = psd.readBigUInt64LE(0);
+  const attributes = Buffer.alloc(SECURITY_ATTRIBUTES_SIZE);
+  attributes.writeUInt32LE(SECURITY_ATTRIBUTES_SIZE, 0);
+  attributes.writeBigUInt64LE(sd, 8);
+  attributes.writeInt32LE(0, 16);
+  const ok = S.CreateDirectoryW(bufPtr(wstr(path)), bufPtr(attributes)) !== 0;
+  const error = ok ? 0 : lastError();
+  S.LocalFree(sd);
+  return { created: ok, error };
+}
+
+/**
+ * A path's own attributes, **not** following a reparse point: a junction or symbolic link
+ * reports `FILE_ATTRIBUTE_REPARSE_POINT` here (measured: a junction reads `0x410`, a plain
+ * directory `0x10`), while `GetNamedSecurityInfoW` reads its target's descriptor.
+ */
+export function readPathAttributes(path: string): { ok: boolean; attributes: number; error: number } {
+  const attributes = Number(S.GetFileAttributesW(bufPtr(wstr(path))));
+  if (attributes === INVALID_FILE_ATTRIBUTES) return { ok: false, attributes: 0, error: lastError() };
+  return { ok: true, attributes, error: 0 };
 }
 
 /**

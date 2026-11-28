@@ -261,7 +261,7 @@ export type AutoStartOutcome =
    */
   | {
     readonly status: 'blocked';
-    readonly reason: 'election_bound' | 'gpu_posture' | 'records_unusable' | 'liveness_unanswerable';
+    readonly reason: 'election_bound' | 'gpu_posture' | 'records_unusable' | 'liveness_unanswerable' | 'runtime_directory_refused';
   }
   /** The spawn was attempted and failed, or the platform composition could not be loaded. */
   | { readonly status: 'failed'; readonly detail: string; readonly preflight?: import('./launch.js').InterpreterPreflightDetail };
@@ -338,6 +338,7 @@ type ElectionOutcomeLike =
   | { readonly status: 'gpu_blocked' }
   | { readonly status: 'records_unusable' }
   | { readonly status: 'liveness_unanswerable' }
+  | { readonly status: 'runtime_directory_refused' }
   | { readonly status: 'spawn_failed'; readonly detail: string };
 
 /**
@@ -417,6 +418,22 @@ function supervisorSpawnConfig(config: AutoStartConfig, proof: import('./launch.
   };
 }
 
+/**
+ * SAMS-01: the election's `qualifyRuntimeDirectory` on Windows, from the same channel adapter
+ * the supervisor verifies `R` with, so the elector refuses an unusable `R` before it reads or
+ * writes a record there rather than after it has written `R/token`. Shared by `runElection` and
+ * `runRepair` for the reason {@link supervisorSpawnConfig} is. Linux qualifies its effective
+ * runtime directory when the client is composed, so it adds nothing here. `[]`: the election is
+ * about to replace the token and endpoint pair, so their descriptors are not yet the question.
+ */
+export function windowsRuntimeQualification(platform: import('./adapter.js').BrokerPlatformAdapter): {
+  readonly qualifyRuntimeDirectory?: (runtimeDirectory: string) => Promise<{ readonly ok: boolean; readonly reason?: string }>;
+} {
+  if (platform.platform !== 'win32') return {};
+  const channel = platform.channel;
+  return { qualifyRuntimeDirectory: (runtimeDirectory) => channel.ensureRuntimeDirectory(runtimeDirectory, []) };
+}
+
 export function mapElectionOutcome(outcome: ElectionOutcomeLike): AutoStartOutcome {
   switch (outcome.status) {
     case 'elected': return { status: 'started', endpoint: outcome.endpoint };
@@ -425,6 +442,8 @@ export function mapElectionOutcome(outcome: ElectionOutcomeLike): AutoStartOutco
     case 'gpu_blocked': return { status: 'blocked', reason: 'gpu_posture' };
     case 'records_unusable': return { status: 'blocked', reason: 'records_unusable' };
     case 'liveness_unanswerable': return { status: 'blocked', reason: 'liveness_unanswerable' };
+    // SAMS-01: a refused runtime folder is a deliberate refusal that retrying cannot clear.
+    case 'runtime_directory_refused': return { status: 'blocked', reason: 'runtime_directory_refused' };
     // `spawn_failed` is named rather than left to `default`: a `default` reading `detail` off
     // the outcome would typecheck against a future member that carries none, which is exactly
     // the drift this function exists to make visible (see `failHandshake`).
@@ -1906,6 +1925,7 @@ export class BrokerClient {
         failureBound: config.failureBound,
         nowMs: this.deps.nowMs,
         verifyAcl: this.deps.verifyAcl,
+        ...windowsRuntimeQualification(platform),
         ...(platform.platform === 'linux' ? { freshEndpoint: () => platform.channel.freshEndpointName(),
           beforeIssue: () => {
             const proof = platform.custody.modelOwnerProof();
@@ -2016,6 +2036,7 @@ export class BrokerClient {
             failureBound: config.failureBound,
             nowMs: this.deps.nowMs,
             verifyAcl: this.deps.verifyAcl,
+            ...windowsRuntimeQualification(platform),
             ...(platform.platform === 'linux' ? { freshEndpoint: () => platform.channel.freshEndpointName(),
               beforeIssue: () => {
                 const proof = platform.custody.modelOwnerProof();

@@ -38,7 +38,7 @@
 
 import { createServer, type Server, type Socket } from 'node:net';
 import { existsSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import type {
   ChannelAdapter,
@@ -1285,6 +1285,61 @@ export function daclIsWhollyInherited(sddl: string): boolean {
  */
 const PROFILE_SHAPE_MANDATORY_LABEL: string | null = null;
 
+/** The one DACL SAMS gives a runtime directory: protected, the current user only, `OICI`. */
+const runtimeDirectoryDacl = (userSid: string): string => `D:P(A;OICI;FA;;;${userSid})`;
+
+export type RuntimeDirectoryCreation =
+  | { readonly ok: true; readonly origin: 'created' | 'existing' }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * SAMS-01: create `path` as a private runtime directory, or report that something is already
+ * there. **It never changes the descriptor of anything that exists.**
+ *
+ * Missing ancestors are created as ordinary folders, with the access their parents give them;
+ * only `path` itself is made private, and only by the call that creates it. That creation is
+ * `CreateDirectoryW` with the descriptor, one kernel operation, so the folder never exists with
+ * inherited access: a concurrent SAMS process that finds it, or a start after a crash, sees
+ * either nothing or the finished private folder. `origin: 'created'` therefore means this call
+ * made it; `'existing'` means something was already at the path (a folder, a file or a link),
+ * and the caller decides whether to use it.
+ */
+export function createRuntimeDirectoryIfAbsent(path: string, userSid: string): RuntimeDirectoryCreation {
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+  } catch (error) {
+    return { ok: false, reason: `mkdir failed: ${(error as Error).message}` };
+  }
+  const made = w32.createDirectoryWithDacl(path, runtimeDirectoryDacl(userSid));
+  if (made.created) return { ok: true, origin: 'created' };
+  if (made.error === w32.ERROR_ALREADY_EXISTS) return { ok: true, origin: 'existing' };
+  return { ok: false, reason: `mkdir failed: CreateDirectoryW error ${made.error}` };
+}
+
+/**
+ * For SAMS code that writes into the runtime directory before any broker has started there:
+ * GPU detection's records and claims, which are often the first thing written. If nothing is
+ * at `path`, it is created exactly as a broker creates it, so a broker that starts later finds
+ * its own private folder rather than an ordinary one it may not use. Anything already there is
+ * left as it is: these writers change no access and write no secret. Whether an existing folder
+ * may hold the broker's records is decided by `ensureRuntimeDirectory`, before any token is
+ * written into it. Throws when the folder cannot be created.
+ */
+export function createRuntimeDirectoryForRecords(path: string): void {
+  if (existsSync(path)) return;
+  const looked = w32.currentUserSid();
+  if (!looked.ok || looked.sid === null) throw new Error('current user SID unavailable');
+  const made = createRuntimeDirectoryIfAbsent(path, looked.sid);
+  if (!made.ok) throw new Error(made.reason);
+}
+
+/** The refusal for a folder SAMS found rather than created, naming the cause and the remedy. */
+function existingFolderRefusal(path: string, cause: string): string {
+  return `the existing folder ${path} is not one SAMS made private (${cause}). `
+    + 'SAMS sets permissions only on a folder it creates, so it has left this one unchanged. '
+    + 'Name a folder that does not exist yet, and SAMS will create it.';
+}
+
 const readFacts = (target: { kind: 'path' | 'endpoint'; value: string }): SecurityDescriptorFacts | null => {
   const read = target.kind === 'path' ? w32.readPathSecurity(target.value) : w32.readEndpointSecurity(target.value);
   return read.rc === 0 && read.sddl !== null ? parseSddlFacts(read.sddl) : null;
@@ -1312,8 +1367,20 @@ export function createWindowsChannelAdapter(): ChannelAdapter {
     currentUserSid: sid,
 
     /**
-     * §4.2 item 1 — create `R`, apply the protected current-user-only DACL, and **read it
-     * back every start**, refusing service on any discrepancy.
+     * §4.2 item 1 — establish `R` as a protected current-user-only folder and **read it back
+     * every start**, refusing service on any discrepancy.
+     *
+     * **SAMS-01: SAMS sets the DACL only on a folder it creates.** A missing `R` is created
+     * with the DACL already on it ({@link createRuntimeDirectoryIfAbsent}). An `R` that already
+     * exists is read and never written: it is used only if it is exactly what SAMS makes (a
+     * real folder, not a link or junction, owned by the current user, granting only that user
+     * through a protected `OICI` ACE with no inherited ACE, and the profile-shape label), and
+     * otherwise refused, unchanged, with the remedy. Before SAMS-01 this applied the DACL to
+     * whatever was at the path, so a `SAMS_BROKER_RUNTIME_DIR` naming an existing folder had
+     * its access list replaced, SYSTEM, Administrators and backup services included, and the
+     * change flowed into its children by inheritance. The cost is deliberate: an `R` SAMS made
+     * that someone later widened is now refused rather than corrected, because what is there
+     * cannot show who made it.
      *
      * The ACE is `OICI` (object- and container-inherit) so the records written inside — the
      * generation `token`, `endpoint`, and the two durable failure records — are user-only
@@ -1327,35 +1394,45 @@ export function createWindowsChannelAdapter(): ChannelAdapter {
       const userSid = sid();
       if (userSid === null) return { ok: false, reason: 'current user SID unavailable' };
 
-      try {
-        mkdirSync(path, { recursive: true });
-      } catch (error) {
-        return { ok: false, reason: `mkdir failed: ${(error as Error).message}` };
+      const made = createRuntimeDirectoryIfAbsent(path, userSid);
+      if (!made.ok) return { ok: false, reason: made.reason };
+      // What this call created is verified as created; what it found is judged as found, and a
+      // refusal of a found folder names the remedy.
+      const found = made.origin === 'existing';
+      const refuse = (cause: string, facts?: SecurityDescriptorFacts) =>
+        ({ ok: false, reason: found ? existingFolderRefusal(path, cause) : cause, ...(facts ? { facts } : {}) });
+
+      if (found) {
+        // The path's OWN attributes: `GetNamedSecurityInfoW` below follows a junction or
+        // symbolic link and would read, and judge, its target.
+        const attributes = w32.readPathAttributes(path);
+        if (!attributes.ok) return refuse(`its attributes are unreadable: error ${attributes.error}`);
+        if ((attributes.attributes & w32.FILE_ATTRIBUTE_DIRECTORY) === 0) return refuse('it is not a folder');
+        if ((attributes.attributes & w32.FILE_ATTRIBUTE_REPARSE_POINT) !== 0) {
+          return refuse('it is a link or junction to another folder');
+        }
       }
 
-      const applied = w32.applyProtectedDaclToPath(path, `D:P(A;OICI;FA;;;${userSid})`);
-      if (applied.rc !== 0) return { ok: false, reason: `SetNamedSecurityInfoW rc ${applied.rc}` };
-
       const read = w32.readPathSecurity(path);
-      if (read.rc !== 0 || read.sddl === null) return { ok: false, reason: `readback rc ${read.rc}` };
+      if (read.rc !== 0 || read.sddl === null) return refuse(`readback rc ${read.rc}`);
 
       const facts = parseSddlFacts(read.sddl);
-      if (facts === null) return { ok: false, reason: 'readback descriptor unparseable' };
+      if (facts === null) return refuse('readback descriptor unparseable');
 
       // Enforce-or-refuse, each predicate separately so the refusal names its cause.
       if (facts.ownerSid !== userSid) {
         // The two independent derivations disagree — see `w32.currentUserSid`. Refuse rather
         // than grant a principal we inferred but the OS does not agree is us.
-        return { ok: false, reason: `owner ${facts.ownerSid} is not the current user ${userSid}`, facts };
+        return refuse(`owner ${facts.ownerSid} is not the current user ${userSid}`, facts);
       }
       if (!(facts.grantedPrincipals.length === 1 && facts.grantedPrincipals[0] === userSid)) {
-        return { ok: false, reason: `granted set is not current-user-only: ${facts.grantedPrincipals.join(',')}`, facts };
+        return refuse(`granted set is not current-user-only: ${facts.grantedPrincipals.join(',')}`, facts);
       }
       if (!daclIsInheritanceBlocked(read.sddl)) {
-        return { ok: false, reason: 'DACL is not protected, or an inherited ACE survives', facts };
+        return refuse('DACL is not protected, or an inherited ACE survives', facts);
       }
       if (facts.mandatoryLabel !== PROFILE_SHAPE_MANDATORY_LABEL) {
-        return { ok: false, reason: `mandatory label ${facts.mandatoryLabel} is not the same-user profile shape`, facts };
+        return refuse(`mandatory label ${facts.mandatoryLabel} is not the same-user profile shape`, facts);
       }
 
       // **`OI`/`CI` retained.** The four predicates above all pass on `(A;;FA;;;<user>)` —
@@ -1366,7 +1443,7 @@ export function createWindowsChannelAdapter(): ChannelAdapter {
       // fact record does not carry them.
       const aceFlags = grantingAceFlagsFor(read.sddl, userSid);
       if (aceFlags === null || !(aceFlags.includes('OI') && aceFlags.includes('CI'))) {
-        return { ok: false, reason: `user ACE did not retain OI/CI inheritance: flags '${aceFlags ?? '(no granting ACE)'}'`, facts };
+        return refuse(`user ACE did not retain OI/CI inheritance: flags '${aceFlags ?? '(no granting ACE)'}'`, facts);
       }
 
       // **The children `R` already has.** The check above establishes that *future* children

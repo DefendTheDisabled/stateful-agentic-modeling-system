@@ -10,9 +10,22 @@ export function gpuProbeClaimPath(root: string, backend: GpuBackend, bootId: str
   if (!/^[0-9a-f-]{36}$/.test(bootId) || !/^[0-9a-f]{32}$/.test(machineId)) throw new Error('GPU_PROBE_CLAIM_IDENTITY');
   return join(root, `gpu-probe-${backend}-${machineId}-${bootId}-${generation}.claim.json`);
 }
+/**
+ * SAMS-01: GPU detection runs before any broker and is often what first creates the broker
+ * runtime folder R. On Windows a missing R is created as the broker creates it, private to the
+ * user, so the broker that starts later can use it; an existing folder is left as it is. This
+ * module and `gpu-detection.ts` are not in a worker's or a client's import closure, which is
+ * why the step lives here rather than in `gpu-record-files.ts`. Linux is unchanged.
+ */
+export function createGpuRecordRootIfAbsent(root: string): void {
+  if (process.platform !== 'win32') return;
+  // Lazy and string-literal: the adapter binds Windows DLLs when it loads.
+  (require('./broker/adapter-win32.js') as typeof import('./broker/adapter-win32.js')).createRuntimeDirectoryForRecords(root);
+}
 export interface GpuProbeClaim { failed(): Promise<void> }
 export async function claimGpuProbe(root: string, backend: GpuBackend, bootId: string, machineId: string,
   completed: (claimedAtMs: number) => boolean, force = false, nowMs?: number): Promise<GpuProbeClaim | null> {
+  createGpuRecordRootIfAbsent(root);
   await mkdir(root, { recursive: true, mode: 0o700 });
   for (let generation = 0; ; generation++) {
     const path = gpuProbeClaimPath(root, backend, bootId, machineId, generation);

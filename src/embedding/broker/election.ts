@@ -462,6 +462,13 @@ export type ElectionOutcome =
    * neither condition is serveable. Only the *reason* is now distinguishable.
    */
   | { readonly status: 'liveness_unanswerable'; readonly detail: string }
+  /**
+   * SAMS-01: `R` is not a folder the broker may use, and nothing in it was read or changed.
+   * Sticky like `records_unusable`, but a configuration fact rather than a damaged record:
+   * the remedy is to name a folder that does not exist yet (or restore this one), so no
+   * failure is counted against the cross-generation bound.
+   */
+  | { readonly status: 'runtime_directory_refused'; readonly detail: string }
   /** The spawn was attempted and failed. `generationsOpened` is deliberately NOT rolled back. */
   | { readonly status: 'spawn_failed'; readonly detail: string };
 
@@ -644,6 +651,17 @@ export interface ElectionDependencies {
   readonly validateModelOwnerProof?: (proof: LinuxModelOwnerProof) => boolean;
   readonly lock: ElectionLock;
   /**
+   * SAMS-01: establish `R` before anything in it is read, rotated or written. Production
+   * Windows passes the channel adapter's `ensureRuntimeDirectory`, which creates a missing
+   * `R` already private and refuses, unchanged, an existing `R` that is not; Linux qualifies
+   * its effective runtime directory when the client is composed and passes nothing here.
+   *
+   * Before SAMS-01 the first verification of `R` was the spawned supervisor's start, after
+   * this function had already removed any stale pair and written `R/token` and `R/endpoint`
+   * into whatever folder the path named.
+   */
+  readonly qualifyRuntimeDirectory?: (runtimeDirectory: string) => Promise<{ readonly ok: boolean; readonly reason?: string }>;
+  /**
    * §4.11.5's under-lock liveness re-probe. **Required, not optional**, and that is the whole
    * of its enforcement: an optional dependency is one a future wiring site forgets, and the
    * forgetting is silent — the system keeps working right up until two clients race, which is
@@ -736,6 +754,20 @@ export async function elect(request: ElectionRequest, deps: ElectionDependencies
   if (handle === null) return { status: 'lost_race', reason: 'lock_unavailable' };
 
   try {
+    // ---- SAMS-01: qualify `R` before ANY read, rotation or write in it --------------------
+    //
+    // First under the lease, ahead of the liveness re-probe, because that probe reads
+    // `R/token` and `R/endpoint` and dials the name it finds: in a folder SAMS does not own,
+    // those are not SAMS's records. On an existing `R` the check only reads, so a
+    // `lost_race` below still leaves `R` byte-identical; on a missing one it creates `R`
+    // already private, and a live supervisor implies `R` exists.
+    if (deps.qualifyRuntimeDirectory) {
+      const qualified = await deps.qualifyRuntimeDirectory(dir);
+      if (!qualified.ok) {
+        return { status: 'runtime_directory_refused', detail: qualified.reason ?? 'runtime directory refused' };
+      }
+    }
+
     if (request.heldLock && deps.validateModelOwnerProof
       && (!request.modelOwnerProof || !deps.validateModelOwnerProof(request.modelOwnerProof))) {
       return { status: 'liveness_unanswerable', detail: 'Linux handed-lease model-owner proof does not match' };

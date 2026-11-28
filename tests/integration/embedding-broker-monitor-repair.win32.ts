@@ -65,6 +65,7 @@ const NO_DRAINING: TriageContext = { drainingForMs: null, stuckDrainingAfterMs: 
 import type { HealthObject } from '../../src/embedding/broker/protocol.js';
 import { buildCurrentIsolatedChildEnvironment } from '../isolation/harness.js';
 import { deadLiveness, refusingLiveness } from '../fixtures/broker-liveness-fixtures.js';
+import { makeRuntimeFolder } from '../fixtures/broker-runtime-folder.js';
 
 const IS_WINDOWS = process.platform === 'win32';
 const RUN_ID = `monrepair-${Date.now()}`;
@@ -323,8 +324,7 @@ interface LiveTree {
  * handle duplicated in, client handle closed, resume.
  */
 async function startTree(tag: string): Promise<LiveTree> {
-  const dir = join(ROOT, tag);
-  mkdirSync(dir, { recursive: true });
+  const dir = makeRuntimeFolder(join(ROOT, tag));
 
   const lock = realLock(dir);
   const spawns: string[] = [];

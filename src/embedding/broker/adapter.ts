@@ -160,6 +160,11 @@ export interface ChannelAdapter {
    * creation: the DACL is the sole thing keeping `T` out of other principals' reach, and a
    * directory that was correct when created can be changed afterwards.
    *
+   * **SAMS-01: the DACL is set only on a folder this call creates.** An `R` that already
+   * exists is verified and never re-permissioned: it is used only if it already qualifies,
+   * and otherwise refused unchanged. The election calls this too, before it reads or writes
+   * any record in `R` (`ElectionDependencies.qualifyRuntimeDirectory`).
+   *
    * **Enforce-or-refuse**: a false result means no endpoint starts.
    *
    * `childRecords` are the record names inside `R` whose *inherited* descriptors must also be

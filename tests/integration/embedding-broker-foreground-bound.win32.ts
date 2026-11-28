@@ -116,6 +116,7 @@ import { reconstructExpectedProfile } from '../fixtures/embedding-broker/client-
 import { MODEL_CACHE_AVAILABLE, stageModelCacheInto } from '../fixtures/embedding-broker/worker-fixture.js';
 import { buildCurrentIsolatedChildEnvironment, getCurrentIsolationLayout } from '../isolation/harness.js';
 import { privateParentPath } from '../fixtures/external-material.js';
+import { makeRuntimeFolder } from '../fixtures/broker-runtime-folder.js';
 
 const IS_WINDOWS = process.platform === 'win32';
 const PACKAGE_ROOT = join(import.meta.dir, '..', '..');
@@ -203,7 +204,7 @@ interface LiveRigOptions {
  * fixture would measure the fixture.
  */
 async function makeLiveRig(name: string, options: LiveRigOptions = {}): Promise<LiveRig> {
-  const dir = join(ROOT, name);
+  const dir = makeRuntimeFolder(join(ROOT, name));
   mkdirSync(join(dir, 'run'), { recursive: true });
 
   const identity = await custody.readProcessIdentity(process.pid);

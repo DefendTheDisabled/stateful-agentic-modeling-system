@@ -62,6 +62,7 @@
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { testInterpreterProof } from '../fixtures/broker-interpreter-fixture.js';
+import { makeRuntimeFolder } from '../fixtures/broker-runtime-folder.js';
 const INTERPRETER_PROOF = await testInterpreterProof();
 const SUPERVISOR_INTERPRETER_PROOF = await testInterpreterProof('sams-test');
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -523,7 +524,7 @@ interface RigOptions {
  * about what a scenario directory contains.
  */
 function scaffoldScenario(name: string, options: RigOptions): { dir: string; endpoint: string } {
-  const dir = join(ROOT, name);
+  const dir = makeRuntimeFolder(join(ROOT, name));
   mkdirSync(join(dir, 'run'), { recursive: true });
   mkdirSync(join(dir, 'raw'), { recursive: true });
 
