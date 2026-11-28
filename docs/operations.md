@@ -15,11 +15,39 @@ Backups are on by default.
 
 - **When:** SAMS checks for backups at eligible primary-session startup (a primary session is a top-level one, with no parent session: usually one you start, but also one another session started, for example through ACF's Interlink tool; a subagent's session is not primary): first if none is recorded and any entry has not been invalidated; then by default at every fifth new primary session or after seven days (a resumed session can trigger this age check), if tracked data changed (SAMS counts writes to what a backup keeps, such as entries, history, links, ratings and search records, not to the indexes and embeddings it can regenerate).
 - **What:** an integrity-checked copy of the project database, compacted when possible and Brotli-compressed when the cleaned copy is at most 100 MiB and there is room (otherwise kept uncompressed). Rotation normally keeps the 10 newest dated periodic backups (`backup_max_count`) and never removes the one just written, a backup taken before an upgrade or a restore's safety copy. Entries, history, audit, lineage, links, ratings and the keyword index over entries are kept; the file and conversation indexes and the embeddings are normally left out because they can be regenerated (a vector table that cannot be dropped can remain). The federation database is backed up separately, in `<workspace>/.sams/backups/`.
-- **Where:** `<project>/.state/backups/`, or, when `backup_path` is set in the home's `sams.json`, a folder for each project under that path. The backup folder must lie inside your project roots ([Plugin options](requirements-and-setup.md#plugin-options)).
+- **Where:** `<project>/.state/backups/`, or, when `backup_path` is set in the home's `sams.json`, a folder for each project under that path. The backup folder must lie inside your project roots ([Plugin options](requirements-and-setup.md#plugin-options)); to keep backups private, see [Who can read a project's records](#who-can-read-a-projects-records).
 - **How:** in a background worker, so the session is not held up.
 - **Settings** (in the home's `sams.json`): `backup_enabled` (`true`), `backup_session_interval` (`5`), `backup_max_age_days` (`7`), `backup_max_count` (`10`) and `backup_path` (none). `backup_enabled: false` stops periodic backups only; the backup before an upgrade still runs.
 
 With the default backup folder, each project's state and its backups live in its project folder, so backing up the folder with your usual backup tool backs up its state too.
+
+## Who can read a project's records
+
+SAMS copies eligible conversation text from OpenCode's own store, which is in your user profile by default, into the project's `.state` folder. Other accounts on the computer may be able to read or change those copies even when OpenCode's original is private: access depends on the operating system's permissions on the files and the folders that hold them, as for the project's other files. On Windows, a project folder outside your user profile can be open to other accounts: for example, with the standard permissions on `C:\`, a new `C:\projects` folder inherits permissions that let the local Users group read its contents and Authenticated Users modify them. On Linux, a `.state` that SAMS creates gets the usual permissions for a new folder: with the usual setting (umask 022), other accounts can read it, unless a folder above it keeps them out.
+
+If other accounts should not read these copies, keep the project in a folder only you can open, or make `.state` private before you first open the project in ACF, as below. SAMS adds no access control of its own and never changes the permissions of an existing `.state`. On Windows, the permissions set below pass down to what SAMS creates inside, such as the database with its `-wal` and `-shm` files, `.gitignore` and the default backup folder; on Linux, a private `.state` keeps other ordinary accounts from reaching anything through it.
+
+On Windows, run these commands in PowerShell from the project folder, as the account that runs ACF. Use them only on local NTFS. If `.state` already exists, it must be a folder you own, not a link, and nothing inside it may link elsewhere; otherwise, check the permissions at the actual locations instead. For a new `.state`, these commands give access to your account, SYSTEM and Administrators only, as your user profile folder does:
+
+```powershell
+New-Item -ItemType Directory .state
+$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+icacls .state /inheritance:r /grant:r "*${me}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+icacls .state /T
+```
+
+```bash
+# Linux
+mkdir -m 700 .state
+```
+
+On Windows, the last line lists who has access to `.state` and to each file and folder in it. Check that it reports no failures and that only your account, `NT AUTHORITY\SYSTEM` and `BUILTIN\Administrators` appear. Keeping SYSTEM and Administrators lets backup software that runs as the system account keep reading the folder.
+
+For a project that already has `.state`, first close this home's ACF windows and run `acf-update stop`, then change the folder in place. On Linux, run `chmod 700 .state` as the folder's owner. On Windows, run the lines above without `New-Item`. They remove the access passed down from the project folder, from the files already inside too, but not access granted to an account or group on `.state` or a file in it directly. If the listing still shows one, remove it with `icacls .state /remove:g "<account or group>" /T`, putting `*` before it if it is shown as a number beginning `S-1-`, and run `icacls .state /T` again. Start ACF only after the new listing reports no failures, shows no grants to other accounts or groups, and shows that your account still has full control (`F`) on each file and folder. Neither procedure takes back a copy someone has already made.
+
+Keep backups private too. SAMS first writes a full copy of the database into the backup folder and then removes the conversation index from it; an interrupted backup can leave that full copy behind, and even a finished backup can contain conversation text. The safety copy a restore makes includes all the conversation text in the database being replaced. Check the permissions where backups actually are: when `.state/backups` points elsewhere, or for a backup folder set with `backup_path` or named to the restore script with `--backup-dir`. A workspace's `.sams` folder also has its own permissions.
+
+A `.state` open only to you also keeps out another account you work on the project with, because everyone working in one project folder uses its one database.
 
 ## Moving or copying a project's database
 

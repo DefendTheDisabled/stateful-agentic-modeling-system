@@ -22,11 +22,11 @@ The README sections [State, not memory](README.md#state-not-memory), [How SAMS w
 
 ## What counts as a vulnerability in SAMS
 
-SAMS is designed for one user on one machine. It aims to add no exposure beyond what that user's account can already reach, and it does not protect data from programs running as that user ([Privacy and security](README.md#privacy-and-security)).
+SAMS is designed for one user on one machine. The operating system's file and folder permissions govern access to project records and backups, and SAMS does not protect those files from programs running as that user ([Privacy and security](README.md#privacy-and-security)).
 
 **Report these privately**, through GitHub's private vulnerability reporting (this repository's **Security** tab, **Report a vulnerability**) or by email to defendthedisabled@gmail.com (shared policy §2):
 - anything that sends project content or queries off the machine;
-- a way for another user or a remote party to read or change a project's state, or to read text sent for embedding;
+- a way for another user or a remote party to read or change a project's state without the operating system's permissions to do so, or to read text sent for embedding;
 - files or conversation content crafted by someone else that can corrupt state or run code when SAMS reads or indexes them.
 
 **Report these publicly, without attaching data:**
