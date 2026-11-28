@@ -13,7 +13,7 @@
  * folders below, profile-shape label) and is otherwise refused, byte for byte unchanged, before
  * any client, election or repair reads or writes anything in it.
  *
- * Round 2 (review ses_de070295dffetBeh9R1xSgCave) adds: Windows path spellings that name another
+ * Round 2 (the round-2 review session) adds: Windows path spellings that name another
  * folder to Bun than to Win32 are refused; the descriptor is read whole, past 8,192 characters; a
  * read-only, inherit-only or no-propagate grant is refused; a Qwen realm qualifies the configured
  * base first; discovery and repair check before reading a record; record writers never recreate a
@@ -740,7 +740,7 @@ describe('SAMS-01 round 2 — model setup keeps the model folder out of R and ch
   });
 
   test.skipIf(!WIN)('through the real install admission: no overlap by any spelling creates or writes R; a sibling is admitted without R', async () => {
-    // The review's harness (ses_de070295dffetBeh9R1xSgCave): the real admission and claim, with a
+    // The review's harness (the round-2 review session): the real admission and claim, with a
     // download stub that stops before contacting any source, and no hardware probe.
     const { installJob } = await import('../../src/embedding/setup/tool.js');
     const { rmdirSync, symlinkSync } = await import('node:fs');
@@ -762,7 +762,7 @@ describe('SAMS-01 round 2 — model setup keeps the model folder out of R and ch
         return { runtime: join(real, 'R'), models: join(alias, 'R', 'models') };
       },
       'R inside M (as its .sams-setup)': () => ({ models: join(base, 'd', 'models'), runtime: join(base, 'd', 'models', '.sams-setup') }),
-      // Fix round (ses_ddff0fe13ffe): a junction whose target is gone cannot be resolved, so it
+      // Fix round (the fix-round review): a junction whose target is gone cannot be resolved, so it
       // proves nothing about separation. Here M's real path would create R through it.
       'R through a junction whose target is gone': () => {
         const gone = join(base, 'f', 'gone'), link = join(base, 'f', 'link');
