@@ -1,4 +1,4 @@
-import { realpathSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { SAMSError, ValidationError } from '../../errors.js';
@@ -33,6 +33,28 @@ function within(root: string, target: string): boolean {
   return suffix === '' || suffix !== '..' && !suffix.startsWith('..\\') && !suffix.startsWith('../') && !isAbsolute(suffix);
 }
 
+const identity = (path: string): string | null => {
+  try { const stat = statSync(path, { bigint: true }); return stat.ino === 0n ? null : `${stat.dev}:${stat.ino}`; }
+  catch { return null; }
+};
+/**
+ * SAMS-03 review round 2: canonical `target`'s path below canonical `folder` ('' when they are the same folder), found by
+ * folder identity (bigint device and inode), or null. Off Windows realpath keeps a name as spelled, so on a
+ * case-insensitive volume (macOS's, WSL's /mnt/c) `pROJECT/Private` and `Project/Private` are one folder that within()
+ * cannot see; on Windows canonical() already gives the on-disk name, so this is not used there. A missing tail of
+ * `target` is skipped, as canonical() keeps it unresolved; a missing `folder` contains nothing.
+ */
+function physicallyBelow(folder: string, target: string): string | null {
+  const wanted = identity(folder);
+  if (wanted === null) return null;
+  const tail: string[] = [];
+  for (let at = target; ; at = dirname(at)) {
+    if (identity(at) === wanted) return tail.join('/');
+    if (dirname(at) === at) return null;
+    tail.unshift(basename(at));
+  }
+}
+
 /**
  * Release item M (K-03): SAMS is opt-in. It runs only in folders that equal or lie inside a
  * `projectRoots` entry and are not under a `projectRootsExclude` entry. Without `projectRoots`
@@ -49,6 +71,8 @@ export function projectRootsPolicy(options: Record<string, unknown> = {}) {
     try { return (values as string[]).map(canonical); }
     catch { invalidOptions.push(key); return []; }
   });
+  // SAMS-03 review round 2: off Windows an exclusion is also recognized under another spelling of its folder.
+  const byIdentity = process.platform !== 'win32';
   /** Why `path` is refused, or null when it is admitted. An unresolvable path counts as outside. */
   const refusal = (path: string): 'invalid' | 'unset' | 'excluded' | 'outside' | null => {
     if (invalidOptions.length) return 'invalid';
@@ -57,7 +81,8 @@ export function projectRootsPolicy(options: Record<string, unknown> = {}) {
       const target = canonical(path);
       const matches = (root: string) => within(root, target);
       if (!roots.some(matches)) return 'outside';
-      return (exclusions ?? []).some(matches) ? 'excluded' : null;
+      return (exclusions ?? []).some(folder => matches(folder) || byIdentity && physicallyBelow(folder, target) !== null)
+        ? 'excluded' : null;
     } catch { return 'outside'; }
   };
   const allows = (path: string): boolean => refusal(path) === null;
@@ -69,14 +94,20 @@ export function projectRootsPolicy(options: Record<string, unknown> = {}) {
    * Throws when this home does not admit `path` itself (outside the roots, under an exclusion, invalid options) or it
    * cannot be resolved, so a caller refuses that folder rather than reads it with no exclusions: a registered project
    * whose storage passes admission through a link is still not read when its folder is refused (review round 1).
+   * Off Windows an exclusion spelled through another spelling of `path`'s folder is listed too, found by folder identity
+   * (review round 2); its part below that folder keeps the configured spelling, which files/scope.ts also checks by identity.
    */
   const excludedWithin = (path: string): string[] => {
     const why = refusal(path);
     if (why !== null) throw new SAMSError('OUTSIDE_PROJECT_ROOTS', `SAMS will not read files in a folder this OpenCode home does not admit (${why}).`);
     if (!exclusions?.length) return [];
     const root = canonical(path);
-    return exclusions.filter(excluded => excluded !== root && within(root, excluded))
-      .map(excluded => relative(root, excluded).split(sep).join('/'));
+    return [...new Set(exclusions.flatMap(excluded => {
+      if (excluded === root) return [];
+      if (within(root, excluded)) return [relative(root, excluded).split(sep).join('/')];
+      const below = byIdentity ? physicallyBelow(root, excluded) : null;
+      return below ? [below] : [];
+    }))];
   };
   return { contained, invalid: invalidOptions.length > 0, invalidOptions, allows, refusal, excludedWithin, admit(path: string): void {
     if (!allows(path)) throw new SAMSError('OUTSIDE_PROJECT_ROOTS', "SAMS will not access storage outside this OpenCode home's projectRoots or under its projectRootsExclude.");

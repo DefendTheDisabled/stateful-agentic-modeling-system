@@ -2,7 +2,7 @@
 import type { Database } from 'bun:sqlite';
 import { readdirSync, statSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
-import { FileScope, fileIndexingOff } from './scope.js';
+import { FileScope, fileIndexingOff, rootExclusionFilter } from './scope.js';
 import { fileRows, fileRow, fileRun, fileWrite } from './db.js';
 import { assignFileCategory, assignWriteAuthority, inferParserType } from './manifest.js';
 import { processFile, removeIndexedFileWithCounts, sourceErrorRecord, terminalSourceError, type FileManifestSnapshot, type FileSourceFamilyOps, type ProcessFileResult } from './indexer.js';
@@ -43,6 +43,9 @@ export async function planFileSourceReconciliation(db: Database, projectPath: st
   // Release item M (K-03 c): with file indexing off nothing can be selected, so do not walk the
   // tree at all; the loop over existing manifests below still removes every indexed file.
   const selected = new Set<string>(), dirs = fileIndexingOff(scope.config) ? [] : [''];
+  // SAMS-03 review round 2: a folder whose name could be another spelling of an excluded one (another case off Windows) is
+  // looked up, so the walk does not list it either; files below one are refused by inspect() in any case.
+  const withheld = rootExclusionFilter(projectPath, scope.config.file_root_exclusions);
   const yieldTurn = options.yieldTurn ?? turn;
   let units = 0;
   const stopped = () => { if (options.signal?.aborted) throw new Error('CP111_DISPOSED'); };
@@ -56,7 +59,8 @@ export async function planFileSourceReconciliation(db: Database, projectPath: st
       stopped(); const path = dir ? `${dir}/${entry.name}` : String(entry.name);
       if (entry.isSymbolicLink()) { plan.excluded_files_observed.link = (plan.excluded_files_observed.link ?? 0) + 1; continue; }
       if (entry.isDirectory()) {
-        const outcome = scope.classify(path, true);
+        const found = scope.classify(path, true);
+        const outcome = found.selected && withheld?.(path) ? { selected: false as const, reason: 'hard_exclusion' as const } : found;
         if (outcome.selected) dirs.push(path);
         else plan.pruned_dirs[outcome.reason] = (plan.pruned_dirs[outcome.reason] ?? 0) + 1;
       } else if (entry.isFile()) {

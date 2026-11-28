@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import type { FileSearchParams, FileSearchOutput, FileSearchResult, FileCategory, WriteAuthority, MeaningSkipped } from '../types.js';
 import { FILE_SEARCH_MAX_RESULTS, FILE_SEARCH_RRF_K, FILE_SEARCH_VEC_K, FILE_FTS5_WEIGHTS, OVERFETCH_MULTIPLIER, VEC0_MAX_K } from '../constants.js';
-import { normaliseFilePath, normaliseRootExclusions, underRootExclusion, type FileScopeConfig } from './scope.js';
+import { rootExclusionFilter, type FileScopeConfig } from './scope.js';
 import { sanitizeFTS5Query } from '../utils/fts5.js';
 import { samsDebug } from '../core/debug.js';
 import { searchMeaningVerdict, type SearchListOutcomes } from '../core/search-scope.js';
@@ -47,18 +47,20 @@ export function manifestFilterSql(input: FileSearchParams): ManifestFilterSql | 
   return conditions.length ? { sql: `SELECT m.id FROM project_file_manifest m WHERE ${conditions.join(' AND ')}`, params } : null;
 }
 /** `rootExclusions` (SAMS-03 review round 1): a row under one of the home's excluded folders is never served, so it is not
- * a match either, and cannot start query inference or choose the request's model. */
-export function hasMatchingManifest(db: Database, filter: ManifestFilterSql | null, rootExclusions?: readonly string[]): boolean {
+ * a match either, and cannot start query inference or choose the request's model. `sourceRoot` is the project folder, where
+ * a stored name that could be another spelling of one is looked up (review round 2; files/scope.ts rootExclusionFilter). */
+export function hasMatchingManifest(db: Database, filter: ManifestFilterSql | null, rootExclusions?: readonly string[],
+  sourceRoot?: string): boolean {
   if (!filter) return true;
-  const folders = normaliseRootExclusions(rootExclusions);
-  if (!folders.length) {
+  const withheld = rootExclusionFilter(sourceRoot, rootExclusions);
+  if (!withheld) {
     const row = db.query(`SELECT EXISTS(${filter.sql}) AS found`).get(...filter.params) as { found: number };
     return row.found === 1;
   }
   // Read whole, as fileSourceReadContext reads every manifest path: a statement left mid-step would hold its snapshot.
   const rows = db.query(`SELECT m.file_path FROM project_file_manifest m WHERE m.id IN (${filter.sql})`)
     .all(...filter.params) as { file_path: string }[];
-  return rows.some(row => { const path = normaliseFilePath(row.file_path); return path !== null && !underRootExclusion(path, folders); });
+  return rows.some(row => !withheld(row.file_path));
 }
 
 export interface FileProjectSearchOptions {
@@ -86,14 +88,14 @@ function searchFileProjectSnapshot(
   const sanitizedQuery = sanitizeFTS5Query(params.query);
   if (!sanitizedQuery) return { results: [], total_matches: 0, truncated: false };
   const manifestFilter = manifestFilterSql(params);
-  if (!options?.filterAlreadyChecked && !hasMatchingManifest(db, manifestFilter, config?.file_root_exclusions)) {
+  if (!options?.filterAlreadyChecked && !hasMatchingManifest(db, manifestFilter, config?.file_root_exclusions, options?.sourceRoot)) {
     // An absent matching manifest is searched-empty, even when coverage is qualified.
     options?.outcomes?.set('keyword', true);
     return filteredEmptyFileSearch(db);
   }
   const maxResults = params.max_results ?? config?.file_search_max_results ?? FILE_SEARCH_MAX_RESULTS;
   const overfetch = maxResults * OVERFETCH_MULTIPLIER;
-  const source = fileSourceReadContext(db, config);
+  const source = fileSourceReadContext(db, config, options?.sourceRoot);
   const offsets = source.columns ? 'pf.source_start_utf16,pf.source_end_utf16' : 'NULL AS source_start_utf16,NULL AS source_end_utf16';
   let fts5Results: FTS5Row[] = [];
   try {

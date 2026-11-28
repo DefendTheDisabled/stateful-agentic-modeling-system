@@ -137,10 +137,10 @@ export function fileCheckSession(root: string, fs: LocatorFs, now: () => number,
   const identityCheck = exclusions.length > 0 && (options.identityCheck ?? process.platform !== 'win32');
   const results = new Map<string, Promise<PathResult>>();
   let realRoot: Promise<string> | null = null;
-  // The excluded folders' identities, read once per call; a missing one has none to match.
-  let identities: Promise<Set<string>> | null = null;
+  // The excluded folders' identities, read again for each file checked: one that is missing now may exist by the next file
+  // (review round 2), and a missing one has none to match.
   const identityOf = (stat: LocatorStat) => stat.dev !== undefined && stat.ino !== undefined && stat.ino !== 0n ? `${stat.dev}:${stat.ino}` : null;
-  const excludedIdentities = () => identities ??= Promise.all(exclusions.map(folder =>
+  const excludedIdentities = () => Promise.all(exclusions.map(folder =>
     fs.lstat(posix.join(posixOf(root), folder)).then(identityOf, () => null)))
     .then(found => new Set(found.filter((id): id is string => id !== null)));
   const timeSpent = () => now() - budget.started >= limits.timeBudgetMs;

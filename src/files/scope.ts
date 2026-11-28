@@ -104,6 +104,62 @@ function excludedFolderIdentities(projectRoot: string, exclusions: readonly stri
   return found.size ? found : null;
 }
 
+/**
+ * SAMS-03 review round 2: whether a stored name could be another spelling of a folder at or above which an excluded folder
+ * lies, so that a name comparison alone cannot clear it: an 8.3 short name (`PRIVAT~1`), and on Windows a name ending in a
+ * dot or space, which Windows drops; off Windows, another case of an excluded folder's name. Names only.
+ */
+export function rootExclusionAliasCandidate(path: string, exclusions: readonly string[], windows = process.platform === 'win32'): boolean {
+  if (exclusions.length === 0) return false;
+  const parts = path.split('/');
+  if (parts.some(part => /~\d/.test(part) || windows && /[. ]$/.test(part))) return true;
+  return !windows && underRootExclusion(path.toLowerCase(), exclusions.map(folder => folder.toLowerCase()), false);
+}
+
+/**
+ * SAMS-03 review round 2: the home's view of stored file names under `projectRoot`, for every read that serves, counts as a
+ * match or names a stored file. Returns null when there is no excluded folder, so a caller keeps its unfiltered path.
+ * Otherwise `withheld(path)` is true at or below an excluded folder's name, with no filesystem call. A name that could be
+ * another spelling of one (rootExclusionAliasCandidate) is looked up: withheld when a folder on its way is an excluded
+ * folder by identity, when its real path lies in one or outside the project, or when it cannot be looked up (gone, a link,
+ * unreadable, or no project folder given). A stored row's text is never served under a spelling the policy refuses, even
+ * before reconciliation renames or removes it. Each answer is kept for the filter's life, one read.
+ */
+export function rootExclusionFilter(projectRoot: string | undefined, values: readonly string[] | undefined,
+  windows = process.platform === 'win32'): ((path: string) => boolean) | null {
+  const exclusions = normaliseRootExclusions(values, windows);
+  if (exclusions.length === 0) return null;
+  const answers = new Map<string, boolean>();
+  let identities: Set<string> | null | undefined, realRoot: string | null | undefined;
+  const looksExcluded = (path: string): boolean => {
+    if (!projectRoot) return true;
+    const base = resolve(projectRoot);
+    if (realRoot === undefined) { try { realRoot = realpathSync.native(base); } catch { realRoot = null; } }
+    if (realRoot === null) return true;
+    if (identities === undefined) identities = excludedFolderIdentities(base, exclusions);
+    try {
+      let at = base;
+      for (const part of path.split('/')) {
+        at = join(at, part);
+        const stat = lstatSync(at, { bigint: true });
+        if (stat.isSymbolicLink()) return true;
+        if (stat.ino !== 0n && identities?.has(`${stat.dev}:${stat.ino}`)) return true;
+      }
+      const real = realpathSync.native(at);
+      return !within(realRoot, real) || underRootExclusion(relative(realRoot, real).replaceAll('\\', '/'), exclusions, windows);
+    } catch { return true; }
+  };
+  return (value: string): boolean => {
+    const path = normaliseFilePath(value);
+    if (path === null) return true;
+    if (underRootExclusion(path, exclusions, windows)) return true;
+    if (!rootExclusionAliasCandidate(path, exclusions, windows)) return false;
+    let answer = answers.get(path);
+    if (answer === undefined) answers.set(path, answer = looksExcluded(path));
+    return answer;
+  };
+}
+
 export class FileScope {
   readonly config: Required<FileScopeConfig>;
   readonly fingerprint: string;

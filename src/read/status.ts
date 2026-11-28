@@ -37,7 +37,7 @@ import { readVectorConsumer } from '../embedding/space-families.js';
 import { llamaRequestSpace } from '../embedding/space-readers.js';
 import { owlParamsForSpace } from './search-owl-production.js';
 import { majorityQualifiedSpace } from '../core/scope-space.js';
-import { normaliseFilePath, normaliseRootExclusions, underRootExclusion, type FileScopeConfig } from '../files/scope.js';
+import { rootExclusionFilter, type FileScopeConfig } from '../files/scope.js';
 import { rootExclusionsFrom } from '../core/root-exclusions.js';
 
 export interface StatusDeps {
@@ -584,10 +584,8 @@ async function reportProject(db: Database, deps: StatusDeps, local: boolean, reg
   // admit the project's folder; a file there is never named in this report.
   let rootExclusions: string[] | 'refused';
   try { rootExclusions = rootExclusionsFrom(deps.readDb, path); } catch { rootExclusions = 'refused'; }
-  const folders = rootExclusions === 'refused' ? [] : normaliseRootExclusions(rootExclusions);
-  const filePathWithheld = rootExclusions === 'refused' ? () => true
-    : folders.length ? (file: string) => underRootExclusion(normaliseFilePath(file) ?? '', folders) : undefined;
-  Object.assign(report, { file_index: fileIndexStatus(db, local ? deps.resolvedConfig : undefined, rootExclusions) });
+  const filePathWithheld = rootExclusions === 'refused' ? () => true : rootExclusionFilter(path, rootExclusions) ?? undefined;
+  Object.assign(report, { file_index: fileIndexStatus(db, local ? deps.resolvedConfig : undefined, rootExclusions, path) });
   try { Object.assign(report, { file_search_observations: fileObservationStatus(db, local, deps) }); }
   catch { Object.assign(report, { file_search_observations: { retained: 'unknown', ...(local ? { this_process: { ...fileSearchObservationProcessCounters } } : {}) } }); }
   const spaces: SpaceStatusContext = { ...spaceStatusContext(deps, local), ...(filePathWithheld ? { filePathWithheld } : {}) };
