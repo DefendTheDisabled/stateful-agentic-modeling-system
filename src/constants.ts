@@ -10,6 +10,8 @@
  *  then adds allow overrides for state-manager agent(s). */
 /** Release item M (K-03 a): the rule file SAMS writes inside the `.state/` folder it owns, never the user's .gitignore. */
 export const STATE_DIR_GITIGNORE = '# Created by SAMS. This folder holds SAMS\'s database and backups; keep all of it out of Git.\n*\n';
+/** Design audit SAMS-08: the same rule file in a workspace's `.sams/` folder, which SAMS names and creates. */
+export const FEDERATION_DIR_GITIGNORE = '# Created by SAMS. This folder holds SAMS\'s cross-project registry and its backups; keep all of it out of Git.\n*\n';
 
 export const SAMS_WRITE_TOOLS = [
   'sams_write',

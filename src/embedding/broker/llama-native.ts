@@ -48,6 +48,16 @@ import { llamaAddedMiB, requiredLlamaTotalMiB } from './llama-capacity.js';
  * Artifacts_Agents/evidence/cp108/impl/g-f3b/CP-stm-108-G-F3B-evidence.md (cross-realm memory), raw/mem-cross-U1.txt. */
 export { LLAMA_ADDED_MIB, NOMIC_RESIDENT_MIB, LLAMA_TOTAL_MARGIN_MIB, requiredLlamaTotalMiB } from './llama-capacity.js';
 
+/**
+ * Design audit (triage §3): defence in depth for the loopback request to llama-server. What keeps it off a proxy is
+ * the engine worker's environment: production launches on Windows and Linux give it an allowlisted environment with
+ * no proxy variable, and Linux also passes `--no-env-file` (launch.ts); a test override can supply its own. This adds
+ * a per-request bypass where Bun honours it. Probed with HTTP_PROXY set and NO_PROXY empty: Bun 1.4.4 connects
+ * directly for `proxy: false`, while an empty string still goes through the proxy; Bun 1.4.2 ignores `proxy: false`.
+ * Bun's types allow only a string or an object, hence the cast.
+ */
+const LOOPBACK_DIRECT = { proxy: false } as unknown as { proxy?: string };
+
 export const LLAMA_REQUIRED_FLAGS = Object.freeze(['--model', '--alias', '--host', '--port', '--embeddings', '--pooling',
   '--embd-normalize', '--device', '--gpu-layers', '--fit', '--parallel', '--ctx-size', '--batch-size', '--ubatch-size',
   '--no-webui', '--no-slots', '--threads', '--threads-http', '--log-verbosity', '--split-mode', '--api-key']);
@@ -486,7 +496,7 @@ export async function startLlamaNative(options: LlamaNativeOptions): Promise<Lla
       const request = async (path: string, body: unknown, deadline: number, auth = key): Promise<{ status: number; value: unknown }> => {
         harness?.signal.throwIfAborted();
         const remaining = Math.max(1, deadline - Date.now());
-        const res = await fetch(`http://127.0.0.1:${port}${path}`, { method: body === undefined ? 'GET' : 'POST',
+        const res = await fetch(`http://127.0.0.1:${port}${path}`, { ...LOOPBACK_DIRECT, method: body === undefined ? 'GET' : 'POST',
           headers: { 'Content-Type': 'application/json', ...(auth ? { Authorization: `Bearer ${auth}` } : {}) },
           body: body === undefined ? undefined : JSON.stringify(body), signal: harness
             ? AbortSignal.any([AbortSignal.timeout(remaining), harness.signal]) : AbortSignal.timeout(remaining) });
